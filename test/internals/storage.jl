@@ -344,6 +344,98 @@ else
             end
             @test iszero(@atomic handle.refs)
         end
+
+        @testset "retired buffer released when live == 0" begin
+            s = DiskStorage(; dir, sizehint = nbytes + 64)
+            t = randn!(allocate_tensor(s, TT, space))
+            @test compact!(s, tensor_slots([t]); force = true)
+            @test !isnothing(s.retired)
+            @test length(s.buffer) > 0
+            # dropping all live tensors empties the buffer and retires the old one
+            @test compact!(s, ())
+            @test length(s.buffer) == 0
+            @test !isnothing(s.retired)
+            # compacting again with live == 0 and empty buffer releases `retired`
+            @test !compact!(s, ())
+            @test isnothing(s.retired)
+        end
+
+        @testset "JordanMPOTensor keeps lazy scalar identities" begin
+            H = transverse_field_ising(Float64; L = 3)
+            W = H[2]
+            @assert W isa MPSKit.JordanMPOTensor && !isempty(W.scalars)
+            scalars_before = copy(W.scalars)
+            s = DiskStorage(; dir, sizehint = 64)
+            @test compact!(s, tensor_slots([W]); force = true)
+            @test W.scalars == scalars_before
+            @test all(k -> !haskey(W.tensors, k), keys(scalars_before))
+            @test all(b -> inbuffer(b, s.buffer), MPSKit.nonzero_values(W.tensors))
+        end
     end
 
 end # if MPSKit.REFCOUNTED_MMAP
+
+@testset "_apply_buffered edge cases" begin
+    # empty `tms` returns a copy (or copies into `outalloc`) instead of uninitialized memory
+    v = randn(Float64, ℂ^2 ← ℂ^2)
+    alloc = BufferAllocator()
+    empty_tms = MPSKit.SingleTransferMatrix[]
+    r1 = MPSKit._apply_buffered(empty_tms, v, alloc)
+    @test r1 == v && r1 !== v
+    @test !MPSKit.in_scratch(r1, alloc)
+
+    r2 = MPSKit._apply_buffered(empty_tms, v, alloc, alloc)
+    @test r2 == v && MPSKit.in_scratch(r2, alloc)
+    r3 = MPSKit.apply_into_scratch(MPSKit.ProductTransferMatrix(empty_tms), v, alloc)
+    @test r3 == v
+
+    # non-symmetric braiding (FibonacciAnyon) promotes real scalar types via `promote_permute`
+    Vf = Vect[FibonacciAnyon](:τ => 2)
+    Af = randn(Float64, Vf ⊗ Vf ← Vf)
+    vf = randn(Float64, Vf ← Vf)
+    T = MPSKit.TransferMatrix([Af, Af], [Af, Af]; allocator = alloc)
+    expected = foldr((a, b) -> a(b), T.tms; init = vf)
+    actual = T(vf)
+    @test scalartype(actual) === ComplexF64
+    @test actual ≈ expected
+end
+
+@testset "detach_scratch on AbstractVector and BlockTensorMap" begin
+    buffer = BufferAllocator()
+    TT = tensormaptype(ComplexSpace, 1, 1, Float64)
+    sp = ℂ^2 ← ℂ^2
+    # warm up `buffer` so subsequent scratch allocations land in `buffer.buffer` rather than falling back to the heap
+    cp = MPSKit.allocator_checkpoint!(buffer)
+    TO.tensoralloc(TT, ℂ^4 ← ℂ^4, Val(true), buffer)
+    MPSKit.allocator_reset!(buffer, cp)
+    t_buf = randn!(TO.tensoralloc(TT, sp, Val(true), buffer))
+    t_heap = randn(Float64, sp)
+    @test MPSKit.in_scratch(t_buf, buffer)
+    @test !MPSKit.in_scratch(t_heap, buffer)
+
+    # AbstractVector: detaches only once per element and preserves identity when nothing is in scratch
+    v_mix = [t_buf, t_heap]
+    v_det = MPSKit.detach_scratch(v_mix, buffer)
+    @test v_det !== v_mix
+    @test v_det[1] == t_buf && v_det[1] !== t_buf && !MPSKit.in_scratch(v_det[1], buffer)
+    @test v_det[2] === t_heap
+    v_clean = [t_heap]
+    @test MPSKit.detach_scratch(v_clean, buffer) === v_clean
+
+    # BlockTensorMap & SparseBlockTensorMap
+    W = SumSpace(ℂ^1, ℂ^1)
+    BT = blocktensormaptype(ComplexSpace, 1, 1, Float64)
+    bt_buf = randn!(TO.tensoralloc(BT, W ← W, Val(true), buffer))
+    @test MPSKit.in_scratch(bt_buf, buffer)
+    bt_det = MPSKit.detach_scratch(bt_buf, buffer)
+    @test bt_det !== bt_buf && bt_det == bt_buf && !MPSKit.in_scratch(bt_det, buffer)
+
+    bt_heap = BlockTensorMap(randn(Float64, W ← W))
+    @test MPSKit.detach_scratch(bt_heap, buffer) === bt_heap
+
+    sp_buf = SparseBlockTensorMap{TT}(undef_blocks, W ← W)
+    sp_buf[1, 1] = randn!(TO.tensoralloc(TT, ℂ^1 ← ℂ^1, Val(true), buffer))
+    @test MPSKit.in_scratch(sp_buf, buffer)
+    sp_det = MPSKit.detach_scratch(sp_buf, buffer)
+    @test sp_det !== sp_buf && sp_det == sp_buf && !MPSKit.in_scratch(sp_det, buffer)
+end

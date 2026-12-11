@@ -249,21 +249,23 @@ function DiskStorage(;
         dir::AbstractString = Defaults.envdir(), sizehint::Integer = 0,
         threshold::Integer = 0, fallback::Bool = false
     )
+    failed = false
     buffer = try
         mmap_allocator(String(dir), sizehint)
     catch err
         (fallback && err isa Union{SystemError, Base.IOError}) || rethrow()
         warn_scratch_failure(dir, err)
+        failed = true
         BufferAllocator{MmapStorage}()
     end
     return DiskStorage(
         buffer, String(dir), nothing, 0, BufferAllocator{MmapStorage}[], ReentrantLock(),
-        threshold, fallback, false
+        threshold, fallback, failed
     )
 end
 
 function warn_scratch_failure(dir, err)
-    @warn "could not create a scratch file in $(repr(dir)) for the environments (`MPSKIT_ENV_DIR`), keeping them in memory" exception = err maxlog = 1
+    @warn "could not create a scratch file in $(repr(dir)) for the environments (`MPSKIT_ENV_DIR`), keeping them in memory" exception = err _id = (:mpskit_scratch_failure, String(dir)) maxlog = 1
     return nothing
 end
 
@@ -402,9 +404,11 @@ end
 
 # Compaction
 # ----------
-# number of bytes taken up by the data of a tensor
+# number of bytes taken up by the data of a tensor (ignoring lazy scalar identities)
+_stored_blocks(t::AbstractBlockTensorMap) = nonzero_values(t)
+_stored_blocks(t::JordanMPOTensor) = nonzero_values(t.tensors)
 data_bytes(t::TensorMap) = sizeof(t.data)
-data_bytes(t::AbstractBlockTensorMap) = sum(data_bytes, nonzero_values(t); init = 0)
+data_bytes(t::AbstractBlockTensorMap) = sum(data_bytes, _stored_blocks(t); init = 0)
 data_bytes(t) = 0
 
 # whether the data of `t` lies entirely within the memory of `buffer`
@@ -426,7 +430,7 @@ function foreach_block(f, slots)
     for (container, key) in slots
         t = container[key]
         t isa Union{TensorMap, AbstractBlockTensorMap} || continue
-        for b in (t isa TensorMap ? (t,) : nonzero_values(t))
+        for b in (t isa TensorMap ? (t,) : _stored_blocks(t))
             iscompactable(b) || continue
             haskey(seen, b.data) && continue
             seen[b.data] = nothing
@@ -496,6 +500,11 @@ function compact!(storage::DiskStorage, slots; force::Bool = false)
             end
         end
 
+        # release a previously retired buffer once there is nothing live and no active mapping
+        if live == 0 && length(buffer) == 0 && !isnothing(storage.retired)
+            storage.retired = nothing
+        end
+
         # small problems stay on the heap, and so do all problems after a failure to create a file
         if length(buffer) == 0 && (storage.failed || (!force && live ≤ storage.threshold))
             storage.live_bytes = live
@@ -539,6 +548,10 @@ function compact!(storage::DiskStorage, slots; force::Bool = false)
             t = container[key]
             if t isa TensorMap
                 iscompactable(t) && (container[key] = relocate(t))
+            elseif t isa JordanMPOTensor
+                for (I, b) in nonzero_pairs(t.tensors)
+                    iscompactable(b) && (t.tensors[I] = relocate(b))
+                end
             elseif t isa AbstractBlockTensorMap
                 for (I, b) in nonzero_pairs(t)
                     iscompactable(b) && (t[I] = relocate(b))
@@ -559,6 +572,12 @@ end
 # Default storage
 # ---------------
 # Whether the tensors of `x` (a state or an operator) can be held by a `DiskStorage`
+supports_diskstorage(::Nothing) = true
+supports_diskstorage(::AbstractVector{Nothing}) = true
+supports_diskstorage(x::ProjectionOperator) = supports_diskstorage(x.ket)
+supports_diskstorage(x::LazySum) = all(supports_diskstorage, x.ops)
+supports_diskstorage(x::LinearCombination) = all(supports_diskstorage, x.opps)
+supports_diskstorage(x::MultipliedOperator) = supports_diskstorage(x.op)
 function supports_diskstorage(x)
     try
         A = TensorKit.storagetype(x)
@@ -568,21 +587,22 @@ function supports_diskstorage(x)
     end
 end
 
-# The storage that `environments` of `x` use unless told otherwise: `Defaults.environment_storage()`,
-# which is a new object on every call, unless the tensors cannot be held in a `DiskStorage`.
-default_storage(x) = supports_diskstorage(x) ? Defaults.environment_storage() : MemoryStorage()
+# The storage that `environments` of `args...` use unless told otherwise: `Defaults.environment_storage()`,
+# which is a new object on every call, unless any operand's tensors cannot be held in a `DiskStorage`.
+default_storage(args...) =
+    all(supports_diskstorage, args) ? Defaults.environment_storage() : MemoryStorage()
 
 # The default environments of an algorithm. Those that use the environments of all sites at once
 # on an infinite state would have to pay for the scratch file without benefit, so they are held in memory.
 algorithm_environments(ψ, args...; kwargs...) =
-    environments(ψ, args...; storage = algorithm_storage(ψ), kwargs...)
-algorithm_storage(ψ::AbstractFiniteMPS) = default_storage(ψ)
-algorithm_storage(ψ) = MemoryStorage()
+    environments(ψ, args...; storage = algorithm_storage(ψ, args...), kwargs...)
+algorithm_storage(ψ::AbstractFiniteMPS, args...) = default_storage(ψ, args...)
+algorithm_storage(ψ, args...) = MemoryStorage()
 
 # `GradientGrassmann` uses all sites at once on infinite states with a concurrent scheduler
-grassmann_storage(ψ) =
+grassmann_storage(ψ, args...) =
     ψ isa AbstractFiniteMPS || Defaults.scheduler[] isa SerialScheduler ?
-    default_storage(ψ) : MemoryStorage()
+    default_storage(ψ, args...) : MemoryStorage()
 
 # Use in environments
 # -------------------
@@ -592,10 +612,15 @@ grassmann_storage(ψ) =
 # The storage of a new environments object, given the `storage` that was requested. A buffer is
 # compacted based on the tensors of a single owner, so each environments object gets its own.
 owned_storage(storage::MemoryStorage) = storage
-owned_storage(storage::DiskStorage) =
-    DiskStorage(;
+function owned_storage(storage::DiskStorage)
+    storage.failed && return DiskStorage(
+        BufferAllocator{MmapStorage}(), storage.dir, nothing, 0,
+        BufferAllocator{MmapStorage}[], ReentrantLock(), storage.threshold, storage.fallback, true
+    )
+    return DiskStorage(;
         storage.dir, sizehint = length(storage.buffer), storage.threshold, storage.fallback
     )
+end
 
 # The storage that was requested for existing environments, with which to build the environments
 # that replace or accompany them. Of a collection of environments, which each own their storage,

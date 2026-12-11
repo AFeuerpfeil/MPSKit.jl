@@ -120,7 +120,7 @@ vumps_objective(mps, operator, envs) = expectation_value(mps, operator, envs)
 vumps_objective(mps::MultilineMPS, operator, envs) = leading_eigenvalue(mps, operator, envs)
 
 function dominant_eigsolve(
-        operator, mps, alg::VUMPS, envs = environments(mps, operator, mps, alg.alg_environments; storage = alg.sequential ? default_storage(mps) : MemoryStorage(), alg.backend);
+        operator, mps, alg::VUMPS, envs = environments(mps, operator, mps, alg.alg_environments; storage = alg.sequential ? default_storage(mps, operator, mps) : MemoryStorage(), alg.backend);
         which
     )
     # all sites are used at once: convert disk-backed environments (a fresh binding keeps `envs` unboxed)

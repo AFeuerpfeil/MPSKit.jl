@@ -62,7 +62,7 @@ environment_halves(::DiskStorage, operator, ::Type{G}, N) where {G} = nothing
 
 function initialize_environments(
         below::AbstractFiniteMPS, operator, above, leftstart, rightstart;
-        storage::EnvironmentStorage = default_storage(below)
+        storage::EnvironmentStorage = default_storage(below, operator, above)
     )
     above = above === below ? nothing : above
     N = length(below)
@@ -81,7 +81,8 @@ end
 
 function environments(
         below::FiniteMPS, operator::Union{FiniteMPO, FiniteMPOHamiltonian}, above;
-        leftstart = nothing, rightstart = nothing, storage::EnvironmentStorage = default_storage(below)
+        leftstart = nothing, rightstart = nothing,
+        storage::EnvironmentStorage = default_storage(below, operator, above)
     )
     isnothing(leftstart) && (leftstart = finite_leftstart(below, operator, above))
     isnothing(rightstart) && (rightstart = finite_rightstart(below, operator, above))
@@ -108,7 +109,7 @@ function environments(
         renvs = environments(below.right_gs, operator, below.right_gs; storage = MemoryStorage()),
         leftstart = copy(lenvs.GLs[1]),
         rightstart = copy(renvs.GRs[end]),
-        storage::EnvironmentStorage = default_storage(below)
+        storage::EnvironmentStorage = default_storage(below, operator, above)
     )
     return initialize_environments(below, operator, above, leftstart, rightstart; storage)
 end
@@ -120,7 +121,7 @@ function environments(
         # converge for e.g. `conj(H) * H`.
         leftstart = copy(environments(below.left_gs, O.left_ham, below.left_gs; storage = MemoryStorage()).GLs[1]),
         rightstart = copy(environments(below.right_gs, O.right_ham, below.right_gs; storage = MemoryStorage()).GRs[end]),
-        storage::EnvironmentStorage = default_storage(below)
+        storage::EnvironmentStorage = default_storage(below, O, above)
     )
     return initialize_environments(below, O.finite_ham, above, leftstart, rightstart; storage)
 end
@@ -128,7 +129,7 @@ end
 environments(below::S, above::S; kwargs...) where {S <: Union{FiniteMPS, WindowMPS}} =
     environments(below, nothing, above; kwargs...)
 function environments(
-        below::S, ::Nothing, above::S; storage::EnvironmentStorage = default_storage(below)
+        below::S, ::Nothing, above::S; storage::EnvironmentStorage = default_storage(below, above)
     ) where {S <: Union{FiniteMPS, WindowMPS}}
     S isa WindowMPS &&
         (above.left_gs == below.left_gs || throw(ArgumentError("left gs differs")))
@@ -141,7 +142,7 @@ end
 
 function environments(
         state::Union{FiniteMPS, WindowMPS}, operator::ProjectionOperator, above = nothing;
-        storage::EnvironmentStorage = default_storage(state)
+        storage::EnvironmentStorage = default_storage(state, operator, above)
     )
     @plansor leftstart[-1; -2 -3 -4] := l_LL(operator.ket)[-3; -4] * l_LL(operator.ket)[-1; -2]
     @plansor rightstart[-1; -2 -3 -4] := r_RR(operator.ket)[-1; -2] * r_RR(operator.ket)[-3; -4]

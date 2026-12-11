@@ -2,10 +2,30 @@ function leading_boundary(
         state::InfiniteMultilineMPS,
         operator::InfiniteMultilineMPO,
         alg::GradientGrassmann,
-        envs::MultilineEnvironments = environments(state, operator, state; storage = grassmann_storage(state), alg.backend)
+        envs::MultilineEnvironments = environments(
+            state, operator, state; storage = grassmann_storage(state, operator, state), alg.backend
+        )
     )
+    method_verbosity = hasproperty(alg.method, :verbosity) ? alg.method.verbosity : 0
     # read the scheduler here rather than in `fg`, so that the allocator it selects is inferable
     scheduler = Defaults.scheduler[]
+    # all sites are handled concurrently unless `SerialScheduler` is used
+    envs_in = !(scheduler isa SerialScheduler) ? with_verbosity(; verbosity = method_verbosity) do
+        in_memory_environments(
+            envs, alg.disk_environments, "GradientGrassmann",
+            "the sites are handled concurrently (`$(typeof(scheduler))`)"
+        )
+    end : envs
+    return _leading_boundary(state, operator, alg, envs_in, scheduler)
+end
+
+function _leading_boundary(
+        state::InfiniteMultilineMPS,
+        operator::InfiniteMultilineMPO,
+        alg::GradientGrassmann,
+        envs::MultilineEnvironments,
+        scheduler
+    )
     # persistent scratch allocators, so that every call of `fg` reuses the same buffers
     scratch = GrassmannMPS.fg_scratch(state)
     fg(x) = GrassmannMPS.fg(x, operator, envs; alg.backend, scheduler, scratch)
