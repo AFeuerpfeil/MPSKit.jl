@@ -182,6 +182,55 @@ end
         @test norm(ψ_t) ≈ 1
         check_isometric(ψ_t)
     end
+
+    # Explicit `alg_orth` variants: MatrixAlgebraKit forbids passing `trunc` alongside
+    # `AbstractAlgorithm`, `:qr`, `:lq`, or `:polar`, whereas SVD-based algorithms must work
+    # both with and without oversampling.
+    for (alg_orth, oversamplings) in (
+            (MPSKit.Defaults.alg_orth(), (0,)),
+            (MPSKit.Defaults.alg_svd(), (0, 2)),
+            (:svd, (0, 2)),
+            (:polar, (0,)),
+        ), oversampling in oversamplings
+        alg = SketchedExpand(; trunc = truncrank(4), oversampling, alg_orth)
+        ψ_r, = changebonds(ψ_multi, H_heis, alg)
+        @test norm(ψ_r) ≈ 1
+        @test abs(dot(ψ_multi, ψ_r)) ≈ 1 atol = 1.0e-8
+        check_isometric(ψ_r)
+
+        ψ_l = copy(ψ_multi)
+        envs_l = environments(ψ_l, H_heis, ψ_l; storage = MPSKit.MemoryStorage())
+        for site in length(ψ_l):-1:2
+            MPSKit.changebond!(site, Val(:left), ψ_l, H_heis, alg, envs_l)
+        end
+        @test norm(ψ_l) ≈ 1
+        @test abs(dot(ψ_multi, ψ_l)) ≈ 1 atol = 1.0e-8
+        check_isometric(ψ_l)
+    end
+
+    # Directional algorithms (`:qr` for :left, `:lq` for :right) and explicit oversampling guard
+    ψ_qr = copy(ψ_multi)
+    envs_qr = environments(ψ_qr, H_heis, ψ_qr; storage = MPSKit.MemoryStorage())
+    MPSKit.changebond!(
+        3, Val(:left), ψ_qr, H_heis,
+        SketchedExpand(; trunc = truncrank(4), oversampling = 0, alg_orth = :qr), envs_qr
+    )
+    @test norm(ψ_qr) ≈ 1
+    check_isometric(ψ_qr)
+
+    ψ_lq = copy(ψ_multi)
+    envs_lq = environments(ψ_lq, H_heis, ψ_lq; storage = MPSKit.MemoryStorage())
+    MPSKit.changebond!(
+        3, Val(:right), ψ_lq, H_heis,
+        SketchedExpand(; trunc = truncrank(4), oversampling = 0, alg_orth = :lq), envs_lq
+    )
+    @test norm(ψ_lq) ≈ 1
+    check_isometric(ψ_lq)
+
+    @test_throws ArgumentError changebonds(
+        ψ_multi, H_heis,
+        SketchedExpand(; trunc = truncrank(1), oversampling = 2, alg_orth = MPSKit.Defaults.alg_orth())
+    )
 end
 
 # density-matrix-style MPS: each site carries two physical legs (ket ⊗ bra). The operator-free
