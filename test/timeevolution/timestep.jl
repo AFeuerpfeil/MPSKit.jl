@@ -391,9 +391,11 @@ end
         @test size(H_iso_c[1], 4) == 2
 
         for imag_flag in (false, true)
-            O_dimer = check_wii_mpo(H_dimer_c, dt; imag_flag, atol = 1.0e-10)
+            O_dimer = check_wii_mpo(H_dimer_c, dt; imag_flag, atol = 1.0e-3)
             @test dim(left_virtualspace(O_dimer, 2)) >= 2
             @test dim(left_virtualspace(O_dimer, 4)) >= 2
+            O_dimer_unc = make_time_mpo(H_dimer, dt, WII(); imaginary_evolution = imag_flag)
+            @test convert(TensorMap, O_dimer) ≈ convert(TensorMap, O_dimer_unc) atol = 1.0e-12
 
             O_iso = check_wii_mpo(H_iso_c, dt; imag_flag, atol = 1.0e-3)
             @test dim(left_virtualspace(O_iso, 3)) >= 2

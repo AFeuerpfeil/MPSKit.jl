@@ -39,7 +39,7 @@ Used as the `algorithm` argument of [`changebonds`](@ref) and [`changebonds!`](@
 * [Gleis et al. Phys. Rev. Lett. 130, 246402 (2023)](@cite gleis2023)
 """
 @kwdef struct SketchedExpand{S, B} <: Algorithm
-    "algorithm used to orthonormalize the sketched complement (passed as the `alg` of `left_orth!`/`right_orth!`); `nothing` selects `svd_trunc!` with `Defaults.alg_svd()` and a small singular-value tolerance"
+    "algorithm used to orthonormalize the sketched complement (passed as the `alg` of `left_orth!`/`right_orth!` when `oversampling == 0`, or routed through `svd_trunc!` for SVD-based algorithms); `nothing` selects `svd_trunc!` with `Defaults.alg_svd()` and a small singular-value tolerance"
     alg_orth::S = nothing
 
     "[truncation strategy](@extref MatrixAlgebraKit.TruncationStrategy) selecting how many directions are *added* to each bond, rather than how much of the bond is kept"
@@ -70,15 +70,49 @@ function _sketched_orth(B, Vℓ, Vk, alg::SketchedExpand, side::Symbol)
     tol = eps(real(scalartype(B)))^(3 / 4)
     nrm = norm(B)
     nrm <= tol && return nothing
-    trunc = dim(Vℓ) == dim(Vk) ? trunctol(; atol = tol) :
-        (truncspace(Vk) & trunctol(; atol = tol))
-    if isnothing(alg.alg_orth)
-        U, _, Vᴴ, _ = svd_trunc!(scale!(B, inv(nrm)); trunc, alg = Defaults.alg_svd())
-        Q = side === :left ? U : Vᴴ
-    elseif side === :left
-        Q, _ = left_orth!(scale!(B, inv(nrm)); trunc, alg = alg.alg_orth)
+    B_scaled = scale!(B, inv(nrm))
+    oversampled = dim(Vℓ) != dim(Vk)
+    trunc = oversampled ? (truncspace(Vk) & trunctol(; atol = tol)) : trunctol(; atol = tol)
+    alg_orth = alg.alg_orth
+    Q = if isnothing(alg_orth) || alg_orth === :svd
+        U, _, Vᴴ, _ = svd_trunc!(B_scaled; trunc, alg = Defaults.alg_svd())
+        side === :left ? U : Vᴴ
+    elseif alg_orth isa Union{
+            MatrixAlgebraKit.DefaultAlgorithm,
+            MatrixAlgebraKit.SVDAlgorithms,
+            MatrixAlgebraKit.LAPACK_SVDAlgorithm,
+            MatrixAlgebraKit.GPU_SVDAlgorithm,
+        }
+        U, _, Vᴴ, _ = svd_trunc!(B_scaled; trunc, alg = alg_orth)
+        side === :left ? U : Vᴴ
+    elseif alg_orth isa MatrixAlgebraKit.TruncatedAlgorithm
+        trunc′ = oversampled ? (alg_orth.trunc & trunc) : alg_orth.trunc
+        U, _, Vᴴ, _ = svd_trunc!(B_scaled; trunc = trunc′, alg = alg_orth.alg)
+        side === :left ? U : Vᴴ
+    elseif (side === :left && alg_orth isa MatrixAlgebraKit.LeftOrthViaSVD) ||
+           (side === :right && alg_orth isa MatrixAlgebraKit.RightOrthViaSVD)
+        inner = alg_orth.alg
+        if inner isa MatrixAlgebraKit.TruncatedAlgorithm
+            trunc′ = oversampled ? (inner.trunc & trunc) : inner.trunc
+            U, _, Vᴴ, _ = svd_trunc!(B_scaled; trunc = trunc′, alg = inner.alg)
+        else
+            U, _, Vᴴ, _ = svd_trunc!(B_scaled; trunc, alg = inner)
+        end
+        side === :left ? U : Vᴴ
+    elseif !oversampled
+        # Non-truncating algorithms (`Householder`, `:qr`, `:lq`, `:polar`, `NamedTuple`, ...)
+        # cannot accept a `trunc` keyword in `MatrixAlgebraKit`.
+        if side === :left
+            Q_orth, _ = left_orth!(B_scaled; alg = alg_orth)
+            Q_orth
+        else
+            _, Q_orth = right_orth!(B_scaled; alg = alg_orth)
+            Q_orth
+        end
     else
-        _, Q = right_orth!(scale!(B, inv(nrm)); trunc, alg = alg.alg_orth)
+        throw(ArgumentError(
+            "SketchedExpand with oversampling > 0 requires a truncating or SVD-based `alg_orth`, got $(repr(alg_orth))"
+        ))
     end
     dim(side === :left ? domain(Q) : codomain(Q)) == 0 && return nothing
     return Q
