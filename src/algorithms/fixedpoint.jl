@@ -134,11 +134,20 @@ end
 # copy anything that refers to the buffer's memory out of it
 detach_scratch(x, ::BufferAllocator) = x
 detach_scratch(x::Tuple, buffer::BufferAllocator) = map(y -> detach_scratch(y, buffer), x)
-detach_scratch(x::AbstractVector, buffer::BufferAllocator) =
-    any(y -> detach_scratch(y, buffer) !== y, x) ? map(y -> detach_scratch(y, buffer), x) : x
+function detach_scratch(x::AbstractVector, buffer::BufferAllocator)
+    out = map(y -> detach_scratch(y, buffer), x)
+    return all(splat(===), zip(out, x)) ? x : out
+end
 detach_scratch(x::Number, ::BufferAllocator) = x
 function detach_scratch(t::TensorMap, buffer::BufferAllocator)
-    return in_scratch(t.data, buffer) ? copy(t) : t
+    return in_scratch(t, buffer) ? copy(t) : t
+end
+function detach_scratch(t::AbstractBlockTensorMap, buffer::BufferAllocator)
+    return in_scratch(t, buffer) ? copy(t) : t
+end
+function detach_scratch(t::TensorKit.AdjointTensorMap, buffer::BufferAllocator)
+    p = detach_scratch(parent(t), buffer)
+    return p === parent(t) ? t : adjoint(p)
 end
 function detach_scratch(info::KrylovKit.ConvergenceInfo, buffer::BufferAllocator)
     residual = detach_scratch(info.residual, buffer)
@@ -148,6 +157,11 @@ function detach_scratch(info::KrylovKit.ConvergenceInfo, buffer::BufferAllocator
     )
 end
 
+in_scratch(t::TensorMap, buffer::BufferAllocator) = in_scratch(t.data, buffer)
+in_scratch(t::AbstractBlockTensorMap, buffer::BufferAllocator) =
+    any(b -> in_scratch(b, buffer), nonzero_values(t))
+in_scratch(t::JordanMPOTensor, buffer::BufferAllocator) =
+    any(b -> in_scratch(b, buffer), nonzero_values(t.tensors))
 function in_scratch(data::DenseArray, buffer::BufferAllocator)
     isempty(data) && return false
     lo = UInt(pointer(buffer.buffer))

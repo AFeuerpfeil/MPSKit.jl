@@ -188,4 +188,75 @@ end
         e = environments(ψ, H, ψ; storage = DiskStorage(; dir))
         compact_environments!(e; force = true)
     end
+
+    # constructor failure with sizehint > 0 sets `failed = true`, avoiding retries,
+    # and a different failing directory is not masked by maxlog
+    dir2 = joinpath(file, "scratch2")
+    s_ctor = @test_logs (:warn, r"scratch file") begin
+        DiskStorage(; dir = dir2, sizehint = 1024, fallback = true)
+    end
+    @test s_ctor.failed
+    @test length(s_ctor.buffer) == 0
+    # no repeated retry or warning on subsequent allocation / compaction / owned_storage
+    @test_logs begin
+        t = MPSKit.allocate_tensor(s_ctor, tensormaptype(ComplexSpace, 1, 1, Float64), ℂ^2 ← ℂ^2)
+        @test t isa TensorMap
+        @test !MPSKit.compact!(s_ctor, MPSKit.tensor_slots([t]); force = true)
+        envs_owned = environments(ψ, H, ψ; storage = s_ctor)
+        @test environment_storage(envs_owned).failed
+    end
+end
+
+@testset "default_storage checks all operands (BigFloat / mixed types)" begin
+    withenv("MPSKIT_ENV_STORAGE" => nothing) do
+        L = 4
+        ψ_f64 = FiniteMPS(L, ℂ^2, ℂ^4)
+        ψ_bf = FiniteMPS(randn, BigFloat, L, ℂ^2, ℂ^4)
+        H_f64 = transverse_field_ising(Float64; L)
+        H_bf = FiniteMPOHamiltonian(fill(ℂ^2, L), (i,) => randn(BigFloat, ℂ^2 ← ℂ^2) for i in 1:L)
+
+        @test MPSKit.default_storage(ψ_f64, H_f64, ψ_f64) isa DEFAULT
+        @test MPSKit.default_storage(ψ_f64, H_f64, ψ_bf) isa MemoryStorage
+        @test MPSKit.default_storage(ψ_f64, H_bf, ψ_f64) isa MemoryStorage
+        @test MPSKit.default_storage(ψ_bf, H_f64, ψ_f64) isa MemoryStorage
+
+        @test environment_storage(environments(ψ_f64, H_f64, ψ_bf)) isa MemoryStorage
+        @test environment_storage(environments(ψ_f64, H_bf, ψ_f64)) isa MemoryStorage
+        @test environment_storage(environments(ψ_bf, H_f64, ψ_f64)) isa MemoryStorage
+        @test environment_storage(environments(ψ_bf, ψ_bf)) isa MemoryStorage
+        @test environment_storage(environments(ψ_f64, MPSKit.ProjectionOperator(ψ_bf))) isa MemoryStorage
+
+        # infinite and quasiparticle operands with mixed types
+        ψi_f64 = InfiniteMPS(ℂ^2, ℂ^4)
+        A_bf = MPSKit.PeriodicArray([randn(BigFloat, ℂ^4 ⊗ ℂ^2 ← ℂ^4)])
+        C_bf = MPSKit.PeriodicArray([isomorphism(Vector{BigFloat}, ℂ^4, ℂ^4)])
+        ψi_bf = InfiniteMPS{eltype(A_bf), eltype(C_bf)}(A_bf, copy(A_bf), C_bf, copy(A_bf))
+        Hi_f64 = transverse_field_ising(Float64; g = 3.0)
+        Hi_bf = InfiniteMPOHamiltonian([ℂ^2], (1,) => randn(BigFloat, ℂ^2 ← ℂ^2))
+        @test MPSKit.default_storage(ψi_f64, Hi_bf, ψi_f64) isa MemoryStorage
+        @test MPSKit.default_storage(ψi_f64, Hi_f64, ψi_bf) isa MemoryStorage
+
+        ϕ_f64 = LeftGaugedQP(rand, ψi_f64; momentum = 0.2)
+        @test MPSKit.default_storage(ϕ_f64, Hi_bf, ϕ_f64) isa MemoryStorage
+    end
+end
+
+@testset "leading_boundary GradientGrassmann respects scheduler and disk_environments" begin
+    SUPPORTED || return
+    O = convert(MultilineMPO, classical_ising())
+    ψ₀ = convert(MultilineMPS, InfiniteMPS([ℂ^2], [ℂ^4]))
+    envs₀ = environments(ψ₀, O, ψ₀; storage = DiskStorage())
+    with_scheduler(MPSKit.DynamicScheduler()) do
+        _, envs, = leading_boundary(ψ₀, O, GradientGrassmann(; verbosity = 0, maxiter = 3), envs₀)
+        @test all(e -> e.storage isa MemoryStorage, parent(envs))
+        @test all(e -> e.storage isa DiskStorage, parent(envs₀))
+        _, envs_keep, = leading_boundary(
+            ψ₀, O, GradientGrassmann(; verbosity = 0, maxiter = 3, disk_environments = true), envs₀
+        )
+        @test all(e -> e.storage isa DiskStorage, parent(envs_keep))
+    end
+    with_scheduler(MPSKit.SerialScheduler()) do
+        _, envs_serial, = leading_boundary(ψ₀, O, GradientGrassmann(; verbosity = 0, maxiter = 3), envs₀)
+        @test all(e -> e.storage isa DiskStorage, parent(envs_serial))
+    end
 end

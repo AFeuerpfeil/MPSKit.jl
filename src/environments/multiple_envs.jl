@@ -20,7 +20,7 @@ end
 function environments(
         st::WindowMPS, H::LazySum, above = st;
         lenvs = environments(st.left_gs, H; storage = MemoryStorage()), renvs = environments(st.right_gs, H; storage = MemoryStorage()),
-        storage::EnvironmentStorage = default_storage(st)
+        storage::EnvironmentStorage = default_storage(st, H, above)
     )
     return MultipleEnvironments(
         map(

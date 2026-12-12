@@ -94,7 +94,7 @@ struct GradientGrassmann{O <: OptimKit.OptimizationAlgorithm, F, B} <: Algorithm
 end
 
 function find_groundstate(
-        ψ::S, H, alg::GradientGrassmann, envs = environments(ψ, H, ψ; storage = grassmann_storage(ψ))
+        ψ::S, H, alg::GradientGrassmann, envs = environments(ψ, H, ψ; storage = grassmann_storage(ψ, H, ψ))
     ) where {S}
     !isa(ψ, FiniteMPS) || dim(ψ.C[end]) == 1 ||
         @warn "This is not fully supported - split the mps up in a sum of mps's and optimize separately"

@@ -63,7 +63,11 @@ end
 # The final result is a regular allocation, unless `outalloc` is given, in which case it is a
 # temporary of that allocator which the caller releases. Falls back to the out-of-place
 # application whenever no in-place transfer is available.
-function _apply_buffered(tms::AbstractVector, vec::TensorMap, allocator, outalloc = nothing)
+function _apply_buffered(
+        tms::Union{AbstractVector, Tuple}, vec::TensorMap, allocator, outalloc = nothing
+    )
+    isempty(tms) && return isnothing(outalloc) ? copy(vec) :
+        copy!(TensorOperations.tensoralloc(typeof(vec), space(vec), Val(true), outalloc), vec)
     # check that every step has an in-place implementation, and gather the output type
     T = scalartype(vec)
     V = space(vec)
@@ -75,6 +79,7 @@ function _apply_buffered(tms::AbstractVector, vec::TensorMap, allocator, outallo
             T, scalartype(tm.above), scalartype(tm.below), _scalartype(tm.middle)
         )
     end
+    T = TensorKit.promote_permute(T, sectortype(vec))
     M = TensorKit.similarstoragetype(storagetype(vec), T)
     TT(W) = tensormaptype(spacetype(W), numout(W), numin(W), M)
 
