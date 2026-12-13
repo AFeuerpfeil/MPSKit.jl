@@ -17,19 +17,19 @@ environment in the finished channel. They are identities, stored as `missing`, i
 are the same.
 """
 function _prepermute_jordan_c(C::AbstractTensorMap)
-    BraidingStyle(sectortype(C)) isa SymmetricBraiding || return missing
+    BraidingStyle(sectortype(C)) isa Bosonic || return missing
     return permute(C, ((3, 4), (1, 2)))
 end
 _prepermute_jordan_c(::Missing) = missing
 
 function _prepermute_jordan_ca(CA::AbstractTensorMap)
-    BraidingStyle(sectortype(CA)) isa SymmetricBraiding || return missing
+    BraidingStyle(sectortype(CA)) isa Bosonic || return missing
     return permute(CA, ((4, 6, 5), (1, 3, 2)))
 end
 _prepermute_jordan_ca(::Missing) = missing
 
 function _prepermute_jordan_ab(AB::AbstractTensorMap)
-    BraidingStyle(sectortype(AB)) isa SymmetricBraiding || return missing
+    BraidingStyle(sectortype(AB)) isa Bosonic || return missing
     return permute(AB, ((4, 5, 6), (1, 2, 3)))
 end
 _prepermute_jordan_ab(::Missing) = missing

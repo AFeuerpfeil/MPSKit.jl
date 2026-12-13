@@ -511,21 +511,37 @@ end
 
     @testset "PrecomputedDerivative CPU plan parity & low allocations" begin
         cases = [
-            (ℂ^4, ℂ^2, ℂ^4, "Trivial"),
+            (ℂ^4, ℂ^2, ℂ^4, true, "Trivial"),
+            (
+                U1Space(-1 => 2, 0 => 3, 1 => 2),
+                U1Space(0 => 2),
+                U1Space(-1 => 2, 0 => 3, 1 => 2),
+                true,
+                "U1Irrep single-tree",
+            ),
             (
                 U1Space(-1 => 2, 0 => 3, 1 => 2),
                 U1Space(-1 => 1, 1 => 1),
                 U1Space(-1 => 2, 0 => 3, 1 => 2),
-                "U1Irrep",
+                false,
+                "U1Irrep multi-tree",
+            ),
+            (
+                SU2Space(0 => 2, 1 // 2 => 2, 1 => 1),
+                SU2Space(0 => 2),
+                SU2Space(0 => 2, 1 // 2 => 2, 1 => 1),
+                true,
+                "SU2Irrep single-tree",
             ),
             (
                 SU2Space(0 => 2, 1 // 2 => 2, 1 => 1),
                 SU2Space(1 // 2 => 1),
                 SU2Space(0 => 2, 1 // 2 => 2, 1 => 1),
-                "SU2Irrep",
+                false,
+                "SU2Irrep multi-tree",
             ),
         ]
-        for (Vl, P, Vr, label) in cases, T in (Float32, ComplexF64)
+        for (Vl, P, Vr, expect_contig, label) in cases, T in (Float32, ComplexF64)
             rtol = 50 * eps(real(T))
             backend = DefaultBackend()
             alloc = BufferAllocator()
@@ -537,23 +553,25 @@ end
             Rac = randn(rng, T, Vr ⊗ P ← Vr)
             xac = randn(rng, T, Vl ⊗ P ← Vr)
             Hac = PrecomputedDerivative(Lac, Rac, backend, alloc)
-            @test Hac.plan.cpu_gemm_ready
+            @test Hac.plan.cpu_gemm_ready == expect_contig
+            @test Hac.plan.block_mul_ready
             ref_ac_fused = fuse_legs(Lac, 2, 1) * mul_front(fuse_legs(xac, 2, 1), Rac)
             ref_ac = TensorMap{T}(ref_ac_fused.data, codomain(Lac) ← domain(Rac))
             @test Hac(xac) ≈ ref_ac rtol = rtol
-            # Warmup both scratch and apply_into_scratch, then assert 0-byte allocation on warm path
+            # Warmup both scratch and apply_into_scratch, then assert low allocation on warm path
             apply_into_scratch(Hac, xac, out_alloc)
             empty!(out_alloc)
             apply_into_scratch(Hac, xac, out_alloc)
             empty!(out_alloc)
             alloc_ac = @allocated apply_into_scratch(Hac, xac, out_alloc)
-            @test alloc_ac <= 128
+            @test alloc_ac <= (expect_contig ? 128 : 4096)
 
             Lac2 = randn(rng, T, Vl ⊗ P ← Wl ⊗ P)
             Rac2 = randn(rng, T, Wr ⊗ P ← Vr ⊗ P)
             xac2 = randn(rng, T, Vl ⊗ P ← Vr ⊗ P)
             Hac2 = PrecomputedDerivative(Lac2, Rac2, backend, alloc)
-            @test Hac2.plan.cpu_gemm_ready
+            @test Hac2.plan.cpu_gemm_ready == expect_contig
+            @test Hac2.plan.block_mul_ready
             ref_ac2_fused = fuse_legs(Lac2, 2, 1) * mul_front(fuse_legs(xac2, 2, 2), fuse_legs(Rac2, 1, 2))
             ref_ac2 = TensorMap{T}(ref_ac2_fused.data, codomain(Lac2) ← domain(Rac2))
             @test Hac2(xac2) ≈ ref_ac2 rtol = rtol
@@ -562,7 +580,7 @@ end
             apply_into_scratch(Hac2, xac2, out_alloc)
             empty!(out_alloc)
             alloc_ac2 = @allocated apply_into_scratch(Hac2, xac2, out_alloc)
-            @test alloc_ac2 <= 128
+            @test alloc_ac2 <= (expect_contig ? 128 : 4096)
         end
     end
 
@@ -612,15 +630,32 @@ end
         @test typeof(E_c32) === ComplexF32
         @test isfinite(E_c32)
         @test real(E_c32) ≈ E_ref rtol = 1.0f-4
+
+        # |x| > 1.84e19: Float32 abs2(1f20) overflows, so _abs2_f64 must widen before squaring
+        ψ_huge = 1.0f20 * ψ0
+        @test isfinite(MPSKit._mps_norm2_f64(ψ_huge))
+        @test MPSKit._mps_norm2_f64(ψ_huge) ≈ 1.0e40 * MPSKit._mps_norm2_f64(ψ0) rtol = 1.0e-5
+        @test isfinite(MPSKit._mps_norm2_f64(complex(ψ_huge)))
+        O_tiny = TensorMap(Float32[1 0; 0 -1], ℂ^2 ← ℂ^2) * 1.0f-20
+        E_tiny_ref = expectation_value(ψ0, 1 => O_tiny)
+        E_huge = expectation_value(ψ_huge, 1 => O_tiny)
+        @test typeof(E_huge) === Float32
+        @test isfinite(E_huge)
+        @test E_huge ≈ E_tiny_ref rtol = 1.0f-4
     end
 
-    @testset "JordanMPO pre-permuted C, CA, AB parity" begin
+    @testset "JordanMPO pre-permuted C, CA, AB parity & FermionParity guard" begin
         L = 6
+        P_f = Vect[FermionParity](0 => 1, 1 => 1)
+        H_ferm = kitaev_model(ComplexF64, Trivial; L) + FiniteMPOHamiltonian(
+            fill(P_f, L), (1, 3) => f_hopping(ComplexF64, Trivial), (2, 4) => f_hopping(ComplexF64, Trivial)
+        )
         models = [
-            ("U1Irrep", heisenberg_XXX(ComplexF64, U1Irrep; spin = 1, L), U1Space(-1 => 2, 0 => 3, 1 => 2)),
-            ("SU2Irrep", long_range_heisenberg(; L), SU2Space(0 => 2, 1 // 2 => 2, 1 => 1)),
+            ("U1Irrep", heisenberg_XXX(ComplexF64, U1Irrep; spin = 1, L), U1Space(-1 => 2, 0 => 3, 1 => 2), true),
+            ("SU2Irrep", long_range_heisenberg(; L), SU2Space(0 => 2, 1 // 2 => 2, 1 => 1), true),
+            ("FermionParity", H_ferm, Vect[FermionParity](0 => 2, 1 => 2), false),
         ]
-        for (label, H, V) in models
+        for (label, H, V, is_bosonic) in models
             P = physicalspace(H, 1)
             ψ = FiniteMPS(randn, ComplexF64, L, P, V)
             envs = environments(ψ, H, ψ)
@@ -628,7 +663,7 @@ end
                 Hac_p = MPSKit.AC_hamiltonian(site, ψ, H, ψ, envs; prepare = true)
                 Hac_r = MPSKit.AC_hamiltonian(site, ψ, H, ψ, envs; prepare = false)
                 @test Hac_p(ψ.AC[site]) ≈ Hac_r(ψ.AC[site]) rtol = 1.0e-11
-                ismissing(Hac_p.C) || @test !ismissing(Hac_p._C_perm)
+                ismissing(Hac_p.C) || @test ismissing(Hac_p._C_perm) == !is_bosonic
                 Hac_reb = MPSKit._rebind(Hac_p, DefaultBackend(), BufferAllocator())
                 @test Hac_reb._C_perm === Hac_p._C_perm
                 @test Hac_reb(ψ.AC[site]) ≈ Hac_r(ψ.AC[site]) rtol = 1.0e-11
@@ -638,8 +673,8 @@ end
                 Hac2_p = MPSKit.AC2_hamiltonian(pos, ψ, H, ψ, envs; prepare = true)
                 Hac2_r = MPSKit.AC2_hamiltonian(pos, ψ, H, ψ, envs; prepare = false)
                 @test Hac2_p(ac2) ≈ Hac2_r(ac2) rtol = 1.0e-11
-                ismissing(Hac2_p.CA) || @test !ismissing(Hac2_p._CA_perm)
-                ismissing(Hac2_p.AB) || @test !ismissing(Hac2_p._AB_perm)
+                ismissing(Hac2_p.CA) || @test ismissing(Hac2_p._CA_perm) == !is_bosonic
+                ismissing(Hac2_p.AB) || @test ismissing(Hac2_p._AB_perm) == !is_bosonic
                 Hac2_reb = MPSKit._rebind(Hac2_p, DefaultBackend(), BufferAllocator())
                 @test Hac2_reb._CA_perm === Hac2_p._CA_perm
                 @test Hac2_reb._AB_perm === Hac2_p._AB_perm

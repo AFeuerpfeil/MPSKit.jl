@@ -190,9 +190,6 @@ struct _MulFrontGemmDesc
     m::Int
     k::Int
     n_cols::Int
-    n_slices::Int
-    strB3::Int
-    strC3::Int
     offA::Int
     offB::Int
     offC::Int
@@ -217,6 +214,7 @@ struct _PrecomputedDerivativePlan{S <: ElementarySpace, N₁, N₄}
     mul_front_descs::Vector{_MulFrontGemmDesc}
     block_mul_descs::Vector{_BlockMulGemmDesc}
     cpu_gemm_ready::Bool
+    block_mul_ready::Bool
     cached_x_space::Base.RefValue{Union{Nothing, TensorKit.TensorMapSpace{S, N₁, N₄}}}
 end
 
@@ -236,6 +234,7 @@ function _build_precomputed_plan(
     mul_front_descs = _MulFrontGemmDesc[]
     block_mul_descs = _BlockMulGemmDesc[]
     cpu_gemm_ready = false
+    block_mul_ready = false
 
     if M <: HostStorage && numout(R_fused) == 2 && numin(R_fused) == 1 &&
             numout(L_fused) == 1 && numin(L_fused) == 2 &&
@@ -250,7 +249,7 @@ function _build_precomputed_plan(
         for i in eachindex(ds_xR.subblockstructure)
             f₁, f₂ = TensorKit.gettokenvalue(fts_xR, i)
             szC, strC, offC = ds_xR.subblockstructure[i]
-            if !_is_mat_col_2to1(szC, strC)
+            if !_is_contiguous_2to1(szC, strC)
                 cpu_gemm_ready = false
                 break
             end
@@ -258,84 +257,66 @@ function _build_precomputed_plan(
             foundA, tokA = TensorKit.gettoken(x_blocks, u)
             foundB, tokB = TensorKit.gettoken(R_subblocks, (f₁, f₂))
             if !foundA || !foundB
-                is_contig_c = szC[3] == 1 || strC[3] == szC[1] * szC[2]
                 push!(
                     mul_front_descs,
-                    _MulFrontGemmDesc(
-                        szC[1], 0,
-                        is_contig_c ? szC[2] * szC[3] : szC[2],
-                        is_contig_c ? 1 : szC[3],
-                        0, strC[3], 0, 0, offC,
-                    ),
+                    _MulFrontGemmDesc(szC[1], 0, szC[2] * szC[3], 0, 0, offC),
                 )
                 continue
             end
             (m, k), rA = TensorKit.gettokenvalue(x_blocks, tokA)
             szB, strB, offB = TensorKit.gettokenvalue(R_subblocks, tokB)
-            if !(szB[1] == k && szC == (m, szB[2], szB[3]) && _is_mat_col_2to1(szB, strB))
+            if !(szB[1] == k && szC == (m, szB[2], szB[3]) && _is_contiguous_2to1(szB, strB))
                 cpu_gemm_ready = false
                 break
             end
             if m == 0 || k == 0
-                is_contig_c = szC[3] == 1 || strC[3] == szC[1] * szC[2]
                 push!(
                     mul_front_descs,
-                    _MulFrontGemmDesc(
-                        szC[1], 0,
-                        is_contig_c ? szC[2] * szC[3] : szC[2],
-                        is_contig_c ? 1 : szC[3],
-                        0, strC[3], 0, 0, offC,
-                    ),
+                    _MulFrontGemmDesc(szC[1], 0, szC[2] * szC[3], 0, 0, offC),
                 )
                 continue
             end
             offA = first(rA) - 1
-            is_contig = _is_contiguous_2to1(szB, strB) && _is_contiguous_2to1(szC, strC)
             push!(
                 mul_front_descs,
-                _MulFrontGemmDesc(
-                    m, k,
-                    is_contig ? szB[2] * szB[3] : szB[2],
-                    is_contig ? 1 : szB[3],
-                    is_contig ? 0 : strB[3],
-                    is_contig ? 0 : strC[3],
-                    offA, offB, offC,
-                ),
+                _MulFrontGemmDesc(m, k, szB[2] * szB[3], offA, offB, offC),
             )
         end
 
-        if cpu_gemm_ready
-            L_blocks = TensorKit.blockstructure(space(L_fused))
-            xR_blocks = TensorKit.blockstructure(V_xR)
-            ds_LxR = TensorKit.degeneracystructure(V_LxR_fused)
-            bs_LxR = TensorKit.blocksectors(V_LxR_fused)
-            sizehint!(block_mul_descs, length(ds_LxR.blockstructure))
-            for (cC, ((mC, nC), rC)) in zip(bs_LxR, ds_LxR.blockstructure)
-                offC = first(rC) - 1
-                foundL, tokL = TensorKit.gettoken(L_blocks, cC)
-                foundR, tokR = TensorKit.gettoken(xR_blocks, cC)
-                if !foundL || !foundR
-                    push!(block_mul_descs, _BlockMulGemmDesc(mC, nC, 0, 0, 0, offC))
-                    continue
-                end
-                (mA, kA), rA = TensorKit.gettokenvalue(L_blocks, tokL)
-                (kB, nB), rB = TensorKit.gettokenvalue(xR_blocks, tokR)
-                if !(mA == mC && kA == kB && nB == nC)
-                    cpu_gemm_ready = false
-                    break
-                end
-                if kA == 0
-                    push!(block_mul_descs, _BlockMulGemmDesc(mC, nC, 0, 0, 0, offC))
-                else
-                    push!(
-                        block_mul_descs,
-                        _BlockMulGemmDesc(mC, nC, kA, first(rA) - 1, first(rB) - 1, offC),
-                    )
-                end
+        cpu_gemm_ready || empty!(mul_front_descs)
+
+        block_mul_ready = true
+        L_blocks = TensorKit.blockstructure(space(L_fused))
+        xR_blocks = TensorKit.blockstructure(V_xR)
+        ds_LxR = TensorKit.degeneracystructure(V_LxR_fused)
+        bs_LxR = TensorKit.blocksectors(V_LxR_fused)
+        sizehint!(block_mul_descs, length(ds_LxR.blockstructure))
+        for (cC, ((mC, nC), rC)) in zip(bs_LxR, ds_LxR.blockstructure)
+            offC = first(rC) - 1
+            foundL, tokL = TensorKit.gettoken(L_blocks, cC)
+            foundR, tokR = TensorKit.gettoken(xR_blocks, cC)
+            if !foundL || !foundR
+                push!(block_mul_descs, _BlockMulGemmDesc(mC, nC, 0, 0, 0, offC))
+                continue
+            end
+            (mA, kA), rA = TensorKit.gettokenvalue(L_blocks, tokL)
+            (kB, nB), rB = TensorKit.gettokenvalue(xR_blocks, tokR)
+            if !(mA == mC && kA == kB && nB == nC)
+                block_mul_ready = false
+                break
+            end
+            if kA == 0
+                push!(block_mul_descs, _BlockMulGemmDesc(mC, nC, 0, 0, 0, offC))
+            else
+                push!(
+                    block_mul_descs,
+                    _BlockMulGemmDesc(mC, nC, kA, first(rA) - 1, first(rB) - 1, offC),
+                )
             end
         end
 
-        if !cpu_gemm_ready
+        if !block_mul_ready
+            cpu_gemm_ready = false
             empty!(mul_front_descs)
             empty!(block_mul_descs)
         end
@@ -343,7 +324,7 @@ function _build_precomputed_plan(
 
     return _PrecomputedDerivativePlan{S, N₁, N₄}(
         V_x_fused, V_xR, V_LxR_fused, V_y, dim_xR, dim_LxR,
-        mul_front_descs, block_mul_descs, cpu_gemm_ready,
+        mul_front_descs, block_mul_descs, cpu_gemm_ready, block_mul_ready,
         Ref{Union{Nothing, TensorKit.TensorMapSpace{S, N₁, N₄}}}(nothing),
     )
 end
@@ -580,31 +561,12 @@ function _run_mul_front_cpu!(
     ) where {T}
     @inbounds for d in descs
         if d.k == 0
-            if d.n_slices == 1
-                fill!(view(C, (d.offC + 1):(d.offC + d.m * d.n_cols)), zero(T))
-            else
-                mn = d.m * d.n_cols
-                for s in 0:(d.n_slices - 1)
-                    off = d.offC + s * d.strC3
-                    fill!(view(C, (off + 1):(off + mn)), zero(T))
-                end
-            end
-        elseif d.n_slices == 1
+            fill!(view(C, (d.offC + 1):(d.offC + d.m * d.n_cols)), zero(T))
+        else
             a = reshape(view(A, (d.offA + 1):(d.offA + d.m * d.k)), d.m, d.k)
             b = reshape(view(B, (d.offB + 1):(d.offB + d.k * d.n_cols)), d.k, d.n_cols)
             c = reshape(view(C, (d.offC + 1):(d.offC + d.m * d.n_cols)), d.m, d.n_cols)
             LinearAlgebra.mul!(c, a, b, true, false)
-        else
-            a = reshape(view(A, (d.offA + 1):(d.offA + d.m * d.k)), d.m, d.k)
-            kn = d.k * d.n_cols
-            mn = d.m * d.n_cols
-            for s in 0:(d.n_slices - 1)
-                ob = d.offB + s * d.strB3
-                oc = d.offC + s * d.strC3
-                b = reshape(view(B, (ob + 1):(ob + kn)), d.k, d.n_cols)
-                c = reshape(view(C, (oc + 1):(oc + mn)), d.m, d.n_cols)
-                LinearAlgebra.mul!(c, a, b, true, false)
-            end
         end
     end
     return C
@@ -684,16 +646,23 @@ function _precomputed_apply_with_plan(
     xR = TensorMap{TC, S, 2, 1, typeof(xR_data)}(xR_data, plan.V_xR)
     try
         mul_front!(xR, x_fused, R_fused, One(), Zero(), backend, allocator)
-        LxR_fused = if isnothing(LxR_fused)
+        if plan.block_mul_ready && backend isa DefaultBackend && same_eltype && space_ok &&
+                x_fused.data isa HostStorage
+            y_data = isnothing(out) ?
+                TensorOperations.tensoralloc(M, plan.dim_LxR, Val(false), DefaultAllocator()) :
+                LxR_fused.data
+            _run_block_mul_cpu!(y_data, L_fused.data, xR_data, plan.block_mul_descs)
+            isnothing(LxR_fused) && (LxR_fused = TensorMap{T, S, 1, 1, typeof(y_data)}(y_data, plan.V_LxR_fused))
+        elseif isnothing(LxR_fused)
             if same_eltype
                 y_data = TensorOperations.tensoralloc(M, plan.dim_LxR, Val(false), DefaultAllocator())
                 y_tmp = TensorMap{T, S, 1, 1, typeof(y_data)}(y_data, plan.V_LxR_fused)
-                _block_mul!(y_tmp, L_fused, xR, backend)
+                LxR_fused = _block_mul!(y_tmp, L_fused, xR, backend)
             else
-                _block_mul(L_fused, xR, backend)
+                LxR_fused = _block_mul(L_fused, xR, backend)
             end
         else
-            _block_mul!(LxR_fused, L_fused, xR, backend)
+            LxR_fused = _block_mul!(LxR_fused, L_fused, xR, backend)
         end
     finally
         TensorOperations.tensorfree!(xR, allocator)

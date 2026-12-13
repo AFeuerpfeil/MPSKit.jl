@@ -105,7 +105,7 @@ function expectation_value(ψ::AbstractMPS, (inds, O)::Pair)
     return _normalize_expval(E, ψ)
 end
 
-@inline _abs2_f64(x::Number) = Float64(abs2(x))
+@inline _abs2_f64(x::Number) = abs2(x isa Complex ? ComplexF64(x) : Float64(x))
 @inline _is_host_array(x::HostStorage) = true
 @inline _is_host_array(x::SubArray) = _is_host_array(parent(x))
 @inline _is_host_array(x::Base.ReshapedArray) = _is_host_array(parent(x))
@@ -266,10 +266,7 @@ function expectation_value(ψ::InfiniteMPS, mpo::InfiniteMPO, envs...)
 end
 # fallback
 function expectation_value(ψ::AbstractMPS, mpo::AbstractMPO, envs...)
-    E = dot(ψ, mpo, ψ)
-    n2 = Float64(real(dot(ψ, ψ)))
-    E64 = E isa Complex ? Complex{Float64}(E) : Float64(E)
-    return oftype(E, E64 / n2)
+    return _normalize_expval(dot(ψ, mpo, ψ), ψ)
 end
 
 # Dominant eigenvalues
