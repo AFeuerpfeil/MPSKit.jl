@@ -8,8 +8,10 @@ const _KRYLOV_REDUCE_BUF_LEN = 2 * _KRYLOV_REDUCE_MAX_BLOCKS
 const _KRYLOV_REDUCE_MAX_KEYS = 64
 const _KRYLOV_REDUCE_MAX_PER_KEY = 4
 
+const _KrylovBlockWeights = Tuple{CuVector{Int64, CUDA.DeviceMemory}, CuVector{Float64, CUDA.DeviceMemory}}
+
 mutable struct _KrylovWeightsEntry
-    const weights::CuVector{Float32, CUDA.DeviceMemory}
+    const weights::Union{Nothing, _KrylovBlockWeights}
     last_used::Int
 end
 
@@ -40,20 +42,60 @@ function _krylov_weights_for(t::TensorMap)
     end
 
     n = length(t.data)
-    w_host = Vector{Float32}(undef, n)
-    fill!(w_host, 1.0f0)
+    n == 0 && return nothing
+    raw_blocks = Tuple{Int64, Int64, Float64}[]
     for (c, (_, r)) in pairs(TensorKit.blockstructure(sp))
-        @inbounds w_host[r] .= Float32(TensorKit.dim(c))
+        isempty(r) && continue
+        push!(raw_blocks, (Int64(first(r)), Int64(last(r)), Float64(TensorKit.dim(c))))
     end
-    # Allocate and synchronize on default_stream() so short-lived capture streams cannot dangle.
-    w = if isdefined(CUDA, :is_capturing) && CUDA.is_capturing()
-        CuVector{Float32, CUDA.DeviceMemory}(w_host)
+    if isempty(raw_blocks)
+        return nothing
+    end
+    if length(raw_blocks) > 1 && !issorted(raw_blocks; by = first)
+        sort!(raw_blocks; by = first)
+    end
+    all_one = all(b -> b[3] == 1.0, raw_blocks)
+
+    w = if all_one
+        nothing
     else
-        CUDA.stream!(CUDA.default_stream()) do
-            arr = CuVector{Float32, CUDA.DeviceMemory}(undef, n)
-            copyto!(arr, w_host)
-            CUDA.synchronize(CUDA.default_stream())
-            arr
+        ends_host = Int64[]
+        weights_host = Float64[]
+        sizehint!(ends_host, length(raw_blocks))
+        sizehint!(weights_host, length(raw_blocks))
+        prev_end = Int64(0)
+        for (r_first, r_last, dim_w) in raw_blocks
+            if r_first > prev_end + Int64(1)
+                push!(ends_host, r_first - Int64(1))
+                push!(weights_host, 0.0)
+            end
+            if !isempty(weights_host) && weights_host[end] == dim_w
+                ends_host[end] = r_last
+            else
+                push!(ends_host, r_last)
+                push!(weights_host, dim_w)
+            end
+            prev_end = r_last
+        end
+        if prev_end < Int64(n)
+            push!(ends_host, Int64(n))
+            push!(weights_host, 0.0)
+        end
+        # Allocate and synchronize on default_stream() so short-lived capture streams cannot dangle.
+        if isdefined(CUDA, :is_capturing) && CUDA.is_capturing()
+            (
+                CuVector{Int64, CUDA.DeviceMemory}(ends_host),
+                CuVector{Float64, CUDA.DeviceMemory}(weights_host),
+            )
+        else
+            CUDA.stream!(CUDA.default_stream()) do
+                d_ends = CuVector{Int64, CUDA.DeviceMemory}(undef, length(ends_host))
+                d_weights = CuVector{Float64, CUDA.DeviceMemory}(undef, length(weights_host))
+                copyto!(d_ends, ends_host)
+                copyto!(d_weights, weights_host)
+                CUDA.synchronize(CUDA.default_stream())
+                (d_ends, d_weights)
+            end
         end
     end
 
@@ -135,10 +177,40 @@ end
     return val
 end
 
+@inline function _lookup_block_weight(
+        idx::Int,
+        block_ends::CUDA.CuDeviceVector{Int64},
+        block_weights::CUDA.CuDeviceVector{Float64},
+        nblock_weights::Int,
+    )
+    idx64 = Int64(idx)
+    if nblock_weights <= 16
+        @inbounds for b in 1:nblock_weights
+            if idx64 <= block_ends[b]
+                return block_weights[b]
+            end
+        end
+        @inbounds return block_weights[nblock_weights]
+    else
+        lo = 1
+        hi = nblock_weights
+        @inbounds while lo < hi
+            mid = (lo + hi) >>> 1
+            if idx64 <= block_ends[mid]
+                hi = mid
+            else
+                lo = mid + 1
+            end
+        end
+        @inbounds return block_weights[lo]
+    end
+end
+
 function _gpu_krylov_norm2_kernel!(
         partial::CUDA.CuDeviceVector{Float64},
         x::CUDA.CuDeviceVector{T},
-        weights::Union{Nothing, CUDA.CuDeviceVector{Float32}},
+        block_ends::Union{Nothing, CUDA.CuDeviceVector{Int64}},
+        block_weights::Union{Nothing, CUDA.CuDeviceVector{Float64}},
         n::Int,
     ) where {T}
     tid = Int(threadIdx().x)
@@ -147,14 +219,16 @@ function _gpu_krylov_norm2_kernel!(
     stride = Int(gridDim().x) * bdim
 
     acc = 0.0
-    if weights === nothing
+    if block_ends === nothing || block_weights === nothing
         @inbounds while idx <= n
             acc += _f64_abs2(x[idx])
             idx += stride
         end
     else
+        nbw = length(block_ends)
         @inbounds while idx <= n
-            acc += Float64(weights[idx]) * _f64_abs2(x[idx])
+            w = _lookup_block_weight(idx, block_ends, block_weights, nbw)
+            acc += w * _f64_abs2(x[idx])
             idx += stride
         end
     end
@@ -181,7 +255,8 @@ function _gpu_krylov_inner_kernel!(
         partial::CUDA.CuDeviceVector{Float64},
         x::CUDA.CuDeviceVector{Tx},
         y::CUDA.CuDeviceVector{Ty},
-        weights::Union{Nothing, CUDA.CuDeviceVector{Float32}},
+        block_ends::Union{Nothing, CUDA.CuDeviceVector{Int64}},
+        block_weights::Union{Nothing, CUDA.CuDeviceVector{Float64}},
         n::Int,
         ::Val{IsComplex},
     ) where {Tx, Ty, IsComplex}
@@ -192,7 +267,7 @@ function _gpu_krylov_inner_kernel!(
 
     acc_re = 0.0
     acc_im = 0.0
-    if weights === nothing
+    if block_ends === nothing || block_weights === nothing
         @inbounds while idx <= n
             vx = x[idx]
             vy = y[idx]
@@ -203,10 +278,11 @@ function _gpu_krylov_inner_kernel!(
             idx += stride
         end
     else
+        nbw = length(block_ends)
         @inbounds while idx <= n
             vx = x[idx]
             vy = y[idx]
-            w = Float64(weights[idx])
+            w = _lookup_block_weight(idx, block_ends, block_weights, nbw)
             acc_re += w * _f64_dot_re(vx, vy)
             if IsComplex
                 acc_im += w * _f64_dot_im(vx, vy)
@@ -220,22 +296,21 @@ function _gpu_krylov_inner_kernel!(
         acc_im = _warp_sum_f64(acc_im)
     end
 
-    shared_re = CUDA.CuStaticSharedArray(Float64, 32)
-    shared_im = CUDA.CuStaticSharedArray(Float64, 32)
+    shared = CUDA.CuStaticSharedArray(Float64, 64)
     wid, lane = fldmod1(tid, 32)
     if lane == 1
-        @inbounds shared_re[wid] = acc_re
+        @inbounds shared[wid] = acc_re
         if IsComplex
-            @inbounds shared_im[wid] = acc_im
+            @inbounds shared[32 + wid] = acc_im
         end
     end
     CUDA.sync_threads()
     if wid == 1
         nwarps = fld1(bdim, 32)
-        acc_re = lane <= nwarps ? (@inbounds shared_re[lane]) : 0.0
+        acc_re = lane <= nwarps ? (@inbounds shared[lane]) : 0.0
         acc_re = _warp_sum_f64(acc_re)
         if IsComplex
-            acc_im = lane <= nwarps ? (@inbounds shared_im[lane]) : 0.0
+            acc_im = lane <= nwarps ? (@inbounds shared[32 + lane]) : 0.0
             acc_im = _warp_sum_f64(acc_im)
         end
         if lane == 1
@@ -251,12 +326,12 @@ function _gpu_krylov_inner_kernel!(
     return nothing
 end
 
-struct GPUKrylovVec{T <: TensorMap, W <: Union{Nothing, CuVector{Float32, CUDA.DeviceMemory}}}
+struct GPUKrylovVec{T <: TensorMap, W <: Union{Nothing, _KrylovBlockWeights}}
     tensor::T
     weights::W
 end
 
-struct GPUKrylovOperator{O, W <: Union{Nothing, CuVector{Float32, CUDA.DeviceMemory}}}
+struct GPUKrylovOperator{O, W <: Union{Nothing, _KrylovBlockWeights}}
     op::O
     weights::W
 end
@@ -335,10 +410,11 @@ function VectorInterface.inner(x::GPUKrylovVec, y::GPUKrylovVec)
     nblocks = clamp(cld(n, threads * 4), 1, _KRYLOV_REDUCE_MAX_BLOCKS)
     n_scalars = is_complex ? 2 * nblocks : nblocks
     w = isnothing(x.weights) ? y.weights : x.weights
+    block_ends, block_weights = isnothing(w) ? (nothing, nothing) : w
     key, sc = _checkout_reduce_scratch()
     try
         CUDA.@cuda threads = threads blocks = nblocks _gpu_krylov_inner_kernel!(
-            sc.dev, x.tensor.data, y.tensor.data, w, n, Val(is_complex)
+            sc.dev, x.tensor.data, y.tensor.data, block_ends, block_weights, n, Val(is_complex)
         )
         copyto!(sc.host, 1, sc.dev, 1, n_scalars)
         if is_complex
@@ -373,15 +449,19 @@ function LinearAlgebra.norm(x::GPUKrylovVec, p::Real = 2)
 
     threads = 256
     nblocks = clamp(cld(n, threads * 4), 1, _KRYLOV_REDUCE_MAX_BLOCKS)
+    block_ends, block_weights = isnothing(x.weights) ? (nothing, nothing) : x.weights
     key, sc = _checkout_reduce_scratch()
     try
         CUDA.@cuda threads = threads blocks = nblocks _gpu_krylov_norm2_kernel!(
-            sc.dev, x.tensor.data, x.weights, n
+            sc.dev, x.tensor.data, block_ends, block_weights, n
         )
         copyto!(sc.host, 1, sc.dev, 1, nblocks)
         s = 0.0
         @inbounds for b in 1:nblocks
             s += sc.host[b]
+        end
+        if T_out === Float64 && (isinf(s) || s < 1.0e-290)
+            return LinearAlgebra.norm(x.tensor, 2)
         end
         return convert(T_out, sqrt(s))
     finally

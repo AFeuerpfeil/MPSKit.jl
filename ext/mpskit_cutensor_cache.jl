@@ -13,9 +13,17 @@ const _OP_TAG_TRACE = UInt8(0x04)
     return gcd(_CUTENSOR_MAX_ALIGNMENT, convert(UInt, pointer(A)))
 end
 
+@inline function _cuda_ctx()
+    return isdefined(CUDA, :context) ? CUDA.context() : CUDA.current_context()
+end
+
 @inline function _cuda_ctx_id()
-    ctx = isdefined(CUDA, :context) ? CUDA.context() : CUDA.current_context()
-    return UInt(ctx.handle)
+    return UInt(_cuda_ctx().handle)
+end
+
+@inline function _cuda_ctx_isvalid(ctx::CUDA.CuContext)
+    cc = CUDA.CUDACore
+    return isdefined(cc, :isvalid) ? cc.isvalid(ctx) : true
 end
 
 @inline function _cuda_stream_id()

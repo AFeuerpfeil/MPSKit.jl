@@ -75,6 +75,29 @@ TensorKit.domain(w::_AllocatingCaptureOp) = TensorKit.domain(w.op)
 TensorKit.codomain(w::_AllocatingCaptureOp) = TensorKit.codomain(w.op)
 VectorInterface.scalartype(w::_AllocatingCaptureOp) = VectorInterface.scalartype(w.op)
 
+struct _RawDriverAllocCaptureOp{O} <: MPSKit.DerivativeOperator
+    op::O
+end
+function _raw_driver_alloc_free_on_stream()
+    cc = CUDA.CUDACore
+    ptr_ref = Ref{cc.CUdeviceptr}(cc.CU_NULL)
+    s = CUDA.stream()
+    cc.cuMemAllocAsync(ptr_ref, Csize_t(16), s)
+    cc.cuMemFreeAsync(ptr_ref[], s)
+    return nothing
+end
+function (w::_RawDriverAllocCaptureOp)(x)
+    _raw_driver_alloc_free_on_stream()
+    return w.op(x)
+end
+function MPSKit.apply_into_scratch(w::_RawDriverAllocCaptureOp, x, out)
+    _raw_driver_alloc_free_on_stream()
+    return MPSKit.apply_into_scratch(w.op, x, out)
+end
+TensorKit.domain(w::_RawDriverAllocCaptureOp) = TensorKit.domain(w.op)
+TensorKit.codomain(w::_RawDriverAllocCaptureOp) = TensorKit.codomain(w.op)
+VectorInterface.scalartype(w::_RawDriverAllocCaptureOp) = VectorInterface.scalartype(w.op)
+
 function _make_random_mpo_cpu(rng, L, P, D_mpo, ::Type{T}) where {T}
     V1 = P isa ComplexSpace ? ℂ^1 : U1Space(0 => 1)
     Vs = [i == 1 || i == L + 1 ? V1 : D_mpo for i in 1:(L + 1)]
@@ -314,14 +337,33 @@ end
             MPSKit.release!(g_clean)
         end
 
-        # Operator allocating inside capture records MEM_ALLOC/MEM_FREE -> rejected cleanly with zero warnings
+        # Raw driver cuMemAllocAsync/cuMemFreeAsync on capture stream ALWAYS records MEM_ALLOC/MEM_FREE
+        # nodes regardless of CUDA.jl version -> rejected cleanly by `_graph_has_alloc_nodes`.
+        op_raw_alloc = _RawDriverAllocCaptureOp(MPSKit._with_cached_cutensor(op_clean, ac2_t))
+        g_raw_alloc = MPSKit.graph_captured_operator(op_raw_alloc, ac2_t)
+        try
+            GC.gc()
+            CUDA.synchronize()
+            @test !g_raw_alloc.active[]
+            @test isnothing(g_raw_alloc.graph_exec)
+            @test maximum(abs, Array(g_raw_alloc(ac2_t).data) .- y_clean_ref) < 1f-5
+        finally
+            MPSKit.release!(g_raw_alloc)
+        end
+
+        # Operator calling CUDA.zeros inside capture:
+        # - On CUDA.jl < 6.5 (`!_CAPTURE_USES_MODE`), pool allocs during capture are unsafe -> rejected cleanly.
+        # - On CUDA.jl >= 6.5 (`_CAPTURE_USES_MODE`), CUDA.capture redirects pool allocs to allocation_stream -> exact parity.
         op_alloc = alloc_fn(MPSKit._with_cached_cutensor(op_clean, ac2_t))
         g_alloc = MPSKit.graph_captured_operator(op_alloc, ac2_t)
         try
             GC.gc()
             CUDA.synchronize()
-            @test !g_alloc.active[]
-            @test isnothing(g_alloc.graph_exec)
+            if !ext_cuda._CAPTURE_USES_MODE
+                @test !g_alloc.active[]
+                @test isnothing(g_alloc.graph_exec)
+            end
+            @test maximum(abs, Array(g_alloc(ac2_t).data) .- y_clean_ref) < 1f-5
             @test maximum(abs, Array(g_alloc(ac2_t).data) .- y_clean_ref) < 1f-5
         finally
             MPSKit.release!(g_alloc)
@@ -347,7 +389,8 @@ end
         end
 
         # U1Irrep JordanMPO_AC2_Hamiltonian with CachedCuTENSORBackend:
-        # TensorKit.mul! allocates CuRefValues -> runtime MEM_ALLOC guard rejects cleanly (`active[] == false`), exact parity.
+        # On CUDA.jl < 6.5, TensorKit.mul! allocates CuRefValues -> rejected cleanly (`active[] == false`).
+        # On CUDA.jl >= 6.5, CUDA.capture handles pool allocations safely -> exact parity either way.
         h2_u1 = randn(rng, Float32, P_u1 ⊗ P_u1 ← P_u1 ⊗ P_u1)
         H_u1 = adapt(CuVecF32, FiniteMPOHamiltonian(
             fill(P_u1, 4), [(i, i + 1) => h2_u1 for i in 1:3]..., (1, 3) => h2_u1, (2, 4) => h2_u1, (1, 4) => h2_u1
@@ -360,8 +403,11 @@ end
         y_u1_j_ref = Array(op_u1_j_cached(ac2_u1_j).data)
         g_u1_j = MPSKit.graph_captured_operator(op_u1_j_cached, ac2_u1_j)
         try
-            @test !g_u1_j.active[]
-            @test isnothing(g_u1_j.graph_exec)
+            if !ext_cuda._CAPTURE_USES_MODE
+                @test !g_u1_j.active[]
+                @test isnothing(g_u1_j.graph_exec)
+            end
+            @test maximum(abs, Array(g_u1_j(ac2_u1_j).data) .- y_u1_j_ref) < 1f-5
             @test maximum(abs, Array(g_u1_j(ac2_u1_j).data) .- y_u1_j_ref) < 1f-5
         finally
             MPSKit.release!(g_u1_j)

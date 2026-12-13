@@ -120,6 +120,8 @@ _with_cached_cutensor(op, x) = op
 
 _wrap_krylov_problem(op, x) = (op, x)
 _unwrap_krylov_vec(x) = x
+_unwrap_krylov_vec(x::AbstractArray{<:Number}) = x
+_unwrap_krylov_vec(x::AbstractVector{<:Number}) = x
 function _unwrap_krylov_vec(x::Tuple)
     out = map(_unwrap_krylov_vec, x)
     return all(splat(===), zip(out, x)) ? x : out
@@ -204,6 +206,8 @@ end
 
 # copy anything that refers to the buffer's memory out of it
 detach_scratch(x, ::BufferAllocator) = x
+detach_scratch(x::AbstractArray{<:Number}, ::BufferAllocator) = x
+detach_scratch(x::AbstractVector{<:Number}, ::BufferAllocator) = x
 detach_scratch(x::Tuple, buffer::BufferAllocator) = map(y -> detach_scratch(y, buffer), x)
 function detach_scratch(x::AbstractVector, buffer::BufferAllocator)
     out = map(y -> detach_scratch(y, buffer), x)

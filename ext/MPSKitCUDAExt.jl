@@ -34,15 +34,33 @@ end
 include("mpskit_cutensor_cache.jl")
 include("mpskit_krylov_vec.jl")
 
-const _GRAPH_ALLOC_POOL_MAX = 4
-const _GRAPH_ALLOC_POOL = Dict{Tuple{UInt, UInt, DataType}, Vector{Tuple{Any, Any}}}()
+const _GRAPH_ALLOC_POOL_MAX_PER_KEY = 4
+const _GRAPH_ALLOC_POOL_MAX = _GRAPH_ALLOC_POOL_MAX_PER_KEY
+const _GRAPH_ALLOC_POOL_MAX_TOTAL = 16
+const _GRAPH_ALLOC_POOL = Dict{Tuple{UInt, DataType}, Vector{Tuple{Any, Any}}}()
 const _GRAPH_ALLOC_LOCK = ReentrantLock()
 
-function _checkout_graph_allocators(ctx_id::UInt, stream_id::UInt, ::Type{M}) where {M}
-    key = (ctx_id, stream_id, M)
+function _free_graph_allocators!(ws_alloc, out_alloc)
+    for alloc in (ws_alloc, out_alloc)
+        if !isnothing(alloc)
+            empty!(alloc)
+            !isempty(alloc.buffer) && CUDA.unsafe_free!(alloc.buffer)
+        end
+    end
+    return nothing
+end
+
+function _checkout_graph_allocators(ctx_id::UInt, ::Type{M}) where {M}
+    key = (ctx_id, M)
     pair = @lock _GRAPH_ALLOC_LOCK begin
         stack = get(_GRAPH_ALLOC_POOL, key, nothing)
-        (!isnothing(stack) && !isempty(stack)) ? pop!(stack) : nothing
+        if !isnothing(stack) && !isempty(stack)
+            p = pop!(stack)
+            isempty(stack) && delete!(_GRAPH_ALLOC_POOL, key)
+            p
+        else
+            nothing
+        end
     end
     if isnothing(pair)
         return (
@@ -57,34 +75,68 @@ function _checkout_graph_allocators(ctx_id::UInt, stream_id::UInt, ::Type{M}) wh
 end
 
 function _checkin_graph_allocators!(
-        ctx_id::UInt, stream_id::UInt, ::Type{M}, ws_alloc, out_alloc
+        ctx::CUDA.CuContext, ctx_id::UInt, ::Type{M}, ws_alloc, out_alloc
     ) where {M}
-    if _cuda_ctx_id() != ctx_id || _cuda_stream_id() != stream_id
-        for alloc in (ws_alloc, out_alloc)
-            !isnothing(alloc) && !isempty(alloc.buffer) && CUDA.unsafe_free!(alloc.buffer)
+    if !_cuda_ctx_isvalid(ctx)
+        @lock _GRAPH_ALLOC_LOCK begin
+            for k in collect(keys(_GRAPH_ALLOC_POOL))
+                k[1] == ctx_id && delete!(_GRAPH_ALLOC_POOL, k)
+            end
+        end
+        return nothing
+    end
+    if _cuda_ctx_id() != ctx_id
+        CUDA.context!(ctx) do
+            _free_graph_allocators!(ws_alloc, out_alloc)
         end
         return nothing
     end
     !isnothing(ws_alloc) && empty!(ws_alloc)
     !isnothing(out_alloc) && empty!(out_alloc)
+    evicted_same_ctx = Tuple{Any, Any}[]
+    stored = false
     if !isnothing(ws_alloc) && !isnothing(out_alloc)
-        key = (ctx_id, stream_id, M)
+        key = (ctx_id, M)
         stored = @lock _GRAPH_ALLOC_LOCK begin
-            stack = get!(_GRAPH_ALLOC_POOL, key) do
-                Tuple{Any, Any}[]
-            end
-            if length(stack) < _GRAPH_ALLOC_POOL_MAX
-                push!(stack, (ws_alloc, out_alloc))
-                true
-            else
+            stack = get(_GRAPH_ALLOC_POOL, key, nothing)
+            if !isnothing(stack) && length(stack) >= _GRAPH_ALLOC_POOL_MAX_PER_KEY
                 false
+            else
+                total = sum(length, values(_GRAPH_ALLOC_POOL); init = 0)
+                while total >= _GRAPH_ALLOC_POOL_MAX_TOTAL
+                    victim_key = nothing
+                    for (k, st) in _GRAPH_ALLOC_POOL
+                        isempty(st) && continue
+                        if k != key
+                            victim_key = k
+                            break
+                        elseif isnothing(victim_key)
+                            victim_key = k
+                        end
+                    end
+                    isnothing(victim_key) && break
+                    vst = _GRAPH_ALLOC_POOL[victim_key]
+                    ev_pair = popfirst!(vst)
+                    isempty(vst) && delete!(_GRAPH_ALLOC_POOL, victim_key)
+                    total -= 1
+                    victim_key[1] == ctx_id && push!(evicted_same_ctx, ev_pair)
+                end
+                dst = get!(_GRAPH_ALLOC_POOL, key) do
+                    Tuple{Any, Any}[]
+                end
+                if length(dst) < _GRAPH_ALLOC_POOL_MAX_PER_KEY
+                    push!(dst, (ws_alloc, out_alloc))
+                    true
+                else
+                    false
+                end
             end
         end
-        stored && return nothing
     end
-    for alloc in (ws_alloc, out_alloc)
-        !isnothing(alloc) && !isempty(alloc.buffer) && CUDA.unsafe_free!(alloc.buffer)
+    for (ev_ws, ev_out) in evicted_same_ctx
+        _free_graph_allocators!(ev_ws, ev_out)
     end
+    stored || _free_graph_allocators!(ws_alloc, out_alloc)
     return nothing
 end
 
@@ -112,9 +164,18 @@ mutable struct GraphCapturedOperator{O, X, Y, A, S} <: MPSKit.DerivativeOperator
     graph_exec::Union{Nothing, CUDA.CuGraphExec}
     stream::Union{Nothing, S}
     active::Base.RefValue{Bool}
+    ctx::CUDA.CuContext
     ctx_id::UInt
-    stream_id::UInt
     mem_type::DataType
+end
+
+@inline function _cuda_alloc_counts()
+    cc = CUDA.CUDACore
+    if isdefined(cc, :alloc_stats)
+        st = cc.alloc_stats
+        return (st.alloc_count, st.free_count)
+    end
+    return (0, 0)
 end
 
 function _graph_has_alloc_nodes(graph::CUDA.CuGraph)
@@ -144,11 +205,11 @@ function GraphCapturedOperator(
     data = x_template.data
     data isa CuArray || throw(ArgumentError("GraphCapturedOperator requires a CuArray-backed TensorMap"))
     M = _memory_type(data)
-    ctx_id = _cuda_ctx_id()
-    stream_id = _cuda_stream_id()
+    ctx = _cuda_ctx()
+    ctx_id = UInt(ctx.handle)
     x_buf = similar(x_template)
     copy!(x_buf, x_template)
-    ws_alloc, out_alloc = _checkout_graph_allocators(ctx_id, stream_id, M)
+    ws_alloc, out_alloc = _checkout_graph_allocators(ctx_id, M)
     # Dedicated plan cache owned by this operator so its CuTensorPlan workspaces are never
     # evicted while `graph_exec` is active and are freed cleanly only after `finalize(graph_exec)`.
     # Only allocate a dedicated plan cache when at least one leaf upgrades; custom backends
@@ -188,15 +249,19 @@ function GraphCapturedOperator(
         end
 
         y_cap = Ref{Any}(nothing)
+        alloc0, free0 = _CAPTURE_USES_MODE ? (0, 0) : _cuda_alloc_counts()
         graph = _cuda_capture(cap_stream, mode) do
             empty!(ws_alloc)
             empty!(out_alloc)
             y_cap[] = MPSKit.apply_into_scratch(op_ws, x_buf, out_alloc)
         end
+        alloc1, free1 = _CAPTURE_USES_MODE ? (0, 0) : _cuda_alloc_counts()
+        dalloc = alloc1 - alloc0
+        dfree = free1 - free0
         if isnothing(graph)
             @debug "GraphCapturedOperator: CUDA.capture returned nothing; falling back to uncaptured operator" op = typeof(op)
-        elseif _graph_has_alloc_nodes(graph)
-            @debug "GraphCapturedOperator: rejecting graph with MEM_ALLOC/MEM_FREE nodes; falling back to uncaptured execution" op = typeof(op)
+        elseif _graph_has_alloc_nodes(graph) || (!_CAPTURE_USES_MODE && (dalloc > 0 || dfree > 0))
+            @debug "GraphCapturedOperator: rejecting graph with allocations during capture; falling back to uncaptured execution" op = typeof(op) dalloc dfree
             y_cap[] = nothing
             finalize(graph)
             CUDA.synchronize(cap_stream)
@@ -227,7 +292,7 @@ function GraphCapturedOperator(
         typeof(op), typeof(x_buf), Y, typeof(ws_alloc), typeof(cap_stream),
     }(
         op, x_buf, y_buf, ws_alloc, out_alloc, plan_backend, graph_exec, cap_stream, active,
-        ctx_id, stream_id, M,
+        ctx, ctx_id, M,
     )
     active[] || MPSKit.release!(g)
     return g
@@ -290,6 +355,22 @@ VectorInterface.scalartype(g::GraphCapturedOperator) = VectorInterface.scalartyp
 
 function MPSKit.release!(g::GraphCapturedOperator)
     g.active[] = false
+    has_resources = !isnothing(g.graph_exec) || !isnothing(g.plan_backend) ||
+        !isnothing(g.x_buf) || !isnothing(g.y_buf) ||
+        !isnothing(g.ws_alloc) || !isnothing(g.out_alloc) || !isnothing(g.stream)
+    has_resources || return g
+
+    ctx_valid = _cuda_ctx_isvalid(g.ctx)
+    if ctx_valid
+        # Synchronize caller stream (where replays execute) AND capture stream before freeing or
+        # returning pooled buffers, preventing any race with in-flight graph replays.
+        cur_stream = CUDA.stream()
+        CUDA.synchronize(cur_stream)
+        if !isnothing(g.stream) && g.stream !== cur_stream
+            CUDA.synchronize(g.stream)
+        end
+    end
+
     exec = g.graph_exec
     g.graph_exec = nothing
     isnothing(exec) || finalize(exec)
@@ -298,17 +379,16 @@ function MPSKit.release!(g::GraphCapturedOperator)
 
     y_in_out = !isnothing(g.y_buf) && !isnothing(g.out_alloc) &&
         MPSKit.in_scratch(g.y_buf, g.out_alloc)
-    if !isnothing(g.y_buf) && !y_in_out && !isempty(g.y_buf.data)
+    if ctx_valid && !isnothing(g.y_buf) && !y_in_out && !isempty(g.y_buf.data)
         CUDA.unsafe_free!(g.y_buf.data)
     end
-    if !isnothing(g.x_buf) && !isempty(g.x_buf.data)
+    if ctx_valid && !isnothing(g.x_buf) && !isempty(g.x_buf.data)
         CUDA.unsafe_free!(g.x_buf.data)
     end
     for alloc in (g.ws_alloc, g.out_alloc)
         !isnothing(alloc) && empty!(alloc)
     end
-    isnothing(g.stream) || CUDA.synchronize(g.stream)
-    _checkin_graph_allocators!(g.ctx_id, g.stream_id, g.mem_type, g.ws_alloc, g.out_alloc)
+    _checkin_graph_allocators!(g.ctx, g.ctx_id, g.mem_type, g.ws_alloc, g.out_alloc)
     g.x_buf = nothing
     g.y_buf = nothing
     g.ws_alloc = nothing

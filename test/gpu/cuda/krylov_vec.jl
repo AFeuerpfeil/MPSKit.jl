@@ -38,8 +38,11 @@ const CuVecCF32 = CuVector{ComplexF32, CUDA.DeviceMemory}
         _, y_kv = MPSKit._wrap_krylov_problem(identity, y_gpu)
         @test x_kv isa ext_cuda.GPUKrylovVec
         if label == "SU2Irrep"
-            @test x_kv.weights isa CuVecF32
+            @test x_kv.weights isa ext_cuda._KrylovBlockWeights
             @test x_kv.weights === y_kv.weights
+            @test length(x_kv.weights[1]) == length(x_kv.weights[2])
+            @test length(x_kv.weights[1]) <= length(TensorKit.blockstructure(space(x_gpu)))
+            @test length(x_kv.weights[1]) < length(x_gpu.data)
         else
             @test isnothing(x_kv.weights)
         end
@@ -80,6 +83,98 @@ const CuVecCF32 = CuVector{ComplexF32, CUDA.DeviceMemory}
         )
         @test isapprox(Float64(inner(x_kv, y_kv)), exact_f64; rtol = 1.0e-6)
         @test isapprox(Float64(norm(x_kv)), norm(TensorMap(Float64.(x_h.data), space(x_h))); rtol = 1.0e-6)
+    end
+
+    @testset "GPUKrylovVec compact O(#blocks) weights edge cases & overflow safety" begin
+        rng = MersenneTwister(31415)
+
+        # Single spin-0 SU2Irrep block: all weights == 1 -> weights === nothing
+        V0 = Rep[SU₂](0 => 5)
+        x0_cpu = randn(rng, Float64, V0 ← V0)
+        y0_cpu = randn(rng, Float64, V0 ← V0)
+        _, x0_kv = MPSKit._wrap_krylov_problem(identity, adapt(CuVecF64, x0_cpu))
+        _, y0_kv = MPSKit._wrap_krylov_problem(identity, adapt(CuVecF64, y0_cpu))
+        @test isnothing(x0_kv.weights)
+        @test norm(x0_kv) ≈ norm(x0_cpu) rtol = 1.0e-12
+        @test inner(x0_kv, y0_kv) ≈ inner(x0_cpu, y0_cpu) rtol = 1.0e-12
+
+        # Single non-trivial spin-1/2 SU2Irrep block (dim = 2): must keep 1-entry weight table!
+        Vhalf = Rep[SU₂](1 // 2 => 5)
+        xh_cpu = randn(rng, Float64, Vhalf ← Vhalf)
+        yh_cpu = randn(rng, Float64, Vhalf ← Vhalf)
+        _, xh_kv = MPSKit._wrap_krylov_problem(identity, adapt(CuVecF64, xh_cpu))
+        _, yh_kv = MPSKit._wrap_krylov_problem(identity, adapt(CuVecF64, yh_cpu))
+        @test xh_kv.weights isa ext_cuda._KrylovBlockWeights
+        @test length(xh_kv.weights[1]) == 1
+        @test norm(xh_kv) ≈ norm(xh_cpu) rtol = 1.0e-12
+        @test inner(xh_kv, yh_kv) ≈ inner(xh_cpu, yh_cpu) rtol = 1.0e-12
+
+        # Multi-block SU2Irrep with non-uniform block sizes AND empty (0-length) blocks
+        V_nu1 = Rep[SU₂](0 => 1, 1 // 2 => 7, 1 => 2, 3 // 2 => 5, 2 => 0, 5 // 2 => 3)
+        V_nu2 = Rep[SU₂](0 => 4, 1 // 2 => 0, 1 => 6, 3 // 2 => 2, 2 => 3, 5 // 2 => 1)
+        for T in (Float32, ComplexF32, Float64, ComplexF64)
+            tol = real(T) === Float32 ? 1.0f-5 : 1.0e-12
+            x_cpu = randn(rng, T, V_nu1 ← V_nu2)
+            y_cpu = randn(rng, T, V_nu1 ← V_nu2)
+            x_gpu = adapt(CuVector{T, CUDA.DeviceMemory}, x_cpu)
+            y_gpu = adapt(CuVector{T, CUDA.DeviceMemory}, y_cpu)
+            _, x_kv = MPSKit._wrap_krylov_problem(identity, x_gpu)
+            _, y_kv = MPSKit._wrap_krylov_problem(identity, y_gpu)
+            @test x_kv.weights isa ext_cuda._KrylovBlockWeights
+            @test length(x_kv.weights[1]) == 4
+            @test norm(x_kv) ≈ norm(x_cpu) rtol = tol atol = tol
+            @test inner(x_kv, y_kv) ≈ inner(x_cpu, y_cpu) rtol = tol atol = tol
+        end
+
+        # >16 blocks SU2Irrep (21 blocks -> exercises binary search branch in _lookup_block_weight)
+        V_many = Rep[SU₂]((j // 2 => (1 + (j % 4)) for j in 0:20)...)
+        for T in (Float32, ComplexF32, Float64, ComplexF64)
+            tol = real(T) === Float32 ? 1.0f-5 : 1.0e-12
+            x_cpu = randn(rng, T, V_many ← V_many)
+            y_cpu = randn(rng, T, V_many ← V_many)
+            x_gpu = adapt(CuVector{T, CUDA.DeviceMemory}, x_cpu)
+            y_gpu = adapt(CuVector{T, CUDA.DeviceMemory}, y_cpu)
+            _, x_kv = MPSKit._wrap_krylov_problem(identity, x_gpu)
+            _, y_kv = MPSKit._wrap_krylov_problem(identity, y_gpu)
+            @test x_kv.weights isa ext_cuda._KrylovBlockWeights
+            @test length(x_kv.weights[1]) == 21
+            @test norm(x_kv) ≈ norm(x_cpu) rtol = tol atol = tol
+            @test inner(x_kv, y_kv) ≈ inner(x_cpu, y_cpu) rtol = tol atol = tol
+        end
+
+        # Non-integer quantum dimension (FibonacciAnyon) in ComplexF64 (< 1e-12)
+        V_fib = Vect[FibonacciAnyon](:I => 3, :τ => 5)
+        for T in (ComplexF64,)
+            x_cpu = randn(rng, T, V_fib ← V_fib)
+            y_cpu = randn(rng, T, V_fib ← V_fib)
+            x_gpu = adapt(CuVector{T, CUDA.DeviceMemory}, x_cpu)
+            y_gpu = adapt(CuVector{T, CUDA.DeviceMemory}, y_cpu)
+            _, x_kv = MPSKit._wrap_krylov_problem(identity, x_gpu)
+            _, y_kv = MPSKit._wrap_krylov_problem(identity, y_gpu)
+            @test x_kv.weights isa ext_cuda._KrylovBlockWeights
+            @test norm(x_kv) ≈ norm(x_cpu) rtol = 1.0e-12 atol = 1.0e-12
+            @test inner(x_kv, y_kv) ≈ inner(x_cpu, y_cpu) rtol = 1.0e-12 atol = 1.0e-12
+        end
+
+        # Float64 / ComplexF64 norm overflow & underflow safety on SU2Irrep
+        V_ov = Rep[SU₂](0 => 2, 1 // 2 => 3, 1 => 2)
+        for T in (Float64, ComplexF64), scale_fac in (1.0e200, 1.0e-200)
+            x_cpu = randn(rng, T, V_ov ← V_ov) * scale_fac
+            x_gpu = adapt(CuVector{T, CUDA.DeviceMemory}, x_cpu)
+            _, x_kv = MPSKit._wrap_krylov_problem(identity, x_gpu)
+            @test norm(x_kv) ≈ norm(x_cpu) rtol = 1.0e-12
+        end
+
+        # Zero-alloc pass-through for numeric vectors in _unwrap_krylov_vec & detach_scratch
+        v_num = [1.0, 2.0, 3.0]
+        v_cnum = ComplexF64[1 + 2im, 3 - 4im]
+        buf = MPSKit.BufferAllocator()
+        @test MPSKit._unwrap_krylov_vec(v_num) === v_num
+        @test MPSKit._unwrap_krylov_vec(v_cnum) === v_cnum
+        @test MPSKit.detach_scratch(v_num, buf) === v_num
+        @test MPSKit.detach_scratch(v_cnum, buf) === v_cnum
+        @test (@allocated MPSKit._unwrap_krylov_vec(v_num)) == 0
+        @test (@allocated MPSKit.detach_scratch(v_num, buf)) == 0
     end
 
     @testset "GPUKrylovVec with KrylovKit eigsolve & exponentiate & GraphCapturedOperator" begin
@@ -147,7 +242,7 @@ const CuVecCF32 = CuVector{ComplexF32, CUDA.DeviceMemory}
         end
     end
 
-    @testset "GraphCapturedOperator CUDABufferAllocator pool reuse" begin
+    @testset "GraphCapturedOperator CUDABufferAllocator pool reuse & caps" begin
         empty!(ext_cuda._GRAPH_ALLOC_POOL)
         P, D = ℂ^2, ℂ^8
         ψ = adapt(CuVecF32, FiniteMPS(randn, Float32, 4, P, D))
@@ -162,18 +257,52 @@ const CuVecCF32 = CuVector{ComplexF32, CUDA.DeviceMemory}
         MPSKit.release!(g1)
         @test isnothing(g1.ws_alloc)
         @test isnothing(g1.out_alloc)
-        key = (ext_cuda._cuda_ctx_id(), ext_cuda._cuda_stream_id(), CUDA.DeviceMemory)
+        key = (ext_cuda._cuda_ctx_id(), CUDA.DeviceMemory)
         @test length(ext_cuda._GRAPH_ALLOC_POOL[key]) == 1
 
-        g2 = MPSKit.graph_captured_operator(op, ac2)
+        # Cross-stream reuse: a new non-blocking stream reuses the same (ctx_id, M) pool entry
+        other_stream = CUDA.CuStream(; flags = CUDA.STREAM_NON_BLOCKING)
+        g2 = CUDA.stream!(other_stream) do
+            MPSKit.graph_captured_operator(op, ac2)
+        end
         try
             @test g2.ws_alloc === ws1
             @test g2.out_alloc === out1
-            @test maximum(abs, Array(g2(ac2).data) .- Array(op(ac2).data)) < 1.0f-5
+            y2 = CUDA.stream!(other_stream) do
+                g2(ac2)
+            end
+            @test maximum(abs, Array(y2.data) .- Array(op(ac2).data)) < 1.0f-5
         finally
-            MPSKit.release!(g2)
+            CUDA.stream!(other_stream) do
+                MPSKit.release!(g2)
+            end
         end
         @test length(ext_cuda._GRAPH_ALLOC_POOL[key]) == 1
+        @test length(ext_cuda._GRAPH_ALLOC_POOL) == 1
+
+        # Per-key cap (_GRAPH_ALLOC_POOL_MAX_PER_KEY == 4)
+        empty!(ext_cuda._GRAPH_ALLOC_POOL)
+        gs = [MPSKit.graph_captured_operator(op, ac2) for _ in 1:6]
+        for g in gs
+            MPSKit.release!(g)
+        end
+        @test length(ext_cuda._GRAPH_ALLOC_POOL[key]) == ext_cuda._GRAPH_ALLOC_POOL_MAX_PER_KEY
+
+        # Total pool cap (_GRAPH_ALLOC_POOL_MAX_TOTAL == 16)
+        try
+            empty!(ext_cuda._GRAPH_ALLOC_POOL)
+            for dummy_ctx in UInt(1):UInt(4)
+                ext_cuda._GRAPH_ALLOC_POOL[(dummy_ctx, CUDA.DeviceMemory)] =
+                    [(nothing, nothing) for _ in 1:4]
+            end
+            @test sum(length, values(ext_cuda._GRAPH_ALLOC_POOL); init = 0) == ext_cuda._GRAPH_ALLOC_POOL_MAX_TOTAL
+            g_cap = MPSKit.graph_captured_operator(op, ac2)
+            MPSKit.release!(g_cap)
+            @test sum(length, values(ext_cuda._GRAPH_ALLOC_POOL); init = 0) <= ext_cuda._GRAPH_ALLOC_POOL_MAX_TOTAL
+            @test length(ext_cuda._GRAPH_ALLOC_POOL[key]) == 1
+        finally
+            empty!(ext_cuda._GRAPH_ALLOC_POOL)
+        end
     end
 
     @testset "End-to-end GPU TDVP parity (cudagraph on vs off)" begin
