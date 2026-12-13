@@ -30,18 +30,25 @@ using Random
     M_dev = TensorKit.storagetype(ψ)
     @test M_dev !== M_cpu
 
-    # the whole point: a device-backed state is never handed a host allocator, whose intermediates
-    # would live in host memory - it allocates through its own storage type instead
-    for scheduler in (SerialScheduler(), DynamicScheduler())
-        @test default_allocator(M_dev, scheduler) isa DefaultAllocator
-        @test !(default_allocator(M_dev, scheduler) isa Union{BufferAllocator, ManualAllocator})
-        # and the state dispatches the same way as its storage type
-        @test typeof(default_allocator(ψ, scheduler)) === typeof(default_allocator(M_dev, scheduler))
-    end
+    # a device-backed state is never handed a host allocator, whose intermediates would live in
+    # host memory; serial scheduling may use a vendor-provided device buffer allocator, while
+    # spawning schedulers always fall back to `DefaultAllocator`
+    expected_serial = @isdefined(expected_serial_allocator) ?
+        expected_serial_allocator : DefaultAllocator
+    @test default_allocator(M_dev, SerialScheduler()) isa expected_serial
+    @test !(default_allocator(M_dev, SerialScheduler()) isa ManualAllocator)
+    @test typeof(default_allocator(ψ, SerialScheduler())) ===
+        typeof(default_allocator(M_dev, SerialScheduler()))
+
+    @test default_allocator(M_dev, DynamicScheduler()) isa DefaultAllocator
+    @test !(default_allocator(M_dev, DynamicScheduler()) isa Union{BufferAllocator, ManualAllocator})
+    @test typeof(default_allocator(ψ, DynamicScheduler())) ===
+        typeof(default_allocator(M_dev, DynamicScheduler()))
+
     @test default_allocator(M_cpu, SerialScheduler()) isa BufferAllocator
     @test default_allocator(M_cpu, DynamicScheduler()) isa ManualAllocator
 
     # inference must pin the allocator, or every contraction downstream becomes a dynamic call
-    @test @testinferred(default_allocator(ψ, SerialScheduler())) isa DefaultAllocator
+    @test @testinferred(default_allocator(ψ, SerialScheduler())) isa expected_serial
     @test @testinferred(default_allocator(ψ, DynamicScheduler())) isa DefaultAllocator
 end

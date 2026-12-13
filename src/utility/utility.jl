@@ -292,6 +292,12 @@ function mul_front(
     return mul_front!(C, A, B, α, Zero(), backend, allocator)
 end
 
+@inline function _is_contiguous_2to1(sz::NTuple{3, Int}, str::NTuple{3, Int})
+    return (sz[1] == 1 || str[1] == 1) &&
+        (sz[2] == 1 || str[2] == sz[1]) &&
+        (sz[3] == 1 || str[3] == sz[1] * sz[2])
+end
+
 function mul_front!(
         C::AbstractTensorMap, A::AbstractTensorMap, B::AbstractTensorMap,
         α::Number = One(), β::Number = Zero(),
@@ -306,23 +312,45 @@ function mul_front!(
 
     Ablocks = blocks(A)
     Bstructure = TensorKit.subblockstructure(space(B))
+    is_gemm_candidate = numout(B) == 2 && numin(B) == 1 &&
+        A isa TensorMap && B isa TensorMap && C isa TensorMap &&
+        scalartype(A) === scalartype(B) === scalartype(C) &&
+        C.data !== A.data && C.data !== B.data
+    α_blas = TensorKit._blasscalar(α)
+    β_blas = TensorKit._blasscalar(β)
+    pA = ((1,), (2,))
+    pB = ((1,), ntuple(i -> i + 1, numind(B) - 1))
+    pAB = (ntuple(identity, numout(C)), ntuple(i -> i + numout(C), numin(C)))
+
     for ((f₁, f₂), c) in subblocks(C)
         # fetch A block
         u = first(f₁.uncoupled)
         a = Ablocks[u]
         isempty(a) && (scale!(c, β); continue)
 
-        # fetch B block
-        haskey(Bstructure, (f₁, f₂)) || (scale!(c, β); continue)
-        b = B[f₁, f₂]
+        # fetch B block via token lookup to avoid rebuilding `subblockstructure`
+        found, token = TensorKit.gettoken(Bstructure, (f₁, f₂))
+        found || (scale!(c, β); continue)
+        szB, strB, offB = TensorKit.gettokenvalue(Bstructure, token)
 
-        tensorcontract!(
-            c,
-            a, ((1,), (2,)), false,
-            b, ((1,), ntuple(i -> i + 1, numind(B) - 1)), false,
-            (ntuple(identity, numout(C)), ntuple(i -> i + numout(C), numin(C))),
-            α, β, backend, allocator
-        )
+        if is_gemm_candidate && c.op === identity &&
+                _is_contiguous_2to1(szB, strB) && _is_contiguous_2to1(c.size, c.strides)
+            m, k = size(a)
+            (szB[1] == k && c.size == (m, szB[2], szB[3])) || throw(SpaceMismatch())
+            n = szB[2] * szB[3]
+            c_mat = reshape(view(C.data, (c.offset + 1):(c.offset + m * n)), m, n)
+            b_mat = reshape(view(B.data, (offB + 1):(offB + k * n)), k, n)
+            LinearAlgebra.mul!(c_mat, a, b_mat, α_blas, β_blas)
+        else
+            b = B isa TensorMap ? TensorKit.StridedView(B.data, szB, strB, offB) : B[f₁, f₂]
+            tensorcontract!(
+                c,
+                a, pA, false,
+                b, pB, false,
+                pAB,
+                α, β, backend, allocator
+            )
+        end
     end
     allocator_reset!(allocator, cp)
 
@@ -353,6 +381,12 @@ function mul_tail!(
 
     cp = allocator_checkpoint!(allocator)
 
+    N₁, N₂ = numout(A), numin(A)
+    N = N₁ + N₂
+    pA = (TT.deleteat(ntuple(identity, N), N₁ + 1), (N₁ + 1,))
+    pB = ((1,), (2,))
+    pAB = (ntuple(identity, N₁), (N, ntuple(i -> i + N₁, N₂ - 1)...))
+
     Astructure = TensorKit.subblockstructure(space(A))
     Bblocks = blocks(B)
     for ((f₁, f₂), c) in subblocks(C)
@@ -361,15 +395,21 @@ function mul_tail!(
         b = Bblocks[u]
         isempty(b) && (scale!(c, β); continue)
 
-        # fetch A block
-        haskey(Astructure, (f₁, f₂)) || (scale!(c, β); continue)
-        a = A[f₁, f₂]
+        # fetch A block via token lookup to avoid rebuilding `subblockstructure`
+        found, token = TensorKit.gettoken(Astructure, (f₁, f₂))
+        found || (scale!(c, β); continue)
+        a = if A isa TensorMap
+            szA, strA, offA = TensorKit.gettokenvalue(Astructure, token)
+            TensorKit.StridedView(A.data, szA, strA, offA)
+        else
+            A[f₁, f₂]
+        end
 
         tensorcontract!(
             c,
-            a, (ntuple(identity, numind(A) - 1), (1,)), false,
-            b, ((1,), (2,)), false,
-            (ntuple(identity, numout(C)), ntuple(i -> i + numout(C), numin(C))),
+            a, pA, false,
+            b, pB, false,
+            pAB,
             α, β, backend, allocator
         )
     end

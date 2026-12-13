@@ -31,11 +31,13 @@ VectorInterface = "409d34a3-91d5-4945-b6ec-7529ddf182d8"
 
 [weakdeps]
 Adapt = "79e6a3ab-5dfb-504d-930d-738a2a938a0e"
+CUDA = "052768ef-5323-5732-b1bb-66c8b64840ba"
 Makie = "ee78f7c6-11fb-53f2-987a-cfe4a2b5a57a"
 RecipesBase = "3cdcf5f2-1ef4-517c-9805-6587b60abb01"
 
 [extensions]
 MPSKitAdaptExt = "Adapt"
+MPSKitCUDAExt = "CUDA"
 MPSKitMakieExt = "Makie"
 MPSKitPlotsExt = "RecipesBase"
 
@@ -43,6 +45,7 @@ MPSKitPlotsExt = "RecipesBase"
 Accessors = "0.1"
 Adapt = "4"
 BlockTensorKit = "0.3.21"
+CUDA = "6"
 Compat = "3.47, 4.10"
 DocStringExtensions = "0.9.3, 0.10"
 HalfIntegers = "1.6.0"

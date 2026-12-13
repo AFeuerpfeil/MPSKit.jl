@@ -33,6 +33,33 @@ const gauge_tolfactor = 1.0e-6
 const envs_tolfactor = 1.0e-4
 const krylovdim = 30
 
+"""
+    default_tol(T = Defaults.eltype) -> Float64
+
+Precision-aware default solver tolerance: `1e-10` for `Float64`/`ComplexF64`, and
+`Float64(eps(real(T))^(3/4))` for other scalar types (e.g. `~6.4e-6` for `Float32`).
+"""
+default_tol(::Type{T} = eltype) where {T <: Number} =
+    real(T) === Float64 ? tol : Float64(eps(real(T))^(3 / 4))
+
+"""
+    default_tol_min(T = Defaults.eltype) -> Float64
+
+Precision-aware minimum dynamic tolerance: `1e-14` for `Float64`/`ComplexF64`, and
+`Float64(10 * eps(real(T)))` for other scalar types (e.g. `~1.19e-6` for `Float32`).
+"""
+default_tol_min(::Type{T} = eltype) where {T <: Number} =
+    real(T) === Float64 ? tol_min : Float64(10 * eps(real(T)))
+
+"""
+    default_tolgauge(T = Defaults.eltype) -> Float64
+
+Precision-aware default gauge tolerance: `1e-13` for `Float64`/`ComplexF64`, and
+`Float64(10 * eps(real(T)))` for other scalar types (e.g. `~1.19e-6` for `Float32`).
+"""
+default_tolgauge(::Type{T} = eltype) where {T <: Number} =
+    real(T) === Float64 ? tolgauge : Float64(10 * eps(real(T)))
+
 _finalize(iter, state, opp, envs) = (state, envs)
 
 const linearsolver = GMRES(; tol, maxiter)
@@ -55,22 +82,25 @@ choice for GPU-backed states.
 """
 backend() = DefaultBackend()
 
-function alg_gauge(;
-        tol = tolgauge, maxiter = maxiter, verbosity = VERBOSE_WARN,
+function alg_gauge(
+        ::Type{T} = eltype;
+        tol = default_tolgauge(T), maxiter = maxiter, verbosity = VERBOSE_WARN,
         alg_orth = alg_orth(),
-        dynamic_tols = dynamic_tols, tol_min = tol_min, tol_max = tol_max,
+        dynamic_tols = dynamic_tols, tol_min = default_tol_min(T), tol_max = tol_max,
         tol_factor = gauge_tolfactor
-    )
+    ) where {T <: Number}
     alg = (; tol, maxiter, verbosity, alg_orth)
     return dynamic_tols ? DynamicTol(alg, tol_min, tol_max, tol_factor) : alg
 end
 
-function alg_eigsolve(;
-        ishermitian = true, tol = tol, maxiter = maxiter, verbosity = 0,
-        eager = true, krylovdim = krylovdim, dynamic_tols = dynamic_tols, tol_min = tol_min,
-        tol_max = tol_max, tol_factor = eigs_tolfactor, adaptive = false, adaptive_kwargs...
-    )
-    adaptive && return AdaptiveKrylov(; ishermitian, adaptive_kwargs...)
+function alg_eigsolve(
+        ::Type{T} = eltype;
+        ishermitian = true, tol = default_tol(T), maxiter = maxiter, verbosity = 0,
+        eager = true, krylovdim = krylovdim, dynamic_tols = dynamic_tols,
+        tol_min = default_tol_min(T), tol_max = tol_max, tol_factor = eigs_tolfactor,
+        adaptive = false, adaptive_kwargs...
+    ) where {T <: Number}
+    adaptive && return AdaptiveKrylov(T; ishermitian, adaptive_kwargs...)
     alg = ishermitian ? Lanczos(; tol, maxiter, eager, krylovdim, verbosity) :
         Arnoldi(; tol, maxiter, eager, krylovdim, verbosity)
     return dynamic_tols ? DynamicTol(alg, tol_min, tol_max, tol_factor) : alg
@@ -96,10 +126,11 @@ function alg_environments(;
     return dynamic_tols ? DynamicTol(alg, tol_min, tol_max, tol_factor) : alg
 end
 
-function alg_expsolve(;
-        tol = tol, maxiter = maxiter, verbosity = 0, ishermitian = true,
+function alg_expsolve(
+        ::Type{T} = eltype;
+        tol = default_tol(T), maxiter = maxiter, verbosity = 0, ishermitian = true,
         krylovdim = krylovdim
-    )
+    ) where {T <: Number}
     return ishermitian ? Lanczos(; tol, maxiter, krylovdim, verbosity) :
         Arnoldi(; tol, maxiter, krylovdim, verbosity)
 end

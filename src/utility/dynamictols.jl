@@ -27,6 +27,7 @@ scope:
   - `g_local`    — local (per-bond) gradient / Galerkin norm
   - `g_global`   — global (sweep-wide) gradient / convergence-error scalar
   - `eps_trunc`  — local truncation error
+  - `tol_floor`  — optional precision floor clamping the effective `tol_min` (defaults to `0.0`)
 
 The generic fallback returns `alg` unchanged (for plain `Lanczos`/`Arnoldi`/… solvers, which
 are not adapted). `DynamicTol` and `AdaptiveKrylov` provide the adaptive implementations.
@@ -78,26 +79,34 @@ struct DynamicTol{A} <: Algorithm
         return new{A}(alg, tol_min, tol_max, tol_factor, truncation_factor)
     end
 end
-function DynamicTol(alg; tol_min = 1.0e-6, tol_max = 1.0e-2, tol_factor = 0.1, truncation_factor = 0.0)
+function DynamicTol(
+        alg, ::Type{T} = Float64;
+        tol_min = real(T) === Float64 ? 1.0e-6 : Float64(10 * eps(real(T))),
+        tol_max = 1.0e-2, tol_factor = 0.1, truncation_factor = 0.0
+    ) where {T <: Number}
     return DynamicTol(alg, tol_min, tol_max, tol_factor, truncation_factor)
 end
 
 """
-    adapt_solver(alg::DynamicTol; iter, g_global, eps_trunc, ...)
+    adapt_solver(alg::DynamicTol; iter, g_global, eps_trunc, tol_floor, ...)
 
 Tighten only the wrapped solver's tolerance (its Krylov budget, if any, is left fixed), from the
 global gradient / convergence-error scalar `g_global`, damped by the iteration count, but never
 below the truncation-error floor `truncation_factor · eps_trunc` (relevant for truncating two-site
-sweeps; with the default `truncation_factor = 0` the floor is inactive):
+sweeps; with the default `truncation_factor = 0` the floor is inactive) or the precision floor
+`tol_floor`:
 
-    tol = clamp(max(truncation_factor · eps_trunc, tol_factor · g_global / √iter), tol_min, tol_max)
+    tol = clamp(max(truncation_factor · eps_trunc, tol_factor · g_global / √iter), max(tol_min, tol_floor), max(tol_max, tol_min, tol_floor))
 """
 function adapt_solver(
-        alg::DynamicTol; iter::Integer = 1, g_global::Real = 0.0, eps_trunc::Real = 0.0, kwargs...
+        alg::DynamicTol; iter::Integer = 1, g_global::Real = 0.0, eps_trunc::Real = 0.0,
+        tol_floor::Real = 0.0, kwargs...
     )
+    tol_min = max(alg.tol_min, Float64(tol_floor))
+    tol_max = max(alg.tol_max, tol_min)
     tol = clamp(
         max(alg.truncation_factor * eps_trunc, alg.tol_factor * g_global / sqrt(max(iter, 1))),
-        alg.tol_min, alg.tol_max
+        tol_min, tol_max
     )
     return _updatetol(alg.alg, tol)
 end
@@ -193,14 +202,16 @@ struct AdaptiveKrylov{T, O <: KrylovKit.Orthogonalizer} <: Algorithm
     end
 end
 
-function AdaptiveKrylov(;
+function AdaptiveKrylov(
+        ::Type{T} = Float64;
         ishermitian::Bool = true, orth::KrylovKit.Orthogonalizer = KrylovKit.KrylovDefaults.orth,
         krylovdim_min::Int = 3, krylovdim_max::Int = 20,
         iter_min::Int = 1, iter_max::Int = 1,
-        tol_min::Real = 1.0e-12, tol_max::Real = 1.0e-2,
+        tol_min::Real = real(T) === Float64 ? 1.0e-12 : Float64(10 * eps(real(T))),
+        tol_max::Real = 1.0e-2,
         truncation_factor::Real = 1.0e-1, tol_factor::Real = 1.0e-1,
         eager::Bool = true, verbosity::Int = 0
-    )
+    ) where {T <: Number}
     return AdaptiveKrylov{ishermitian, typeof(orth)}(
         orth, krylovdim_min, krylovdim_max, iter_min, iter_max,
         tol_min, tol_max, truncation_factor, tol_factor, eager, verbosity, Val(ishermitian)
@@ -208,21 +219,24 @@ function AdaptiveKrylov(;
 end
 
 """
-    adapt_solver(alg::AdaptiveKrylov; decay_rate, g_local, g_global, eps_trunc, ...)
+    adapt_solver(alg::AdaptiveKrylov; decay_rate, g_local, g_global, eps_trunc, tol_floor, ...)
 
 Build a concrete `Lanczos`/`Arnoldi` for the current site. The target tolerance is the same as
-[`DynamicTol`](@ref)'s per-bond tolerance, but the Krylov `krylovdim`/`maxiter` are additionally
-predicted from the measured `decay_rate` and the local gradient norm `g_local`. A `decay_rate`
-of `0` (the default) signals a cold start and falls back to the minimal budget.
+[`DynamicTol`](@ref)'s per-bond tolerance (clamped below by `tol_floor`), but the Krylov
+`krylovdim`/`maxiter` are additionally predicted from the measured `decay_rate` and the local
+gradient norm `g_local`. A `decay_rate` of `0` (the default) signals a cold start and falls back
+to the minimal budget.
 """
 function adapt_solver(
         alg::AdaptiveKrylov{T}; decay_rate::Real = 0.0, g_local::Real = 0.0,
-        g_global::Real = 0.0, eps_trunc::Real = 0.0, kwargs...
+        g_global::Real = 0.0, eps_trunc::Real = 0.0, tol_floor::Real = 0.0, kwargs...
     ) where {T}
+    tol_min = max(alg.tol_min, Float64(tol_floor))
+    tol_max = max(alg.tol_max, tol_min)
     # 1. target tolerance: inexact inner solve depending on outer convergence,
     #    never below the truncation error we already incur.
     tol = clamp(
-        max(alg.truncation_factor * eps_trunc, alg.tol_factor * g_global), alg.tol_min, alg.tol_max
+        max(alg.truncation_factor * eps_trunc, alg.tol_factor * g_global), tol_min, tol_max
     )
 
     # the measured decay rate must be a genuine contraction in (0, 1); a non-positive or ≥ 1
@@ -236,7 +250,7 @@ function adapt_solver(
 
     # 2. predicted matvecs from the *measured* decay and local convergence
     #    estimate through Lanczos bounds: going from g_local to tol in factors of ρ
-    R = max(g_local, alg.tol_min) / tol
+    R = max(g_local, tol_min) / tol
     nmatvecs = round(Int, log(R) / log(inv(ρ)))
 
     # 3. krylovdim and maxiter from matvec budget:
