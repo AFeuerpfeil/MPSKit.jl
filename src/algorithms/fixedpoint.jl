@@ -87,14 +87,9 @@ apply_into_scratch(op, x, allocator) = op(x)
 
 Wrap the linear operator `op` in a CUDA Graph replay wrapper (`GraphCapturedOperator` in
 `MPSKitCUDAExt`) when `CUDA` is loaded and `x_template` resides on a GPU. Returns `op`
-unchanged on CPU or when `CUDA` is not loaded.
+unchanged on CPU, for unbound `TimedOperator`s, or when `CUDA` is not loaded.
 """
 graph_captured_operator(op, x_template; kwargs...) = op
-function graph_captured_operator(S::ScratchOutputOperator, x_template; kwargs...)
-    op′ = graph_captured_operator(S.op, x_template; kwargs...)
-    op′ === S.op && return S
-    return ScratchOutputOperator(op′, S.allocator, S.remaining)
-end
 
 """
     release!(op) -> op

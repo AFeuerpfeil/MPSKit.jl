@@ -23,9 +23,16 @@ function integrate(
         imaginary_evolution::Bool = false
     )
     dt′ = imaginary_evolution ? -dt : -1im * dt
-    f_run, owned = _prepare_solver_operator(f, y₀)
+    f_cached = _with_cached_cutensor(f, y₀)
+    f_t = _eval_t(f_cached, t + dt / 2)
+    f_run, owned = if Defaults.graph_capture_enabled()
+        op_gc = graph_captured_operator(f_t, y₀)
+        op_gc, op_gc !== f_t
+    else
+        f_t, false
+    end
     y, convhist = try
-        exponentiate(_eval_t(f_run, t + dt / 2), dt′, y₀, alg)
+        exponentiate(f_run, dt′, y₀, alg)
     finally
         owned && release!(f_run)
     end

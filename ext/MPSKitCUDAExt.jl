@@ -166,6 +166,11 @@ function (g::GraphCapturedOperator)(x)
     end
     return g.op(x)
 end
+function (g::GraphCapturedOperator)(x, t::Number)
+    g.op isa Base.Fix2 && return g.op.x == t ? g(x) : g.op.f(x, t)
+    g.op isa MPSKit.DerivativeOperator && return g(x)
+    return g.op(x, t)
+end
 
 function MPSKit.apply_into_scratch(g::GraphCapturedOperator, x, out::MPSKit.BufferAllocator)
     if _can_replay_input(g, x)
@@ -187,9 +192,13 @@ function LinearAlgebra.mul!(y::TensorMap, g::GraphCapturedOperator, x::TensorMap
     return copy!(y, g.op(x))
 end
 
-TensorKit.domain(g::GraphCapturedOperator) = TensorKit.domain(g.op)
-TensorKit.codomain(g::GraphCapturedOperator) = TensorKit.codomain(g.op)
-VectorInterface.scalartype(g::GraphCapturedOperator) = VectorInterface.scalartype(g.op)
+_inner_op(op::Base.Fix2) = _inner_op(op.f)
+_inner_op(op::MPSKit.MultipliedOperator) = _inner_op(op.op)
+_inner_op(op) = op
+
+TensorKit.domain(g::GraphCapturedOperator) = TensorKit.domain(_inner_op(g.op))
+TensorKit.codomain(g::GraphCapturedOperator) = TensorKit.codomain(_inner_op(g.op))
+VectorInterface.scalartype(g::GraphCapturedOperator) = VectorInterface.scalartype(_inner_op(g.op))
 
 function MPSKit.release!(g::GraphCapturedOperator)
     g.active[] = false
@@ -233,8 +242,16 @@ function MPSKit.graph_captured_operator(
         mode = CUDA.STREAM_CAPTURE_MODE_RELAXED,
     )
     x_template.data isa CuArray || return op
+    if op isa MPSKit.ScratchOutputOperator
+        op′ = MPSKit.graph_captured_operator(op.op, x_template; mode)
+        op′ === op.op && return op
+        return MPSKit.ScratchOutputOperator(op′, op.allocator, op.remaining)
+    end
+    # Scalar multiply on `MultipliedOperator` (and unbound/bound `TimedOperator`) allocates
+    # outside `apply_into_scratch`; keep `CachedCuTENSORBackend` instead of graph-capturing it.
+    (op isa MPSKit.MultipliedOperator || op isa Base.Fix2{<:MPSKit.MultipliedOperator}) && return op
+    op isa GraphCapturedOperator && return op
     return GraphCapturedOperator(op, x_template; mode)
 end
-MPSKit.graph_captured_operator(g::GraphCapturedOperator, x_template; kwargs...) = g
 
 end

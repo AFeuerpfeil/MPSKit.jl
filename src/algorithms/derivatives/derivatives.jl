@@ -9,6 +9,8 @@ abstract type DerivativeOperator end
 
 Base.:*(h::DerivativeOperator, v) = h(v)
 (h::DerivativeOperator)(v, ::Number) = h(v)
+apply_into_scratch(f_t::Base.Fix2{<:DerivativeOperator, <:Number}, x, allocator) =
+    apply_into_scratch(f_t.f, x, allocator)
 
 # Generic constructors
 # --------------------

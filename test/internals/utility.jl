@@ -489,6 +489,17 @@ end
             withenv("MPSKIT_CUDA_GRAPH" => "0") do
                 @test !Defaults.graph_capture_enabled()
             end
+            # TimedOperator + integrate preserves time argument when graph capture toggle is enabled
+            H_timed_sin = MPSKit.MultipliedOperator(Hac2, t -> 1 + sin(t))
+            @test graph_captured_operator(H_timed_sin, xac2) === H_timed_sin
+            if T === ComplexF64
+                alg_int = Defaults.alg_expsolve(; ishermitian = false, krylovdim = 8, maxiter = 1)
+                Defaults.set_graph_capture!(false)
+                y_off = MPSKit.integrate(H_timed_sin, xac2, 0.3, 0.05, alg_int; imaginary_evolution = true)
+                Defaults.set_graph_capture!(true)
+                y_on = MPSKit.integrate(H_timed_sin, xac2, 0.3, 0.05, alg_int; imaginary_evolution = true)
+                @test y_on ≈ y_off rtol = 1.0e-12
+            end
         finally
             Defaults.set_graph_capture!(false)
         end

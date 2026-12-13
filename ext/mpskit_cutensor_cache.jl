@@ -28,6 +28,7 @@ end
 
 mutable struct _CuTensorPlanEntry
     plan::Any
+    const stream_id::UInt
     last_used::Int
 end
 
@@ -36,20 +37,39 @@ mutable struct CuTensorPlanCache
     const scalar_refs::Dict{Any, Any}
     const lock::ReentrantLock
     const max_entries::Int
+    const max_scalar_refs::Int
     tick::Int
     hits::Int
     misses::Int
     evictions::Int
 end
 
-CuTensorPlanCache(max_entries::Int = 512) =
-    CuTensorPlanCache(Dict{Any, _CuTensorPlanEntry}(), Dict{Any, Any}(), ReentrantLock(), max_entries, 0, 0, 0, 0)
+CuTensorPlanCache(max_entries::Int = 512, max_scalar_refs::Int = max(64, max_entries)) =
+    CuTensorPlanCache(
+        Dict{Any, _CuTensorPlanEntry}(), Dict{Any, Any}(), ReentrantLock(),
+        max_entries, max_scalar_refs, 0, 0, 0, 0,
+    )
 
 function _get_scalar_ref!(cache::CuTensorPlanCache, ::Type{T}, val) where {T <: Number}
     v = convert(T, val)
-    key = (T, v)
-    return @lock cache.lock get!(cache.scalar_refs, key) do
-        CUDA.CuRef{T}(v)
+    key = (_cuda_ctx_id(), T, v)
+    @lock cache.lock begin
+        ref = get(cache.scalar_refs, key, nothing)
+        !isnothing(ref) && return ref
+    end
+    ref = CUDA.CuRef{T}(v)
+    # Wait for the async H2D scalar upload before another stream can read this shared ref.
+    capturing = isdefined(CUDA, :is_capturing) && CUDA.is_capturing()
+    capturing || CUDA.synchronize(CUDA.stream())
+    return @lock cache.lock begin
+        existing = get(cache.scalar_refs, key, nothing)
+        !isnothing(existing) && return existing
+        if cache.max_scalar_refs > 0 && length(cache.scalar_refs) >= cache.max_scalar_refs
+            # Drop reference for GC finalization to avoid premature cross-stream unsafe_free!.
+            pop!(cache.scalar_refs)
+        end
+        cache.scalar_refs[key] = ref
+        ref
     end
 end
 
@@ -129,6 +149,7 @@ function _get_or_create_plan!(creator::F, cache::CuTensorPlanCache, key) where {
 
     plan = creator()
 
+    cur_stream_id = _cuda_stream_id()
     @lock cache.lock begin
         existing = get(cache.plans, key, nothing)
         if !isnothing(existing)
@@ -139,22 +160,32 @@ function _get_or_create_plan!(creator::F, cache::CuTensorPlanCache, key) where {
             return existing.plan
         end
         if cache.max_entries > 0 && length(cache.plans) >= cache.max_entries
-            oldest_key = nothing
-            oldest_tick = typemax(Int)
+            same_key = nothing
+            same_tick = typemax(Int)
+            any_key = nothing
+            any_tick = typemax(Int)
             for (k, v) in cache.plans
-                if v.last_used < oldest_tick
-                    oldest_tick = v.last_used
-                    oldest_key = k
+                if v.stream_id == cur_stream_id && v.last_used < same_tick
+                    same_tick = v.last_used
+                    same_key = k
+                end
+                if v.last_used < any_tick
+                    any_tick = v.last_used
+                    any_key = k
                 end
             end
-            if !isnothing(oldest_key)
-                evicted = pop!(cache.plans, oldest_key)
+            if !isnothing(same_key)
+                evicted = pop!(cache.plans, same_key)
                 CUDA.unsafe_free!(evicted.plan)
+                cache.evictions += 1
+            elseif !isnothing(any_key)
+                # Foreign-stream entry: drop reference for GC finalization to avoid cross-stream UAF.
+                pop!(cache.plans, any_key)
                 cache.evictions += 1
             end
         end
         cache.tick += 1
-        cache.plans[key] = _CuTensorPlanEntry(plan, cache.tick)
+        cache.plans[key] = _CuTensorPlanEntry(plan, cur_stream_id, cache.tick)
         cache.misses += 1
         return plan
     end
@@ -183,9 +214,11 @@ end
 
 function MPSKit.release!(backend::CachedCuTENSORBackend)
     c = backend.cache
+    cur_stream_id = _cuda_stream_id()
     @lock c.lock begin
         for entry in values(c.plans)
-            CUDA.unsafe_free!(entry.plan)
+            # Free same-stream plans immediately; leave foreign-stream plans to GC finalizers.
+            entry.stream_id == cur_stream_id && CUDA.unsafe_free!(entry.plan)
         end
         empty!(c.plans)
         empty!(c.scalar_refs)
@@ -401,7 +434,9 @@ function _cublas_gemm!(
         iszero(β) && return _zero_cu_matrix!(C)
         return LinearAlgebra.rmul!(C, β)
     end
-    if !(stride(A, 1) == 1 && stride(B, 1) == 1 && stride(C, 1) == 1)
+    if A isa LinearAlgebra.AdjOrTrans || B isa LinearAlgebra.AdjOrTrans ||
+            C isa LinearAlgebra.AdjOrTrans ||
+            !(stride(A, 1) == 1 && stride(B, 1) == 1 && stride(C, 1) == 1)
         return LinearAlgebra.mul!(C, A, B, α, β)
     end
     lda = Int64(max(1, stride(A, 2)))
@@ -424,7 +459,9 @@ function MPSKit._mat_mul!(
         C::AbstractMatrix{T}, A::AbstractMatrix{T}, B::AbstractMatrix{T},
         α, β, backend::CachedCuTENSORBackend,
     ) where {T <: _CublasGemmFloat}
-    return if _is_cu_backed(C) && _is_cu_backed(A) && _is_cu_backed(B)
+    return if !(A isa LinearAlgebra.AdjOrTrans) && !(B isa LinearAlgebra.AdjOrTrans) &&
+            !(C isa LinearAlgebra.AdjOrTrans) &&
+            _is_cu_backed(C) && _is_cu_backed(A) && _is_cu_backed(B)
         _cublas_gemm!(C, A, B, α, β, backend)
     else
         LinearAlgebra.mul!(C, A, B, α, β)
@@ -477,6 +514,12 @@ end
 
 # Rebind operator backend and/or scratch allocator cleanly.
 _with_backend_and_allocator(op, backend, ws_alloc) = op
+function _with_backend_and_allocator(op::Base.Fix2, backend, ws_alloc)
+    return Base.Fix2(_with_backend_and_allocator(op.f, backend, ws_alloc), op.x)
+end
+function _with_backend_and_allocator(op::MPSKit.MultipliedOperator, backend, ws_alloc)
+    return MPSKit.MultipliedOperator(_with_backend_and_allocator(op.op, backend, ws_alloc), op.f)
+end
 function _with_backend_and_allocator(op::MPSKit.PrecomputedDerivative, backend, ws_alloc)
     return MPSKit.PrecomputedDerivative(op.leftenv, op.rightenv, backend, ws_alloc)
 end
@@ -506,6 +549,14 @@ end
 const _UpgradeableBackend = Union{TensorOperations.DefaultBackend, TensorOperations.cuTENSORBackend}
 
 _upgrade_backend(op, backend) = op
+function _upgrade_backend(op::Base.Fix2, backend)
+    f′ = _upgrade_backend(op.f, backend)
+    return f′ === op.f ? op : Base.Fix2(f′, op.x)
+end
+function _upgrade_backend(op::MPSKit.MultipliedOperator, backend)
+    op′ = _upgrade_backend(op.op, backend)
+    return op′ === op.op ? op : MPSKit.MultipliedOperator(op′, op.f)
+end
 function _upgrade_backend(op::MPSKit.ScratchOutputOperator, backend)
     op′ = _upgrade_backend(op.op, backend)
     op′ === op.op && return op
