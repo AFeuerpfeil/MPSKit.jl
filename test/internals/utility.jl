@@ -111,15 +111,38 @@ end
     end
 
     @testset "missing A sector scales C by β" begin
-        V_out = U1Space(0 => 2, 1 => 2)
-        V_in = U1Space(0 => 2, 1 => 2, -1 => 2)
+        V_out = U1Space(0 => 2, 1 => 2, -1 => 2)
+        V_in = U1Space(0 => 2, 1 => 2)
         A = randn(rng, ComplexF64, V_out ← V_in)
         B = randn(rng, ComplexF64, V_in ⊗ U1Space(0 => 1) ← U1Space(0 => 2, 1 => 2, -1 => 2))
         C_init = randn(rng, ComplexF64, V_out ⊗ U1Space(0 => 1) ← U1Space(0 => 2, 1 => 2, -1 => 2))
+        @test isempty(blocks(A)[U1Irrep(-1)])
+        @test any(p -> first(first(p.first).uncoupled) == U1Irrep(-1) && !isempty(p.second), subblocks(C_init))
         C_ref = _ref_mul_front!(copy(C_init), A, B, 1.5, 0.5)
         C = copy(C_init)
         mul_front!(C, A, B, 1.5, 0.5)
         @test C ≈ C_ref
+    end
+
+    @testset "popfirst!-shifted Vector storage" begin
+        V_out, V_in, P, V_R = ℂ^3, ℂ^4, ℂ^2, ℂ^5
+        A = randn(rng, ComplexF64, V_out ← V_in)
+        B = randn(rng, ComplexF64, V_in ⊗ P ← V_R)
+        C_init = randn(rng, ComplexF64, V_out ⊗ P ← V_R)
+        C_ref = _ref_mul_front!(copy(C_init), A, B, 1.25, -0.5)
+
+        c_data = vcat(ComplexF64(999, -999), C_init.data)
+        popfirst!(c_data)
+        b_data = vcat(ComplexF64(-888, 888), B.data)
+        popfirst!(b_data)
+        @static if isdefined(Core, :Memory)
+            @test Base.memoryrefoffset(c_data.ref) > 1
+            @test Base.memoryrefoffset(b_data.ref) > 1
+        end
+        C_shifted = TensorMap(c_data, space(C_init))
+        B_shifted = TensorMap(b_data, space(B))
+        mul_front!(C_shifted, A, B_shifted, 1.25, -0.5)
+        @test C_shifted ≈ C_ref
     end
 end
 
@@ -178,14 +201,16 @@ end
     end
 
     @testset "numin=2 missing B sector scales C by β" begin
-        V1 = U1Space(0 => 2, 1 => 2)
-        V2_in = U1Space(0 => 2, 1 => 2, -1 => 2)
-        V2_out = U1Space(0 => 2, 1 => 2)
+        V1 = U1Space(0 => 2, 1 => 2, -1 => 2)
+        V2_in = U1Space(0 => 2, 1 => 2)
+        V2_out = U1Space(0 => 2, 1 => 2, -1 => 2)
         V3 = U1Space(0 => 1, 1 => 1)
         A = randn(rng, ComplexF64, V1 ← V2_in ⊗ V3)
         B = randn(rng, ComplexF64, V2_in ← V2_out)
+        @test isempty(blocks(B)[U1Irrep(-1)])
         @tensor C_ref[-1; -2 -3] := A[-1; 1 -3] * B[1; -2]
         C_init = randn(rng, ComplexF64, V1 ← V2_out ⊗ V3)
+        @test any(p -> first(last(p.first).uncoupled) == U1Irrep(-1) && !isempty(p.second), subblocks(C_init))
         C = copy(C_init)
         mul_tail!(C, A, B, 2.0, -0.5)
         @test C ≈ 2.0 * C_ref - 0.5 * C_init

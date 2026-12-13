@@ -90,7 +90,7 @@ function alg_gauge(
         tol_factor = gauge_tolfactor
     ) where {T <: Number}
     alg = (; tol, maxiter, verbosity, alg_orth)
-    return dynamic_tols ? DynamicTol(alg, tol_min, tol_max, tol_factor) : alg
+    return dynamic_tols ? DynamicTol(alg, tol_min, max(tol_max, tol_min), tol_factor) : alg
 end
 
 function alg_eigsolve(
@@ -103,7 +103,7 @@ function alg_eigsolve(
     adaptive && return AdaptiveKrylov(T; ishermitian, adaptive_kwargs...)
     alg = ishermitian ? Lanczos(; tol, maxiter, eager, krylovdim, verbosity) :
         Arnoldi(; tol, maxiter, eager, krylovdim, verbosity)
-    return dynamic_tols ? DynamicTol(alg, tol_min, tol_max, tol_factor) : alg
+    return dynamic_tols ? DynamicTol(alg, tol_min, max(tol_max, tol_min), tol_factor) : alg
 end
 
 function alg_linsolve(;

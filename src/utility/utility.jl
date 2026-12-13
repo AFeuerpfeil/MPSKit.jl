@@ -292,6 +292,10 @@ function mul_front(
     return mul_front!(C, A, B, α, Zero(), backend, allocator)
 end
 
+@inline _blasscalar(x::Number) = x
+@inline _blasscalar(::One) = true
+@inline _blasscalar(::Zero) = false
+
 @inline function _is_contiguous_2to1(sz::NTuple{3, Int}, str::NTuple{3, Int})
     return (sz[1] == 1 || str[1] == 1) &&
         (sz[2] == 1 || str[2] == sz[1]) &&
@@ -315,9 +319,9 @@ function mul_front!(
     is_gemm_candidate = numout(B) == 2 && numin(B) == 1 &&
         A isa TensorMap && B isa TensorMap && C isa TensorMap &&
         scalartype(A) === scalartype(B) === scalartype(C) &&
-        C.data !== A.data && C.data !== B.data
-    α_blas = TensorKit._blasscalar(α)
-    β_blas = TensorKit._blasscalar(β)
+        !Base.mightalias(C.data, A.data) && !Base.mightalias(C.data, B.data)
+    α_blas = _blasscalar(α)
+    β_blas = _blasscalar(β)
     pA = ((1,), (2,))
     pB = ((1,), ntuple(i -> i + 1, numind(B) - 1))
     pAB = (ntuple(identity, numout(C)), ntuple(i -> i + numout(C), numin(C)))
@@ -338,7 +342,7 @@ function mul_front!(
             m, k = size(a)
             (szB[1] == k && c.size == (m, szB[2], szB[3])) || throw(SpaceMismatch())
             n = szB[2] * szB[3]
-            c_mat = reshape(view(C.data, (c.offset + 1):(c.offset + m * n)), m, n)
+            c_mat = reshape(view(c.parent, (c.offset + 1):(c.offset + m * n)), m, n)
             b_mat = reshape(view(B.data, (offB + 1):(offB + k * n)), k, n)
             LinearAlgebra.mul!(c_mat, a, b_mat, α_blas, β_blas)
         else

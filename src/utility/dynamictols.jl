@@ -15,7 +15,7 @@ export updatetol
 # ============================================================
 
 @doc """
-    adapt_solver(alg; iter, decay_rate, g_local, g_global, eps_trunc)
+    adapt_solver(alg; iter, decay_rate, g_local, g_global, eps_trunc, tol_floor)
 
 Resolve a (possibly adaptive) solver specification `alg` into a concrete solver, using
 whichever adaptation signals are supplied as keyword arguments. Numeric signals default to
