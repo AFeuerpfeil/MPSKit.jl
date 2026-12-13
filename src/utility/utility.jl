@@ -298,10 +298,11 @@ end
 
 @inline _mat_mul!(C, A, B, α, β, backend) = LinearAlgebra.mul!(C, A, B, α, β)
 
+@inline function _is_mat_col_2to1(sz::NTuple{3, Int}, str::NTuple{3, Int})
+    return (sz[1] == 1 || str[1] == 1) && (sz[2] == 1 || str[2] == sz[1])
+end
 @inline function _is_contiguous_2to1(sz::NTuple{3, Int}, str::NTuple{3, Int})
-    return (sz[1] == 1 || str[1] == 1) &&
-        (sz[2] == 1 || str[2] == sz[1]) &&
-        (sz[3] == 1 || str[3] == sz[1] * sz[2])
+    return _is_mat_col_2to1(sz, str) && (sz[3] == 1 || str[3] == sz[1] * sz[2])
 end
 
 function mul_front!(
@@ -446,5 +447,7 @@ function fuse_legs(x::TensorMap, ::Val{N₁}, ::Val{N₂}) where {N₁, N₂}
         domain(x)
     end
 
-    return TensorMap{scalartype(x)}(x.data, cod ← dom)
+    return TensorMap{scalartype(x), spacetype(x), length(cod), length(dom), typeof(x.data)}(
+        x.data, cod ← dom
+    )
 end

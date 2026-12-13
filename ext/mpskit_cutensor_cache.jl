@@ -238,7 +238,7 @@ end
 const _DEFAULT_CUTENSOR_BACKEND = Ref{Union{Nothing, CachedCuTENSORBackend}}(nothing)
 const _DEFAULT_CUTENSOR_LOCK = ReentrantLock()
 
-function MPSKit.cached_cutensor_backend(; max_entries::Int = 512, shared::Bool = true)
+function _cached_cutensor_backend(; max_entries::Int = 512, shared::Bool = true)
     isnothing(_cutensor_ext()) && return TensorOperations.DefaultBackend()
     shared || return CachedCuTENSORBackend(; max_entries)
     return @lock _DEFAULT_CUTENSOR_LOCK begin
@@ -512,7 +512,37 @@ function MPSKit._block_mul!(
     return tC
 end
 
-# Rebind operator backend and/or scratch allocator cleanly.
+const _UpgradeableBackend = Union{TensorOperations.DefaultBackend, TensorOperations.cuTENSORBackend}
+const _PlanUpgradeableBackend = Union{_UpgradeableBackend, CachedCuTENSORBackend}
+
+@inline function _pick_backend(leaf_backend, plan_backend)
+    isnothing(plan_backend) && return leaf_backend
+    return leaf_backend isa _PlanUpgradeableBackend ? plan_backend : leaf_backend
+end
+
+_needs_plan_backend(op) = false
+_needs_plan_backend(op::Base.Fix2) = _needs_plan_backend(op.f)
+_needs_plan_backend(op::MPSKit.MultipliedOperator) = _needs_plan_backend(op.op)
+_needs_plan_backend(op::MPSKit.ScratchOutputOperator) = _needs_plan_backend(op.op)
+function _needs_plan_backend(
+        op::Union{
+            MPSKit.PrecomputedDerivative,
+            MPSKit.MPODerivativeOperator,
+            MPSKit.ProjectionDerivativeOperator,
+        }
+    )
+    return op.backend isa _PlanUpgradeableBackend
+end
+function _needs_plan_backend(op::MPSKit.JordanMPO_AC_Hamiltonian)
+    return op.backend isa _PlanUpgradeableBackend ||
+        (!ismissing(op.A) && _needs_plan_backend(op.A))
+end
+function _needs_plan_backend(op::MPSKit.JordanMPO_AC2_Hamiltonian)
+    return op.backend isa _PlanUpgradeableBackend ||
+        (!ismissing(op.AA) && _needs_plan_backend(op.AA))
+end
+
+# Rebind operator backend and/or scratch allocator cleanly, preserving custom backends and cached plans.
 _with_backend_and_allocator(op, backend, ws_alloc) = op
 function _with_backend_and_allocator(op::Base.Fix2, backend, ws_alloc)
     return Base.Fix2(_with_backend_and_allocator(op.f, backend, ws_alloc), op.x)
@@ -521,32 +551,26 @@ function _with_backend_and_allocator(op::MPSKit.MultipliedOperator, backend, ws_
     return MPSKit.MultipliedOperator(_with_backend_and_allocator(op.op, backend, ws_alloc), op.f)
 end
 function _with_backend_and_allocator(op::MPSKit.PrecomputedDerivative, backend, ws_alloc)
-    return MPSKit.PrecomputedDerivative(op.leftenv, op.rightenv, backend, ws_alloc)
+    return MPSKit._rebind(op, _pick_backend(op.backend, backend), ws_alloc)
 end
 function _with_backend_and_allocator(op::MPSKit.MPODerivativeOperator, backend, ws_alloc)
-    return MPSKit.MPODerivativeOperator(op.leftenv, op.operators, op.rightenv, backend, ws_alloc)
+    return MPSKit.MPODerivativeOperator(
+        op.leftenv, op.operators, op.rightenv, _pick_backend(op.backend, backend), ws_alloc
+    )
 end
-function _with_backend_and_allocator(
-        op::MPSKit.JordanMPO_AC_Hamiltonian{O1, O2, O3}, backend, ws_alloc
-    ) where {O1, O2, O3}
+function _with_backend_and_allocator(op::MPSKit.ProjectionDerivativeOperator, backend, ws_alloc)
+    return MPSKit.ProjectionDerivativeOperator(
+        op.leftenv, op.As, op.rightenv, _pick_backend(op.backend, backend), ws_alloc
+    )
+end
+function _with_backend_and_allocator(op::MPSKit.JordanMPO_AC_Hamiltonian, backend, ws_alloc)
     A = ismissing(op.A) ? missing : _with_backend_and_allocator(op.A, backend, ws_alloc)
-    O3′ = ismissing(A) ? O3 : typeof(A)
-    return MPSKit.JordanMPO_AC_Hamiltonian{O1, O2, O3′}(
-        op.D, op.I, op.E, op.C, op.B, A, op.GL_I, op.GR_E, backend, ws_alloc
-    )
+    return MPSKit._rebind(op, _pick_backend(op.backend, backend), ws_alloc, A)
 end
-function _with_backend_and_allocator(
-        op::MPSKit.JordanMPO_AC2_Hamiltonian{O1, O2, O3, O4}, backend, ws_alloc
-    ) where {O1, O2, O3, O4}
+function _with_backend_and_allocator(op::MPSKit.JordanMPO_AC2_Hamiltonian, backend, ws_alloc)
     AA = ismissing(op.AA) ? missing : _with_backend_and_allocator(op.AA, backend, ws_alloc)
-    O4′ = ismissing(AA) ? O4 : typeof(AA)
-    return MPSKit.JordanMPO_AC2_Hamiltonian{O1, O2, O3, O4′}(
-        op.II, op.IC, op.ID, op.CB, op.CA, op.AB, AA, op.BE, op.DE, op.EE,
-        op.GL_I, op.GR_E, backend, ws_alloc
-    )
+    return MPSKit._rebind(op, _pick_backend(op.backend, backend), ws_alloc, AA)
 end
-
-const _UpgradeableBackend = Union{TensorOperations.DefaultBackend, TensorOperations.cuTENSORBackend}
 
 _upgrade_backend(op, backend) = op
 function _upgrade_backend(op::Base.Fix2, backend)
@@ -566,12 +590,23 @@ function _upgrade_backend(
         op::Union{
             MPSKit.PrecomputedDerivative,
             MPSKit.MPODerivativeOperator,
-            MPSKit.JordanMPO_AC_Hamiltonian,
-            MPSKit.JordanMPO_AC2_Hamiltonian,
+            MPSKit.ProjectionDerivativeOperator,
         },
         backend,
     )
     op.backend isa _UpgradeableBackend || return op
+    return _with_backend_and_allocator(op, backend, op.allocator)
+end
+function _upgrade_backend(op::MPSKit.JordanMPO_AC_Hamiltonian, backend)
+    needs_self = op.backend isa _UpgradeableBackend
+    needs_child = !ismissing(op.A) && _upgrade_backend(op.A, backend) !== op.A
+    (needs_self || needs_child) || return op
+    return _with_backend_and_allocator(op, backend, op.allocator)
+end
+function _upgrade_backend(op::MPSKit.JordanMPO_AC2_Hamiltonian, backend)
+    needs_self = op.backend isa _UpgradeableBackend
+    needs_child = !ismissing(op.AA) && _upgrade_backend(op.AA, backend) !== op.AA
+    (needs_self || needs_child) || return op
     return _with_backend_and_allocator(op, backend, op.allocator)
 end
 

@@ -124,7 +124,7 @@ _step_scheduler(::AbstractFiniteMPS) = SerialScheduler()
 _step_scheduler(::InfiniteMPS) = Defaults.scheduler[]
 
 # per-bond truncation errors of a finite sweep; an infinite step never truncates
-_truncation_errors(ψ::AbstractFiniteMPS) = zeros(real(scalartype(ψ)), length(ψ) - 1)
+_truncation_errors(ψ::AbstractFiniteMPS) = zeros(Float64, length(ψ) - 1)
 _truncation_errors(ψ::InfiniteMPS) = nothing
 
 # infinite one-site TDVP runs at fixed bond dimension and never truncates, so it doesn't report
@@ -183,12 +183,12 @@ function localupdate_step!(alg::TDVP, state::TimeStepState)
     # both sweeps together are a single unit of concurrent work, and share one allocator
     ac_sweep!() = tforeach(1:length(ψ); scheduler) do loc
         Hac = AC_hamiltonian(loc, ψ, H, ψ, envs; alg.backend, allocator)
-        temp_ACs[loc] = integrate(Hac, ψ.AC[loc], t, dt, integrator; imaginary_evolution)
+        temp_ACs[loc] = integrate(Hac, ψ.AC[loc], t, dt, integrator, allocator; imaginary_evolution)
         return nothing
     end
     c_sweep!() = tforeach(1:length(ψ); scheduler) do loc
         Hc = C_hamiltonian(loc, ψ, H, ψ, envs; alg.backend, allocator)
-        temp_Cs[loc] = integrate(Hc, ψ.C[loc], t, dt, integrator; imaginary_evolution)
+        temp_Cs[loc] = integrate(Hc, ψ.C[loc], t, dt, integrator, allocator; imaginary_evolution)
         return nothing
     end
 
@@ -265,7 +265,7 @@ function local_update!(site, direction::Val, ψ, alg::TDVP, state::TimeStepState
     # at the far end of the sweep there is no bond ahead: only evolve the center tensor
     if site == _sweep_end(ψ, direction)
         Hac = AC_hamiltonian(site, ψ, H, ψ, envs; alg.backend, allocator)
-        ψ.AC[site] = integrate(Hac, ψ.AC[site], t_AC, dt / 2, integrator; imaginary_evolution)
+        ψ.AC[site] = integrate(Hac, ψ.AC[site], t_AC, dt / 2, integrator, allocator; imaginary_evolution)
         return ψ, zero(real(scalartype(ψ)))
     end
 
@@ -275,7 +275,7 @@ function local_update!(site, direction::Val, ψ, alg::TDVP, state::TimeStepState
 
     # 2. evolve the (possibly expanded) center tensor forward
     Hac = AC_hamiltonian(site, ψ, H, ψ, envs; alg.backend, allocator)
-    AC = integrate(Hac, ψ.AC[site], t_AC, dt / 2, integrator; imaginary_evolution)
+    AC = integrate(Hac, ψ.AC[site], t_AC, dt / 2, integrator, allocator; imaginary_evolution)
 
     # 3. gauge: split AC onto the bond ahead and move the center.
     #    By default the norm is preserved; `normalize` renormalizes.
@@ -290,7 +290,7 @@ function local_update!(site, direction::Val, ψ, alg::TDVP, state::TimeStepState
 
     # 4. evolve the bond tensor backward
     Hc = C_hamiltonian(bond, ψ, H, ψ, envs; alg.backend, allocator)
-    ψ.C[bond] = integrate(Hc, ψ.C[bond], t_C, -dt / 2, integrator; imaginary_evolution)
+    ψ.C[bond] = integrate(Hc, ψ.C[bond], t_C, -dt / 2, integrator, allocator; imaginary_evolution)
 
     return ψ, ϵ
 end
@@ -354,7 +354,7 @@ function local_update!(pos, direction::Val, ψ, alg::TDVP2, state::TimeStepState
         _transpose_front(ψ.AL[pos]) * _transpose_tail(ψ.AC[pos + 1])
     end
     Hac2 = AC2_hamiltonian(pos, ψ, H, ψ, envs; alg.backend, allocator)
-    ac2′ = integrate(Hac2, ac2, t_AC2, dt / 2, integrator; imaginary_evolution)
+    ac2′ = integrate(Hac2, ac2, t_AC2, dt / 2, integrator, allocator; imaginary_evolution)
 
     # 2. gauge: the two-site center always has to be split back up, so this is always a
     #    truncated SVD, and the norm of the discarded singular values is the truncation error
@@ -365,7 +365,7 @@ function local_update!(pos, direction::Val, ψ, alg::TDVP2, state::TimeStepState
     if direction === Val(:right) ? pos != length(ψ) - 1 : pos != 1
         site = direction === Val(:right) ? pos + 1 : pos
         Hac = AC_hamiltonian(site, ψ, H, ψ, envs; alg.backend, allocator)
-        ψ.AC[site] = integrate(Hac, ψ.AC[site], t_AC, -dt / 2, integrator; imaginary_evolution)
+        ψ.AC[site] = integrate(Hac, ψ.AC[site], t_AC, -dt / 2, integrator, allocator; imaginary_evolution)
     end
 
     return ψ, ϵ

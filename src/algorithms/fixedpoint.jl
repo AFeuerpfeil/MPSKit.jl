@@ -106,7 +106,13 @@ release!(S::ScratchOutputOperator) = release!(S.op)
 Return a `TensorOperations.AbstractBackend` that caches `cuTENSOR` plans across calls when
 both `CUDA` and `cuTENSOR` are loaded, or `DefaultBackend()` otherwise.
 """
-cached_cutensor_backend(; kwargs...) = DefaultBackend()
+function cached_cutensor_backend(; kwargs...)
+    ext = Base.get_extension(@__MODULE__, :MPSKitCUDAExt)
+    return isnothing(ext) ? DefaultBackend() : ext._cached_cutensor_backend(; kwargs...)
+end
+
+_is_graph_captured(op) = false
+_is_graph_captured(op::Base.Fix2) = _is_graph_captured(op.f)
 
 _with_cached_cutensor(op, x) = op
 

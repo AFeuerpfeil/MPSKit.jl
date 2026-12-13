@@ -22,6 +22,13 @@ function integrate(
         f, y₀, t::Number, dt::Number, alg::Union{Arnoldi, Lanczos};
         imaginary_evolution::Bool = false
     )
+    return integrate(f, y₀, t, dt, alg, DefaultAllocator(); imaginary_evolution)
+end
+
+function integrate(
+        f, y₀, t::Number, dt::Number, alg::Union{Arnoldi, Lanczos}, scratch;
+        imaginary_evolution::Bool = false
+    )
     dt′ = imaginary_evolution ? -dt : -1im * dt
     f_cached = _with_cached_cutensor(f, y₀)
     f_t = _eval_t(f_cached, t + dt / 2)
@@ -32,7 +39,16 @@ function integrate(
         f_t, false
     end
     y, convhist = try
-        exponentiate(f_run, dt′, y₀, alg)
+        if scratch isa BufferAllocator && !_is_graph_captured(f_run)
+            with_scratch(scratch) do
+                exponentiate(
+                    ScratchOutputOperator(f_run, scratch, scratch_outputs(alg)),
+                    dt′, y₀, alg
+                )
+            end
+        else
+            exponentiate(f_run, dt′, y₀, alg)
+        end
     finally
         owned && release!(f_run)
     end

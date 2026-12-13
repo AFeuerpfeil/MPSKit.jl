@@ -9,6 +9,52 @@ using MPSKit
 
 const CuVecF32 = CuVector{Float32, CUDA.DeviceMemory}
 
+struct _CustomTestGPUBackend <: TensorOperations.AbstractBackend end
+function MPSKit._mat_mul!(C, A, B, α, β, ::_CustomTestGPUBackend)
+    return MPSKit._mat_mul!(C, A, B, α, β, MPSKit.cached_cutensor_backend())
+end
+function MPSKit._block_mul!(C, A, B, ::_CustomTestGPUBackend)
+    return MPSKit._block_mul!(C, A, B, MPSKit.cached_cutensor_backend())
+end
+function TensorOperations.tensorcontract!(
+        C, A, pA::TensorOperations.Index2Tuple, conjA::Bool,
+        B, pB::TensorOperations.Index2Tuple, conjB::Bool,
+        pAB::TensorOperations.Index2Tuple, α::Number, β::Number,
+        ::_CustomTestGPUBackend, allocator,
+    )
+    return TensorOperations.tensorcontract!(
+        C, A, pA, conjA, B, pB, conjB, pAB, α, β, MPSKit.cached_cutensor_backend(), allocator
+    )
+end
+function TensorOperations.tensorcontract!(
+        C::TensorKit.AbstractTensorMap, A::TensorKit.AbstractTensorMap,
+        pA::TensorOperations.Index2Tuple, conjA::Bool,
+        B::TensorKit.AbstractTensorMap, pB::TensorOperations.Index2Tuple, conjB::Bool,
+        pAB::TensorOperations.Index2Tuple, α::Number, β::Number,
+        ::_CustomTestGPUBackend, allocator,
+    )
+    return TensorOperations.tensorcontract!(
+        C, A, pA, conjA, B, pB, conjB, pAB, α, β, MPSKit.cached_cutensor_backend(), allocator
+    )
+end
+function TensorOperations.tensoradd!(
+        C, A, pA::TensorOperations.Index2Tuple, conjA::Bool,
+        α::Number, β::Number, ::_CustomTestGPUBackend, allocator,
+    )
+    return TensorOperations.tensoradd!(
+        C, A, pA, conjA, α, β, MPSKit.cached_cutensor_backend(), allocator
+    )
+end
+function TensorOperations.tensoradd!(
+        C::TensorKit.AbstractTensorMap, A::TensorKit.AbstractTensorMap,
+        pA::TensorOperations.Index2Tuple, conjA::Bool,
+        α::Number, β::Number, ::_CustomTestGPUBackend, allocator,
+    )
+    return TensorOperations.tensoradd!(
+        C, A, pA, conjA, α, β, MPSKit.cached_cutensor_backend(), allocator
+    )
+end
+
 function _make_random_mpo_cpu(rng, L, P, D_mpo, ::Type{T}) where {T}
     V1 = P isa ComplexSpace ? ℂ^1 : U1Space(0 => 1)
     Vs = [i == 1 || i == L + 1 ? V1 : D_mpo for i in 1:(L + 1)]
@@ -157,5 +203,61 @@ end
 
         MPSKit.release!(cb)
         MPSKit.release!(cb_al)
+    end
+
+    @testset "GraphCapturedOperator preserves custom AbstractBackend" begin
+        rng = MersenneTwister(4321)
+        P, D_mps, D_mpo, L, pos = ℂ^2, ℂ^8, ℂ^3, 6, 3
+        ψ = adapt(CuVecF32, FiniteMPS(randn, Float32, L, P, D_mps))
+        O = adapt(CuVecF32, _make_random_mpo_cpu(rng, L, P, D_mpo, Float32))
+        envs = environments(ψ, O, ψ)
+        alloc = MPSKit.default_allocator(ψ, MPSKit.SerialScheduler())
+        cb_op = MPSKit.AC2_hamiltonian(pos, ψ, O, ψ, envs; allocator = alloc)
+        custom_backend = _CustomTestGPUBackend()
+        op_custom = MPSKit.PrecomputedDerivative(cb_op.leftenv, cb_op.rightenv, custom_backend, alloc)
+        ac2 = MPSKit.AC2(ψ, pos; kind = :ACAR)
+        y_ref = Array(op_custom(ac2).data)
+
+        @test MPSKit._with_cached_cutensor(op_custom, ac2) === op_custom
+        g_custom = MPSKit.graph_captured_operator(op_custom, ac2)
+        try
+            @test g_custom.active[]
+            @test isnothing(g_custom.plan_backend)
+            @test g_custom.op.backend === custom_backend
+            rebound = ext_cuda._with_backend_and_allocator(op_custom, ext_cuda.CachedCuTENSORBackend(), alloc)
+            @test rebound.backend === custom_backend
+            @test rebound.allocator === alloc
+            @test rebound.plan === op_custom.plan
+            @test maximum(abs, Array(g_custom(ac2).data) .- y_ref) < 1f-5
+        finally
+            MPSKit.release!(g_custom)
+        end
+
+        # Mixed composite JordanMPO operator: custom outer backend + upgradeable inner leaf
+        ψ_j = adapt(CuVecF32, FiniteMPS(randn, Float32, 4, P, D_mps))
+        h2_rand = TensorMap(randn(rng, Float32, 4, 4), ℂ^2 ⊗ ℂ^2 ← ℂ^2 ⊗ ℂ^2)
+        H_jordan = adapt(CuVecF32, FiniteMPOHamiltonian(
+            fill(ℂ^2, 4),
+            [(i, i + 1) => h2_rand for i in 1:3]...,
+            (1, 3) => h2_rand, (2, 4) => h2_rand, (1, 4) => h2_rand,
+        ))
+        envs_j = environments(ψ_j, H_jordan, ψ_j)
+        Hac2_def = MPSKit.AC2_hamiltonian(2, ψ_j, H_jordan, ψ_j, envs_j; allocator = alloc)
+        @test !ismissing(Hac2_def.AA)
+        Hac2_mix = MPSKit._rebind(Hac2_def, custom_backend, alloc, Hac2_def.AA)
+        ac2_j = MPSKit.AC2(ψ_j, 2; kind = :ACAR)
+        y_j_ref = Array(Hac2_mix(ac2_j).data)
+        rebound_mix = ext_cuda._with_backend_and_allocator(Hac2_mix, ext_cuda.CachedCuTENSORBackend(), alloc)
+        @test rebound_mix.backend === custom_backend
+        @test rebound_mix.AA.backend isa ext_cuda.CachedCuTENSORBackend
+        g_mix = MPSKit.graph_captured_operator(Hac2_mix, ac2_j)
+        try
+            @test g_mix.active[]
+            @test !isnothing(g_mix.plan_backend)
+            @test g_mix.op.backend === custom_backend
+            @test maximum(abs, Array(g_mix(ac2_j).data) .- y_j_ref) < 1f-5
+        finally
+            MPSKit.release!(g_mix)
+        end
     end
 end

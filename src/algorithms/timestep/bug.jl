@@ -130,7 +130,7 @@ end
 
 function _evolve_center(site, ψ, H, alg::BUG, envs, t, h, allocator; imaginary_evolution)
     Heff = AC_hamiltonian(site, ψ, H, ψ, envs; alg.backend, allocator)
-    return integrate(Heff, ψ.AC[site], t, h, alg.integrator; imaginary_evolution)
+    return integrate(Heff, ψ.AC[site], t, h, alg.integrator, allocator; imaginary_evolution)
 end
 
 # a half-sweep evolves over `h = dt / 2`

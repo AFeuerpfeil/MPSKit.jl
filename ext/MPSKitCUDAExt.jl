@@ -72,11 +72,11 @@ function GraphCapturedOperator(
     out_alloc = TensorOperations.CUDABufferAllocator(; memory = M)
     # Dedicated plan cache owned by this operator so its CuTensorPlan workspaces are never
     # evicted while `graph_exec` is active and are freed cleanly only after `finalize(graph_exec)`.
-    plan_backend = isnothing(_cutensor_ext()) ? nothing : CachedCuTENSORBackend()
-    op_backend = isnothing(plan_backend) ?
-        (hasproperty(op, :backend) ? op.backend : TensorOperations.DefaultBackend()) :
-        plan_backend
-    op_ws = _with_backend_and_allocator(op, op_backend, ws_alloc)
+    # Only allocate a dedicated plan cache when at least one leaf upgrades; custom backends
+    # (e.g. QSGpuMPSBackend) are preserved intact while rebinding allocator to `ws_alloc`.
+    plan_backend = !isnothing(_cutensor_ext()) && _needs_plan_backend(op) ?
+        CachedCuTENSORBackend() : nothing
+    op_ws = _with_backend_and_allocator(op, plan_backend, ws_alloc)
     cap_stream = CUDA.CuStream(; flags = CUDA.STREAM_NON_BLOCKING)
     # Ensure any pending writes to `op` environments or `x_template` complete before warmup on `cap_stream`.
     CUDA.synchronize(CUDA.stream())
@@ -236,6 +236,8 @@ function Base.show(io::IO, g::GraphCapturedOperator)
     print(io, ")")
     return nothing
 end
+
+MPSKit._is_graph_captured(::GraphCapturedOperator) = true
 
 function MPSKit.graph_captured_operator(
         op, x_template::TensorMap;

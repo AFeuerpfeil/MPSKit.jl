@@ -505,3 +505,146 @@ end
         end
     end
 end
+
+@testset "PR A5: cached CPU PrecomputedDerivative, ScratchOutputOperator integrate, JordanMPO & Float64 hardening" begin
+    rng = MersenneTwister(9001)
+
+    @testset "PrecomputedDerivative CPU plan parity & low allocations" begin
+        cases = [
+            (ℂ^4, ℂ^2, ℂ^4, "Trivial"),
+            (
+                U1Space(-1 => 2, 0 => 3, 1 => 2),
+                U1Space(-1 => 1, 1 => 1),
+                U1Space(-1 => 2, 0 => 3, 1 => 2),
+                "U1Irrep",
+            ),
+            (
+                SU2Space(0 => 2, 1 // 2 => 2, 1 => 1),
+                SU2Space(1 // 2 => 1),
+                SU2Space(0 => 2, 1 // 2 => 2, 1 => 1),
+                "SU2Irrep",
+            ),
+        ]
+        for (Vl, P, Vr, label) in cases, T in (Float32, ComplexF64)
+            rtol = 50 * eps(real(T))
+            backend = DefaultBackend()
+            alloc = BufferAllocator()
+            out_alloc = BufferAllocator()
+            Wl = fuse(Vl ⊗ P)
+            Wr = fuse(Vr ⊗ P)
+
+            Lac = randn(rng, T, Vl ⊗ P ← Wl ⊗ P)
+            Rac = randn(rng, T, Vr ⊗ P ← Vr)
+            xac = randn(rng, T, Vl ⊗ P ← Vr)
+            Hac = PrecomputedDerivative(Lac, Rac, backend, alloc)
+            @test Hac.plan.cpu_gemm_ready
+            ref_ac_fused = fuse_legs(Lac, 2, 1) * mul_front(fuse_legs(xac, 2, 1), Rac)
+            ref_ac = TensorMap{T}(ref_ac_fused.data, codomain(Lac) ← domain(Rac))
+            @test Hac(xac) ≈ ref_ac rtol = rtol
+            # Warmup both scratch and apply_into_scratch, then assert 0-byte allocation on warm path
+            apply_into_scratch(Hac, xac, out_alloc)
+            empty!(out_alloc)
+            apply_into_scratch(Hac, xac, out_alloc)
+            empty!(out_alloc)
+            alloc_ac = @allocated apply_into_scratch(Hac, xac, out_alloc)
+            @test alloc_ac <= 128
+
+            Lac2 = randn(rng, T, Vl ⊗ P ← Wl ⊗ P)
+            Rac2 = randn(rng, T, Wr ⊗ P ← Vr ⊗ P)
+            xac2 = randn(rng, T, Vl ⊗ P ← Vr ⊗ P)
+            Hac2 = PrecomputedDerivative(Lac2, Rac2, backend, alloc)
+            @test Hac2.plan.cpu_gemm_ready
+            ref_ac2_fused = fuse_legs(Lac2, 2, 1) * mul_front(fuse_legs(xac2, 2, 2), fuse_legs(Rac2, 1, 2))
+            ref_ac2 = TensorMap{T}(ref_ac2_fused.data, codomain(Lac2) ← domain(Rac2))
+            @test Hac2(xac2) ≈ ref_ac2 rtol = rtol
+            apply_into_scratch(Hac2, xac2, out_alloc)
+            empty!(out_alloc)
+            apply_into_scratch(Hac2, xac2, out_alloc)
+            empty!(out_alloc)
+            alloc_ac2 = @allocated apply_into_scratch(Hac2, xac2, out_alloc)
+            @test alloc_ac2 <= 128
+        end
+    end
+
+    @testset "integrate with BufferAllocator & ScratchOutputOperator parity" begin
+        Vl, P, Vr = U1Space(-1 => 2, 0 => 3, 1 => 2), U1Space(-1 => 1, 1 => 1), U1Space(-1 => 2, 0 => 3, 1 => 2)
+        Wl, Wr = fuse(Vl ⊗ P), fuse(Vr ⊗ P)
+        L = randn(rng, ComplexF64, Vl ⊗ P ← Wl ⊗ P)
+        R = randn(rng, ComplexF64, Wr ⊗ P ← Vr ⊗ P)
+        x = randn(rng, ComplexF64, Vl ⊗ P ← Vr ⊗ P)
+        H_def = PrecomputedDerivative(L, R, DefaultBackend(), DefaultAllocator())
+        buf = BufferAllocator()
+        H_buf = PrecomputedDerivative(L, R, DefaultBackend(), buf)
+        alg_int = Defaults.alg_expsolve(; ishermitian = false, krylovdim = 16, maxiter = 1, tol = 1.0e-6)
+
+        y_def = MPSKit.integrate(H_def, x, 0.0, 0.05, alg_int; imaginary_evolution = false)
+        y_buf = MPSKit.integrate(H_buf, x, 0.0, 0.05, alg_int, buf; imaginary_evolution = false)
+        @test y_buf ≈ y_def rtol = 1.0e-12
+        @test !in_scratch(y_buf, buf)
+
+        alloc_def = @allocated MPSKit.integrate(H_def, x, 0.0, 0.05, alg_int, DefaultAllocator(); imaginary_evolution = false)
+        alloc_buf = @allocated MPSKit.integrate(H_buf, x, 0.0, 0.05, alg_int, buf; imaginary_evolution = false)
+        @test alloc_buf < alloc_def
+    end
+
+    @testset "TDVP/TDVP2 Float32 truncation_errors Float64 & expectation_value eltype" begin
+        H = transverse_field_ising(Float32, Trivial; g = 1.5f0, L = 4)
+        ψ0 = FiniteMPS(randn, Float32, 4, physicalspace(H, 1), ℂ^4)
+        ψ1, _, info1 = timestep(ψ0, H, 0.0f0, 0.05f0, TDVP())
+        @test info1.truncation_errors isa Vector{Float64}
+        ψ2, _, info2 = timestep(ψ0, H, 0.0f0, 0.05f0, TDVP2(; trunc = truncrank(3)))
+        @test info2.truncation_errors isa Vector{Float64}
+
+        ψ_big = 1.0f10 * ψ0
+        E_ref = expectation_value(ψ0, H)
+        E_big = expectation_value(ψ_big, H)
+        @test typeof(E_ref) === Float32
+        @test typeof(E_big) === Float32
+        @test isfinite(E_big)
+        @test E_big ≈ E_ref rtol = 1.0f-4
+        E_envs = expectation_value(ψ_big, H, environments(ψ_big, H, ψ_big))
+        @test typeof(E_envs) === Float32
+        @test isfinite(E_envs)
+        @test E_envs ≈ E_ref rtol = 1.0f-4
+
+        ψ_c32 = complex(ψ_big)
+        E_c32 = expectation_value(ψ_c32, H)
+        @test typeof(E_c32) === ComplexF32
+        @test isfinite(E_c32)
+        @test real(E_c32) ≈ E_ref rtol = 1.0f-4
+    end
+
+    @testset "JordanMPO pre-permuted C, CA, AB parity" begin
+        L = 6
+        models = [
+            ("U1Irrep", heisenberg_XXX(ComplexF64, U1Irrep; spin = 1, L), U1Space(-1 => 2, 0 => 3, 1 => 2)),
+            ("SU2Irrep", long_range_heisenberg(; L), SU2Space(0 => 2, 1 // 2 => 2, 1 => 1)),
+        ]
+        for (label, H, V) in models
+            P = physicalspace(H, 1)
+            ψ = FiniteMPS(randn, ComplexF64, L, P, V)
+            envs = environments(ψ, H, ψ)
+            for site in (2,)
+                Hac_p = MPSKit.AC_hamiltonian(site, ψ, H, ψ, envs; prepare = true)
+                Hac_r = MPSKit.AC_hamiltonian(site, ψ, H, ψ, envs; prepare = false)
+                @test Hac_p(ψ.AC[site]) ≈ Hac_r(ψ.AC[site]) rtol = 1.0e-11
+                ismissing(Hac_p.C) || @test !ismissing(Hac_p._C_perm)
+                Hac_reb = MPSKit._rebind(Hac_p, DefaultBackend(), BufferAllocator())
+                @test Hac_reb._C_perm === Hac_p._C_perm
+                @test Hac_reb(ψ.AC[site]) ≈ Hac_r(ψ.AC[site]) rtol = 1.0e-11
+            end
+            for pos in (2,)
+                ac2 = MPSKit._transpose_front(ψ.AC[pos]) * MPSKit._transpose_tail(ψ.AR[pos + 1])
+                Hac2_p = MPSKit.AC2_hamiltonian(pos, ψ, H, ψ, envs; prepare = true)
+                Hac2_r = MPSKit.AC2_hamiltonian(pos, ψ, H, ψ, envs; prepare = false)
+                @test Hac2_p(ac2) ≈ Hac2_r(ac2) rtol = 1.0e-11
+                ismissing(Hac2_p.CA) || @test !ismissing(Hac2_p._CA_perm)
+                ismissing(Hac2_p.AB) || @test !ismissing(Hac2_p._AB_perm)
+                Hac2_reb = MPSKit._rebind(Hac2_p, DefaultBackend(), BufferAllocator())
+                @test Hac2_reb._CA_perm === Hac2_p._CA_perm
+                @test Hac2_reb._AB_perm === Hac2_p._AB_perm
+                @test Hac2_reb(ac2) ≈ Hac2_r(ac2) rtol = 1.0e-11
+            end
+        end
+    end
+end

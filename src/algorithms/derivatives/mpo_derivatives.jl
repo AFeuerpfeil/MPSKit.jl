@@ -186,6 +186,168 @@ Base.@assume_effects :foldable function _fused_right_type(
     return (N₃ == 2 && N₄ == 2) ? TensorMap{T, S, 2, 1, M} : TensorMap{T, S, N₃, N₄, M}
 end
 
+struct _MulFrontGemmDesc
+    m::Int
+    k::Int
+    n_cols::Int
+    n_slices::Int
+    strB3::Int
+    strC3::Int
+    offA::Int
+    offB::Int
+    offC::Int
+end
+
+struct _BlockMulGemmDesc
+    m::Int
+    n::Int
+    k::Int
+    offA::Int
+    offB::Int
+    offC::Int
+end
+
+struct _PrecomputedDerivativePlan{S <: ElementarySpace, N₁, N₄}
+    V_x_fused::TensorKit.TensorMapSpace{S, 1, 1}
+    V_xR::TensorKit.TensorMapSpace{S, 2, 1}
+    V_LxR_fused::TensorKit.TensorMapSpace{S, 1, 1}
+    V_y::TensorKit.TensorMapSpace{S, N₁, N₄}
+    dim_xR::Int
+    dim_LxR::Int
+    mul_front_descs::Vector{_MulFrontGemmDesc}
+    block_mul_descs::Vector{_BlockMulGemmDesc}
+    cpu_gemm_ready::Bool
+    cached_x_space::Base.RefValue{Union{Nothing, TensorKit.TensorMapSpace{S, N₁, N₄}}}
+end
+
+function _build_precomputed_plan(
+        L::TensorMap{T, S, N₁, N₂, M},
+        R::TensorMap{T, S, N₃, N₄, M},
+        L_fused::TensorMap{T, S, <:Any, <:Any, M},
+        R_fused::TensorMap{T, S, <:Any, <:Any, M},
+    ) where {T, S <: ElementarySpace, M, N₁, N₂, N₃, N₄}
+    V_x_fused = ProductSpace(first(domain(L_fused))) ← ProductSpace(first(codomain(R_fused)))
+    V_xR = (ProductSpace(first(domain(L_fused))) ⊗ ProductSpace(codomain(R_fused).spaces[end])) ← domain(R_fused)
+    V_LxR_fused = codomain(L_fused) ← domain(R_fused)
+    V_y = codomain(L) ← domain(R)
+    dim_xR = dim(V_xR)
+    dim_LxR = dim(V_LxR_fused)
+
+    mul_front_descs = _MulFrontGemmDesc[]
+    block_mul_descs = _BlockMulGemmDesc[]
+    cpu_gemm_ready = false
+
+    if M <: HostStorage && numout(R_fused) == 2 && numin(R_fused) == 1 &&
+            numout(L_fused) == 1 && numin(L_fused) == 2 &&
+            domain(L_fused)[2] == codomain(R_fused)[2]
+        cpu_gemm_ready = true
+        x_blocks = TensorKit.blockstructure(V_x_fused)
+        R_subblocks = TensorKit.subblockstructure(space(R_fused))
+        ds_xR = TensorKit.degeneracystructure(V_xR)
+        fts_xR = TensorKit.fusiontrees(V_xR)
+        sizehint!(mul_front_descs, length(ds_xR.subblockstructure))
+
+        for i in eachindex(ds_xR.subblockstructure)
+            f₁, f₂ = TensorKit.gettokenvalue(fts_xR, i)
+            szC, strC, offC = ds_xR.subblockstructure[i]
+            if !_is_mat_col_2to1(szC, strC)
+                cpu_gemm_ready = false
+                break
+            end
+            u = first(f₁.uncoupled)
+            foundA, tokA = TensorKit.gettoken(x_blocks, u)
+            foundB, tokB = TensorKit.gettoken(R_subblocks, (f₁, f₂))
+            if !foundA || !foundB
+                is_contig_c = szC[3] == 1 || strC[3] == szC[1] * szC[2]
+                push!(
+                    mul_front_descs,
+                    _MulFrontGemmDesc(
+                        szC[1], 0,
+                        is_contig_c ? szC[2] * szC[3] : szC[2],
+                        is_contig_c ? 1 : szC[3],
+                        0, strC[3], 0, 0, offC,
+                    ),
+                )
+                continue
+            end
+            (m, k), rA = TensorKit.gettokenvalue(x_blocks, tokA)
+            szB, strB, offB = TensorKit.gettokenvalue(R_subblocks, tokB)
+            if !(szB[1] == k && szC == (m, szB[2], szB[3]) && _is_mat_col_2to1(szB, strB))
+                cpu_gemm_ready = false
+                break
+            end
+            if m == 0 || k == 0
+                is_contig_c = szC[3] == 1 || strC[3] == szC[1] * szC[2]
+                push!(
+                    mul_front_descs,
+                    _MulFrontGemmDesc(
+                        szC[1], 0,
+                        is_contig_c ? szC[2] * szC[3] : szC[2],
+                        is_contig_c ? 1 : szC[3],
+                        0, strC[3], 0, 0, offC,
+                    ),
+                )
+                continue
+            end
+            offA = first(rA) - 1
+            is_contig = _is_contiguous_2to1(szB, strB) && _is_contiguous_2to1(szC, strC)
+            push!(
+                mul_front_descs,
+                _MulFrontGemmDesc(
+                    m, k,
+                    is_contig ? szB[2] * szB[3] : szB[2],
+                    is_contig ? 1 : szB[3],
+                    is_contig ? 0 : strB[3],
+                    is_contig ? 0 : strC[3],
+                    offA, offB, offC,
+                ),
+            )
+        end
+
+        if cpu_gemm_ready
+            L_blocks = TensorKit.blockstructure(space(L_fused))
+            xR_blocks = TensorKit.blockstructure(V_xR)
+            ds_LxR = TensorKit.degeneracystructure(V_LxR_fused)
+            bs_LxR = TensorKit.blocksectors(V_LxR_fused)
+            sizehint!(block_mul_descs, length(ds_LxR.blockstructure))
+            for (cC, ((mC, nC), rC)) in zip(bs_LxR, ds_LxR.blockstructure)
+                offC = first(rC) - 1
+                foundL, tokL = TensorKit.gettoken(L_blocks, cC)
+                foundR, tokR = TensorKit.gettoken(xR_blocks, cC)
+                if !foundL || !foundR
+                    push!(block_mul_descs, _BlockMulGemmDesc(mC, nC, 0, 0, 0, offC))
+                    continue
+                end
+                (mA, kA), rA = TensorKit.gettokenvalue(L_blocks, tokL)
+                (kB, nB), rB = TensorKit.gettokenvalue(xR_blocks, tokR)
+                if !(mA == mC && kA == kB && nB == nC)
+                    cpu_gemm_ready = false
+                    break
+                end
+                if kA == 0
+                    push!(block_mul_descs, _BlockMulGemmDesc(mC, nC, 0, 0, 0, offC))
+                else
+                    push!(
+                        block_mul_descs,
+                        _BlockMulGemmDesc(mC, nC, kA, first(rA) - 1, first(rB) - 1, offC),
+                    )
+                end
+            end
+        end
+
+        if !cpu_gemm_ready
+            empty!(mul_front_descs)
+            empty!(block_mul_descs)
+        end
+    end
+
+    return _PrecomputedDerivativePlan{S, N₁, N₄}(
+        V_x_fused, V_xR, V_LxR_fused, V_y, dim_xR, dim_LxR,
+        mul_front_descs, block_mul_descs, cpu_gemm_ready,
+        Ref{Union{Nothing, TensorKit.TensorMapSpace{S, N₁, N₄}}}(nothing),
+    )
+end
+
 struct PrecomputedDerivative{
         T <: Number, S <: ElementarySpace, M <: DenseVector{T},
         N₁, N₂, N₃, N₄, B <: AbstractBackend, A,
@@ -196,9 +358,26 @@ struct PrecomputedDerivative{
     rightenv::TensorMap{T, S, N₃, N₄, M}
     leftenv_fused::LF
     rightenv_fused::RF
+    plan::_PrecomputedDerivativePlan{S, N₁, N₄}
     backend::B
     allocator::A
 
+    function PrecomputedDerivative{T, S, M, N₁, N₂, N₃, N₄, B, A, LF, RF}(
+            leftenv::TensorMap{T, S, N₁, N₂, M},
+            rightenv::TensorMap{T, S, N₃, N₄, M},
+            leftenv_fused::LF,
+            rightenv_fused::RF,
+            plan::_PrecomputedDerivativePlan{S, N₁, N₄},
+            backend::B,
+            allocator::A,
+        ) where {
+            T <: Number, S <: ElementarySpace, M <: DenseVector{T},
+            N₁, N₂, N₃, N₄, B <: AbstractBackend, A, LF, RF,
+        }
+        return new{T, S, M, N₁, N₂, N₃, N₄, B, A, LF, RF}(
+            leftenv, rightenv, leftenv_fused, rightenv_fused, plan, backend, allocator
+        )
+    end
     function PrecomputedDerivative{T, S, M, N₁, N₂, N₃, N₄, B, A, LF, RF}(
             leftenv::AbstractTensorMap, rightenv::AbstractTensorMap,
             backend::B, allocator::A,
@@ -210,10 +389,21 @@ struct PrecomputedDerivative{
         R = convert(TensorMap{T, S, N₃, N₄, M}, rightenv)
         leftenv_fused = _fuse_left_env(L)
         rightenv_fused = _fuse_right_env(R)
+        plan = _build_precomputed_plan(L, R, leftenv_fused, rightenv_fused)
         return new{T, S, M, N₁, N₂, N₃, N₄, B, A, LF, RF}(
-            L, R, leftenv_fused, rightenv_fused, backend, allocator
+            L, R, leftenv_fused, rightenv_fused, plan, backend, allocator
         )
     end
+end
+
+@inline function _rebind(
+        op::PrecomputedDerivative{T, S, M, N₁, N₂, N₃, N₄, B₀, A₀, LF, RF},
+        backend::B, allocator::A,
+    ) where {T, S, M, N₁, N₂, N₃, N₄, B₀, A₀, LF, RF, B <: AbstractBackend, A}
+    return PrecomputedDerivative{T, S, M, N₁, N₂, N₃, N₄, B, A, LF, RF}(
+        op.leftenv, op.rightenv, op.leftenv_fused, op.rightenv_fused,
+        op.plan, backend, allocator,
+    )
 end
 function PrecomputedDerivative{T, S, M, N₁, N₂, N₃, N₄, B, A}(
         leftenv::AbstractTensorMap, rightenv::AbstractTensorMap,
@@ -384,49 +574,141 @@ apply_into_scratch(H::PrecomputedAC2Derivative, x::MPOTensor, out) = _precompute
 @inline _block_mul(L, xR, backend) = L * xR
 @inline _block_mul!(LxR, L, xR, backend) = mul!(LxR, L, xR)
 
-function _precomputed_apply_fused(L_fused, R_fused, x_fused::MPSBondTensor, backend, allocator, out)
-    TC = TensorOperations.promote_contract(scalartype(x_fused), scalartype(L_fused), scalartype(R_fused))
+function _run_mul_front_cpu!(
+        C::DenseVector{T}, A::DenseVector{T}, B::DenseVector{T},
+        descs::Vector{_MulFrontGemmDesc},
+    ) where {T}
+    @inbounds for d in descs
+        if d.k == 0
+            if d.n_slices == 1
+                fill!(view(C, (d.offC + 1):(d.offC + d.m * d.n_cols)), zero(T))
+            else
+                mn = d.m * d.n_cols
+                for s in 0:(d.n_slices - 1)
+                    off = d.offC + s * d.strC3
+                    fill!(view(C, (off + 1):(off + mn)), zero(T))
+                end
+            end
+        elseif d.n_slices == 1
+            a = reshape(view(A, (d.offA + 1):(d.offA + d.m * d.k)), d.m, d.k)
+            b = reshape(view(B, (d.offB + 1):(d.offB + d.k * d.n_cols)), d.k, d.n_cols)
+            c = reshape(view(C, (d.offC + 1):(d.offC + d.m * d.n_cols)), d.m, d.n_cols)
+            LinearAlgebra.mul!(c, a, b, true, false)
+        else
+            a = reshape(view(A, (d.offA + 1):(d.offA + d.m * d.k)), d.m, d.k)
+            kn = d.k * d.n_cols
+            mn = d.m * d.n_cols
+            for s in 0:(d.n_slices - 1)
+                ob = d.offB + s * d.strB3
+                oc = d.offC + s * d.strC3
+                b = reshape(view(B, (ob + 1):(ob + kn)), d.k, d.n_cols)
+                c = reshape(view(C, (oc + 1):(oc + mn)), d.m, d.n_cols)
+                LinearAlgebra.mul!(c, a, b, true, false)
+            end
+        end
+    end
+    return C
+end
 
-    LxR = if isnothing(out)
+function _run_block_mul_cpu!(
+        C::DenseVector{T}, A::DenseVector{T}, B::DenseVector{T},
+        descs::Vector{_BlockMulGemmDesc},
+    ) where {T}
+    @inbounds for d in descs
+        if d.k == 0
+            fill!(view(C, (d.offC + 1):(d.offC + d.m * d.n)), zero(T))
+        else
+            a = reshape(view(A, (d.offA + 1):(d.offA + d.m * d.k)), d.m, d.k)
+            b = reshape(view(B, (d.offB + 1):(d.offB + d.k * d.n)), d.k, d.n)
+            c = reshape(view(C, (d.offC + 1):(d.offC + d.m * d.n)), d.m, d.n)
+            LinearAlgebra.mul!(c, a, b, true, false)
+        end
+    end
+    return C
+end
+
+@inline function _fused_x(
+        H::PrecomputedDerivative{T, S, M, N₁, N₂, N₃, N₄}, x::TensorMap
+    ) where {T, S, M, N₁, N₂, N₃, N₄}
+    plan = H.plan
+    cached = plan.cached_x_space[]
+    sx = space(x)
+    if !isnothing(cached) && sx == cached
+        return TensorMap{scalartype(x), S, 1, 1, typeof(x.data)}(x.data, plan.V_x_fused)
+    end
+    x_fused = fuse_legs(x, Val(N₁), Val(N₄))
+    space(x_fused) == plan.V_x_fused && (plan.cached_x_space[] = sx)
+    return x_fused
+end
+
+function _precomputed_apply_with_plan(
+        H::PrecomputedDerivative{T, S, M, N₁, N₂, N₃, N₄},
+        x_fused::TensorMap,
+        out,
+    ) where {T, S, M, N₁, N₂, N₃, N₄}
+    plan = H.plan
+    backend, allocator = H.backend, H.allocator
+    L_fused, R_fused = H.leftenv_fused, H.rightenv_fused
+    Tx = scalartype(x_fused)
+    same_eltype = Tx === T
+    space_ok = space(x_fused) == plan.V_x_fused
+
+    if plan.cpu_gemm_ready && backend isa DefaultBackend && same_eltype && space_ok &&
+            x_fused.data isa HostStorage
+        y_data = isnothing(out) ?
+            TensorOperations.tensoralloc(M, plan.dim_LxR, Val(false), DefaultAllocator()) :
+            TensorOperations.tensoralloc(M, plan.dim_LxR, Val(true), out)
+        cp = allocator_checkpoint!(allocator)
+        xR_data = TensorOperations.tensoralloc(M, plan.dim_xR, Val(true), allocator)
+        try
+            _run_mul_front_cpu!(xR_data, x_fused.data, R_fused.data, plan.mul_front_descs)
+            _run_block_mul_cpu!(y_data, L_fused.data, xR_data, plan.block_mul_descs)
+        finally
+            TensorOperations.tensorfree!(xR_data, allocator)
+            allocator_reset!(allocator, cp)
+        end
+        return TensorMap{T, S, N₁, N₄, typeof(y_data)}(y_data, plan.V_y)
+    end
+
+    TC = TensorOperations.promote_contract(Tx, T)
+    M_out = same_eltype ? M : TensorKit.similarstoragetype(L_fused, TC)
+    LxR_fused = if isnothing(out)
         nothing
     else
-        TT = tensormaptype(spacetype(L_fused), numout(L_fused), numin(R_fused), TensorKit.similarstoragetype(L_fused, TC))
-        TensorOperations.tensoralloc(TT, codomain(L_fused) ← domain(R_fused), Val(true), out)
+        y_data = TensorOperations.tensoralloc(M_out, plan.dim_LxR, Val(true), out)
+        TensorMap{TC, S, 1, 1, typeof(y_data)}(y_data, plan.V_LxR_fused)
     end
 
     cp = allocator_checkpoint!(allocator)
-    xR = TensorOperations.tensoralloc_contract(
-        TC, x_fused, ((1,), (2,)), false, R_fused, ((1,), (3, 2)), false, ((1, 3), (2,)), Val(true), allocator
-    )
-    mul_front!(xR, x_fused, R_fused, One(), Zero(), backend, allocator)
-    LxR = isnothing(LxR) ? _block_mul(L_fused, xR, backend) : _block_mul!(LxR, L_fused, xR, backend)
+    xR_data = TensorOperations.tensoralloc(M_out, plan.dim_xR, Val(true), allocator)
+    xR = TensorMap{TC, S, 2, 1, typeof(xR_data)}(xR_data, plan.V_xR)
+    try
+        mul_front!(xR, x_fused, R_fused, One(), Zero(), backend, allocator)
+        LxR_fused = if isnothing(LxR_fused)
+            if same_eltype
+                y_data = TensorOperations.tensoralloc(M, plan.dim_LxR, Val(false), DefaultAllocator())
+                y_tmp = TensorMap{T, S, 1, 1, typeof(y_data)}(y_data, plan.V_LxR_fused)
+                _block_mul!(y_tmp, L_fused, xR, backend)
+            else
+                _block_mul(L_fused, xR, backend)
+            end
+        else
+            _block_mul!(LxR_fused, L_fused, xR, backend)
+        end
+    finally
+        TensorOperations.tensorfree!(xR, allocator)
+        allocator_reset!(allocator, cp)
+    end
 
-    TensorOperations.tensorfree!(xR, allocator)
-    allocator_reset!(allocator, cp)
+    return TensorMap{TC, S, N₁, N₄, typeof(LxR_fused.data)}(LxR_fused.data, plan.V_y)
+end
 
-    return LxR
-end
-function _precomputed_apply(H::PrecomputedCDerivative, x::MPSBondTensor, out)
-    return _precomputed_apply_fused(H.leftenv_fused, H.rightenv_fused, x, H.backend, H.allocator, out)
-end
-function _precomputed_apply(H::PrecomputedACDerivative, x::MPSTensor, out)
-    L, R = H.leftenv, H.rightenv
-    x_fused = fuse_legs(x, 2, 1)
-    LxR_fused = _precomputed_apply_fused(
-        H.leftenv_fused, H.rightenv_fused, x_fused, H.backend, H.allocator, out
-    )
-
-    return TensorMap{scalartype(LxR_fused)}(LxR_fused.data, codomain(L) ← domain(R))
-end
-function _precomputed_apply(H::PrecomputedAC2Derivative, x::MPOTensor, out)
-    L, R = H.leftenv, H.rightenv
-    x_fused = fuse_legs(x, 2, 2)
-    LxR_fused = _precomputed_apply_fused(
-        H.leftenv_fused, H.rightenv_fused, x_fused, H.backend, H.allocator, out
-    )
-
-    return TensorMap{scalartype(LxR_fused)}(LxR_fused.data, codomain(L) ← domain(R))
-end
+_precomputed_apply(H::PrecomputedCDerivative, x::MPSBondTensor, out) =
+    _precomputed_apply_with_plan(H, x, out)
+_precomputed_apply(H::PrecomputedACDerivative, x::MPSTensor, out) =
+    _precomputed_apply_with_plan(H, _fused_x(H, x), out)
+_precomputed_apply(H::PrecomputedAC2Derivative, x::MPOTensor, out) =
+    _precomputed_apply_with_plan(H, _fused_x(H, x), out)
 
 # TODO: these contractions are annoying and could be better if the input structure was different
 # TODO: allocator things

@@ -102,30 +102,66 @@ function expectation_value(ψ::AbstractMPS, (inds, O)::Pair)
 
     # right side
     E = @plansor removeunit(M, 2)[1; 2] * ψ.C[sites[end]][2; 3] * conj(ψ.C[sites[end]][1; 3])
-    return E / norm(ψ)^2
+    return _normalize_expval(E, ψ)
+end
+
+@inline _abs2_f64(x::Number) = Float64(abs2(x))
+@inline _is_host_array(x::HostStorage) = true
+@inline _is_host_array(x::SubArray) = _is_host_array(parent(x))
+@inline _is_host_array(x::Base.ReshapedArray) = _is_host_array(parent(x))
+@inline _is_host_array(x) = false
+@inline function _block_norm2_f64(b::AbstractArray)
+    return _is_host_array(b) ? mapreduce(_abs2_f64, +, b; init = 0.0) : Float64(LinearAlgebra.norm(b))^2
+end
+function _tensor_norm2_f64(t::TensorMap)
+    acc = 0.0
+    for (c, b) in blocks(t)
+        acc += Float64(dim(c)) * _block_norm2_f64(b)
+    end
+    return acc
+end
+_tensor_norm2_f64(t) = Float64(LinearAlgebra.norm(t))^2
+
+function _mps_norm2_f64(ψ::FiniteMPS)
+    c = ψ.center
+    t = isinteger(c) ? ψ.AC[Int(c)] : ψ.C[Int(c - 1 / 2)]
+    return _tensor_norm2_f64(t)
+end
+_mps_norm2_f64(ψ::InfiniteMPS) = _tensor_norm2_f64(ψ.AC[1])
+_mps_norm2_f64(ψ::WindowMPS) = _mps_norm2_f64(ψ.window)
+_mps_norm2_f64(ψ::AbstractMPS) = Float64(LinearAlgebra.norm(ψ))^2
+
+@inline function _normalize_expval(E::Number, ψ::AbstractMPS)
+    n2 = _mps_norm2_f64(ψ)
+    E64 = E isa Complex ? Complex{Float64}(E) : Float64(E)
+    return oftype(E, E64 / n2)
 end
 
 function local_expectation_value1(ψ::AbstractMPS, site, O)
     E = contract_mpo_expval1(ψ.AC[site], O, ψ.AC[site])
-    return E / norm(ψ)^2
+    return _normalize_expval(E, ψ)
 end
 function local_expectation_value2(ψ::AbstractMPS, site, O)
     AC = ψ.AC[site]
     AR = ψ.AR[site + 1]
     E = contract_mpo_expval2(AC, AR, O, AC, AR)
-    return E / norm(ψ)^2
+    return _normalize_expval(E, ψ)
 end
 
 # MPOHamiltonian
 # --------------
 function contract_mpo_expval(
-        AC::MPSTensor, GL::MPSTensor, O::MPOTensor, GR::MPSTensor, ACbar::MPSTensor = AC
+        AC::MPSTensor, GL::MPSTensor, O::MPOTensor, GR::MPSTensor, ACbar::MPSTensor = AC;
+        backend::AbstractBackend = Defaults.backend(), allocator = DefaultAllocator(),
     )
-    return @plansor GL[1 2; 3] * AC[3 7; 5] * GR[5 8; 6] * O[2 4; 7 8] * conj(ACbar[1 4; 6])
+    return @plansor backend = backend allocator = allocator GL[1 2; 3] * AC[3 7; 5] * GR[5 8; 6] * O[2 4; 7 8] * conj(ACbar[1 4; 6])
 end
 # generic fallback
-function contract_mpo_expval(AC, GL, O, GR, ACbar = AC)
-    return dot(ACbar, MPO_AC_Hamiltonian(GL, O, GR) * AC)
+function contract_mpo_expval(
+        AC, GL, O, GR, ACbar = AC;
+        backend::AbstractBackend = Defaults.backend(), allocator = DefaultAllocator(),
+    )
+    return dot(ACbar, MPO_AC_Hamiltonian(GL, O, GR, backend, allocator) * AC)
 end
 
 function contract_mpo_expval1(AC::MPSTensor, O::AbstractTensorMap, ACbar::MPSTensor = AC)
@@ -162,7 +198,7 @@ end
 function expectation_value(
         ψ::FiniteMPS, H::FiniteMPOHamiltonian, envs::AbstractMPSEnvironments
     )
-    return dot(ψ, H, ψ, envs) / norm(ψ)^2
+    return _normalize_expval(dot(ψ, H, ψ, envs), ψ)
 end
 function expectation_value(
         ψ::FiniteMPS, H::FiniteMPOHamiltonian;
@@ -170,7 +206,7 @@ function expectation_value(
         allocator = default_allocator(ψ, SerialScheduler())
     )
     E = _streaming_expval(ψ, H; backend, allocator)
-    return E / norm(ψ)^2
+    return _normalize_expval(E, ψ)
 end
 
 # `⟨ψ|H|ψ⟩`, contracted at the first site, as `dot` does with freshly constructed environments.
@@ -182,14 +218,14 @@ function _streaming_expval(ψ::FiniteMPS, H::FiniteMPOHamiltonian; backend, allo
         AR = ψ.AR[site]
         GR = TransferMatrix(AR, H[site], AR; backend, allocator) * GR
     end
-    return contract_mpo_expval(AC, finite_leftstart(ψ, H, ψ), H[1], GR, AC)
+    return contract_mpo_expval(AC, finite_leftstart(ψ, H, ψ), H[1], GR, AC; backend, allocator)
 end
 
 function expectation_value(
         ψ::WindowMPS, H::WindowMPOHamiltonian,
         envs::AbstractMPSEnvironments = environments(ψ, H; storage = MemoryStorage())
     )
-    return dot(ψ, H, ψ, envs) / norm(ψ)^2
+    return _normalize_expval(dot(ψ, H, ψ, envs), ψ)
 end
 
 function expectation_value(
@@ -220,7 +256,7 @@ end
 # DenseMPO
 # --------
 function expectation_value(ψ::FiniteMPS, mpo::FiniteMPO)
-    return dot(ψ, mpo, ψ) / norm(ψ)^2
+    return _normalize_expval(dot(ψ, mpo, ψ), ψ)
 end
 function expectation_value(ψ::FiniteQP, mpo::FiniteMPO)
     return expectation_value(convert(FiniteMPS, ψ), mpo)
@@ -230,7 +266,10 @@ function expectation_value(ψ::InfiniteMPS, mpo::InfiniteMPO, envs...)
 end
 # fallback
 function expectation_value(ψ::AbstractMPS, mpo::AbstractMPO, envs...)
-    return dot(ψ, mpo, ψ) / dot(ψ, ψ)
+    E = dot(ψ, mpo, ψ)
+    n2 = Float64(real(dot(ψ, ψ)))
+    E64 = E isa Complex ? Complex{Float64}(E) : Float64(E)
+    return oftype(E, E64 / n2)
 end
 
 # Dominant eigenvalues
