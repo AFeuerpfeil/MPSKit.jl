@@ -200,3 +200,151 @@ end
         end
     end
 end
+
+@testset "JordanMPO_C_Hamiltonian parity & edge cases" verbose = true begin
+    L = 6
+    models = [
+        ("Trivial", Float64, heisenberg_XXX(Float64, Trivial; spin = 1 // 2, L), ℂ^2, ℂ^4, ℂ^3),
+        ("Trivial Float32", Float32, heisenberg_XXX(Float32, Trivial; spin = 1 // 2, L), ℂ^2, ℂ^4, ℂ^3),
+        (
+            "U1Irrep", ComplexF64,
+            heisenberg_XXX(ComplexF64, U1Irrep; spin = 1, L),
+            U1Space(-1 => 1, 0 => 1, 1 => 1),
+            U1Space(-1 => 2, 0 => 3, 1 => 2),
+            U1Space(-1 => 1, 0 => 3, 1 => 1),
+        ),
+        (
+            "SU2Irrep", Float64,
+            long_range_heisenberg(Float64; L),
+            Rep[SU₂](1 // 2 => 1),
+            Rep[SU₂](0 => 2, 1 // 2 => 2, 1 => 1),
+            Rep[SU₂](0 => 1, 1 // 2 => 2, 1 => 1),
+        ),
+        (
+            "FermionParity", ComplexF64,
+            kitaev_model(ComplexF64, Trivial; L),
+            Vect[FermionParity](0 => 1, 1 => 1),
+            Vect[FermionParity](0 => 2, 1 => 2),
+            Vect[FermionParity](0 => 3, 1 => 3),
+        ),
+    ]
+
+    @testset "$label" for (label, T, H, P, Vbra, Vket) in models
+        tol = real(T) === Float32 ? 1.0f-5 : 1.0e-12
+        ψ = FiniteMPS(randn, T, L, P, Vket)
+        envs = environments(ψ, H, ψ; storage = MPSKit.MemoryStorage())
+        H_dense = FiniteMPO(H)
+        envs_dense = environments(ψ, H_dense, ψ; storage = MPSKit.MemoryStorage())
+
+        # Same-state across all bonds including boundary sites 0, 1, L-1, L
+        for pos in (0, 1, 2, L - 1, L)
+            GL_pos = MPSKit.leftenv(envs, pos + 1, ψ)
+            GR_pos = MPSKit.rightenv(envs, pos, ψ)
+            Hc_p = MPSKit.prepare_operator!!(MPSKit.JordanMPO_C_Hamiltonian(GL_pos, GR_pos; samestate = true))
+            Hc_r = MPSKit.JordanMPO_C_Hamiltonian(GL_pos, GR_pos; samestate = true)
+            Hc_disp = C_hamiltonian(pos, ψ, H, ψ, envs; prepare = true)
+            Hc_ref = C_hamiltonian(pos, ψ, H_dense, ψ, envs_dense; prepare = false)
+            if length(GL_pos) <= 2 || length(GL_pos) >= 8
+                @test Hc_disp isa MPSKit.JordanMPO_C_Hamiltonian
+            else
+                @test Hc_disp isa MPSKit.PrecomputedCDerivative
+            end
+            x = pos == 0 ? randn(T, left_virtualspace(ψ, 1) ← left_virtualspace(ψ, 1)) :
+                pos == L ? randn(T, right_virtualspace(ψ, L) ← right_virtualspace(ψ, L)) :
+                ψ.C[pos]
+            y_ref = Hc_ref(x)
+            @test Hc_p(x) ≈ y_ref rtol = tol atol = tol
+            @test Hc_r(x) ≈ y_ref rtol = tol atol = tol
+            @test Hc_disp(x) ≈ y_ref rtol = tol atol = tol
+
+            scratch = MPSKit.BufferAllocator()
+            MPSKit.apply_into_scratch(Hc_p, x, scratch)
+            empty!(scratch)
+            y_scr = MPSKit.apply_into_scratch(Hc_p, x, scratch)
+            @test y_scr ≈ y_ref rtol = tol atol = tol
+            @test MPSKit.in_scratch(y_scr, scratch)
+        end
+
+        # Different bra and ket (non-identity GL[1] and GR[end])
+        bra = FiniteMPS(randn, T, L, P, Vbra)
+        envs_bk = environments(bra, H, ψ; storage = MPSKit.MemoryStorage())
+        envs_bk_dense = environments(bra, H_dense, ψ; storage = MPSKit.MemoryStorage())
+        for pos in (0, 1, L ÷ 2, L - 1, L)
+            GL_bk = MPSKit.leftenv(envs_bk, pos + 1, bra)
+            GR_bk = MPSKit.rightenv(envs_bk, pos, bra)
+            Hc_bk = MPSKit.prepare_operator!!(MPSKit.JordanMPO_C_Hamiltonian(GL_bk, GR_bk; samestate = false))
+            Hc_bk_raw = MPSKit.JordanMPO_C_Hamiltonian(GL_bk, GR_bk; samestate = false)
+            Hc_bk_disp = C_hamiltonian(pos, bra, H, ψ, envs_bk; prepare = true)
+            Hc_bk_ref = C_hamiltonian(pos, bra, H_dense, ψ, envs_bk_dense; prepare = false)
+            x_bk = pos == 0 ? randn(T, left_virtualspace(ψ, 1) ← left_virtualspace(ψ, 1)) :
+                pos == L ? randn(T, right_virtualspace(ψ, L) ← right_virtualspace(ψ, L)) :
+                ψ.C[pos]
+            y_bk_ref = Hc_bk_ref(x_bk)
+            @test Hc_bk(x_bk) ≈ y_bk_ref rtol = tol atol = tol
+            @test Hc_bk_raw(x_bk) ≈ y_bk_ref rtol = tol atol = tol
+            @test Hc_bk_disp(x_bk) ≈ y_bk_ref rtol = tol atol = tol
+        end
+
+        # Non-trivial / non-zero boundary environments via direct constructor
+        GL_rand = copy(MPSKit.leftenv(envs_bk, 3, ψ))
+        GR_rand = copy(MPSKit.rightenv(envs_bk, 2, ψ))
+        for b in 1:length(GL_rand)
+            GL_rand[b] = randn(T, space(GL_rand[b]))
+            GR_rand[b] = randn(T, space(GR_rand[b]))
+        end
+        H_direct = MPSKit.prepare_operator!!(
+            MPSKit.JordanMPO_C_Hamiltonian(GL_rand, GR_rand; samestate = false)
+        )
+        H_direct_ref = MPSKit.MPO_C_Hamiltonian(GL_rand, GR_rand)
+        x_d = randn(T, space(ψ.C[2]))
+        @test H_direct(x_d) ≈ H_direct_ref(x_d) rtol = tol atol = tol
+    end
+
+    # D_w == 2 (zero bulk channels) onsite Hamiltonian
+    @testset "Onsite-only D_w == 2" begin
+        Z = TensorMap(ComplexF64[1 0; 0 -1], ℂ^2 ← ℂ^2)
+        H_onsite = FiniteMPOHamiltonian(fill(ℂ^2, 4), i => Z for i in 1:4)
+        ψ_o = FiniteMPS(randn, ComplexF64, 4, ℂ^2, ℂ^4)
+        envs_o = environments(ψ_o, H_onsite, ψ_o; storage = MPSKit.MemoryStorage())
+        envs_o_ref = environments(ψ_o, FiniteMPO(H_onsite), ψ_o; storage = MPSKit.MemoryStorage())
+        Hc_o = C_hamiltonian(2, ψ_o, H_onsite, ψ_o, envs_o; prepare = true)
+        @test Hc_o isa MPSKit.JordanMPO_C_Hamiltonian
+        @test ismissing(Hc_o.A)
+        @test Hc_o(ψ_o.C[2]) ≈ C_hamiltonian(2, ψ_o, FiniteMPO(H_onsite), ψ_o, envs_o_ref)(ψ_o.C[2]) rtol = 1.0e-12
+    end
+
+    # WindowMPS and InfiniteMPS C_hamiltonian + TDVP parity
+    @testset "WindowMPS & InfiniteMPS & TDVP parity" begin
+        H_inf = heisenberg_XXX(ComplexF64, SU2Irrep; spin = 1 // 2)
+        ψ_inf = InfiniteMPS([Rep[SU₂](1 // 2 => 1)], [Rep[SU₂](0 => 2, 1 // 2 => 2)])
+        envs_inf = environments(ψ_inf, H_inf, ψ_inf; storage = MPSKit.MemoryStorage())
+        GL_i = MPSKit.leftenv(envs_inf, 2, ψ_inf)
+        GR_i = MPSKit.rightenv(envs_inf, 1, ψ_inf)
+        Hc_inf = MPSKit.prepare_operator!!(MPSKit.JordanMPO_C_Hamiltonian(GL_i, GR_i; samestate = true))
+        @test Hc_inf(ψ_inf.C[1]) ≈ MPSKit.MPO_C_Hamiltonian(GL_i, GR_i)(ψ_inf.C[1]) rtol = 1.0e-12
+
+        H_w_base = force_planar(transverse_field_ising(; g = 2.0))
+        ψ_w = WindowMPS(InfiniteMPS(randn, ComplexF64, [ℙ^2], [ℙ^3]), 4)
+        Hw = WindowMPOHamiltonian(H_w_base, 1:4)
+        envs_w = environments(ψ_w, Hw; storage = MPSKit.MemoryStorage())
+        for site in 1:3
+            GL_w = MPSKit.leftenv(envs_w, site + 1, ψ_w)
+            GR_w = MPSKit.rightenv(envs_w, site, ψ_w)
+            Hc_w = MPSKit.prepare_operator!!(MPSKit.JordanMPO_C_Hamiltonian(GL_w, GR_w; samestate = true))
+            @test Hc_w(ψ_w.C[site]) ≈ MPSKit.MPO_C_Hamiltonian(GL_w, GR_w)(ψ_w.C[site]) rtol = 1.0e-12
+        end
+
+        # TDVP parity vs FiniteMPO across symmetries
+        for (H_t, P_t, D_t) in (
+                (heisenberg_XXX(ComplexF64, Trivial; spin = 1 // 2, L = 6), ℂ^2, ℂ^4),
+                (heisenberg_XXX(ComplexF64, U1Irrep; spin = 1, L = 6), U1Space(-1 => 1, 0 => 1, 1 => 1), U1Space(-1 => 2, 0 => 3, 1 => 2)),
+                (heisenberg_XXX(ComplexF64, SU2Irrep; spin = 1 // 2, L = 6), Rep[SU₂](1 // 2 => 1), Rep[SU₂](0 => 2, 1 // 2 => 2)),
+                (kitaev_model(ComplexF64, Trivial; L = 6), Vect[FermionParity](0 => 1, 1 => 1), Vect[FermionParity](0 => 2, 1 => 2)),
+            )
+            ψ0 = FiniteMPS(randn, ComplexF64, 6, P_t, D_t)
+            ψ_j, _ = timestep(copy(ψ0), H_t, 0.0, 0.05, TDVP())
+            ψ_m, _ = timestep(copy(ψ0), FiniteMPO(H_t), 0.0, 0.05, TDVP())
+            @test abs(dot(ψ_j, ψ_m)) ≈ norm(ψ_j) * norm(ψ_m) rtol = 1.0e-10
+        end
+    end
+end

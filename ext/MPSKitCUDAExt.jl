@@ -32,6 +32,61 @@ function _cuda_capture(f::Function, cap_stream::CUDA.CuStream, mode)
 end
 
 include("mpskit_cutensor_cache.jl")
+include("mpskit_krylov_vec.jl")
+
+const _GRAPH_ALLOC_POOL_MAX = 4
+const _GRAPH_ALLOC_POOL = Dict{Tuple{UInt, UInt, DataType}, Vector{Tuple{Any, Any}}}()
+const _GRAPH_ALLOC_LOCK = ReentrantLock()
+
+function _checkout_graph_allocators(ctx_id::UInt, stream_id::UInt, ::Type{M}) where {M}
+    key = (ctx_id, stream_id, M)
+    pair = @lock _GRAPH_ALLOC_LOCK begin
+        stack = get(_GRAPH_ALLOC_POOL, key, nothing)
+        (!isnothing(stack) && !isempty(stack)) ? pop!(stack) : nothing
+    end
+    if isnothing(pair)
+        return (
+            TensorOperations.CUDABufferAllocator(; memory = M),
+            TensorOperations.CUDABufferAllocator(; memory = M),
+        )
+    end
+    ws_alloc, out_alloc = pair
+    empty!(ws_alloc)
+    empty!(out_alloc)
+    return ws_alloc, out_alloc
+end
+
+function _checkin_graph_allocators!(
+        ctx_id::UInt, stream_id::UInt, ::Type{M}, ws_alloc, out_alloc
+    ) where {M}
+    if _cuda_ctx_id() != ctx_id || _cuda_stream_id() != stream_id
+        for alloc in (ws_alloc, out_alloc)
+            !isnothing(alloc) && !isempty(alloc.buffer) && CUDA.unsafe_free!(alloc.buffer)
+        end
+        return nothing
+    end
+    !isnothing(ws_alloc) && empty!(ws_alloc)
+    !isnothing(out_alloc) && empty!(out_alloc)
+    if !isnothing(ws_alloc) && !isnothing(out_alloc)
+        key = (ctx_id, stream_id, M)
+        stored = @lock _GRAPH_ALLOC_LOCK begin
+            stack = get!(_GRAPH_ALLOC_POOL, key) do
+                Tuple{Any, Any}[]
+            end
+            if length(stack) < _GRAPH_ALLOC_POOL_MAX
+                push!(stack, (ws_alloc, out_alloc))
+                true
+            else
+                false
+            end
+        end
+        stored && return nothing
+    end
+    for alloc in (ws_alloc, out_alloc)
+        !isnothing(alloc) && !isempty(alloc.buffer) && CUDA.unsafe_free!(alloc.buffer)
+    end
+    return nothing
+end
 
 """
     GraphCapturedOperator(op, x_template; mode = CUDA.STREAM_CAPTURE_MODE_RELAXED)
@@ -57,6 +112,9 @@ mutable struct GraphCapturedOperator{O, X, Y, A, S} <: MPSKit.DerivativeOperator
     graph_exec::Union{Nothing, CUDA.CuGraphExec}
     stream::Union{Nothing, S}
     active::Base.RefValue{Bool}
+    ctx_id::UInt
+    stream_id::UInt
+    mem_type::DataType
 end
 
 function _graph_has_alloc_nodes(graph::CUDA.CuGraph)
@@ -86,10 +144,11 @@ function GraphCapturedOperator(
     data = x_template.data
     data isa CuArray || throw(ArgumentError("GraphCapturedOperator requires a CuArray-backed TensorMap"))
     M = _memory_type(data)
+    ctx_id = _cuda_ctx_id()
+    stream_id = _cuda_stream_id()
     x_buf = similar(x_template)
     copy!(x_buf, x_template)
-    ws_alloc = TensorOperations.CUDABufferAllocator(; memory = M)
-    out_alloc = TensorOperations.CUDABufferAllocator(; memory = M)
+    ws_alloc, out_alloc = _checkout_graph_allocators(ctx_id, stream_id, M)
     # Dedicated plan cache owned by this operator so its CuTensorPlan workspaces are never
     # evicted while `graph_exec` is active and are freed cleanly only after `finalize(graph_exec)`.
     # Only allocate a dedicated plan cache when at least one leaf upgrades; custom backends
@@ -168,6 +227,7 @@ function GraphCapturedOperator(
         typeof(op), typeof(x_buf), Y, typeof(ws_alloc), typeof(cap_stream),
     }(
         op, x_buf, y_buf, ws_alloc, out_alloc, plan_backend, graph_exec, cap_stream, active,
+        ctx_id, stream_id, M,
     )
     active[] || MPSKit.release!(g)
     return g
@@ -245,10 +305,10 @@ function MPSKit.release!(g::GraphCapturedOperator)
         CUDA.unsafe_free!(g.x_buf.data)
     end
     for alloc in (g.ws_alloc, g.out_alloc)
-        if !isnothing(alloc) && !isempty(alloc.buffer)
-            CUDA.unsafe_free!(alloc.buffer)
-        end
+        !isnothing(alloc) && empty!(alloc)
     end
+    isnothing(g.stream) || CUDA.synchronize(g.stream)
+    _checkin_graph_allocators!(g.ctx_id, g.stream_id, g.mem_type, g.ws_alloc, g.out_alloc)
     g.x_buf = nothing
     g.y_buf = nothing
     g.ws_alloc = nothing

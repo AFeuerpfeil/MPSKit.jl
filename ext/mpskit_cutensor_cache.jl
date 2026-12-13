@@ -482,17 +482,20 @@ function MPSKit._mat_mul!(
 end
 
 function MPSKit._block_mul!(
-        tC::TensorMap, tA::TensorMap, tB::TensorMap, backend::CachedCuTENSORBackend,
+        tC::TensorMap, tA::TensorMap, tB::TensorMap, α, β, backend::CachedCuTENSORBackend,
     )
     T = scalartype(tC)
     if !(
             T <: _CublasGemmFloat && scalartype(tA) === T && scalartype(tB) === T &&
                 tC.data isa CuArray && tA.data isa CuArray && tB.data isa CuArray
         )
-        return LinearAlgebra.mul!(tC, tA, tB)
+        return LinearAlgebra.mul!(tC, tA, tB, MPSKit._blasscalar(α), MPSKit._blasscalar(β))
     end
     TensorKit.compose(space(tA), space(tB)) == space(tC) ||
         throw(TensorKit.SpaceMismatch(lazy"$(space(tC)) ≠ $(space(tA)) * $(space(tB))"))
+    α_cu = convert(T, MPSKit._blasscalar(α))
+    β_cu = convert(T, MPSKit._blasscalar(β))
+    is_zero_beta = iszero(β_cu)
     iterC = blocks(tC)
     iterA = blocks(tA)
     iterB = blocks(tB)
@@ -505,7 +508,7 @@ function MPSKit._block_mul!(
             (cA, A), stateA = nextA
             (cB, B), stateB = nextB
             if cA == cC && cB == cC
-                _cublas_gemm!(C, A, B, true, false, backend)
+                _cublas_gemm!(C, A, B, α_cu, β_cu, backend)
                 nextA = iterate(iterA, stateA)
                 nextB = iterate(iterB, stateB)
                 nextC = iterate(iterC, stateC)
@@ -514,15 +517,23 @@ function MPSKit._block_mul!(
             elseif cB < cC
                 nextB = iterate(iterB, stateB)
             else
-                _zero_cu_matrix!(C)
+                is_zero_beta && _zero_cu_matrix!(C)
+                isone(β_cu) || is_zero_beta || LinearAlgebra.rmul!(C, β_cu)
                 nextC = iterate(iterC, stateC)
             end
         else
-            _zero_cu_matrix!(C)
+            is_zero_beta && _zero_cu_matrix!(C)
+            isone(β_cu) || is_zero_beta || LinearAlgebra.rmul!(C, β_cu)
             nextC = iterate(iterC, stateC)
         end
     end
     return tC
+end
+
+function MPSKit._block_mul!(
+        tC::TensorMap, tA::TensorMap, tB::TensorMap, backend::CachedCuTENSORBackend,
+    )
+    return MPSKit._block_mul!(tC, tA, tB, true, false, backend)
 end
 
 const _UpgradeableBackend = Union{TensorOperations.DefaultBackend, TensorOperations.cuTENSORBackend}
@@ -545,6 +556,10 @@ function _needs_plan_backend(
         }
     )
     return op.backend isa _PlanUpgradeableBackend
+end
+function _needs_plan_backend(op::MPSKit.JordanMPO_C_Hamiltonian)
+    return op.backend isa _PlanUpgradeableBackend ||
+        (!ismissing(op.A) && _needs_plan_backend(op.A))
 end
 function _needs_plan_backend(op::MPSKit.JordanMPO_AC_Hamiltonian)
     return op.backend isa _PlanUpgradeableBackend ||
@@ -576,6 +591,10 @@ function _with_backend_and_allocator(op::MPSKit.ProjectionDerivativeOperator, ba
         op.leftenv, op.As, op.rightenv, _pick_backend(op.backend, backend), ws_alloc
     )
 end
+function _with_backend_and_allocator(op::MPSKit.JordanMPO_C_Hamiltonian, backend, ws_alloc)
+    A = ismissing(op.A) ? missing : _with_backend_and_allocator(op.A, backend, ws_alloc)
+    return MPSKit._rebind(op, _pick_backend(op.backend, backend), ws_alloc, A)
+end
 function _with_backend_and_allocator(op::MPSKit.JordanMPO_AC_Hamiltonian, backend, ws_alloc)
     A = ismissing(op.A) ? missing : _with_backend_and_allocator(op.A, backend, ws_alloc)
     return MPSKit._rebind(op, _pick_backend(op.backend, backend), ws_alloc, A)
@@ -586,6 +605,7 @@ function _with_backend_and_allocator(op::MPSKit.JordanMPO_AC2_Hamiltonian, backe
 end
 
 _upgrade_backend(op, backend) = op
+_upgrade_backend(::_UpgradeableBackend, backend) = backend
 function _upgrade_backend(op::Base.Fix2, backend)
     f′ = _upgrade_backend(op.f, backend)
     return f′ === op.f ? op : Base.Fix2(f′, op.x)
@@ -608,6 +628,12 @@ function _upgrade_backend(
         backend,
     )
     op.backend isa _UpgradeableBackend || return op
+    return _with_backend_and_allocator(op, backend, op.allocator)
+end
+function _upgrade_backend(op::MPSKit.JordanMPO_C_Hamiltonian, backend)
+    needs_self = op.backend isa _UpgradeableBackend
+    needs_child = !ismissing(op.A) && _upgrade_backend(op.A, backend) !== op.A
+    (needs_self || needs_child) || return op
     return _with_backend_and_allocator(op, backend, op.allocator)
 end
 function _upgrade_backend(op::MPSKit.JordanMPO_AC_Hamiltonian, backend)

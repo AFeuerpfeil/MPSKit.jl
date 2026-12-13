@@ -554,6 +554,7 @@ apply_into_scratch(H::PrecomputedAC2Derivative, x::MPOTensor, out) = _precompute
 
 @inline _block_mul(L, xR, backend) = L * xR
 @inline _block_mul!(LxR, L, xR, backend) = mul!(LxR, L, xR)
+@inline _block_mul!(C, A, B, α, β, backend) = mul!(C, A, B, _blasscalar(α), _blasscalar(β))
 
 function _run_mul_front_cpu!(
         C::DenseVector{T}, A::DenseVector{T}, B::DenseVector{T},

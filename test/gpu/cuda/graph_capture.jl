@@ -367,4 +367,15 @@ end
             MPSKit.release!(g_u1_j)
         end
     end
+
+    @testset "DMRG2 residual & FiniteEnvironments cached cuTENSOR plumbing" begin
+        rng = MersenneTwister(9999)
+        L, P, D = 4, ℂ^2, ℂ^6
+        ψ_gpu = adapt(CuVecF32, FiniteMPS(randn, Float32, L, P, D))
+        O_gpu = adapt(CuVecF32, _make_random_mpo_cpu(rng, L, P, ℂ^3, Float32))
+        ψ_dmrg2, envs_dmrg2, _ = find_groundstate(
+            ψ_gpu, O_gpu, DMRG2(; trunc = truncrank(4), maxiter = 1, tol = 1.0f-3, verbosity = 0)
+        )
+        @test isfinite(real(expectation_value(ψ_dmrg2, O_gpu, envs_dmrg2)))
+    end
 end

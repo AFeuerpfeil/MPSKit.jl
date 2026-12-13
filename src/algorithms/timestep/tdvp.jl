@@ -169,7 +169,8 @@ end
 function _timestep!(alg::TDVP, state::TimeStepState{<:InfiniteMPS}; leftorthflag = true)
     ACs, Cs = localupdate_step!(alg, state)
     ψ = gauge_step!(alg, state, ACs, Cs; leftorthflag)
-    recalculate!(state.envs, ψ, state.operator)
+    backend = alg.backend isa DefaultBackend ? _with_cached_cutensor(alg.backend, ψ.AL[1]) : alg.backend
+    recalculate!(state.envs, ψ, state.operator; state.timeroutput, backend, state.scheduler)
     return _with_mps(state, ψ; t = state.t + state.dt)
 end
 

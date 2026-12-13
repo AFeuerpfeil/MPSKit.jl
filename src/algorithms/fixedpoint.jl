@@ -14,19 +14,21 @@ The dominant eigenvector is assumed to be unique.
 """
 function fixedpoint(A, x₀, which::Symbol, alg::Lanczos)
     A_run, owned = _prepare_solver_operator(A, x₀)
+    A_krylov, x_krylov = _wrap_krylov_problem(A_run, x₀)
     try
-        vals, vecs, info = eigsolve(A_run, x₀, 1, which, alg)
-        return vals[1], vecs[1], info
+        vals, vecs, info = eigsolve(A_krylov, x_krylov, 1, which, alg)
+        return vals[1], _unwrap_krylov_vec(vecs[1]), _unwrap_krylov_vec(info)
     finally
         owned && release!(A_run)
     end
 end
 function fixedpoint(A, x₀, which::Symbol, alg::Arnoldi)
     A_run, owned = _prepare_solver_operator(A, x₀)
+    A_krylov, x_krylov = _wrap_krylov_problem(A_run, x₀)
     try
-        TT, vecs, vals, info = schursolve(A_run, x₀, 1, which, alg)
+        TT, vecs, vals, info = schursolve(A_krylov, x_krylov, 1, which, alg)
         size(TT, 2) > 1 && TT[2, 1] != 0 && @warn "non-unique fixed point detected" _group = :mpskit_warning
-        return vals[1], vecs[1], info
+        return vals[1], _unwrap_krylov_vec(vecs[1]), _unwrap_krylov_vec(info)
     finally
         owned && release!(A_run)
     end
@@ -115,6 +117,24 @@ _is_graph_captured(op) = false
 _is_graph_captured(op::Base.Fix2) = _is_graph_captured(op.f)
 
 _with_cached_cutensor(op, x) = op
+
+_wrap_krylov_problem(op, x) = (op, x)
+_unwrap_krylov_vec(x) = x
+function _unwrap_krylov_vec(x::Tuple)
+    out = map(_unwrap_krylov_vec, x)
+    return all(splat(===), zip(out, x)) ? x : out
+end
+function _unwrap_krylov_vec(x::AbstractVector)
+    out = map(_unwrap_krylov_vec, x)
+    return all(splat(===), zip(out, x)) ? x : out
+end
+function _unwrap_krylov_vec(info::KrylovKit.ConvergenceInfo)
+    residual = _unwrap_krylov_vec(info.residual)
+    residual === info.residual && return info
+    return KrylovKit.ConvergenceInfo(
+        info.converged, residual, info.normres, info.numiter, info.numops
+    )
+end
 
 @inline function _prepare_solver_operator(op, x₀)
     op_cached = _with_cached_cutensor(op, x₀)

@@ -273,7 +273,7 @@ function local_update!(
 
     kind = direction === Val(:right) ? :ACAR : :ALAC
     ac2 = AC2(ψ, pos; kind)
-    AC2′ = normalize!(Heff * ac2)
+    AC2′ = normalize!(_with_cached_cutensor(Heff, ac2) * ac2)
     project_complement!(AC2′, ψ.AL[pos])
     ϵ_local = norm(AC2′)
 

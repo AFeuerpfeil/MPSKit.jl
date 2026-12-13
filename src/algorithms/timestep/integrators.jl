@@ -40,14 +40,16 @@ function integrate(
     end
     y, convhist = try
         if scratch isa BufferAllocator && !_is_graph_captured(f_run)
+            f_scr = ScratchOutputOperator(f_run, scratch, scratch_outputs(alg))
+            f_krylov, y_krylov = _wrap_krylov_problem(f_scr, y₀)
             with_scratch(scratch) do
-                exponentiate(
-                    ScratchOutputOperator(f_run, scratch, scratch_outputs(alg)),
-                    dt′, y₀, alg
-                )
+                y_out, info_out = exponentiate(f_krylov, dt′, y_krylov, alg)
+                _unwrap_krylov_vec(y_out), _unwrap_krylov_vec(info_out)
             end
         else
-            exponentiate(f_run, dt′, y₀, alg)
+            f_krylov, y_krylov = _wrap_krylov_problem(f_run, y₀)
+            y_out, info_out = exponentiate(f_krylov, dt′, y_krylov, alg)
+            _unwrap_krylov_vec(y_out), _unwrap_krylov_vec(info_out)
         end
     finally
         owned && release!(f_run)
