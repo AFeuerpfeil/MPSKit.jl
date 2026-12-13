@@ -23,7 +23,12 @@ function integrate(
         imaginary_evolution::Bool = false
     )
     dt′ = imaginary_evolution ? -dt : -1im * dt
-    y, convhist = exponentiate(_eval_t(f, t + dt / 2), dt′, y₀, alg)
+    f_run, owned = _prepare_solver_operator(f, y₀)
+    y, convhist = try
+        exponentiate(_eval_t(f_run, t + dt / 2), dt′, y₀, alg)
+    finally
+        owned && release!(f_run)
+    end
     convhist.converged == 0 &&
         @warn "integrator failed to converge: normres = $(convhist.normres)"
     return y

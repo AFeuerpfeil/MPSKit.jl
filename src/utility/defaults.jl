@@ -315,4 +315,32 @@ function set_environment_storage!(kind::Union{Symbol, AbstractString})
     return Symbol(kind)
 end
 
+const graph_capture = Ref(false)
+
+"""
+    graph_capture_enabled() -> Bool
+
+Whether `fixedpoint` and `integrate` wrap GPU operators in `GraphCapturedOperator` by default.
+Controlled by the `MPSKIT_CUDA_GRAPH` environment variable (takes precedence) or
+[`set_graph_capture!`](@ref); defaults to `false`.
+"""
+function graph_capture_enabled()::Bool
+    env = get(ENV, "MPSKIT_CUDA_GRAPH", "")
+    isempty(env) && return graph_capture[]
+    val = lowercase(strip(env))
+    val in ("1", "true", "yes", "on") && return true
+    val in ("0", "false", "no", "off") && return false
+    throw(ArgumentError("invalid `MPSKIT_CUDA_GRAPH` value `$env`, expected a boolean"))
+end
+
+"""
+    set_graph_capture!(enabled::Bool) -> Bool
+
+Toggle opt-in CUDA Graph capture inside `fixedpoint` and `integrate` for the current session.
+"""
+function set_graph_capture!(enabled::Bool)
+    graph_capture[] = enabled
+    return enabled
+end
+
 end

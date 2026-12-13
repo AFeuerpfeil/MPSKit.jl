@@ -63,6 +63,7 @@ using Compat: @compat
 @compat public IterLog, loginit!, logiter!, logfinish!, logcancel!
 @compat public @log_initialization, @log_iteration, @log_convergence, @log_nonconvergence
 @compat public default_allocator
+@compat public graph_captured_operator, release!, cached_cutensor_backend
 @compat public EnvironmentStorage, MemoryStorage, DiskStorage
 
 # Imports

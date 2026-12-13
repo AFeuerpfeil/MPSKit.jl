@@ -296,6 +296,8 @@ end
 @inline _blasscalar(::One) = true
 @inline _blasscalar(::Zero) = false
 
+@inline _mat_mul!(C, A, B, α, β, backend) = LinearAlgebra.mul!(C, A, B, α, β)
+
 @inline function _is_contiguous_2to1(sz::NTuple{3, Int}, str::NTuple{3, Int})
     return (sz[1] == 1 || str[1] == 1) &&
         (sz[2] == 1 || str[2] == sz[1]) &&
@@ -344,7 +346,7 @@ function mul_front!(
             n = szB[2] * szB[3]
             c_mat = reshape(view(c.parent, (c.offset + 1):(c.offset + m * n)), m, n)
             b_mat = reshape(view(B.data, (offB + 1):(offB + k * n)), k, n)
-            LinearAlgebra.mul!(c_mat, a, b_mat, α_blas, β_blas)
+            _mat_mul!(c_mat, a, b_mat, α_blas, β_blas, backend)
         else
             b = B isa TensorMap ? TensorKit.StridedView(B.data, szB, strB, offB) : B[f₁, f₂]
             tensorcontract!(

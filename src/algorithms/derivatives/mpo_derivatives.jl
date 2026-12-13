@@ -170,14 +170,63 @@ end
 
 # prepared operators
 # ------------------
+_fuse_left_env(L::TensorMap{<:Any, <:Any, 2, 2}) = fuse_legs(L, 2, 1)
+_fuse_left_env(L::TensorMap) = L
+_fuse_right_env(R::TensorMap{<:Any, <:Any, 2, 2}) = fuse_legs(R, 1, 2)
+_fuse_right_env(R::TensorMap) = R
+
+Base.@assume_effects :foldable function _fused_left_type(
+        ::Type{T}, ::Type{S}, ::Type{M}, N₁::Int, N₂::Int
+    ) where {T, S, M}
+    return (N₁ == 2 && N₂ == 2) ? TensorMap{T, S, 1, 2, M} : TensorMap{T, S, N₁, N₂, M}
+end
+Base.@assume_effects :foldable function _fused_right_type(
+        ::Type{T}, ::Type{S}, ::Type{M}, N₃::Int, N₄::Int
+    ) where {T, S, M}
+    return (N₃ == 2 && N₄ == 2) ? TensorMap{T, S, 2, 1, M} : TensorMap{T, S, N₃, N₄, M}
+end
+
 struct PrecomputedDerivative{
         T <: Number, S <: ElementarySpace, M <: DenseVector{T},
         N₁, N₂, N₃, N₄, B <: AbstractBackend, A,
+        LF <: TensorMap{T, S, <:Any, <:Any, M},
+        RF <: TensorMap{T, S, <:Any, <:Any, M},
     } <: DerivativeOperator
     leftenv::TensorMap{T, S, N₁, N₂, M}
     rightenv::TensorMap{T, S, N₃, N₄, M}
+    leftenv_fused::LF
+    rightenv_fused::RF
     backend::B
     allocator::A
+
+    function PrecomputedDerivative{T, S, M, N₁, N₂, N₃, N₄, B, A, LF, RF}(
+            leftenv::AbstractTensorMap, rightenv::AbstractTensorMap,
+            backend::B, allocator::A,
+        ) where {
+            T <: Number, S <: ElementarySpace, M <: DenseVector{T},
+            N₁, N₂, N₃, N₄, B <: AbstractBackend, A, LF, RF,
+        }
+        L = convert(TensorMap{T, S, N₁, N₂, M}, leftenv)
+        R = convert(TensorMap{T, S, N₃, N₄, M}, rightenv)
+        leftenv_fused = _fuse_left_env(L)
+        rightenv_fused = _fuse_right_env(R)
+        return new{T, S, M, N₁, N₂, N₃, N₄, B, A, LF, RF}(
+            L, R, leftenv_fused, rightenv_fused, backend, allocator
+        )
+    end
+end
+function PrecomputedDerivative{T, S, M, N₁, N₂, N₃, N₄, B, A}(
+        leftenv::AbstractTensorMap, rightenv::AbstractTensorMap,
+        backend::B, allocator::A,
+    ) where {
+        T <: Number, S <: ElementarySpace, M <: DenseVector{T},
+        N₁, N₂, N₃, N₄, B <: AbstractBackend, A,
+    }
+    LF = _fused_left_type(T, S, M, N₁, N₂)
+    RF = _fused_right_type(T, S, M, N₃, N₄)
+    return PrecomputedDerivative{T, S, M, N₁, N₂, N₃, N₄, B, A, LF, RF}(
+        leftenv, rightenv, backend, allocator
+    )
 end
 function PrecomputedDerivative(L::AbstractTensorMap, R::AbstractTensorMap, backend, allocator)
     return precomputed_type(typeof(L), typeof(R), typeof(backend), typeof(allocator))(L, R, backend, allocator)
@@ -186,12 +235,21 @@ Base.@assume_effects :foldable function precomputed_type(::Type{L}, ::Type{R}, :
     S = TensorKit.check_spacetype(L, R)
     T = TensorOperations.promote_contract(scalartype(L), scalartype(R))
     M = TensorKit.promote_storagetype(T, L, R)
-    return PrecomputedDerivative{T, S, M, numout(L), numin(L), numout(R), numin(R), B, A}
+    N₁, N₂, N₃, N₄ = numout(L), numin(L), numout(R), numin(R)
+    LF = _fused_left_type(T, S, M, N₁, N₂)
+    RF = _fused_right_type(T, S, M, N₃, N₄)
+    return PrecomputedDerivative{T, S, M, N₁, N₂, N₃, N₄, B, A, LF, RF}
 end
 
-const PrecomputedCDerivative{T, S, M, B, A} = PrecomputedDerivative{T, S, M, 1, 2, 2, 1, B, A}
-const PrecomputedACDerivative{T, S, M, B, A} = PrecomputedDerivative{T, S, M, 2, 2, 2, 1, B, A}
-const PrecomputedAC2Derivative{T, S, M, B, A} = PrecomputedDerivative{T, S, M, 2, 2, 2, 2, B, A}
+const PrecomputedCDerivative{T, S, M, B, A} = PrecomputedDerivative{
+    T, S, M, 1, 2, 2, 1, B, A, TensorMap{T, S, 1, 2, M}, TensorMap{T, S, 2, 1, M},
+}
+const PrecomputedACDerivative{T, S, M, B, A} = PrecomputedDerivative{
+    T, S, M, 2, 2, 2, 1, B, A, TensorMap{T, S, 1, 2, M}, TensorMap{T, S, 2, 1, M},
+}
+const PrecomputedAC2Derivative{T, S, M, B, A} = PrecomputedDerivative{
+    T, S, M, 2, 2, 2, 2, B, A, TensorMap{T, S, 1, 2, M}, TensorMap{T, S, 2, 1, M},
+}
 
 VectorInterface.scalartype(::Type{<:PrecomputedDerivative{T}}) where {T} = T
 TensorKit.storagetype(::Type{<:PrecomputedDerivative{T, S, M}}) where {T, S, M} = M
@@ -323,48 +381,49 @@ apply_into_scratch(H::PrecomputedCDerivative, x::MPSBondTensor, out) = _precompu
 apply_into_scratch(H::PrecomputedACDerivative, x::MPSTensor, out) = _precomputed_apply(H, x, out)
 apply_into_scratch(H::PrecomputedAC2Derivative, x::MPOTensor, out) = _precomputed_apply(H, x, out)
 
-function _precomputed_apply(H::PrecomputedCDerivative, x::MPSBondTensor, out)
-    backend, allocator = H.backend, H.allocator
-    L, R = H.leftenv, H.rightenv
-    TC = TensorOperations.promote_contract(scalartype(x), scalartype(H))
+@inline _block_mul(L, xR, backend) = L * xR
+@inline _block_mul!(LxR, L, xR, backend) = mul!(LxR, L, xR)
+
+function _precomputed_apply_fused(L_fused, R_fused, x_fused::MPSBondTensor, backend, allocator, out)
+    TC = TensorOperations.promote_contract(scalartype(x_fused), scalartype(L_fused), scalartype(R_fused))
 
     LxR = if isnothing(out)
         nothing
     else
-        TT = tensormaptype(spacetype(L), numout(L), numin(R), TensorKit.similarstoragetype(L, TC))
-        TensorOperations.tensoralloc(TT, codomain(L) ← domain(R), Val(true), out)
+        TT = tensormaptype(spacetype(L_fused), numout(L_fused), numin(R_fused), TensorKit.similarstoragetype(L_fused, TC))
+        TensorOperations.tensoralloc(TT, codomain(L_fused) ← domain(R_fused), Val(true), out)
     end
 
     cp = allocator_checkpoint!(allocator)
     xR = TensorOperations.tensoralloc_contract(
-        TC, x, ((1,), (2,)), false, R, ((1,), (3, 2)), false, ((1, 3), (2,)), Val(true), allocator
+        TC, x_fused, ((1,), (2,)), false, R_fused, ((1,), (3, 2)), false, ((1, 3), (2,)), Val(true), allocator
     )
-    mul_front!(xR, x, R, One(), Zero(), backend, allocator)
-    LxR = isnothing(LxR) ? L * xR : mul!(LxR, L, xR)
+    mul_front!(xR, x_fused, R_fused, One(), Zero(), backend, allocator)
+    LxR = isnothing(LxR) ? _block_mul(L_fused, xR, backend) : _block_mul!(LxR, L_fused, xR, backend)
 
     TensorOperations.tensorfree!(xR, allocator)
     allocator_reset!(allocator, cp)
 
     return LxR
 end
+function _precomputed_apply(H::PrecomputedCDerivative, x::MPSBondTensor, out)
+    return _precomputed_apply_fused(H.leftenv_fused, H.rightenv_fused, x, H.backend, H.allocator, out)
+end
 function _precomputed_apply(H::PrecomputedACDerivative, x::MPSTensor, out)
-    backend, allocator = H.backend, H.allocator
     L, R = H.leftenv, H.rightenv
-
-    L_fused = fuse_legs(L, 2, 1)
     x_fused = fuse_legs(x, 2, 1)
-    LxR_fused = _precomputed_apply(PrecomputedDerivative(L_fused, R, backend, allocator), x_fused, out)
+    LxR_fused = _precomputed_apply_fused(
+        H.leftenv_fused, H.rightenv_fused, x_fused, H.backend, H.allocator, out
+    )
 
     return TensorMap{scalartype(LxR_fused)}(LxR_fused.data, codomain(L) ← domain(R))
 end
 function _precomputed_apply(H::PrecomputedAC2Derivative, x::MPOTensor, out)
-    backend, allocator = H.backend, H.allocator
     L, R = H.leftenv, H.rightenv
-
-    L_fused = fuse_legs(L, 2, 1)
     x_fused = fuse_legs(x, 2, 2)
-    R_fused = fuse_legs(R, 1, 2)
-    LxR_fused = _precomputed_apply(PrecomputedDerivative(L_fused, R_fused, backend, allocator), x_fused, out)
+    LxR_fused = _precomputed_apply_fused(
+        H.leftenv_fused, H.rightenv_fused, x_fused, H.backend, H.allocator, out
+    )
 
     return TensorMap{scalartype(LxR_fused)}(LxR_fused.data, codomain(L) ← domain(R))
 end

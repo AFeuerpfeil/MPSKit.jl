@@ -8,8 +8,8 @@ alg_gauge(alg) = alg
 # unconditionally and only the expanding gauges (e.g. [`DMRG3S`](@ref)) pick them up.
 gauge!(
     ψ::AbstractFiniteMPS, pos::Int, direction, H, envs, AC, alg_gauge;
-    normalize::Bool = false,
+    normalize::Bool = false, destroy::Bool = false,
     backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator()
-) = gauge!(ψ, pos, direction, AC, alg_gauge; normalize)
+) = gauge!(ψ, pos, direction, AC, alg_gauge; normalize, destroy)
 gauge2!(ψ::AbstractFiniteMPS, pos::Int, direction, H, envs, AC2, alg_gauge; normalize::Bool = false) =
     gauge2!(ψ, pos, direction, AC2, alg_gauge; normalize)

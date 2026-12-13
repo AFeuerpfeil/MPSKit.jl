@@ -3,6 +3,9 @@ module MPSKitCUDAExt
 using MPSKit
 using CUDA
 using TensorOperations
+using TensorKit
+using LinearAlgebra
+using VectorInterface
 
 if MPSKit.Defaults.buffering
     function MPSKit.default_allocator(
@@ -11,5 +14,227 @@ if MPSKit.Defaults.buffering
         return TensorOperations.CUDABufferAllocator(; memory = M)
     end
 end
+
+# CUDA Graph replay operator
+# --------------------------
+_memory_type(::CuArray{<:Any, <:Any, M}) where {M} = M
+
+const _CAPTURE_USES_MODE = :mode in Base.kwarg_decl(first(methods(CUDA.capture, Tuple{Function})))
+
+function _cuda_capture(f::Function, cap_stream::CUDA.CuStream, mode)
+    return if _CAPTURE_USES_MODE
+        CUDA.capture(f; stream = cap_stream, mode, throw_error = false)
+    else
+        CUDA.stream!(cap_stream) do
+            CUDA.capture(f; flags = mode, throw_error = false)
+        end
+    end
+end
+
+include("mpskit_cutensor_cache.jl")
+
+"""
+    GraphCapturedOperator(op, x_template; mode = CUDA.STREAM_CAPTURE_MODE_RELAXED)
+
+Wrap a GPU linear operator `op` with a captured `CUDA.CuGraphExec` backed by fixed input/output
+buffers (`x_buf`, `y_buf`) and dedicated `CUDABufferAllocator` scratch (`ws_alloc`, `out_alloc`)
+isolated from any Krylov basis allocator.
+
+`mode` defaults to `CUDA.STREAM_CAPTURE_MODE_RELAXED` because `cuBLAS` on CUDA.jl 6.4.x /
+CUDA 13.x invalidates capture in `GLOBAL`/`THREAD_LOCAL` modes (matching CUDA.jl 6.5's default).
+Construction runs warmup pass(es) outside capture to initialize library handles, kernels, plan
+caches, persistent scalar refs, and buffer sizes, then captures a single pass into a CUDA graph.
+If capture fails or returns `nothing`, `active[]` is set to `false` and calls transparently fall
+back to `op(x)`.
+"""
+mutable struct GraphCapturedOperator{O, X, Y, A, S} <: MPSKit.DerivativeOperator
+    op::O
+    x_buf::Union{Nothing, X}
+    y_buf::Union{Nothing, Y}
+    ws_alloc::Union{Nothing, A}
+    out_alloc::Union{Nothing, A}
+    plan_backend::Union{Nothing, CachedCuTENSORBackend}
+    graph_exec::Union{Nothing, CUDA.CuGraphExec}
+    stream::Union{Nothing, S}
+    active::Base.RefValue{Bool}
+end
+
+function GraphCapturedOperator(
+        op, x_template::TensorMap;
+        mode = CUDA.STREAM_CAPTURE_MODE_RELAXED,
+    )
+    data = x_template.data
+    data isa CuArray || throw(ArgumentError("GraphCapturedOperator requires a CuArray-backed TensorMap"))
+    M = _memory_type(data)
+    x_buf = similar(x_template)
+    copy!(x_buf, x_template)
+    ws_alloc = TensorOperations.CUDABufferAllocator(; memory = M)
+    out_alloc = TensorOperations.CUDABufferAllocator(; memory = M)
+    # Dedicated plan cache owned by this operator so its CuTensorPlan workspaces are never
+    # evicted while `graph_exec` is active and are freed cleanly only after `finalize(graph_exec)`.
+    plan_backend = isnothing(_cutensor_ext()) ? nothing : CachedCuTENSORBackend()
+    op_backend = isnothing(plan_backend) ?
+        (hasproperty(op, :backend) ? op.backend : TensorOperations.DefaultBackend()) :
+        plan_backend
+    op_ws = _with_backend_and_allocator(op, op_backend, ws_alloc)
+    cap_stream = CUDA.CuStream(; flags = CUDA.STREAM_NON_BLOCKING)
+    # Ensure any pending writes to `op` environments or `x_template` complete before warmup on `cap_stream`.
+    CUDA.synchronize(CUDA.stream())
+
+    y_buf = nothing
+    graph_exec = nothing
+    active = Ref(false)
+    try
+        # Warmup outside capture: initialize handles, kernels, plan caches, and pre-size dedicated buffers.
+        CUDA.stream!(cap_stream) do
+            for _ in 1:3
+                empty!(ws_alloc)
+                empty!(out_alloc)
+                y_warm = MPSKit.apply_into_scratch(op_ws, x_buf, out_alloc)
+                CUDA.synchronize(cap_stream)
+                need_resize = false
+                if ws_alloc.max_offset > length(ws_alloc)
+                    empty!(ws_alloc)
+                    resize!(ws_alloc, ws_alloc.max_offset)
+                    need_resize = true
+                end
+                if out_alloc.max_offset > length(out_alloc)
+                    empty!(out_alloc)
+                    resize!(out_alloc, out_alloc.max_offset)
+                    need_resize = true
+                end
+                y_buf = y_warm
+                need_resize || break
+            end
+        end
+
+        y_cap = Ref{Any}(nothing)
+        graph = _cuda_capture(cap_stream, mode) do
+            empty!(ws_alloc)
+            empty!(out_alloc)
+            y_cap[] = MPSKit.apply_into_scratch(op_ws, x_buf, out_alloc)
+        end
+        if isnothing(graph)
+            @debug "GraphCapturedOperator: CUDA.capture returned nothing; falling back to uncaptured operator" op = typeof(op)
+        else
+            exec = CUDA.instantiate(graph)
+            if isdefined(CUDA, :upload)
+                CUDA.upload(exec, cap_stream)
+                CUDA.synchronize(cap_stream)
+            end
+            graph_exec = exec
+            isnothing(y_cap[]) || (y_buf = y_cap[])
+            empty!(ws_alloc)
+            empty!(out_alloc)
+            active[] = true
+        end
+    catch err
+        err isa InterruptException && rethrow()
+        @debug "GraphCapturedOperator: capture failed; falling back to uncaptured operator" op = typeof(op) exception = (err, catch_backtrace())
+        graph_exec = nothing
+        active[] = false
+    end
+
+    Y = isnothing(y_buf) ? Any : typeof(y_buf)
+    g = GraphCapturedOperator{
+        typeof(op), typeof(x_buf), Y, typeof(ws_alloc), typeof(cap_stream),
+    }(
+        op, x_buf, y_buf, ws_alloc, out_alloc, plan_backend, graph_exec, cap_stream, active,
+    )
+    active[] || MPSKit.release!(g)
+    return g
+end
+
+@inline function _can_replay_input(g::GraphCapturedOperator, x)
+    return g.active[] && !isnothing(g.graph_exec) &&
+        !isnothing(g.x_buf) && !isnothing(g.y_buf) &&
+        x isa TensorMap &&
+        space(x) == space(g.x_buf) &&
+        scalartype(x) === scalartype(g.x_buf) &&
+        TensorKit.storagetype(x) === TensorKit.storagetype(g.x_buf)
+end
+
+@inline function _replay!(g::GraphCapturedOperator, x)
+    x.data === g.x_buf.data || copy!(g.x_buf, x)
+    CUDA.launch(g.graph_exec, CUDA.stream())
+    return g.y_buf
+end
+
+function (g::GraphCapturedOperator)(x)
+    if _can_replay_input(g, x)
+        return copy(_replay!(g, x))
+    end
+    return g.op(x)
+end
+
+function MPSKit.apply_into_scratch(g::GraphCapturedOperator, x, out::MPSKit.BufferAllocator)
+    if _can_replay_input(g, x)
+        y_src = _replay!(g, x)
+        y = TensorOperations.tensoralloc(typeof(y_src), space(y_src), Val(true), out)
+        return y.data === y_src.data ? y : copy!(y, y_src)
+    end
+    return MPSKit.apply_into_scratch(g.op, x, out)
+end
+
+function LinearAlgebra.mul!(y::TensorMap, g::GraphCapturedOperator, x::TensorMap)
+    if _can_replay_input(g, x) &&
+            space(y) == space(g.y_buf) &&
+            scalartype(y) === scalartype(g.y_buf) &&
+            TensorKit.storagetype(y) === TensorKit.storagetype(g.y_buf)
+        y_src = _replay!(g, x)
+        return y.data === y_src.data ? y : copy!(y, y_src)
+    end
+    return copy!(y, g.op(x))
+end
+
+TensorKit.domain(g::GraphCapturedOperator) = TensorKit.domain(g.op)
+TensorKit.codomain(g::GraphCapturedOperator) = TensorKit.codomain(g.op)
+VectorInterface.scalartype(g::GraphCapturedOperator) = VectorInterface.scalartype(g.op)
+
+function MPSKit.release!(g::GraphCapturedOperator)
+    g.active[] = false
+    exec = g.graph_exec
+    g.graph_exec = nothing
+    isnothing(exec) || finalize(exec)
+    isnothing(g.plan_backend) || MPSKit.release!(g.plan_backend)
+    g.plan_backend = nothing
+
+    y_in_out = !isnothing(g.y_buf) && !isnothing(g.out_alloc) &&
+        MPSKit.in_scratch(g.y_buf, g.out_alloc)
+    if !isnothing(g.y_buf) && !y_in_out && !isempty(g.y_buf.data)
+        CUDA.unsafe_free!(g.y_buf.data)
+    end
+    if !isnothing(g.x_buf) && !isempty(g.x_buf.data)
+        CUDA.unsafe_free!(g.x_buf.data)
+    end
+    for alloc in (g.ws_alloc, g.out_alloc)
+        if !isnothing(alloc) && !isempty(alloc.buffer)
+            CUDA.unsafe_free!(alloc.buffer)
+        end
+    end
+    g.x_buf = nothing
+    g.y_buf = nothing
+    g.ws_alloc = nothing
+    g.out_alloc = nothing
+    g.stream = nothing
+    return g
+end
+
+function Base.show(io::IO, g::GraphCapturedOperator)
+    status = g.active[] ? "active" : "inactive"
+    print(io, "GraphCapturedOperator(", status, ", op=", typeof(g.op))
+    isnothing(g.x_buf) || print(io, ", space=", space(g.x_buf))
+    print(io, ")")
+    return nothing
+end
+
+function MPSKit.graph_captured_operator(
+        op, x_template::TensorMap;
+        mode = CUDA.STREAM_CAPTURE_MODE_RELAXED,
+    )
+    x_template.data isa CuArray || return op
+    return GraphCapturedOperator(op, x_template; mode)
+end
+MPSKit.graph_captured_operator(g::GraphCapturedOperator, x_template; kwargs...) = g
 
 end

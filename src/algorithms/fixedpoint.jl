@@ -13,13 +13,23 @@ Compute the fixed point of a given linear operator `A` with initial guess `x₀`
 The dominant eigenvector is assumed to be unique.
 """
 function fixedpoint(A, x₀, which::Symbol, alg::Lanczos)
-    vals, vecs, info = eigsolve(A, x₀, 1, which, alg)
-    return vals[1], vecs[1], info
+    A_run, owned = _prepare_solver_operator(A, x₀)
+    try
+        vals, vecs, info = eigsolve(A_run, x₀, 1, which, alg)
+        return vals[1], vecs[1], info
+    finally
+        owned && release!(A_run)
+    end
 end
 function fixedpoint(A, x₀, which::Symbol, alg::Arnoldi)
-    TT, vecs, vals, info = schursolve(A, x₀, 1, which, alg)
-    size(TT, 2) > 1 && TT[2, 1] != 0 && @warn "non-unique fixed point detected" _group = :mpskit_warning
-    return vals[1], vecs[1], info
+    A_run, owned = _prepare_solver_operator(A, x₀)
+    try
+        TT, vecs, vals, info = schursolve(A_run, x₀, 1, which, alg)
+        size(TT, 2) > 1 && TT[2, 1] != 0 && @warn "non-unique fixed point detected" _group = :mpskit_warning
+        return vals[1], vecs[1], info
+    finally
+        owned && release!(A_run)
+    end
 end
 
 # Scratch-backed local solves
@@ -71,6 +81,46 @@ this. The result may therefore only be used until `allocator` is reset. The fall
 calls `op(x)`.
 """
 apply_into_scratch(op, x, allocator) = op(x)
+
+"""
+    graph_captured_operator(op, x_template; kwargs...) -> op′
+
+Wrap the linear operator `op` in a CUDA Graph replay wrapper (`GraphCapturedOperator` in
+`MPSKitCUDAExt`) when `CUDA` is loaded and `x_template` resides on a GPU. Returns `op`
+unchanged on CPU or when `CUDA` is not loaded.
+"""
+graph_captured_operator(op, x_template; kwargs...) = op
+function graph_captured_operator(S::ScratchOutputOperator, x_template; kwargs...)
+    op′ = graph_captured_operator(S.op, x_template; kwargs...)
+    op′ === S.op && return S
+    return ScratchOutputOperator(op′, S.allocator, S.remaining)
+end
+
+"""
+    release!(op) -> op
+
+Release backend resources (such as CUDA graphs and dedicated scratch buffers) owned by an
+operator wrapper like `GraphCapturedOperator`. A no-op for ordinary operators.
+"""
+release!(op) = op
+release!(S::ScratchOutputOperator) = release!(S.op)
+
+"""
+    cached_cutensor_backend(; max_entries = 512, shared = true) -> backend
+
+Return a `TensorOperations.AbstractBackend` that caches `cuTENSOR` plans across calls when
+both `CUDA` and `cuTENSOR` are loaded, or `DefaultBackend()` otherwise.
+"""
+cached_cutensor_backend(; kwargs...) = DefaultBackend()
+
+_with_cached_cutensor(op, x) = op
+
+@inline function _prepare_solver_operator(op, x₀)
+    op_cached = _with_cached_cutensor(op, x₀)
+    Defaults.graph_capture_enabled() || return op_cached, false
+    op_gc = graph_captured_operator(op_cached, x₀)
+    return op_gc, op_gc !== op_cached
+end
 
 """
     fixedpoint(A, x₀, which::Symbol, alg, scratch) -> val, vec, info

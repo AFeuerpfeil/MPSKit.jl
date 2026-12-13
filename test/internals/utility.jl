@@ -11,6 +11,11 @@ using MPSKit: mul_front, mul_front!, mul_tail, mul_tail!, _is_contiguous_2to1
 using MPSKit: Defaults, DynamicTol, AdaptiveKrylov, adapt_solver
 using MPSKit: DefaultBackend, DefaultAllocator, BufferAllocator, ManualAllocator
 using MPSKit: _precision_integrator, _precision_tolgauge
+using MPSKit: left_gauge, right_gauge, left_gauge!, right_gauge!, gauge!
+using MPSKit: PrecomputedDerivative, PrecomputedCDerivative, PrecomputedACDerivative,
+    PrecomputedAC2Derivative, precomputed_type, prepared_operator_type, fuse_legs,
+    apply_into_scratch, graph_captured_operator, release!, in_scratch
+using MatrixAlgebraKit: TruncatedAlgorithm, truncrank
 using TensorKit
 using VectorInterface: One, Zero, scale!
 using Random
@@ -292,4 +297,200 @@ end
     @test _precision_tolgauge(Defaults.tolgauge, ψ64) == 1.0e-13
     @test _precision_tolgauge(Defaults.tolgauge, ψ32) ≈ f32_floor
     @test _precision_tolgauge(1.0e-4, ψ32) == 1.0e-4
+end
+
+@testset "in-place left_gauge/right_gauge with destroy" begin
+    rng = MersenneTwister(314)
+    cases = [
+        (ℂ^2, ℂ^4, "Trivial"),
+        (U1Space(-1 => 1, 1 => 1), U1Space(-1 => 2, 0 => 2, 1 => 2), "U1Irrep"),
+        (SU2Space(1 // 2 => 1), SU2Space(0 => 1, 1 // 2 => 2, 1 => 1), "SU2Irrep"),
+    ]
+    @testset "$label ($T)" for (P, D, label) in cases, T in (Float32, ComplexF64)
+        rtol = 20 * eps(real(T))
+        ψ_base = FiniteMPS(randn, T, 4, P, D)
+        ac_orig = copy(ψ_base.AC[2])
+        algs = (Defaults.alg_orth(), TruncatedAlgorithm(Defaults.alg_svd(), truncrank(2)))
+
+        for alg in algs
+            ac_safe = copy(ac_orig)
+            AL_ref, C_ref, ϵ_ref = left_gauge(ac_safe, alg)
+            @test ac_safe == ac_orig
+            AL_in, C_in, ϵ_in = left_gauge(copy(ac_orig), alg; destroy = true)
+            @test AL_in ≈ AL_ref rtol = rtol
+            @test C_in ≈ C_ref rtol = rtol
+            @test ϵ_in ≈ ϵ_ref rtol = rtol
+
+            ac_safe = copy(ac_orig)
+            C_r_ref, AR_ref, ϵ_r_ref = right_gauge(ac_safe, alg)
+            @test ac_safe == ac_orig
+            C_r_in, AR_in, ϵ_r_in = right_gauge(copy(ac_orig), alg; destroy = true)
+            @test C_r_in ≈ C_r_ref rtol = rtol
+            @test AR_in ≈ AR_ref rtol = rtol
+            @test ϵ_r_in ≈ ϵ_r_ref rtol = rtol
+
+            for normalize in (false, true)
+                ψ1, ϵ1 = left_gauge!(copy(ψ_base), 2, copy(ac_orig), alg; normalize, destroy = false)
+                ψ2, ϵ2 = left_gauge!(copy(ψ_base), 2, copy(ac_orig), alg; normalize, destroy = true)
+                @test ϵ1 ≈ ϵ2 rtol = rtol
+                @test ψ1.AL[2] ≈ ψ2.AL[2] rtol = rtol
+                @test ψ1.C[2] ≈ ψ2.C[2] rtol = rtol
+
+                ψ3, ϵ3 = right_gauge!(copy(ψ_base), 2, copy(ac_orig), alg; normalize, destroy = false)
+                ψ4, ϵ4 = right_gauge!(copy(ψ_base), 2, copy(ac_orig), alg; normalize, destroy = true)
+                @test ϵ3 ≈ ϵ4 rtol = rtol
+                @test ψ3.C[1] ≈ ψ4.C[1] rtol = rtol
+                @test ψ3.AR[2] ≈ ψ4.AR[2] rtol = rtol
+            end
+
+            ψg1, ϵg1 = gauge!(copy(ψ_base), 2, Val(:right), copy(ac_orig), alg; destroy = false)
+            ψg2, ϵg2 = gauge!(copy(ψ_base), 2, Val(:right), copy(ac_orig), alg; destroy = true)
+            @test ϵg1 ≈ ϵg2 rtol = rtol
+            @test ψg1.AL[2] ≈ ψg2.AL[2] rtol = rtol
+            ψg3, ϵg3 = gauge!(copy(ψ_base), 2, Val(:left), copy(ac_orig), alg; destroy = false)
+            ψg4, ϵg4 = gauge!(copy(ψ_base), 2, Val(:left), copy(ac_orig), alg; destroy = true)
+            @test ϵg3 ≈ ϵg4 rtol = rtol
+            @test ψg3.AR[2] ≈ ψg4.AR[2] rtol = rtol
+        end
+    end
+
+    @testset "DMRG, DMRG3S, and TDVP smoke tests" begin
+        P = ℂ^2
+        D = ℂ^4
+        O = randn(rng, ComplexF64, P ← P)
+        O = O + O'
+        H = FiniteMPOHamiltonian(fill(P, 4), i => O for i in 1:4)
+        ψ0 = FiniteMPS(randn, ComplexF64, 4, P, D)
+        ψ_dmrg, _, _ = find_groundstate(ψ0, H, DMRG(; maxiter = 1, verbosity = 0))
+        @test norm(ψ_dmrg) ≈ 1 atol = 1.0e-10
+        ψ_3s, _, _ = find_groundstate(
+            ψ0, H, DMRG(; alg_gauge = DMRG3S(0.05, ExponentialDecay(0.5)), trunc = truncrank(4), maxiter = 1, verbosity = 0)
+        )
+        @test norm(ψ_3s) ≈ 1 atol = 1.0e-10
+        ψ_tdvp, _ = timestep(ψ0, H, 0.0, 0.05, TDVP())
+        @test norm(ψ_tdvp) ≈ 1 atol = 1.0e-8
+        ψ_tdvp_svd, _ = timestep(ψ0, H, 0.0, 0.05, TDVP(; trunc = truncrank(4)))
+        @test norm(ψ_tdvp_svd) ≈ 1 atol = 1.0e-6
+    end
+end
+
+@testset "cached PrecomputedDerivative fused views & CPU graph stubs" begin
+    rng = MersenneTwister(2718)
+    cases = [
+        (ℂ^3, ℂ^2, ℂ^4, "Trivial"),
+        (
+            U1Space(-1 => 2, 0 => 2, 1 => 2),
+            U1Space(-1 => 1, 1 => 1),
+            U1Space(-1 => 2, 0 => 2, 1 => 1),
+            "U1Irrep",
+        ),
+        (
+            SU2Space(0 => 1, 1 // 2 => 2, 1 => 1),
+            SU2Space(1 // 2 => 1),
+            SU2Space(0 => 2, 1 // 2 => 1, 1 => 1),
+            "SU2Irrep",
+        ),
+    ]
+
+    @testset "$label ($T)" for (Vl, P, Vr, label) in cases, T in (Float32, ComplexF64)
+        rtol = 50 * eps(real(T))
+        backend = DefaultBackend()
+        alloc = BufferAllocator()
+        Wl = fuse(Vl ⊗ P)
+        Wr = fuse(Vr ⊗ P)
+
+        # C derivative: (1, 2) and (2, 1)
+        Lc = randn(rng, T, Vl ← Vl ⊗ P)
+        Rc = randn(rng, T, Vl ⊗ P ← Vl)
+        xc = randn(rng, T, Vl ← Vl)
+        PC = precomputed_type(typeof(Lc), typeof(Rc), typeof(backend), typeof(alloc))
+        @test isconcretetype(PC)
+        Hc = PrecomputedDerivative(Lc, Rc, backend, alloc)
+        @test Hc isa PrecomputedCDerivative
+        @test Hc.leftenv_fused === Hc.leftenv
+        @test Hc.rightenv_fused === Hc.rightenv
+        Hc_legacy = PrecomputedDerivative{
+            T, spacetype(Lc), typeof(Lc.data), 1, 2, 2, 1, typeof(backend), typeof(alloc),
+        }(Lc, Rc, backend, alloc)
+        @test Hc_legacy isa PC
+        ref_c = Lc * mul_front(xc, Rc)
+        @test Hc(xc) ≈ ref_c rtol = rtol
+        out_c = BufferAllocator()
+        apply_into_scratch(Hc, xc, out_c)
+        empty!(out_c)
+        yc_s = apply_into_scratch(Hc, xc, out_c)
+        @test yc_s ≈ ref_c rtol = rtol
+        @test in_scratch(yc_s, out_c)
+
+        # AC derivative: (2, 2) and (2, 1)
+        Lac = randn(rng, T, Vl ⊗ P ← Wl ⊗ P)
+        Rac = randn(rng, T, Vr ⊗ P ← Vr)
+        xac = randn(rng, T, Vl ⊗ P ← Vr)
+        PAC = precomputed_type(typeof(Lac), typeof(Rac), typeof(backend), typeof(alloc))
+        @test isconcretetype(PAC)
+        Hac = PrecomputedDerivative(Lac, Rac, backend, alloc)
+        @test Hac isa PrecomputedACDerivative
+        @test Hac.leftenv_fused.data === Hac.leftenv.data
+        @test Hac.rightenv_fused === Hac.rightenv
+        @test Hac.leftenv_fused == fuse_legs(Lac, 2, 1)
+        Hac_alias = PrecomputedACDerivative{T, spacetype(Lac), typeof(Lac.data), typeof(backend), typeof(alloc)}(
+            Lac, Rac, backend, alloc
+        )
+        @test Hac_alias isa PAC
+        ref_ac_fused = fuse_legs(Lac, 2, 1) * mul_front(fuse_legs(xac, 2, 1), Rac)
+        ref_ac = TensorMap{T}(ref_ac_fused.data, codomain(Lac) ← domain(Rac))
+        @test Hac(xac) ≈ ref_ac rtol = rtol
+        out_ac = BufferAllocator()
+        apply_into_scratch(Hac, xac, out_ac)
+        empty!(out_ac)
+        yac_s = apply_into_scratch(Hac, xac, out_ac)
+        @test yac_s ≈ ref_ac rtol = rtol
+        @test in_scratch(yac_s, out_ac)
+
+        # AC2 derivative: (2, 2) and (2, 2)
+        Lac2 = randn(rng, T, Vl ⊗ P ← Wl ⊗ P)
+        Rac2 = randn(rng, T, Wr ⊗ P ← Vr ⊗ P)
+        xac2 = randn(rng, T, Vl ⊗ P ← Vr ⊗ P)
+        PAC2 = precomputed_type(typeof(Lac2), typeof(Rac2), typeof(backend), typeof(alloc))
+        @test isconcretetype(PAC2)
+        Hac2 = PrecomputedDerivative(Lac2, Rac2, backend, alloc)
+        @test Hac2 isa PrecomputedAC2Derivative
+        @test Hac2.leftenv_fused.data === Hac2.leftenv.data
+        @test Hac2.rightenv_fused.data === Hac2.rightenv.data
+        @test Hac2.leftenv_fused == fuse_legs(Lac2, 2, 1)
+        @test Hac2.rightenv_fused == fuse_legs(Rac2, 1, 2)
+        Hac2_alias = PrecomputedAC2Derivative{T, spacetype(Lac2), typeof(Lac2.data), typeof(backend), typeof(alloc)}(
+            Lac2, Rac2, backend, alloc
+        )
+        @test Hac2_alias isa PAC2
+        ref_ac2_fused = fuse_legs(Lac2, 2, 1) * mul_front(fuse_legs(xac2, 2, 2), fuse_legs(Rac2, 1, 2))
+        ref_ac2 = TensorMap{T}(ref_ac2_fused.data, codomain(Lac2) ← domain(Rac2))
+        @test Hac2(xac2) ≈ ref_ac2 rtol = rtol
+        out_ac2 = BufferAllocator()
+        apply_into_scratch(Hac2, xac2, out_ac2)
+        empty!(out_ac2)
+        yac2_s = apply_into_scratch(Hac2, xac2, out_ac2)
+        @test yac2_s ≈ ref_ac2 rtol = rtol
+        @test in_scratch(yac2_s, out_ac2)
+
+        # CPU stubs return operator unchanged
+        @test graph_captured_operator(Hac2, xac2) === Hac2
+        @test release!(Hac2) === Hac2
+        @test MPSKit.cached_cutensor_backend() isa DefaultBackend
+        @test !Defaults.graph_capture_enabled()
+        try
+            @test Defaults.set_graph_capture!(true) === true
+            @test Defaults.graph_capture_enabled()
+            @test Defaults.set_graph_capture!(false) === false
+            @test !Defaults.graph_capture_enabled()
+            withenv("MPSKIT_CUDA_GRAPH" => "1") do
+                @test Defaults.graph_capture_enabled()
+            end
+            withenv("MPSKIT_CUDA_GRAPH" => "0") do
+                @test !Defaults.graph_capture_enabled()
+            end
+        finally
+            Defaults.set_graph_capture!(false)
+        end
+    end
 end

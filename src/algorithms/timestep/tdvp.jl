@@ -279,11 +279,12 @@ function local_update!(site, direction::Val, ψ, alg::TDVP, state::TimeStepState
 
     # 3. gauge: split AC onto the bond ahead and move the center.
     #    By default the norm is preserved; `normalize` renormalizes.
+    #    `AC` is freshly owned solver output and unused afterwards.
     if direction === Val(:right)
-        _, ϵ = left_gauge!(ψ, site, AC, alg.alg_gauge; normalize)
+        _, ϵ = left_gauge!(ψ, site, AC, alg.alg_gauge; normalize, destroy = true)
         bond = site
     else
-        _, ϵ = right_gauge!(ψ, site, AC, alg.alg_gauge; normalize)
+        _, ϵ = right_gauge!(ψ, site, AC, alg.alg_gauge; normalize, destroy = true)
         bond = site - 1
     end
 

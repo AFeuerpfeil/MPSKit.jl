@@ -1,0 +1,531 @@
+# Bounded LRU CuTensorPlan cache backend (optional `cuTENSOR` via `TensorOperationscuTENSORExt`).
+# Zero hard dependency on `cuTENSOR` or `Strided`.
+
+const _CUTENSOR_MAX_ALIGNMENT = UInt(256)
+const _OP_TAG_PERMUTE = UInt8(0x01)
+const _OP_TAG_BINARY = UInt8(0x02)
+const _OP_TAG_CONTRACT = UInt8(0x03)
+const _OP_TAG_TRACE = UInt8(0x04)
+
+@inline _cutensor_ext() = Base.get_extension(TensorOperations, :TensorOperationscuTENSORExt)
+
+@inline function _cutensor_alignment(A)
+    return gcd(_CUTENSOR_MAX_ALIGNMENT, convert(UInt, pointer(A)))
+end
+
+@inline function _cuda_ctx_id()
+    ctx = isdefined(CUDA, :context) ? CUDA.context() : CUDA.current_context()
+    return UInt(ctx.handle)
+end
+
+@inline function _cuda_stream_id()
+    return UInt(CUDA.stream().handle)
+end
+
+@inline function _cutensor_op(ct::Module, A, conjA::Bool)
+    return (eltype(A) <: Real || !xor(conjA, A.op === conj)) ? ct.OP_IDENTITY : ct.OP_CONJ
+end
+
+mutable struct _CuTensorPlanEntry
+    plan::Any
+    last_used::Int
+end
+
+mutable struct CuTensorPlanCache
+    const plans::Dict{Any, _CuTensorPlanEntry}
+    const scalar_refs::Dict{Any, Any}
+    const lock::ReentrantLock
+    const max_entries::Int
+    tick::Int
+    hits::Int
+    misses::Int
+    evictions::Int
+end
+
+CuTensorPlanCache(max_entries::Int = 512) =
+    CuTensorPlanCache(Dict{Any, _CuTensorPlanEntry}(), Dict{Any, Any}(), ReentrantLock(), max_entries, 0, 0, 0, 0)
+
+function _get_scalar_ref!(cache::CuTensorPlanCache, ::Type{T}, val) where {T <: Number}
+    v = convert(T, val)
+    key = (T, v)
+    return @lock cache.lock get!(cache.scalar_refs, key) do
+        CUDA.CuRef{T}(v)
+    end
+end
+
+const _CublasGemmFloat = Union{Float32, Float64, ComplexF32, ComplexF64}
+
+@inline function _cublas_gemm_call!(
+        h, m::Int64, n::Int64, k::Int64,
+        alpha_r, A, lda::Int64, B, ldb::Int64,
+        beta_r, C, ldc::Int64, ::Type{Float32},
+    )
+    if CUDA.cuBLAS.version() >= v"12.0"
+        CUDA.cuBLAS.cublasSgemm_v2_64(h, 'N', 'N', m, n, k, alpha_r, A, lda, B, ldb, beta_r, C, ldc)
+    else
+        CUDA.cuBLAS.cublasSgemm_v2(h, 'N', 'N', Cint(m), Cint(n), Cint(k), alpha_r, A, Cint(lda), B, Cint(ldb), beta_r, C, Cint(ldc))
+    end
+    return C
+end
+@inline function _cublas_gemm_call!(
+        h, m::Int64, n::Int64, k::Int64,
+        alpha_r, A, lda::Int64, B, ldb::Int64,
+        beta_r, C, ldc::Int64, ::Type{Float64},
+    )
+    if CUDA.cuBLAS.version() >= v"12.0"
+        CUDA.cuBLAS.cublasDgemm_v2_64(h, 'N', 'N', m, n, k, alpha_r, A, lda, B, ldb, beta_r, C, ldc)
+    else
+        CUDA.cuBLAS.cublasDgemm_v2(h, 'N', 'N', Cint(m), Cint(n), Cint(k), alpha_r, A, Cint(lda), B, Cint(ldb), beta_r, C, Cint(ldc))
+    end
+    return C
+end
+@inline function _cublas_gemm_call!(
+        h, m::Int64, n::Int64, k::Int64,
+        alpha_r, A, lda::Int64, B, ldb::Int64,
+        beta_r, C, ldc::Int64, ::Type{ComplexF32},
+    )
+    if CUDA.cuBLAS.version() >= v"12.0"
+        CUDA.cuBLAS.cublasCgemm_v2_64(h, 'N', 'N', m, n, k, alpha_r, A, lda, B, ldb, beta_r, C, ldc)
+    else
+        CUDA.cuBLAS.cublasCgemm_v2(h, 'N', 'N', Cint(m), Cint(n), Cint(k), alpha_r, A, Cint(lda), B, Cint(ldb), beta_r, C, Cint(ldc))
+    end
+    return C
+end
+@inline function _cublas_gemm_call!(
+        h, m::Int64, n::Int64, k::Int64,
+        alpha_r, A, lda::Int64, B, ldb::Int64,
+        beta_r, C, ldc::Int64, ::Type{ComplexF64},
+    )
+    if CUDA.cuBLAS.version() >= v"12.0"
+        CUDA.cuBLAS.cublasZgemm_v2_64(h, 'N', 'N', m, n, k, alpha_r, A, lda, B, ldb, beta_r, C, ldc)
+    else
+        CUDA.cuBLAS.cublasZgemm_v2(h, 'N', 'N', Cint(m), Cint(n), Cint(k), alpha_r, A, Cint(lda), B, Cint(ldb), beta_r, C, Cint(ldc))
+    end
+    return C
+end
+
+function _zero_cu_matrix!(C::AbstractMatrix{T}) where {T}
+    isempty(C) && return C
+    if stride(C, 1) == 1 && stride(C, 2) == size(C, 1) && isdefined(CUDA, :cuMemsetD8Async)
+        CUDA.cuMemsetD8Async(pointer(C), UInt8(0), sizeof(T) * length(C), CUDA.stream())
+    elseif stride(C, 1) == 1 && stride(C, 2) == size(C, 1) && isdefined(CUDA.CUDACore, :cuMemsetD8Async)
+        CUDA.CUDACore.cuMemsetD8Async(pointer(C), UInt8(0), sizeof(T) * length(C), CUDA.stream())
+    else
+        fill!(C, zero(T))
+    end
+    return C
+end
+
+function _get_or_create_plan!(creator::F, cache::CuTensorPlanCache, key) where {F}
+    @lock cache.lock begin
+        entry = get(cache.plans, key, nothing)
+        if !isnothing(entry)
+            cache.tick += 1
+            entry.last_used = cache.tick
+            cache.hits += 1
+            return entry.plan
+        end
+    end
+
+    plan = creator()
+
+    @lock cache.lock begin
+        existing = get(cache.plans, key, nothing)
+        if !isnothing(existing)
+            CUDA.unsafe_free!(plan)
+            cache.tick += 1
+            existing.last_used = cache.tick
+            cache.hits += 1
+            return existing.plan
+        end
+        if cache.max_entries > 0 && length(cache.plans) >= cache.max_entries
+            oldest_key = nothing
+            oldest_tick = typemax(Int)
+            for (k, v) in cache.plans
+                if v.last_used < oldest_tick
+                    oldest_tick = v.last_used
+                    oldest_key = k
+                end
+            end
+            if !isnothing(oldest_key)
+                evicted = pop!(cache.plans, oldest_key)
+                CUDA.unsafe_free!(evicted.plan)
+                cache.evictions += 1
+            end
+        end
+        cache.tick += 1
+        cache.plans[key] = _CuTensorPlanEntry(plan, cache.tick)
+        cache.misses += 1
+        return plan
+    end
+end
+
+"""
+    CachedCuTENSORBackend(; max_entries = 512) <: TensorOperations.AbstractBackend
+
+`TensorOperations.AbstractBackend` that caches `cuTENSOR.CuTensorPlan` objects (and their
+`plan.workspace` buffers) keyed on `(ctx_id, stream_id, op_tag, eltypes, sizes, strides,
+aligns, ops, perm_tuple)` with `align = gcd(256, ptr)`.
+
+Avoids per-call `cutensorCreatePlan` / `unsafe_free!` churn across repeated Krylov matvecs and
+enables `cuTENSOR` operations inside `CUDA.capture`. Falls back cleanly to
+`TensorOperations.DefaultBackend()` if `cuTENSOR` is not loaded.
+"""
+struct CachedCuTENSORBackend <: TensorOperations.AbstractBackend
+    cache::CuTensorPlanCache
+end
+CachedCuTENSORBackend(; max_entries::Int = 512) = CachedCuTENSORBackend(CuTensorPlanCache(max_entries))
+
+function cache_stats(backend::CachedCuTENSORBackend)
+    c = backend.cache
+    return @lock c.lock (; hits = c.hits, misses = c.misses, evictions = c.evictions, size = length(c.plans))
+end
+
+function MPSKit.release!(backend::CachedCuTENSORBackend)
+    c = backend.cache
+    @lock c.lock begin
+        for entry in values(c.plans)
+            CUDA.unsafe_free!(entry.plan)
+        end
+        empty!(c.plans)
+        empty!(c.scalar_refs)
+    end
+    return backend
+end
+
+function Base.show(io::IO, backend::CachedCuTENSORBackend)
+    st = cache_stats(backend)
+    print(
+        io, "CachedCuTENSORBackend(size=", st.size, "/", backend.cache.max_entries,
+        ", hits=", st.hits, ", misses=", st.misses, ", evictions=", st.evictions, ")"
+    )
+    return nothing
+end
+
+const _DEFAULT_CUTENSOR_BACKEND = Ref{Union{Nothing, CachedCuTENSORBackend}}(nothing)
+const _DEFAULT_CUTENSOR_LOCK = ReentrantLock()
+
+function MPSKit.cached_cutensor_backend(; max_entries::Int = 512, shared::Bool = true)
+    isnothing(_cutensor_ext()) && return TensorOperations.DefaultBackend()
+    shared || return CachedCuTENSORBackend(; max_entries)
+    return @lock _DEFAULT_CUTENSOR_LOCK begin
+        b = _DEFAULT_CUTENSOR_BACKEND[]
+        if isnothing(b)
+            b = CachedCuTENSORBackend(; max_entries)
+            _DEFAULT_CUTENSOR_BACKEND[] = b
+        end
+        b
+    end
+end
+
+function _cached_tensoradd!(
+        ext::Module, C, A, pA::TensorOperations.Index2Tuple, conjA::Bool,
+        α::Number, β::Number, backend::CachedCuTENSORBackend, allocator,
+    )
+    if !(C isa ext.CuStridedView && A isa ext.CuStridedView) || isempty(C) || isempty(A)
+        return TensorOperations.tensoradd!(
+            C, A, pA, conjA, α, β, TensorOperations.cuTENSORBackend(), allocator
+        )
+    end
+    ct = ext.cuTENSOR
+    opA = _cutensor_op(ct, A, conjA)
+    is_perm = iszero(β)
+    op_tag = is_perm ? _OP_TAG_PERMUTE : _OP_TAG_BINARY
+    key = (
+        _cuda_ctx_id(), _cuda_stream_id(), op_tag,
+        (eltype(A), eltype(C)),
+        (size(A), size(C)),
+        (strides(A), strides(C)),
+        (_cutensor_alignment(A), _cutensor_alignment(C)),
+        (UInt32(opA),),
+        pA,
+    )
+    plan = _get_or_create_plan!(backend.cache, key) do
+        Ainds, Cinds = collect.(TensorOperations.add_labels(pA))
+        if is_perm
+            ct.plan_permutation(A, Ainds, opA, C, Cinds)
+        else
+            ct.plan_elementwise_binary(
+                A, Ainds, opA,
+                C, Cinds, ct.OP_IDENTITY,
+                C, Cinds, ct.OP_ADD,
+            )
+        end
+    end
+    if is_perm
+        ct.permute!(plan, α, A, C)
+    else
+        ct.elementwise_binary_execute!(plan, α, A, β, C, C)
+    end
+    return C
+end
+
+function _cached_tensorcontract!(
+        ext::Module, C, A, pA::TensorOperations.Index2Tuple, conjA::Bool,
+        B, pB::TensorOperations.Index2Tuple, conjB::Bool,
+        pAB::TensorOperations.Index2Tuple,
+        α::Number, β::Number, backend::CachedCuTENSORBackend, allocator,
+    )
+    if !(C isa ext.CuStridedView && A isa ext.CuStridedView && B isa ext.CuStridedView) ||
+            isempty(C) || isempty(A) || isempty(B)
+        return TensorOperations.tensorcontract!(
+            C, A, pA, conjA, B, pB, conjB, pAB, α, β, TensorOperations.cuTENSORBackend(), allocator
+        )
+    end
+    ct = ext.cuTENSOR
+    opA = _cutensor_op(ct, A, conjA)
+    opB = _cutensor_op(ct, B, conjB)
+    key = (
+        _cuda_ctx_id(), _cuda_stream_id(), _OP_TAG_CONTRACT,
+        (eltype(A), eltype(B), eltype(C)),
+        (size(A), size(B), size(C)),
+        (strides(A), strides(B), strides(C)),
+        (_cutensor_alignment(A), _cutensor_alignment(B), _cutensor_alignment(C)),
+        (UInt32(opA), UInt32(opB)),
+        (pA, pB, pAB),
+    )
+    plan = _get_or_create_plan!(backend.cache, key) do
+        Ainds, Binds, Cinds = collect.(TensorOperations.contract_labels(pA, pB, pAB))
+        ct.plan_contraction(
+            A, Ainds, opA,
+            B, Binds, opB,
+            C, Cinds, ct.OP_IDENTITY,
+            ct.OP_IDENTITY,
+        )
+    end
+    ct.contract!(plan, α, A, B, β, C)
+    return C
+end
+
+function _cached_tensortrace!(
+        ext::Module, C, A, p::TensorOperations.Index2Tuple, q::TensorOperations.Index2Tuple,
+        conjA::Bool, α::Number, β::Number, backend::CachedCuTENSORBackend, allocator,
+    )
+    if !(C isa ext.CuStridedView && A isa ext.CuStridedView) || isempty(C) || isempty(A)
+        return TensorOperations.tensortrace!(
+            C, A, p, q, conjA, α, β, TensorOperations.cuTENSORBackend(), allocator
+        )
+    end
+    ct = ext.cuTENSOR
+    opA = _cutensor_op(ct, A, conjA)
+    key = (
+        _cuda_ctx_id(), _cuda_stream_id(), _OP_TAG_TRACE,
+        (eltype(A), eltype(C)),
+        (size(A), size(C)),
+        (strides(A), strides(C)),
+        (_cutensor_alignment(A), _cutensor_alignment(C)),
+        (UInt32(opA),),
+        (p, q),
+    )
+    plan = _get_or_create_plan!(backend.cache, key) do
+        Ainds, Cinds = collect.(TensorOperations.trace_labels(p, q))
+        ext.plan_trace(A, Ainds, opA, C, Cinds, ct.OP_IDENTITY, ct.OP_ADD)
+    end
+    ct.reduce!(plan, α, A, β, C)
+    return C
+end
+
+function TensorOperations.tensoradd!(
+        C::AbstractArray, A::AbstractArray, pA::TensorOperations.Index2Tuple, conjA::Bool,
+        α::Number, β::Number, backend::CachedCuTENSORBackend,
+        allocator = TensorOperations.DefaultAllocator(),
+    )
+    ext = _cutensor_ext()
+    if isnothing(ext)
+        return TensorOperations.tensoradd!(
+            C, A, pA, conjA, α, β, TensorOperations.DefaultBackend(), allocator
+        )
+    end
+    C_cuda, isview = ext._custrided(C, allocator)
+    A_cuda, = ext._custrided(A, allocator)
+    _cached_tensoradd!(ext, C_cuda, A_cuda, pA, conjA, α, β, backend, allocator)
+    isview || copy!(C, C_cuda.parent)
+    return C
+end
+
+function TensorOperations.tensorcontract!(
+        C::AbstractArray,
+        A::AbstractArray, pA::TensorOperations.Index2Tuple, conjA::Bool,
+        B::AbstractArray, pB::TensorOperations.Index2Tuple, conjB::Bool,
+        pAB::TensorOperations.Index2Tuple,
+        α::Number, β::Number, backend::CachedCuTENSORBackend,
+        allocator = TensorOperations.DefaultAllocator(),
+    )
+    ext = _cutensor_ext()
+    if isnothing(ext)
+        return TensorOperations.tensorcontract!(
+            C, A, pA, conjA, B, pB, conjB, pAB, α, β, TensorOperations.DefaultBackend(), allocator
+        )
+    end
+    C_cuda, isview = ext._custrided(C, allocator)
+    A_cuda, = ext._custrided(A, allocator)
+    B_cuda, = ext._custrided(B, allocator)
+    _cached_tensorcontract!(
+        ext, C_cuda, A_cuda, pA, conjA, B_cuda, pB, conjB, pAB, α, β, backend, allocator
+    )
+    isview || copy!(C, C_cuda.parent)
+    return C
+end
+
+function TensorOperations.tensortrace!(
+        C::AbstractArray,
+        A::AbstractArray, p::TensorOperations.Index2Tuple, q::TensorOperations.Index2Tuple,
+        conjA::Bool, α::Number, β::Number, backend::CachedCuTENSORBackend,
+        allocator = TensorOperations.DefaultAllocator(),
+    )
+    ext = _cutensor_ext()
+    if isnothing(ext)
+        return TensorOperations.tensortrace!(
+            C, A, p, q, conjA, α, β, TensorOperations.DefaultBackend(), allocator
+        )
+    end
+    C_cuda, isview = ext._custrided(C, allocator)
+    A_cuda, = ext._custrided(A, allocator)
+    _cached_tensortrace!(ext, C_cuda, A_cuda, p, q, conjA, α, β, backend, allocator)
+    isview || copy!(C, C_cuda.parent)
+    return C
+end
+
+# Persistent-CuRef cuBLAS GEMM for graph-capture safety on CUDA.jl 6.4.x (`CUBLAS_POINTER_MODE_DEVICE`).
+# Reusing cached `CuRef{T}` scalars prevents per-call `MEM_ALLOC` + `MEMCPY` graph nodes and
+# avoids temporary `CuRefValue` pool allocations on normal matvecs as well.
+function _cublas_gemm!(
+        C::AbstractMatrix{T}, A::AbstractMatrix{T}, B::AbstractMatrix{T},
+        α, β, backend::CachedCuTENSORBackend,
+    ) where {T <: _CublasGemmFloat}
+    m, k = size(A)
+    k2, n = size(B)
+    (k == k2 && size(C) == (m, n)) || throw(DimensionMismatch())
+    (m == 0 || n == 0) && return C
+    if k == 0
+        iszero(β) && return _zero_cu_matrix!(C)
+        return LinearAlgebra.rmul!(C, β)
+    end
+    if !(stride(A, 1) == 1 && stride(B, 1) == 1 && stride(C, 1) == 1)
+        return LinearAlgebra.mul!(C, A, B, α, β)
+    end
+    lda = Int64(max(1, stride(A, 2)))
+    ldb = Int64(max(1, stride(B, 2)))
+    ldc = Int64(max(1, stride(C, 2)))
+    alpha_r = _get_scalar_ref!(backend.cache, T, α)
+    beta_r = _get_scalar_ref!(backend.cache, T, β)
+    h = CUDA.cuBLAS.handle()
+    GC.@preserve alpha_r beta_r begin
+        _cublas_gemm_call!(h, Int64(m), Int64(n), Int64(k), alpha_r, A, lda, B, ldb, beta_r, C, ldc, T)
+    end
+    return C
+end
+
+@inline _is_cu_backed(::CuArray) = true
+@inline _is_cu_backed(x::AbstractArray) = (p = parent(x); p !== x && _is_cu_backed(p))
+@inline _is_cu_backed(_) = false
+
+function MPSKit._mat_mul!(
+        C::AbstractMatrix{T}, A::AbstractMatrix{T}, B::AbstractMatrix{T},
+        α, β, backend::CachedCuTENSORBackend,
+    ) where {T <: _CublasGemmFloat}
+    return if _is_cu_backed(C) && _is_cu_backed(A) && _is_cu_backed(B)
+        _cublas_gemm!(C, A, B, α, β, backend)
+    else
+        LinearAlgebra.mul!(C, A, B, α, β)
+    end
+end
+
+function MPSKit._block_mul!(
+        tC::TensorMap, tA::TensorMap, tB::TensorMap, backend::CachedCuTENSORBackend,
+    )
+    T = scalartype(tC)
+    if !(
+            T <: _CublasGemmFloat && scalartype(tA) === T && scalartype(tB) === T &&
+                tC.data isa CuArray && tA.data isa CuArray && tB.data isa CuArray
+        )
+        return LinearAlgebra.mul!(tC, tA, tB)
+    end
+    TensorKit.compose(space(tA), space(tB)) == space(tC) ||
+        throw(TensorKit.SpaceMismatch(lazy"$(space(tC)) ≠ $(space(tA)) * $(space(tB))"))
+    iterC = blocks(tC)
+    iterA = blocks(tA)
+    iterB = blocks(tB)
+    nextA = iterate(iterA)
+    nextB = iterate(iterB)
+    nextC = iterate(iterC)
+    while !isnothing(nextC)
+        (cC, C), stateC = nextC
+        if !isnothing(nextA) && !isnothing(nextB)
+            (cA, A), stateA = nextA
+            (cB, B), stateB = nextB
+            if cA == cC && cB == cC
+                _cublas_gemm!(C, A, B, true, false, backend)
+                nextA = iterate(iterA, stateA)
+                nextB = iterate(iterB, stateB)
+                nextC = iterate(iterC, stateC)
+            elseif cA < cC
+                nextA = iterate(iterA, stateA)
+            elseif cB < cC
+                nextB = iterate(iterB, stateB)
+            else
+                _zero_cu_matrix!(C)
+                nextC = iterate(iterC, stateC)
+            end
+        else
+            _zero_cu_matrix!(C)
+            nextC = iterate(iterC, stateC)
+        end
+    end
+    return tC
+end
+
+# Rebind operator backend and/or scratch allocator cleanly.
+_with_backend_and_allocator(op, backend, ws_alloc) = op
+function _with_backend_and_allocator(op::MPSKit.PrecomputedDerivative, backend, ws_alloc)
+    return MPSKit.PrecomputedDerivative(op.leftenv, op.rightenv, backend, ws_alloc)
+end
+function _with_backend_and_allocator(op::MPSKit.MPODerivativeOperator, backend, ws_alloc)
+    return MPSKit.MPODerivativeOperator(op.leftenv, op.operators, op.rightenv, backend, ws_alloc)
+end
+function _with_backend_and_allocator(
+        op::MPSKit.JordanMPO_AC_Hamiltonian{O1, O2, O3}, backend, ws_alloc
+    ) where {O1, O2, O3}
+    A = ismissing(op.A) ? missing : _with_backend_and_allocator(op.A, backend, ws_alloc)
+    O3′ = ismissing(A) ? O3 : typeof(A)
+    return MPSKit.JordanMPO_AC_Hamiltonian{O1, O2, O3′}(
+        op.D, op.I, op.E, op.C, op.B, A, op.GL_I, op.GR_E, backend, ws_alloc
+    )
+end
+function _with_backend_and_allocator(
+        op::MPSKit.JordanMPO_AC2_Hamiltonian{O1, O2, O3, O4}, backend, ws_alloc
+    ) where {O1, O2, O3, O4}
+    AA = ismissing(op.AA) ? missing : _with_backend_and_allocator(op.AA, backend, ws_alloc)
+    O4′ = ismissing(AA) ? O4 : typeof(AA)
+    return MPSKit.JordanMPO_AC2_Hamiltonian{O1, O2, O3, O4′}(
+        op.II, op.IC, op.ID, op.CB, op.CA, op.AB, AA, op.BE, op.DE, op.EE,
+        op.GL_I, op.GR_E, backend, ws_alloc
+    )
+end
+
+const _UpgradeableBackend = Union{TensorOperations.DefaultBackend, TensorOperations.cuTENSORBackend}
+
+_upgrade_backend(op, backend) = op
+function _upgrade_backend(op::MPSKit.ScratchOutputOperator, backend)
+    op′ = _upgrade_backend(op.op, backend)
+    op′ === op.op && return op
+    return MPSKit.ScratchOutputOperator(op′, op.allocator, op.remaining)
+end
+function _upgrade_backend(
+        op::Union{
+            MPSKit.PrecomputedDerivative,
+            MPSKit.MPODerivativeOperator,
+            MPSKit.JordanMPO_AC_Hamiltonian,
+            MPSKit.JordanMPO_AC2_Hamiltonian,
+        },
+        backend,
+    )
+    op.backend isa _UpgradeableBackend || return op
+    return _with_backend_and_allocator(op, backend, op.allocator)
+end
+
+function MPSKit._with_cached_cutensor(op, x::TensorMap)
+    x.data isa CuArray || return op
+    isnothing(_cutensor_ext()) && return op
+    return _upgrade_backend(op, MPSKit.cached_cutensor_backend())
+end

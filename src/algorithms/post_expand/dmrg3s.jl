@@ -132,7 +132,7 @@ end
 
 function gauge!(
         ψ::AbstractFiniteMPS, pos::Int, ::Val{:right}, H, envs, AC, alg::DMRG3S;
-        normalize = true,
+        normalize = true, destroy::Bool = false,
         backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator()
     )
     El = leftenv(envs, pos, ψ)
@@ -161,7 +161,7 @@ end
 
 function gauge!(
         ψ::AbstractFiniteMPS, pos::Int, ::Val{:left}, H, envs, AC, alg::DMRG3S;
-        normalize = true,
+        normalize = true, destroy::Bool = false,
         backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator()
     )
     Er = rightenv(envs, pos, ψ)

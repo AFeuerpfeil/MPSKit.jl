@@ -301,12 +301,14 @@ _linetensors(psi::CView) = first(parent(psi.parent)).C
 # Gauging routines
 # ----------------
 @doc """
-    left_gauge(AC, [alg]) -> AL, C, ϵ
-    right_gauge(AC, [alg]) -> C, AR, ϵ
+    left_gauge(AC, [alg]; destroy = false) -> AL, C, ϵ
+    right_gauge(AC, [alg]; destroy = false) -> C, AR, ϵ
 
 Factor an updated center MPS tensor `AC` into left- or right-canonical form, `AC ≈ AL * C`
-(left, with `AL` left-isometric) or `AC ≈ C * AR` (right, with `AR` right-isometric), without
-modifying `AC`. `right_gauge` handles the MPS leg permutation internally, so `AR` is returned in
+(left, with `AL` left-isometric) or `AC ≈ C * AR` (right, with `AR` right-isometric). When
+`destroy = false` (default), `AC` is not modified; pass `destroy = true` when the caller no
+longer needs `AC` to factorize in place via `left_orth!`/`right_orth!`/`svd_trunc!` without
+copying `AC`. `right_gauge` handles the MPS leg permutation internally, so `AR` is returned in
 standard MPS-tensor form.
 
 `alg` selects the factorization and defaults to a (positive) QR/LQ center-move that preserves the virtual bond.
@@ -320,37 +322,40 @@ factorized tensor drops by exactly `ϵ²`.
 left_gauge
 @doc (@doc left_gauge) right_gauge
 
-left_gauge(AC) = left_gauge(AC, Defaults.alg_orth())
-function left_gauge(AC, alg)
-    AL, C = left_orth(AC; alg)
+left_gauge(AC; destroy::Bool = false) = left_gauge(AC, Defaults.alg_orth(); destroy)
+function left_gauge(AC, alg; destroy::Bool = false)
+    AL, C = destroy ? left_orth!(AC; alg) : left_orth(AC; alg)
     return AL, C, zero(real(scalartype(AC)))
 end
-function left_gauge(AC, alg::MatrixAlgebraKit.TruncatedAlgorithm)
-    U, S, Vᴴ, ϵ = svd_trunc(AC, alg)
+function left_gauge(AC, alg::MatrixAlgebraKit.TruncatedAlgorithm; destroy::Bool = false)
+    U, S, Vᴴ, ϵ = destroy ? svd_trunc!(AC, alg) : svd_trunc(AC, alg)
     C = LinearAlgebra.lmul!(S, Vᴴ) # C = S * Vᴴ, matching `LeftOrthViaSVD`
     return U, C, ϵ
 end
 
-right_gauge(AC) = right_gauge(AC, Defaults.alg_orth())
-function right_gauge(AC, alg)
-    C, AR = right_orth(_transpose_tail(AC); alg)
+right_gauge(AC; destroy::Bool = false) = right_gauge(AC, Defaults.alg_orth(); destroy)
+function right_gauge(AC, alg; destroy::Bool = false)
+    AC_tail = _transpose_tail(AC)
+    C, AR = destroy ? right_orth!(AC_tail; alg) : right_orth(AC_tail; alg)
     return C, _transpose_front(AR), zero(real(scalartype(AC)))
 end
-function right_gauge(AC, alg::MatrixAlgebraKit.TruncatedAlgorithm)
-    U, S, Vᴴ, ϵ = svd_trunc(_transpose_tail(AC), alg)
+function right_gauge(AC, alg::MatrixAlgebraKit.TruncatedAlgorithm; destroy::Bool = false)
+    AC_tail = _transpose_tail(AC)
+    U, S, Vᴴ, ϵ = destroy ? svd_trunc!(AC_tail, alg) : svd_trunc(AC_tail, alg)
     C = LinearAlgebra.rmul!(U, S) # C = U * S, matching `RightOrthViaSVD`
     return C, _transpose_front(Vᴴ), ϵ
 end
 
 @doc """
-    left_gauge!(ψ, pos, AC, [alg]; normalize = false) -> ψ, ϵ
-    right_gauge!(ψ, pos, AC, [alg]; normalize = false) -> ψ, ϵ
+    left_gauge!(ψ, pos, AC, [alg]; normalize = false, destroy = false) -> ψ, ϵ
+    right_gauge!(ψ, pos, AC, [alg]; normalize = false, destroy = false) -> ψ, ϵ
 
 Gauge an updated center tensor `AC` at site `pos` and install it into `ψ` in one step: factor
 `AC` with [`left_gauge`](@ref) / [`right_gauge`](@ref) and write the canonical tensors back,
 shifting the gauge center past `pos` (to the right for `left_gauge!`, to the left for
-`right_gauge!`). `alg` is forwarded to [`left_gauge`](@ref) / [`right_gauge`](@ref) and hence may
-be a [`TruncatedAlgorithm`](@extref MatrixAlgebraKit.TruncatedAlgorithm) to truncate the bond.
+`right_gauge!`). `alg` and `destroy` are forwarded to [`left_gauge`](@ref) / [`right_gauge`](@ref)
+and hence `alg` may be a [`TruncatedAlgorithm`](@extref MatrixAlgebraKit.TruncatedAlgorithm) to
+truncate the bond, and `destroy = true` permits overwriting `AC` in place.
 
 By default the factors are installed as-is. Pass `normalize = true` to renormalize the bond
 tensor, so `ψ` stays normalized after a local update that changed its norm.
@@ -361,26 +366,32 @@ values from a truncated SVD gauge, or `0` for a norm-preserving QR gauge.
 left_gauge!
 @doc (@doc left_gauge!) right_gauge!
 
-function left_gauge!(ψ::AbstractFiniteMPS, pos::Int, AC, alg = Defaults.alg_orth(); normalize::Bool = false)
-    AL, C, ϵ = left_gauge(AC, alg)
+function left_gauge!(
+        ψ::AbstractFiniteMPS, pos::Int, AC, alg = Defaults.alg_orth();
+        normalize::Bool = false, destroy::Bool = false
+    )
+    AL, C, ϵ = left_gauge(AC, alg; destroy)
     normalize && normalize!(C)
     ψ.AC[pos] = (AL, C)
     return ψ, ϵ
 end
-function right_gauge!(ψ::AbstractFiniteMPS, pos::Int, AC, alg = Defaults.alg_orth(); normalize::Bool = false)
-    C, AR, ϵ = right_gauge(AC, alg)
+function right_gauge!(
+        ψ::AbstractFiniteMPS, pos::Int, AC, alg = Defaults.alg_orth();
+        normalize::Bool = false, destroy::Bool = false
+    )
+    C, AR, ϵ = right_gauge(AC, alg; destroy)
     normalize && normalize!(C)
     ψ.AC[pos] = (C, AR)
     return ψ, ϵ
 end
 
 @doc """
-    gauge!(ψ, pos, direction, AC, [alg]; normalize = false) -> ψ, ϵ
+    gauge!(ψ, pos, direction, AC, [alg]; normalize = false, destroy = false) -> ψ, ϵ
 
 Direction-dispatching wrapper around [`left_gauge!`](@ref) / [`right_gauge!`](@ref): gauge an
 updated center tensor `AC` at site `pos` and install it into `ψ`, shifting the gauge center past
-`pos` to the right for `direction = Val(:right)` and to the left for `Val(:left)`. `alg` and
-`normalize` are forwarded unchanged, and the truncation error `ϵ` is returned as-is.
+`pos` to the right for `direction = Val(:right)` and to the left for `Val(:left)`. `alg`,
+`normalize`, and `destroy` are forwarded unchanged, and the truncation error `ϵ` is returned as-is.
 """
 function gauge!(ψ::AbstractFiniteMPS, pos::Int, ::Val{Dir}, AC, alg = Defaults.alg_orth(); kwargs...) where {Dir}
     Dir === :right && return left_gauge!(ψ, pos, AC, alg; kwargs...)

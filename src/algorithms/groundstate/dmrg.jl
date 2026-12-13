@@ -159,10 +159,10 @@ function local_update!(
 
     alg_gauge = _update_alg_gauge(alg.alg_gauge, iter, ϵ_global)
 
-    # 3. gauge
+    # 3. gauge (`AC′` is freshly owned solver output and unused afterwards)
     ψ, ϵ_trunc = @timeit timeroutput "gauge" gauge!(
         ψ, site, direction, O, envs, AC′, alg_gauge;
-        normalize = true, alg.backend, allocator
+        normalize = true, destroy = true, alg.backend, allocator
     )
 
     # 4. bookkeeping: measured contraction factor per matvec, kept a strict contraction in (0, 1)
