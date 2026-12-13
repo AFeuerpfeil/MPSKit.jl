@@ -5,6 +5,7 @@ using Adapt
 using CUDA, cuTENSOR
 using TensorKit
 using TensorOperations
+using VectorInterface
 using MPSKit
 
 const CuVecF32 = CuVector{Float32, CUDA.DeviceMemory}
@@ -54,6 +55,25 @@ function TensorOperations.tensoradd!(
         C, A, pA, conjA, α, β, MPSKit.cached_cutensor_backend(), allocator
     )
 end
+
+struct _AllocatingCaptureOp{O} <: MPSKit.DerivativeOperator
+    op::O
+end
+function (w::_AllocatingCaptureOp)(x)
+    tmp = CUDA.zeros(Float32, 1)
+    y = w.op(x)
+    CUDA.unsafe_free!(tmp)
+    return y
+end
+function MPSKit.apply_into_scratch(w::_AllocatingCaptureOp, x, out)
+    tmp = CUDA.zeros(Float32, 1)
+    y = MPSKit.apply_into_scratch(w.op, x, out)
+    CUDA.unsafe_free!(tmp)
+    return y
+end
+TensorKit.domain(w::_AllocatingCaptureOp) = TensorKit.domain(w.op)
+TensorKit.codomain(w::_AllocatingCaptureOp) = TensorKit.codomain(w.op)
+VectorInterface.scalartype(w::_AllocatingCaptureOp) = VectorInterface.scalartype(w.op)
 
 function _make_random_mpo_cpu(rng, L, P, D_mpo, ::Type{T}) where {T}
     V1 = P isa ComplexSpace ? ℂ^1 : U1Space(0 => 1)
@@ -201,6 +221,15 @@ end
         MPSKit._mat_mul!(M_out, transpose(M1), M2, 1f0, 0f0, cb_al)
         @test maximum(abs, Array(M_out) .- (transpose(Array(M1)) * Array(M2))) < 1f-5
 
+        # _custrided with CUDABufferAllocator (e.g. Trivial blas_contract! -> tensoradd!)
+        cu_buf_alloc = TensorOperations.CUDABufferAllocator(; memory = CUDA.DeviceMemory)
+        S3_in = TensorKit.StridedView(CuArray(randn(MersenneTwister(9), Float32, 3, 4, 2)))
+        S3_out = TensorKit.StridedView(CUDA.zeros(Float32, 4, 2, 3))
+        S3_ref = TensorKit.StridedView(CUDA.zeros(Float32, 4, 2, 3))
+        TensorOperations.tensoradd!(S3_ref, S3_in, ((2, 3, 1), ()), false, 1f0, 0f0, TensorOperations.cuTENSORBackend(), TensorOperations.DefaultAllocator())
+        TensorOperations.tensoradd!(S3_out, S3_in, ((2, 3, 1), ()), false, 1f0, 0f0, cb_al, cu_buf_alloc)
+        @test maximum(abs, Array(S3_out) .- Array(S3_ref)) < 1f-5
+
         MPSKit.release!(cb)
         MPSKit.release!(cb_al)
     end
@@ -258,6 +287,84 @@ end
             @test maximum(abs, Array(g_mix(ac2_j).data) .- y_j_ref) < 1f-5
         finally
             MPSKit.release!(g_mix)
+        end
+    end
+
+    @testset "GraphCapturedOperator rejects MEM_ALLOC/MEM_FREE nodes & preserves clean capture" begin
+        rng = MersenneTwister(5678)
+        alloc_fn(x) = _AllocatingCaptureOp(x)
+        P_t, D_t = ℂ^2, ℂ^8
+        ψ_t = adapt(CuVecF32, FiniteMPS(randn, Float32, 4, P_t, D_t))
+        h2_t = TensorMap(randn(rng, Float32, 4, 4), P_t ⊗ P_t ← P_t ⊗ P_t)
+        H_t = adapt(CuVecF32, FiniteMPOHamiltonian(
+            fill(P_t, 4), [(i, i + 1) => h2_t for i in 1:3]..., (1, 3) => h2_t, (2, 4) => h2_t, (1, 4) => h2_t
+        ))
+        envs_t = environments(ψ_t, H_t, ψ_t)
+        alloc_t = MPSKit.default_allocator(ψ_t, MPSKit.SerialScheduler())
+        op_clean = MPSKit.AC2_hamiltonian(2, ψ_t, H_t, ψ_t, envs_t; allocator = alloc_t)
+        ac2_t = MPSKit.AC2(ψ_t, 2; kind = :ACAR)
+        y_clean_ref = Array(op_clean(ac2_t).data)
+
+        # Clean Trivial JordanMPO_AC2_Hamiltonian still captures cleanly
+        g_clean = MPSKit.graph_captured_operator(op_clean, ac2_t)
+        try
+            @test g_clean.active[]
+            @test maximum(abs, Array(g_clean(ac2_t).data) .- y_clean_ref) < 1f-5
+        finally
+            MPSKit.release!(g_clean)
+        end
+
+        # Operator allocating inside capture records MEM_ALLOC/MEM_FREE -> rejected cleanly with zero warnings
+        op_alloc = alloc_fn(MPSKit._with_cached_cutensor(op_clean, ac2_t))
+        g_alloc = MPSKit.graph_captured_operator(op_alloc, ac2_t)
+        try
+            GC.gc()
+            CUDA.synchronize()
+            @test !g_alloc.active[]
+            @test isnothing(g_alloc.graph_exec)
+            @test maximum(abs, Array(g_alloc(ac2_t).data) .- y_clean_ref) < 1f-5
+        finally
+            MPSKit.release!(g_alloc)
+        end
+
+        # U1Irrep PrecomputedAC2Derivative still captures cleanly
+        P_u1 = U1Space(-1 => 1, 0 => 1, 1 => 1)
+        D_u1 = U1Space(-1 => 4, 0 => 8, 1 => 4)
+        Dmpo_u1 = U1Space(-1 => 1, 0 => 2, 1 => 1)
+        ψ_u1 = adapt(CuVecF32, FiniteMPS(randn, Float32, 6, P_u1, D_u1))
+        O_u1 = adapt(CuVecF32, _make_random_mpo_cpu(rng, 6, P_u1, Dmpo_u1, Float32))
+        envs_u1 = environments(ψ_u1, O_u1, ψ_u1)
+        alloc_u1 = MPSKit.default_allocator(ψ_u1, MPSKit.SerialScheduler())
+        op_u1_pre = MPSKit.AC2_hamiltonian(3, ψ_u1, O_u1, ψ_u1, envs_u1; allocator = alloc_u1)
+        ac2_u1 = MPSKit.AC2(ψ_u1, 3; kind = :ACAR)
+        y_u1_pre_ref = Array(op_u1_pre(ac2_u1).data)
+        g_u1_pre = MPSKit.graph_captured_operator(op_u1_pre, ac2_u1)
+        try
+            @test g_u1_pre.active[]
+            @test maximum(abs, Array(g_u1_pre(ac2_u1).data) .- y_u1_pre_ref) < 1f-5
+        finally
+            MPSKit.release!(g_u1_pre)
+        end
+
+        # U1Irrep JordanMPO_AC2_Hamiltonian with CachedCuTENSORBackend:
+        # TensorKit.mul! allocates CuRefValues -> runtime MEM_ALLOC guard rejects cleanly (`active[] == false`), exact parity.
+        h2_u1 = randn(rng, Float32, P_u1 ⊗ P_u1 ← P_u1 ⊗ P_u1)
+        H_u1 = adapt(CuVecF32, FiniteMPOHamiltonian(
+            fill(P_u1, 4), [(i, i + 1) => h2_u1 for i in 1:3]..., (1, 3) => h2_u1, (2, 4) => h2_u1, (1, 4) => h2_u1
+        ))
+        ψ_u1_j = adapt(CuVecF32, FiniteMPS(randn, Float32, 4, P_u1, D_u1))
+        envs_u1_j = environments(ψ_u1_j, H_u1, ψ_u1_j)
+        op_u1_j = MPSKit.AC2_hamiltonian(2, ψ_u1_j, H_u1, ψ_u1_j, envs_u1_j; allocator = alloc_u1)
+        ac2_u1_j = MPSKit.AC2(ψ_u1_j, 2; kind = :ACAR)
+        op_u1_j_cached = MPSKit._with_cached_cutensor(op_u1_j, ac2_u1_j)
+        y_u1_j_ref = Array(op_u1_j_cached(ac2_u1_j).data)
+        g_u1_j = MPSKit.graph_captured_operator(op_u1_j_cached, ac2_u1_j)
+        try
+            @test !g_u1_j.active[]
+            @test isnothing(g_u1_j.graph_exec)
+            @test maximum(abs, Array(g_u1_j(ac2_u1_j).data) .- y_u1_j_ref) < 1f-5
+        finally
+            MPSKit.release!(g_u1_j)
         end
     end
 end

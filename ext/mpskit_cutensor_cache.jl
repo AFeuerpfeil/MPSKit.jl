@@ -57,10 +57,18 @@ function _get_scalar_ref!(cache::CuTensorPlanCache, ::Type{T}, val) where {T <: 
         ref = get(cache.scalar_refs, key, nothing)
         !isnothing(ref) && return ref
     end
-    ref = CUDA.CuRef{T}(v)
-    # Wait for the async H2D scalar upload before another stream can read this shared ref.
     capturing = isdefined(CUDA, :is_capturing) && CUDA.is_capturing()
-    capturing || CUDA.synchronize(CUDA.stream())
+    ref = if capturing
+        CUDA.CuRef{T}(v)
+    else
+        # Allocate and synchronize on default_stream() so `ref.buf` is never tied to a short-lived
+        # capture stream that may be finalized before `ref`, and is immediately visible to all streams.
+        CUDA.stream!(CUDA.default_stream()) do
+            r = CUDA.CuRef{T}(v)
+            CUDA.synchronize(CUDA.default_stream())
+            r
+        end
+    end
     return @lock cache.lock begin
         existing = get(cache.scalar_refs, key, nothing)
         !isnothing(existing) && return existing
@@ -358,6 +366,11 @@ function _cached_tensortrace!(
     return C
 end
 
+@inline function _to_custrided(ext::Module, A::AbstractArray, ::MPSKit.BufferAllocator)
+    return A isa ext.CuStridedView ? (A, true) : ext._custrided(A, TensorOperations.DefaultAllocator())
+end
+@inline _to_custrided(ext::Module, A::AbstractArray, allocator) = ext._custrided(A, allocator)
+
 function TensorOperations.tensoradd!(
         C::AbstractArray, A::AbstractArray, pA::TensorOperations.Index2Tuple, conjA::Bool,
         α::Number, β::Number, backend::CachedCuTENSORBackend,
@@ -369,8 +382,8 @@ function TensorOperations.tensoradd!(
             C, A, pA, conjA, α, β, TensorOperations.DefaultBackend(), allocator
         )
     end
-    C_cuda, isview = ext._custrided(C, allocator)
-    A_cuda, = ext._custrided(A, allocator)
+    C_cuda, isview = _to_custrided(ext, C, allocator)
+    A_cuda, = _to_custrided(ext, A, allocator)
     _cached_tensoradd!(ext, C_cuda, A_cuda, pA, conjA, α, β, backend, allocator)
     isview || copy!(C, C_cuda.parent)
     return C
@@ -390,9 +403,9 @@ function TensorOperations.tensorcontract!(
             C, A, pA, conjA, B, pB, conjB, pAB, α, β, TensorOperations.DefaultBackend(), allocator
         )
     end
-    C_cuda, isview = ext._custrided(C, allocator)
-    A_cuda, = ext._custrided(A, allocator)
-    B_cuda, = ext._custrided(B, allocator)
+    C_cuda, isview = _to_custrided(ext, C, allocator)
+    A_cuda, = _to_custrided(ext, A, allocator)
+    B_cuda, = _to_custrided(ext, B, allocator)
     _cached_tensorcontract!(
         ext, C_cuda, A_cuda, pA, conjA, B_cuda, pB, conjB, pAB, α, β, backend, allocator
     )
@@ -412,8 +425,8 @@ function TensorOperations.tensortrace!(
             C, A, p, q, conjA, α, β, TensorOperations.DefaultBackend(), allocator
         )
     end
-    C_cuda, isview = ext._custrided(C, allocator)
-    A_cuda, = ext._custrided(A, allocator)
+    C_cuda, isview = _to_custrided(ext, C, allocator)
+    A_cuda, = _to_custrided(ext, A, allocator)
     _cached_tensortrace!(ext, C_cuda, A_cuda, p, q, conjA, α, β, backend, allocator)
     isview || copy!(C, C_cuda.parent)
     return C

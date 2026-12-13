@@ -59,6 +59,26 @@ mutable struct GraphCapturedOperator{O, X, Y, A, S} <: MPSKit.DerivativeOperator
     active::Base.RefValue{Bool}
 end
 
+function _graph_has_alloc_nodes(graph::CUDA.CuGraph)
+    cc = CUDA.CUDACore
+    count = Ref{Csize_t}(0)
+    cc.cuGraphGetNodes(graph, C_NULL, count)
+    n = Int(count[])
+    n == 0 && return false
+    handles = Vector{cc.CUgraphNode}(undef, n)
+    cc.cuGraphGetNodes(graph, handles, count)
+    n_actual = min(n, Int(count[]))
+    ntype = Ref{cc.CUgraphNodeType}()
+    for i in 1:n_actual
+        cc.cuGraphNodeGetType(handles[i], ntype)
+        t = ntype[]
+        if t == cc.CU_GRAPH_NODE_TYPE_MEM_ALLOC || t == cc.CU_GRAPH_NODE_TYPE_MEM_FREE
+            return true
+        end
+    end
+    return false
+end
+
 function GraphCapturedOperator(
         op, x_template::TensorMap;
         mode = CUDA.STREAM_CAPTURE_MODE_RELAXED,
@@ -116,6 +136,14 @@ function GraphCapturedOperator(
         end
         if isnothing(graph)
             @debug "GraphCapturedOperator: CUDA.capture returned nothing; falling back to uncaptured operator" op = typeof(op)
+        elseif _graph_has_alloc_nodes(graph)
+            @debug "GraphCapturedOperator: rejecting graph with MEM_ALLOC/MEM_FREE nodes; falling back to uncaptured execution" op = typeof(op)
+            y_cap[] = nothing
+            finalize(graph)
+            CUDA.synchronize(cap_stream)
+            empty!(ws_alloc)
+            empty!(out_alloc)
+            active[] = false
         else
             exec = CUDA.instantiate(graph)
             if isdefined(CUDA, :upload)
