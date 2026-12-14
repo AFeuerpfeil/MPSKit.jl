@@ -37,6 +37,12 @@ const CuVecCF32 = CuVector{ComplexF32, CUDA.DeviceMemory}
         _, x_kv = MPSKit._wrap_krylov_problem(identity, x_gpu)
         _, y_kv = MPSKit._wrap_krylov_problem(identity, y_gpu)
         @test x_kv isa ext_cuda.GPUKrylovVec
+        _, (b_pair, x_pair) = MPSKit._wrap_krylov_problem(identity, (x_gpu, y_gpu))
+        @test b_pair isa ext_cuda.GPUKrylovVec && x_pair isa ext_cuda.GPUKrylovVec
+        @test b_pair.weights === x_pair.weights
+        @test MPSKit._unwrap_krylov_vec([b_pair, x_pair]) isa Vector{typeof(x_gpu)}
+        @test isempty(MPSKit._unwrap_krylov_vec(typeof(b_pair)[]))
+        @test MPSKit._unwrap_krylov_vec(typeof(b_pair)[]) isa Vector{typeof(x_gpu)}
         if label == "SU2Irrep"
             @test x_kv.weights isa ext_cuda._KrylovBlockWeights
             @test x_kv.weights === y_kv.weights
@@ -252,6 +258,30 @@ const CuVecCF32 = CuVector{ComplexF32, CUDA.DeviceMemory}
                     @test y_off isa TensorMap
                     @test y_on isa TensorMap
                     @test maximum(abs, Array(y_on.data) .- Array(y_off.data)) < 1.0f-5
+                finally
+                    MPSKit.Defaults.set_graph_capture!(false)
+                end
+            end
+
+            # Direct KrylovKit.linsolve & KrylovKit.expintegrator on GPU with automatic routing
+            if label == "Trivial"
+                b_gpu = copy(ψ_gpu.AC[3])
+                b_cpu = copy(ψ_cpu.AC[3])
+                alg_gm = KrylovKit.GMRES(; tol = 1.0f-4, krylovdim = 12, maxiter = 6)
+                x_lin_cpu, _ = KrylovKit.linsolve(Hac_cpu, b_cpu, b_cpu, alg_gm, 12.0f0, -1.0f0)
+                try
+                    MPSKit.Defaults.set_graph_capture!(true)
+                    x_lin_gpu, info_lin = KrylovKit.linsolve(Hac_gpu, b_gpu, b_gpu, alg_gm, 12.0f0, -1.0f0)
+                    @test x_lin_gpu isa TensorMap
+                    @test info_lin.converged == 1
+                    @test maximum(abs, Array(x_lin_gpu.data) .- x_lin_cpu.data) < 1.0f-3
+
+                    alg_ei = KrylovKit.Lanczos(; tol = 1.0f-4, krylovdim = 10, maxiter = 2)
+                    y_ei_cpu, _ = KrylovKit.expintegrator(Hac_cpu, -0.05f0im, (b_cpu, 0.1f0 * b_cpu), alg_ei)
+                    y_ei_gpu, info_ei = KrylovKit.expintegrator(Hac_gpu, -0.05f0im, (b_gpu, 0.1f0 * b_gpu), alg_ei)
+                    @test y_ei_gpu isa TensorMap
+                    @test info_ei.converged == 1
+                    @test maximum(abs, Array(y_ei_gpu.data) .- y_ei_cpu.data) < 1.0f-4
                 finally
                     MPSKit.Defaults.set_graph_capture!(false)
                 end

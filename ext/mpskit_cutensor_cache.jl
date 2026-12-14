@@ -267,18 +267,129 @@ function _cached_cutensor_backend(; max_entries::Int = 512, shared::Bool = true)
     end
 end
 
+function _copy_convert_kernel!(dst, src, len::Int)
+    i = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
+    if i <= len
+        @inbounds dst[i] = convert(eltype(dst), src[i])
+    end
+    return nothing
+end
+
+@inline function _launch_copy_convert!(dst_arr::CuArray, src_vec, len::Int)
+    len == 0 && return nothing
+    threads = min(256, len)
+    blocks = cld(len, threads)
+    CUDA.@cuda threads = threads blocks = blocks _copy_convert_kernel!(
+        reshape(dst_arr, len), src_vec, len
+    )
+    return nothing
+end
+
+@inline function _is_dense_cu_strided(X)
+    P = X.parent
+    P isa CuArray || return false
+    (eltype(X) <: Real || X.op === identity) || return false
+    expected = 1
+    for (s, st) in zip(size(X), strides(X))
+        if s > 1
+            st == expected || return false
+            expected *= s
+        end
+    end
+    len = length(X)
+    return len == 0 || (X.offset >= 0 && X.offset + len <= length(P))
+end
+
+@inline function _alloc_cu_temp(
+        ::Type{T}, sz::NTuple{N, Int}, ::Type{M}, allocator::TensorOperations.BufferAllocator{<:CuArray}
+    ) where {T, N, M}
+    return TensorOperations.tensoralloc(CuArray{T, N}, sz, Val(true), allocator), true
+end
+@inline function _alloc_cu_temp(::Type{T}, sz::NTuple{N, Int}, ::Type{M}, allocator) where {T, N, M}
+    return CuArray{T, N, M}(undef, sz), false
+end
+@inline function _free_cu_temp(arr::CuArray, from_buf::Bool, allocator)
+    if from_buf
+        TensorOperations.tensorfree!(arr, allocator)
+    else
+        CUDA.unsafe_free!(arr)
+    end
+    return nothing
+end
+
+function _promote_cu_strided_operand(
+        ext::Module, X, ::Type{TC}, backend::CachedCuTENSORBackend, allocator,
+    ) where {TC}
+    M = _memory_type(X.parent)
+    sz = size(X)
+    len = length(X)
+    dst_arr, dst_buf = _alloc_cu_temp(TC, sz, M, allocator)
+    try
+        if len > 0
+            if _is_dense_cu_strided(X)
+                P_vec = reshape(X.parent, length(X.parent))
+                src_vec = view(P_vec, (X.offset + 1):(X.offset + len))
+                _launch_copy_convert!(dst_arr, src_vec, len)
+            else
+                TX = eltype(X)
+                tmp_tx, tmp_buf = _alloc_cu_temp(TX, sz, M, allocator)
+                try
+                    _cached_tensoradd!(
+                        ext, TensorKit.StridedView(tmp_tx), X,
+                        (ntuple(identity, ndims(X)), ()), false,
+                        one(TX), zero(TX), backend, allocator,
+                    )
+                    _launch_copy_convert!(dst_arr, reshape(tmp_tx, len), len)
+                finally
+                    _free_cu_temp(tmp_tx, tmp_buf, allocator)
+                end
+            end
+        end
+    catch
+        _free_cu_temp(dst_arr, dst_buf, allocator)
+        rethrow()
+    end
+    return TensorKit.StridedView(dst_arr), dst_arr, dst_buf
+end
+
+@inline function _needs_add_promotion(ct::Module, is_perm::Bool, tA::DataType, tC::DataType)
+    tA === tC && return false
+    tbl = is_perm ? ct.permutation_compute_types : ct.elementwise_binary_compute_types
+    return !haskey(tbl, (tA, tC)) && promote_type(tA, tC) === tC
+end
+
+@inline function _needs_contract_promotion(ct::Module, tA::DataType, tB::DataType, tC::DataType)
+    (tA === tC && tB === tC) && return false
+    return !haskey(ct.contraction_compute_types, (tA, tB, tC)) &&
+        promote_type(tA, tB) <: tC
+end
+
+@inline function _needs_trace_promotion(ct::Module, tA::DataType, tC::DataType)
+    tA === tC && return false
+    return !haskey(ct.reduction_compute_types, (tA, tC)) && promote_type(tA, tC) === tC
+end
+
 function _cached_tensoradd!(
         ext::Module, C, A, pA::TensorOperations.Index2Tuple, conjA::Bool,
         α::Number, β::Number, backend::CachedCuTENSORBackend, allocator,
     )
+    ct = ext.cuTENSOR
+    is_perm = iszero(β)
+    if (C isa ext.CuStridedView && A isa ext.CuStridedView) &&
+            _needs_add_promotion(ct, is_perm, eltype(A), eltype(C))
+        A_p, A_arr, A_buf = _promote_cu_strided_operand(ext, A, eltype(C), backend, allocator)
+        return try
+            _cached_tensoradd!(ext, C, A_p, pA, conjA, α, β, backend, allocator)
+        finally
+            _free_cu_temp(A_arr, A_buf, allocator)
+        end
+    end
     if !(C isa ext.CuStridedView && A isa ext.CuStridedView) || isempty(C) || isempty(A)
         return TensorOperations.tensoradd!(
             C, A, pA, conjA, α, β, TensorOperations.cuTENSORBackend(), allocator
         )
     end
-    ct = ext.cuTENSOR
     opA = _cutensor_op(ct, A, conjA)
-    is_perm = iszero(β)
     op_tag = is_perm ? _OP_TAG_PERMUTE : _OP_TAG_BINARY
     key = (
         _cuda_ctx_id(), _cuda_stream_id(), op_tag,
@@ -315,13 +426,44 @@ function _cached_tensorcontract!(
         pAB::TensorOperations.Index2Tuple,
         α::Number, β::Number, backend::CachedCuTENSORBackend, allocator,
     )
+    ct = ext.cuTENSOR
+    if (C isa ext.CuStridedView && A isa ext.CuStridedView && B isa ext.CuStridedView) &&
+            _needs_contract_promotion(ct, eltype(A), eltype(B), eltype(C))
+        TC = eltype(C)
+        if eltype(A) !== TC && eltype(B) !== TC
+            A_p, A_arr, A_buf = _promote_cu_strided_operand(ext, A, TC, backend, allocator)
+            return try
+                B_p, B_arr, B_buf = _promote_cu_strided_operand(ext, B, TC, backend, allocator)
+                try
+                    _cached_tensorcontract!(ext, C, A_p, pA, conjA, B_p, pB, conjB, pAB, α, β, backend, allocator)
+                finally
+                    _free_cu_temp(B_arr, B_buf, allocator)
+                end
+            finally
+                _free_cu_temp(A_arr, A_buf, allocator)
+            end
+        elseif eltype(A) !== TC
+            A_p, A_arr, A_buf = _promote_cu_strided_operand(ext, A, TC, backend, allocator)
+            return try
+                _cached_tensorcontract!(ext, C, A_p, pA, conjA, B, pB, conjB, pAB, α, β, backend, allocator)
+            finally
+                _free_cu_temp(A_arr, A_buf, allocator)
+            end
+        else
+            B_p, B_arr, B_buf = _promote_cu_strided_operand(ext, B, TC, backend, allocator)
+            return try
+                _cached_tensorcontract!(ext, C, A, pA, conjA, B_p, pB, conjB, pAB, α, β, backend, allocator)
+            finally
+                _free_cu_temp(B_arr, B_buf, allocator)
+            end
+        end
+    end
     if !(C isa ext.CuStridedView && A isa ext.CuStridedView && B isa ext.CuStridedView) ||
             isempty(C) || isempty(A) || isempty(B)
         return TensorOperations.tensorcontract!(
             C, A, pA, conjA, B, pB, conjB, pAB, α, β, TensorOperations.cuTENSORBackend(), allocator
         )
     end
-    ct = ext.cuTENSOR
     opA = _cutensor_op(ct, A, conjA)
     opB = _cutensor_op(ct, B, conjB)
     key = (
@@ -350,12 +492,21 @@ function _cached_tensortrace!(
         ext::Module, C, A, p::TensorOperations.Index2Tuple, q::TensorOperations.Index2Tuple,
         conjA::Bool, α::Number, β::Number, backend::CachedCuTENSORBackend, allocator,
     )
+    ct = ext.cuTENSOR
+    if (C isa ext.CuStridedView && A isa ext.CuStridedView) &&
+            _needs_trace_promotion(ct, eltype(A), eltype(C))
+        A_p, A_arr, A_buf = _promote_cu_strided_operand(ext, A, eltype(C), backend, allocator)
+        return try
+            _cached_tensortrace!(ext, C, A_p, p, q, conjA, α, β, backend, allocator)
+        finally
+            _free_cu_temp(A_arr, A_buf, allocator)
+        end
+    end
     if !(C isa ext.CuStridedView && A isa ext.CuStridedView) || isempty(C) || isempty(A)
         return TensorOperations.tensortrace!(
             C, A, p, q, conjA, α, β, TensorOperations.cuTENSORBackend(), allocator
         )
     end
-    ct = ext.cuTENSOR
     opA = _cutensor_op(ct, A, conjA)
     key = (
         _cuda_ctx_id(), _cuda_stream_id(), _OP_TAG_TRACE,
@@ -577,6 +728,11 @@ function _needs_plan_backend(op::MPSKit.JordanMPO_AC2_Hamiltonian)
     return op.backend isa _PlanUpgradeableBackend ||
         (!ismissing(op.AA) && _needs_plan_backend(op.AA))
 end
+_needs_plan_backend(op::MPSKit.SingleTransferMatrix) = op.backend isa _PlanUpgradeableBackend
+_needs_plan_backend(op::MPSKit.ProductTransferMatrix) = any(_needs_plan_backend, op.tms)
+_needs_plan_backend(op::MPSKit.RegTransferMatrix) = _needs_plan_backend(op.tm)
+_needs_plan_backend(op::MPSKit.LinearCombination) = any(_needs_plan_backend, op.opps)
+_needs_plan_backend(op::MPSKit.LazySum) = any(_needs_plan_backend, op.ops)
 
 # Rebind operator backend and/or scratch allocator cleanly, preserving custom backends and cached plans.
 _with_backend_and_allocator(op, backend, ws_alloc) = op
@@ -610,6 +766,33 @@ end
 function _with_backend_and_allocator(op::MPSKit.JordanMPO_AC2_Hamiltonian, backend, ws_alloc)
     AA = ismissing(op.AA) ? missing : _with_backend_and_allocator(op.AA, backend, ws_alloc)
     return MPSKit._rebind(op, _pick_backend(op.backend, backend), ws_alloc, AA)
+end
+function _with_backend_and_allocator(op::MPSKit.SingleTransferMatrix, backend, ws_alloc)
+    return MPSKit.SingleTransferMatrix(
+        op.above, op.middle, op.below, op.isflipped, _pick_backend(op.backend, backend), ws_alloc
+    )
+end
+function _with_backend_and_allocator(op::MPSKit.ProductTransferMatrix, backend, ws_alloc)
+    isempty(op.tms) && return op
+    return MPSKit.ProductTransferMatrix(
+        map(tm -> _with_backend_and_allocator(tm, backend, ws_alloc), op.tms)
+    )
+end
+function _with_backend_and_allocator(op::MPSKit.RegTransferMatrix, backend, ws_alloc)
+    return MPSKit.RegTransferMatrix(
+        _with_backend_and_allocator(op.tm, backend, ws_alloc), op.lvec, op.rvec
+    )
+end
+function _with_backend_and_allocator(op::MPSKit.LinearCombination, backend, ws_alloc)
+    return MPSKit.LinearCombination(
+        map(o -> _with_backend_and_allocator(o, backend, ws_alloc), op.opps), op.coeffs
+    )
+end
+function _with_backend_and_allocator(op::MPSKit.LazySum{O}, backend, ws_alloc) where {O}
+    ops′ = map(o -> _with_backend_and_allocator(o, backend, ws_alloc), op.ops)
+    return O <: MPSKit.DerivativeOrMultiplied && !(eltype(ops′) <: MPSKit.DerivativeOrMultiplied) ?
+        MPSKit.LazySum{MPSKit.DerivativeOrMultiplied}(ops′) :
+        MPSKit.LazySum(ops′)
 end
 
 _upgrade_backend(op, backend) = op
@@ -655,6 +838,32 @@ function _upgrade_backend(op::MPSKit.JordanMPO_AC2_Hamiltonian, backend)
     needs_child = !ismissing(op.AA) && _upgrade_backend(op.AA, backend) !== op.AA
     (needs_self || needs_child) || return op
     return _with_backend_and_allocator(op, backend, op.allocator)
+end
+function _upgrade_backend(op::MPSKit.SingleTransferMatrix, backend)
+    op.backend isa _UpgradeableBackend || return op
+    return _with_backend_and_allocator(op, backend, op.allocator)
+end
+function _upgrade_backend(op::MPSKit.ProductTransferMatrix, backend)
+    isempty(op.tms) && return op
+    tms′ = map(tm -> _upgrade_backend(tm, backend), op.tms)
+    all(splat(===), zip(tms′, op.tms)) && return op
+    return MPSKit.ProductTransferMatrix(tms′)
+end
+function _upgrade_backend(op::MPSKit.RegTransferMatrix, backend)
+    tm′ = _upgrade_backend(op.tm, backend)
+    return tm′ === op.tm ? op : MPSKit.RegTransferMatrix(tm′, op.lvec, op.rvec)
+end
+function _upgrade_backend(op::MPSKit.LinearCombination, backend)
+    opps′ = map(o -> _upgrade_backend(o, backend), op.opps)
+    return all(splat(===), zip(opps′, op.opps)) ? op : MPSKit.LinearCombination(opps′, op.coeffs)
+end
+function _upgrade_backend(op::MPSKit.LazySum{O}, backend) where {O}
+    isempty(op.ops) && return op
+    ops′ = map(o -> _upgrade_backend(o, backend), op.ops)
+    all(splat(===), zip(ops′, op.ops)) && return op
+    return O <: MPSKit.DerivativeOrMultiplied && !(eltype(ops′) <: MPSKit.DerivativeOrMultiplied) ?
+        MPSKit.LazySum{MPSKit.DerivativeOrMultiplied}(ops′) :
+        MPSKit.LazySum(ops′)
 end
 
 function MPSKit._with_cached_cutensor(op, x::TensorMap)

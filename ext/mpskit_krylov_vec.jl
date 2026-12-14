@@ -362,6 +362,7 @@ end
 
 @inline (op::GPUKrylovOperator)(v::GPUKrylovVec) = GPUKrylovVec(op.op(v.tensor), op.weights)
 @inline (op::GPUKrylovOperator)(v::GPUKrylovVec, t::Number) = GPUKrylovVec(op.op(v.tensor, t), op.weights)
+@inline (op::GPUKrylovOperator)(v::GPUKrylovVec, flag::Val) = GPUKrylovVec(op.op(v.tensor, flag), op.weights)
 
 TensorKit.domain(op::GPUKrylovOperator) = TensorKit.domain(op.op)
 TensorKit.codomain(op::GPUKrylovOperator) = TensorKit.codomain(op.op)
@@ -517,4 +518,29 @@ function MPSKit._wrap_krylov_problem(op, x₀::TensorMap)
     return GPUKrylovOperator(op, w), GPUKrylovVec(x₀, w)
 end
 
+function MPSKit._wrap_krylov_problem(op, vecs::Tuple{TensorMap, Vararg{TensorMap}})
+    all(_can_wrap_krylov_vec, vecs) || return (op, vecs)
+    v₁ = first(vecs)
+    sp₁ = TensorKit.space(v₁)
+    w₁ = _krylov_weights_for(v₁)
+    wrapped = map(vecs) do v
+        w = TensorKit.space(v) == sp₁ ? w₁ : _krylov_weights_for(v)
+        return GPUKrylovVec(v, w)
+    end
+    return GPUKrylovOperator(op, w₁), wrapped
+end
+
+function MPSKit._wrap_krylov_problem(op, b::KrylovKit.Block)
+    all(_can_wrap_krylov_vec, b.vec) || return (op, b)
+    v₁ = first(b.vec)
+    sp₁ = TensorKit.space(v₁)
+    w₁ = _krylov_weights_for(v₁)
+    wrapped = map(b.vec) do v
+        w = TensorKit.space(v) == sp₁ ? w₁ : _krylov_weights_for(v)
+        return GPUKrylovVec(v, w)
+    end
+    return GPUKrylovOperator(op, w₁), KrylovKit.Block(wrapped)
+end
+
 MPSKit._unwrap_krylov_vec(v::GPUKrylovVec) = v.tensor
+MPSKit._unwrap_krylov_vec(x::AbstractVector{<:GPUKrylovVec{T}}) where {T} = T[v.tensor for v in x]

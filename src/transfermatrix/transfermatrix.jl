@@ -1,5 +1,3 @@
-abstract type AbstractTransferMatrix end;
-
 # single site transfer
 struct SingleTransferMatrix{A <: AbstractTensorMap, B, C <: AbstractTensorMap, Bk, Al} <:
     AbstractTransferMatrix
@@ -121,6 +119,25 @@ end
 
 _scalartype(::Nothing) = Bool
 _scalartype(x) = scalartype(x)
+_scalartype(::Type{Nothing}) = Bool
+_scalartype(::Type{T}) where {T} = scalartype(T)
+
+function VectorInterface.scalartype(::Type{<:SingleTransferMatrix{A, B, C}}) where {A, B, C}
+    return promote_type(scalartype(A), _scalartype(B), scalartype(C))
+end
+function VectorInterface.scalartype(tm::ProductTransferMatrix)
+    return mapreduce(scalartype, promote_type, tm.tms; init = Bool)
+end
+function VectorInterface.scalartype(::Type{<:ProductTransferMatrix{T}}) where {T}
+    return isconcretetype(T) ? scalartype(T) : Any
+end
+function VectorInterface.scalartype(::Type{<:RegTransferMatrix{T, L, R}}) where {T, L, R}
+    T_tm = isconcretetype(T) ? scalartype(T) : Any
+    return promote_type(T_tm, scalartype(L), scalartype(R))
+end
+function VectorInterface.scalartype(tm::RegTransferMatrix)
+    return promote_type(scalartype(tm.tm), scalartype(tm.lvec), scalartype(tm.rvec))
+end
 
 # the scalar type of the transfer of `x`
 function _transfer_scalartype(x, O, A, Ab)

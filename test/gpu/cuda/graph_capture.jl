@@ -3,6 +3,7 @@ using Random
 using LinearAlgebra
 using Adapt
 using CUDA, cuTENSOR
+using KrylovKit
 using TensorKit
 using TensorOperations
 using VectorInterface
@@ -510,5 +511,169 @@ end
             ψ_gpu, O_gpu, DMRG2(; trunc = truncrank(4), maxiter = 1, tol = 1.0f-3, verbosity = 0)
         )
         @test isfinite(real(expectation_value(ψ_dmrg2, O_gpu, envs_dmrg2)))
+    end
+
+    @testset "PR A7: LazyGraphCapturedOperator, KrylovKit Routing, Promotion & TransferMatrix" begin
+        rng = MersenneTwister(7777)
+        P, D_mps, D_mpo, L, pos = ℂ^2, ℂ^8, ℂ^3, 4, 2
+        ψ_r = adapt(CuVecF32, FiniteMPS(randn, Float32, L, P, D_mps))
+        O_r = adapt(CuVecF32, _make_random_mpo_cpu(rng, L, P, D_mpo, Float32))
+        envs_r = environments(ψ_r, O_r, ψ_r)
+        alloc = MPSKit.default_allocator(ψ_r, MPSKit.SerialScheduler())
+        op_ac2 = MPSKit.AC2_hamiltonian(pos, ψ_r, O_r, ψ_r, envs_r; allocator = alloc)
+        ac2_r = MPSKit.AC2(ψ_r, pos; kind = :ACAR)
+
+        # 1. LazyGraphCapturedOperator lifecycle (capture_after = 1 & 2) + deterministic release!
+        for cap_after in (1, 2)
+            g = ext_cuda.LazyGraphCapturedOperator(
+                MPSKit._with_cached_cutensor(op_ac2, ac2_r), ac2_r; capture_after = cap_after
+            )
+            try
+                y_ref = Array(op_ac2(ac2_r).data)
+                for _ in 1:4
+                    empty!(alloc)
+                    y = MPSKit.apply_into_scratch(g, ac2_r, alloc)
+                    @test maximum(abs, Array(y.data) .- y_ref) < 1.0f-5
+                end
+                @test g.captures == 1
+                @test g.replays == 4 - cap_after
+                @test g.fallbacks == cap_after - 1
+                @test !isnothing(g.plan_backend)
+                pb_ref = g.plan_backend
+                MPSKit.release!(g)
+                @test isempty(pb_ref.cache.plans)
+            finally
+                MPSKit.release!(g)
+            end
+        end
+
+        # 2. Trait gating: excludes RegTransferMatrix, unprepared MPO_C_Hamiltonian, MultipliedOperator, LinearCombination, LazySum
+        H_heis = adapt(CuVecF32, FiniteMPOHamiltonian(
+            fill(ℂ^2, L), [(i, i + 1) => TensorMap(randn(rng, Float32, 4, 4), ℂ^2 ⊗ ℂ^2 ← ℂ^2 ⊗ ℂ^2) for i in 1:(L - 1)]
+        ))
+        envs_h = environments(ψ_r, H_heis, ψ_r)
+        H_c_unprep = MPSKit.C_hamiltonian(2, ψ_r, H_heis, ψ_r, envs_h; prepare = false)
+        H_ac_j = MPSKit.AC_hamiltonian(2, ψ_r, H_heis, ψ_r, envs_h; allocator = alloc)
+        unt = MPSKit.MultipliedOperator(H_ac_j, 2.0f0)
+        lc = MPSKit.LinearCombination((H_ac_j, H_ac_j), (1.0f0, 0.5f0))
+        ls = MPSKit.LazySum{MPSKit.DerivativeOrMultiplied}([unt, H_ac_j])
+        ψ_inf = adapt(CuVecF32, InfiniteMPS(randn, Float32, [ℂ^2], [ℂ^6]))
+        tm_inf = MPSKit.TransferMatrix(ψ_inf.AL, ψ_inf.AL; allocator = alloc)
+        reg_tm = MPSKit.regularize(tm_inf, l_LL(ψ_inf), r_LL(ψ_inf))
+
+        @test MPSKit._can_graph_capture(typeof(op_ac2), typeof(ac2_r))
+        @test !MPSKit._can_graph_capture(typeof(H_c_unprep), typeof(ψ_r.C[2]))
+        @test !MPSKit._can_graph_capture(typeof(unt), typeof(ψ_r.AC[2]))
+        @test !MPSKit._can_graph_capture(typeof(lc), typeof(ψ_r.AC[2]))
+        @test !MPSKit._can_graph_capture(typeof(ls), typeof(ψ_r.AC[2]))
+        @test !MPSKit._can_graph_capture(typeof(reg_tm), typeof(ψ_inf.C[1]))
+        @test MPSKit._can_graph_capture(typeof(tm_inf), typeof(ψ_inf.C[1]))
+        @test MPSKit._can_graph_capture_instance(tm_inf, ψ_inf.C[1])
+
+        # 3. ProductTransferMatrix capture + RegTransferMatrix exclusion in KrylovKit solves
+        c_inf = copy(ψ_inf.C[1])
+        g_tm = ext_cuda.LazyGraphCapturedOperator(
+            MPSKit._with_cached_cutensor(tm_inf, c_inf), c_inf; capture_after = 2
+        )
+        try
+            y_tm_ref = Array(tm_inf(c_inf).data)
+            for _ in 1:3
+                empty!(alloc)
+                y_tm = MPSKit.apply_into_scratch(g_tm, c_inf, alloc)
+                @test maximum(abs, Array(y_tm.data) .- y_tm_ref) < 1.0f-5
+            end
+            @test g_tm.captures == 1
+            @test g_tm.replays == 1
+        finally
+            MPSKit.release!(g_tm)
+        end
+
+        try
+            MPSKit.Defaults.set_graph_capture!(true)
+            vals_tm, _, _ = KrylovKit.eigsolve(
+                tm_inf, c_inf, 1, :LM, KrylovKit.Arnoldi(; tol = 1.0f-4, krylovdim = 10)
+            )
+            @test abs(vals_tm[1]) ≈ 1.0f0 rtol = 1.0f-3
+
+            x_reg, info_reg = MPSKit.linsolve_scratch(
+                reg_tm, c_inf, c_inf, KrylovKit.GMRES(; tol = 1.0f-4, krylovdim = 10), 1.0f0, -0.5f0, alloc
+            )
+            @test info_reg.converged == 1
+            @test x_reg isa TensorMap
+        finally
+            MPSKit.Defaults.set_graph_capture!(false)
+        end
+
+        # 4. Scalar-type promotion under LazyGraphCapturedOperator & KrylovKit routing
+        # (real op + complex dt; real op + complex shift; complex op + real x0)
+        ψ_c = adapt(CuVector{ComplexF32, CUDA.DeviceMemory}, complex(adapt(Vector{Float32}, ψ_r)))
+        H_c_mpo = adapt(CuVector{ComplexF32, CUDA.DeviceMemory}, complex(adapt(Vector{Float32}, O_r)))
+        envs_c = environments(ψ_c, H_c_mpo, ψ_c)
+        op_ac_c = MPSKit.AC_hamiltonian(pos, ψ_c, H_c_mpo, ψ_c, envs_c; allocator = alloc)
+        ac_r = copy(ψ_r.AC[pos])
+        op_ac_r = MPSKit.AC_hamiltonian(pos, ψ_r, O_r, ψ_r, envs_r; allocator = alloc)
+
+        try
+            MPSKit.Defaults.set_graph_capture!(true)
+            alg_exp = KrylovKit.Lanczos(; tol = 1.0f-4, krylovdim = 10, maxiter = 3)
+            y_c_exp, info_exp = KrylovKit.exponentiate(op_ac_r, -0.05f0im, ac_r, alg_exp)
+            @test info_exp.converged == 1
+            @test scalartype(y_c_exp) === ComplexF32
+
+            alg_gm = KrylovKit.GMRES(; tol = 1.0f-4, krylovdim = 10, maxiter = 5)
+            x_c_lin, info_lin = KrylovKit.linsolve(op_ac_r, ac_r, ac_r, alg_gm, 10.0f0, -cis(-0.5f0))
+            @test info_lin.converged == 1
+            @test scalartype(x_c_lin) === ComplexF32
+
+            vals_c_eig, vecs_c_eig, _ = KrylovKit.eigsolve(op_ac_c, ac_r, 1, :SR, alg_exp)
+            @test scalartype(vecs_c_eig[1]) === ComplexF32
+            @test isfinite(real(vals_c_eig[1]))
+        finally
+            MPSKit.Defaults.set_graph_capture!(false)
+        end
+
+        # 5. LazySum with TimedOperator + PrecomputedACDerivative inside integrate under graph capture
+        t_op = MPSKit.MultipliedOperator(op_ac_c, t -> Float32(1.0 + 0.25 * cos(t)))
+        op_ac_c_unprep = MPSKit.AC_hamiltonian(pos, ψ_c, H_c_mpo, ψ_c, envs_c; prepare = false, allocator = alloc)
+        ls_mixed = MPSKit.LazySum{MPSKit.DerivativeOrMultiplied}([t_op, op_ac_c_unprep])
+        alg_int = KrylovKit.Arnoldi(; tol = 1.0f-4, krylovdim = 10, maxiter = 2)
+        try
+            MPSKit.Defaults.set_graph_capture!(false)
+            y_ls_off = MPSKit.integrate(ls_mixed, ψ_c.AC[pos], 0.2f0, 0.05f0, alg_int, alloc)
+            MPSKit.Defaults.set_graph_capture!(true)
+            y_ls_on = MPSKit.integrate(ls_mixed, ψ_c.AC[pos], 0.2f0, 0.05f0, alg_int, alloc)
+            @test maximum(abs, Array(y_ls_on.data) .- Array(y_ls_off.data)) < 1.0f-4
+        finally
+            MPSKit.Defaults.set_graph_capture!(false)
+        end
+
+        # 6. capture_after = 1 vs 2 parity on GPU TDVP and DMRG2
+        h2_tdvp = TensorMap(randn(rng, Float32, 4, 4), ℂ^2 ⊗ ℂ^2 ← ℂ^2 ⊗ ℂ^2)
+        h2_tdvp = 0.5f0 * (h2_tdvp + h2_tdvp')
+        ψ_tdvp0 = adapt(CuVector{ComplexF32, CUDA.DeviceMemory}, complex(FiniteMPS(randn, Float32, L, ℂ^2, ℂ^6)))
+        H_tdvp = adapt(CuVector{ComplexF32, CUDA.DeviceMemory}, complex(FiniteMPOHamiltonian(
+            fill(ℂ^2, L), [(i, i + 1) => h2_tdvp for i in 1:(L - 1)]
+        )))
+        old_after = MPSKit._graph_capture_after()
+        try
+            MPSKit.Defaults.set_graph_capture!(false)
+            ψ_tdvp_off, _ = timestep(copy(ψ_tdvp0), H_tdvp, 0.0f0, 0.05f0, TDVP())
+            ψ_dmrg_off, _, _ = find_groundstate(
+                copy(ψ_tdvp0), H_tdvp, DMRG2(; trunc = truncrank(4), maxiter = 1, tol = 1.0f-3, verbosity = 0)
+            )
+            for cap_after in (1, 2)
+                MPSKit._set_graph_capture_after!(cap_after)
+                MPSKit.Defaults.set_graph_capture!(true)
+                ψ_tdvp_on, _ = timestep(copy(ψ_tdvp0), H_tdvp, 0.0f0, 0.05f0, TDVP())
+                ψ_dmrg_on, _, _ = find_groundstate(
+                    copy(ψ_tdvp0), H_tdvp, DMRG2(; trunc = truncrank(4), maxiter = 1, tol = 1.0f-3, verbosity = 0)
+                )
+                @test abs(dot(ψ_tdvp_off, ψ_tdvp_on)) ≈ norm(ψ_tdvp_off) * norm(ψ_tdvp_on) rtol = 1.0f-4
+                @test real(expectation_value(ψ_dmrg_on, H_tdvp)) ≈ real(expectation_value(ψ_dmrg_off, H_tdvp)) rtol = 1.0f-4
+            end
+        finally
+            MPSKit.Defaults.set_graph_capture!(false)
+            MPSKit._set_graph_capture_after!(old_after)
+        end
     end
 end

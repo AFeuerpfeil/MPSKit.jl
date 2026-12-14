@@ -2,6 +2,7 @@ module MPSKitCUDAExt
 
 using MPSKit
 using CUDA
+using KrylovKit
 using TensorOperations
 using TensorKit
 using LinearAlgebra
@@ -38,6 +39,34 @@ const _GRAPH_ALLOC_POOL_MAX_PER_KEY = 4
 const _GRAPH_ALLOC_POOL_MAX_TOTAL = 16
 const _GRAPH_ALLOC_POOL = Dict{Tuple{UInt, DataType}, Vector{Tuple{Any, Any}}}()
 const _GRAPH_ALLOC_LOCK = ReentrantLock()
+
+# Keep capture CuStreams alive in a per-context pool so CUDA.jl's pool_free finalizers
+# for CuRefValue / temporary GPU allocations made on cap_stream never target a destroyed stream.
+const _CAPTURE_STREAM_POOL = Dict{UInt, Vector{CUDA.CuStream}}()
+const _CAPTURE_STREAM_LOCK = ReentrantLock()
+
+function _checkout_capture_stream(ctx_id::UInt)
+    s = @lock _CAPTURE_STREAM_LOCK begin
+        stack = get(_CAPTURE_STREAM_POOL, ctx_id, nothing)
+        (!isnothing(stack) && !isempty(stack)) ? pop!(stack) : nothing
+    end
+    return isnothing(s) ? CUDA.CuStream(; flags = CUDA.STREAM_NON_BLOCKING) : s
+end
+
+function _checkin_capture_stream!(ctx::CUDA.CuContext, ctx_id::UInt, s::Union{Nothing, CUDA.CuStream})
+    isnothing(s) && return nothing
+    if !_cuda_ctx_isvalid(ctx)
+        @lock _CAPTURE_STREAM_LOCK delete!(_CAPTURE_STREAM_POOL, ctx_id)
+        return nothing
+    end
+    @lock _CAPTURE_STREAM_LOCK begin
+        stack = get!(_CAPTURE_STREAM_POOL, ctx_id) do
+            CUDA.CuStream[]
+        end
+        push!(stack, s)
+    end
+    return nothing
+end
 
 function _free_graph_allocators!(ws_alloc, out_alloc)
     for alloc in (ws_alloc, out_alloc)
@@ -216,7 +245,7 @@ function GraphCapturedOperator(
     plan_backend = !isnothing(_cutensor_ext()) && _needs_plan_backend(op) ?
         CachedCuTENSORBackend() : nothing
     op_ws = _with_backend_and_allocator(op, plan_backend, ws_alloc)
-    cap_stream = CUDA.CuStream(; flags = CUDA.STREAM_NON_BLOCKING)
+    cap_stream = _checkout_capture_stream(ctx_id)
     # Ensure any pending writes to `op` environments or `x_template` complete before warmup on `cap_stream`.
     CUDA.synchronize(CUDA.stream())
 
@@ -386,8 +415,19 @@ function MPSKit.release!(g::GraphCapturedOperator)
     exec = g.graph_exec
     g.graph_exec = nothing
     isnothing(exec) || finalize(exec)
-    isnothing(g.plan_backend) || MPSKit.release!(g.plan_backend)
+    pb = g.plan_backend
     g.plan_backend = nothing
+    if !isnothing(pb)
+        if ctx_valid && !isnothing(g.stream)
+            CUDA.context!(g.ctx) do
+                CUDA.stream!(g.stream) do
+                    MPSKit.release!(pb)
+                end
+            end
+        else
+            MPSKit.release!(pb)
+        end
+    end
 
     y_in_out = !isnothing(g.y_buf) && !isnothing(g.out_alloc) &&
         MPSKit.in_scratch(g.y_buf, g.out_alloc)
@@ -401,6 +441,7 @@ function MPSKit.release!(g::GraphCapturedOperator)
         !isnothing(alloc) && empty!(alloc)
     end
     _checkin_graph_allocators!(g.ctx, g.ctx_id, g.mem_type, g.ws_alloc, g.out_alloc)
+    _checkin_capture_stream!(g.ctx, g.ctx_id, g.stream)
     g.x_buf = nothing
     g.y_buf = nothing
     g.ws_alloc = nothing
@@ -435,6 +476,369 @@ function MPSKit.graph_captured_operator(
     (op isa MPSKit.MultipliedOperator || op isa Base.Fix2{<:MPSKit.MultipliedOperator}) && return op
     op isa GraphCapturedOperator && return op
     return GraphCapturedOperator(op, x_template; mode)
+end
+
+# Lazy type-stable CUDA Graph capture operator (zero Core.Box, scalar-promotion-safe)
+# ----------------------------------------------------------------------------------
+const _CaptureMode = typeof(CUDA.STREAM_CAPTURE_MODE_RELAXED)
+const _GRAPH_UNINIT = UInt8(0x00)
+const _GRAPH_ACTIVE = UInt8(0x01)
+const _GRAPH_FALLBACK = UInt8(0x02)
+
+@inline function _tensor_type_for(::Type{TensorMap{T0, S, N1, N2, M0}}, ::Type{T}) where {T0, S, N1, N2, M0, T}
+    T === T0 && return TensorMap{T0, S, N1, N2, M0}
+    M = TensorKit.similarstoragetype(M0, T)
+    return TensorMap{T, S, N1, N2, M}
+end
+
+@inline _supports_capture_type(::Type{<:MPSKit.PrecomputedCDerivative}, ::Type{X}) where {X} = X <: MPSKit.MPSBondTensor
+@inline _supports_capture_type(::Type{<:MPSKit.PrecomputedACDerivative}, ::Type{X}) where {X} = X <: MPSKit.MPSTensor
+@inline _supports_capture_type(::Type{<:MPSKit.PrecomputedAC2Derivative}, ::Type{X}) where {X} = X <: MPSKit.MPOTensor
+@inline _supports_capture_type(::Type{<:MPSKit.JordanMPO_C_Hamiltonian}, ::Type{X}) where {X} = X <: MPSKit.MPSBondTensor
+@inline _supports_capture_type(::Type{<:MPSKit.JordanMPO_AC_Hamiltonian}, ::Type{X}) where {X} = X <: MPSKit.MPSTensor
+@inline _supports_capture_type(::Type{<:MPSKit.JordanMPO_AC2_Hamiltonian}, ::Type{X}) where {X} = X <: MPSKit.MPOTensor
+@inline _supports_capture_type(::Type{<:MPSKit.SingleTransferMatrix}, ::Type{X}) where {X} = X <: TensorMap
+@inline _supports_capture_type(::Type{<:MPSKit.ProductTransferMatrix}, ::Type{X}) where {X} = X <: TensorMap
+@inline _supports_capture_type(::Type{Base.Fix2{F, T}}, ::Type{X}) where {F <: MPSKit.DerivativeOperator, T <: Number, X} =
+    _supports_capture_type(F, X)
+@inline _supports_capture_type(::Type{<:MPSKit.RegTransferMatrix}, ::Type) = false
+@inline _supports_capture_type(::Type{<:MPSKit.MPODerivativeOperator}, ::Type) = false
+@inline _supports_capture_type(::Type{<:MPSKit.ProjectionDerivativeOperator}, ::Type) = false
+@inline _supports_capture_type(::Type{<:MPSKit.MultipliedOperator}, ::Type) = false
+@inline _supports_capture_type(::Type{<:MPSKit.LinearCombination}, ::Type) = false
+@inline _supports_capture_type(::Type{<:MPSKit.LazySum}, ::Type) = false
+@inline _supports_capture_type(::Type{O}, ::Type) where {O} = MPSKit._supports_scratch_output(O)
+
+@inline function MPSKit._can_graph_capture(
+        ::Type{O}, ::Type{X}
+    ) where {O, X <: TensorMap{<:Any, <:Any, <:Any, <:Any, <:CuArray}}
+    return _supports_capture_type(O, X)
+end
+
+@inline MPSKit._can_graph_capture_instance(::Any, ::TensorMap) = true
+@inline MPSKit._can_graph_capture_instance(op::MPSKit.SingleTransferMatrix, x::TensorMap) =
+    !isnothing(MPSKit._transfer_space(op, space(x)))
+@inline function MPSKit._can_graph_capture_instance(op::MPSKit.ProductTransferMatrix, x::TensorMap)
+    isempty(op.tms) && return false
+    V = space(x)
+    for k in reverse(eachindex(op.tms))
+        tm = op.tms[k]
+        tm isa MPSKit.SingleTransferMatrix || return false
+        V = MPSKit._transfer_space(tm, V)
+        isnothing(V) && return false
+    end
+    return true
+end
+@inline MPSKit._can_graph_capture_instance(op::Base.Fix2, x::TensorMap) =
+    MPSKit._can_graph_capture_instance(op.f, x)
+
+mutable struct LazyGraphCapturedOperator{O, X <: TensorMap, Y <: TensorMap, A, S} <: MPSKit.DerivativeOperator
+    const op::O
+    const mode::_CaptureMode
+    const capture_after::Int
+    calls::Int
+    captures::Int
+    replays::Int
+    fallbacks::Int
+    state::UInt8
+    x_buf::Union{Nothing, X}
+    y_buf::Union{Nothing, Y}
+    ws_alloc::Union{Nothing, A}
+    out_alloc::Union{Nothing, A}
+    plan_backend::Union{Nothing, CachedCuTENSORBackend}
+    graph_exec::Union{Nothing, CUDA.CuGraphExec}
+    stream::Union{Nothing, S}
+    replay_stream::Union{Nothing, CUDA.CuStream}
+    const ctx::CUDA.CuContext
+    const ctx_id::UInt
+    const mem_type::DataType
+end
+
+function LazyGraphCapturedOperator(
+        op, x_template::TensorMap, ::Type{T_krylov} = scalartype(x_template);
+        mode = CUDA.STREAM_CAPTURE_MODE_RELAXED,
+        capture_after::Int = MPSKit._graph_capture_after(),
+    ) where {T_krylov}
+    x_template.data isa CuArray || throw(ArgumentError("LazyGraphCapturedOperator requires a CuArray-backed TensorMap"))
+    M = _memory_type(x_template.data)
+    ctx = _cuda_ctx()
+    ctx_id = UInt(ctx.handle)
+    T_eff = (T_krylov isa DataType && T_krylov <: Number) ? T_krylov : scalartype(x_template)
+    X = _tensor_type_for(typeof(x_template), T_eff)
+    Y = X
+    A = typeof(TensorOperations.CUDABufferAllocator(; memory = M))
+    return LazyGraphCapturedOperator{typeof(op), X, Y, A, CUDA.CuStream}(
+        op, mode, max(1, capture_after),
+        0, 0, 0, 0, _GRAPH_UNINIT,
+        nothing, nothing, nothing, nothing, nothing, nothing, nothing, nothing,
+        ctx, ctx_id, M,
+    )
+end
+
+function MPSKit._lazy_graph_captured_operator(
+        op, x_template::TensorMap, ::Type{T_krylov}, capture_after::Int
+    ) where {T_krylov}
+    return LazyGraphCapturedOperator(op, x_template, T_krylov; capture_after)
+end
+
+MPSKit._is_graph_captured(::LazyGraphCapturedOperator) = true
+MPSKit._supports_scratch_output(::Type{<:LazyGraphCapturedOperator}) = true
+
+@inline function _can_replay_input(g::LazyGraphCapturedOperator{O, X, Y}, x) where {O, X, Y}
+    g.state == _GRAPH_ACTIVE || return false
+    xb = g.x_buf
+    yb = g.y_buf
+    return !isnothing(g.graph_exec) &&
+        !isnothing(xb) && !isnothing(yb) &&
+        x isa X &&
+        space(x) == space(xb) &&
+        TensorKit.storagetype(x) === TensorKit.storagetype(xb)
+end
+
+@inline function _replay!(g::LazyGraphCapturedOperator{O, X, Y}, x::TensorMap) where {O, X, Y}
+    xb = g.x_buf::X
+    yb = g.y_buf::Y
+    x.data === xb.data || copy!(xb, x)
+    s = CUDA.stream()
+    g.replay_stream = s
+    CUDA.launch(g.graph_exec::CUDA.CuGraphExec, s)
+    g.replays += 1
+    return yb
+end
+
+@noinline function _capture_and_apply!(
+        g::LazyGraphCapturedOperator{O, X, Y, A, S}, x::TensorMap, out
+    ) where {O, X, Y, A, S}
+    (x isa X && x.data isa CuArray) || return nothing
+    caller_stream = CUDA.stream()
+    x_buf = similar(x)
+    copy!(x_buf, x)
+
+    ws_alloc, out_alloc = _checkout_graph_allocators(g.ctx_id, g.mem_type)
+    plan_backend = !isnothing(_cutensor_ext()) && _needs_plan_backend(g.op) ?
+        CachedCuTENSORBackend() : nothing
+    op_ws = _with_backend_and_allocator(g.op, plan_backend, ws_alloc)
+    cap_stream = _checkout_capture_stream(g.ctx_id)
+
+    # Entry stream handoff (caller_stream -> cap_stream) without blocking host CPU.
+    ev_in = CUDA.CuEvent(CUDA.EVENT_DISABLE_TIMING)
+    CUDA.record(ev_in, caller_stream)
+    CUDA.wait(ev_in, cap_stream)
+
+    g.x_buf = x_buf
+    g.ws_alloc = ws_alloc
+    g.out_alloc = out_alloc
+    g.plan_backend = plan_backend
+    g.stream = cap_stream
+
+    y_warm = nothing
+    y_out = nothing
+    try
+        CUDA.stream!(cap_stream) do
+            for _ in 1:3
+                empty!(ws_alloc)
+                empty!(out_alloc)
+                yw = MPSKit.apply_into_scratch(op_ws, x_buf, out_alloc)
+                CUDA.synchronize(cap_stream)
+                need_resize = false
+                if ws_alloc.max_offset > length(ws_alloc)
+                    empty!(ws_alloc)
+                    resize!(ws_alloc, ws_alloc.max_offset)
+                    need_resize = true
+                end
+                if out_alloc.max_offset > length(out_alloc)
+                    empty!(out_alloc)
+                    resize!(out_alloc, out_alloc.max_offset)
+                    need_resize = true
+                end
+                y_warm = yw
+                need_resize || break
+            end
+        end
+
+        # Materialize the warmup result onto `y_out` BEFORE capture (saves 1 replay on capture call
+        # and keeps `y_out` valid even if capture is rejected and `release!` frees `out_alloc`).
+        if y_warm isa TensorMap
+            yo = isnothing(out) ? similar(y_warm) :
+                TensorOperations.tensoralloc(typeof(y_warm), space(y_warm), Val(true), out)
+            y_out = yo.data === y_warm.data ? yo : copy!(yo, y_warm)
+        end
+
+        if y_warm isa Y
+            y_cap = Ref{Union{Nothing, Y}}(nothing)
+            alloc0 = _CAPTURE_USES_MODE ? 0 : _cuda_alloc_count()
+            graph = _cuda_capture(cap_stream, g.mode) do
+                empty!(ws_alloc)
+                empty!(out_alloc)
+                y_cap[] = MPSKit.apply_into_scratch(op_ws, x_buf, out_alloc)
+            end
+            alloc1 = _CAPTURE_USES_MODE ? 0 : _cuda_alloc_count()
+            dalloc = alloc1 - alloc0
+            if isnothing(graph)
+                @debug "LazyGraphCapturedOperator: CUDA.capture returned nothing; falling back" op = typeof(g.op)
+            elseif _graph_has_alloc_nodes(graph) || (!_CAPTURE_USES_MODE && dalloc > 0)
+                @debug "LazyGraphCapturedOperator: rejecting graph with allocations during capture" op = typeof(g.op) dalloc
+                y_cap[] = nothing
+                finalize(graph)
+                CUDA.synchronize(cap_stream)
+            else
+                exec = CUDA.instantiate(graph)
+                finalize(graph)
+                if isdefined(CUDA, :upload)
+                    CUDA.upload(exec, cap_stream)
+                    CUDA.synchronize(cap_stream)
+                end
+                g.graph_exec = exec
+                yc = y_cap[]
+                g.y_buf = isnothing(yc) ? y_warm : yc
+                empty!(ws_alloc)
+                empty!(out_alloc)
+                g.state = _GRAPH_ACTIVE
+                g.captures += 1
+            end
+        end
+    catch err
+        err isa InterruptException && rethrow()
+        @debug "LazyGraphCapturedOperator: capture failed; falling back" op = typeof(g.op) exception = (err, catch_backtrace())
+        g.state = _GRAPH_FALLBACK
+    end
+
+    g.state == _GRAPH_ACTIVE || MPSKit.release!(g)
+    return y_out
+end
+
+function (g::LazyGraphCapturedOperator{O, X, Y})(x) where {O, X, Y}
+    if _can_replay_input(g, x)
+        return copy(_replay!(g, x))
+    end
+    if x isa TensorMap
+        g.calls += 1
+        if g.state == _GRAPH_UNINIT && g.calls >= g.capture_after && (x isa X)
+            y_out = _capture_and_apply!(g, x, nothing)
+            isnothing(y_out) || return y_out
+        end
+    end
+    g.fallbacks += 1
+    return g.op(x)
+end
+function (g::LazyGraphCapturedOperator)(x, t::Number)
+    g.op isa Base.Fix2 && return g.op.x == t ? g(x) : g.op.f(x, t)
+    g.op isa MPSKit.DerivativeOperator && return g(x)
+    return g.op(x, t)
+end
+
+function MPSKit.apply_into_scratch(
+        g::LazyGraphCapturedOperator{O, X, Y}, x, out::MPSKit.BufferAllocator
+    ) where {O, X, Y}
+    if _can_replay_input(g, x)
+        y_src = _replay!(g, x)
+        y = TensorOperations.tensoralloc(Y, space(y_src), Val(true), out)
+        return y.data === y_src.data ? y : copy!(y, y_src)
+    end
+    if x isa TensorMap
+        g.calls += 1
+        if g.state == _GRAPH_UNINIT && g.calls >= g.capture_after && (x isa X)
+            y_out = _capture_and_apply!(g, x, out)
+            isnothing(y_out) || return y_out
+        end
+    end
+    g.fallbacks += 1
+    return MPSKit.apply_into_scratch(g.op, x, out)
+end
+
+function LinearAlgebra.mul!(y::TensorMap, g::LazyGraphCapturedOperator, x::TensorMap)
+    if _can_replay_input(g, x)
+        y_src = _replay!(g, x)
+        if space(y) == space(y_src) && scalartype(y) === scalartype(y_src) &&
+                TensorKit.storagetype(y) === TensorKit.storagetype(y_src)
+            return y.data === y_src.data ? y : copy!(y, y_src)
+        end
+    end
+    return copy!(y, g(x))
+end
+
+TensorKit.domain(g::LazyGraphCapturedOperator) = TensorKit.domain(_inner_op(g.op))
+TensorKit.codomain(g::LazyGraphCapturedOperator) = TensorKit.codomain(_inner_op(g.op))
+VectorInterface.scalartype(g::LazyGraphCapturedOperator) = VectorInterface.scalartype(_inner_op(g.op))
+
+function _sync_lazy_streams(g::LazyGraphCapturedOperator)
+    cur_stream = CUDA.stream()
+    CUDA.synchronize(cur_stream)
+    rs = g.replay_stream
+    if !isnothing(rs) && rs !== cur_stream
+        CUDA.synchronize(rs)
+    end
+    if !isnothing(g.stream) && g.stream !== cur_stream && g.stream !== rs
+        CUDA.synchronize(g.stream)
+    end
+    return nothing
+end
+
+function MPSKit.release!(g::LazyGraphCapturedOperator)
+    g.state = _GRAPH_FALLBACK
+    has_resources = !isnothing(g.graph_exec) || !isnothing(g.plan_backend) ||
+        !isnothing(g.x_buf) || !isnothing(g.y_buf) ||
+        !isnothing(g.ws_alloc) || !isnothing(g.out_alloc) ||
+        !isnothing(g.stream) || !isnothing(g.replay_stream)
+    has_resources || return g
+
+    ctx_valid = _cuda_ctx_isvalid(g.ctx)
+    if ctx_valid
+        CUDA.context!(g.ctx) do
+            _sync_lazy_streams(g)
+            exec = g.graph_exec
+            g.graph_exec = nothing
+            isnothing(exec) || finalize(exec)
+
+            pb = g.plan_backend
+            g.plan_backend = nothing
+            if !isnothing(pb)
+                if !isnothing(g.stream)
+                    CUDA.stream!(g.stream) do
+                        MPSKit.release!(pb)
+                    end
+                else
+                    MPSKit.release!(pb)
+                end
+            end
+
+            y_in_out = !isnothing(g.y_buf) && !isnothing(g.out_alloc) &&
+                MPSKit.in_scratch(g.y_buf, g.out_alloc)
+            if !isnothing(g.y_buf) && !y_in_out && !isempty(g.y_buf.data)
+                CUDA.unsafe_free!(g.y_buf.data)
+            end
+            if !isnothing(g.x_buf) && !isempty(g.x_buf.data)
+                CUDA.unsafe_free!(g.x_buf.data)
+            end
+        end
+    else
+        exec = g.graph_exec
+        g.graph_exec = nothing
+        isnothing(exec) || finalize(exec)
+        g.plan_backend = nothing
+    end
+
+    for alloc in (g.ws_alloc, g.out_alloc)
+        !isnothing(alloc) && empty!(alloc)
+    end
+    _checkin_graph_allocators!(g.ctx, g.ctx_id, g.mem_type, g.ws_alloc, g.out_alloc)
+    _checkin_capture_stream!(g.ctx, g.ctx_id, g.stream)
+    g.x_buf = nothing
+    g.y_buf = nothing
+    g.ws_alloc = nothing
+    g.out_alloc = nothing
+    g.stream = nothing
+    g.replay_stream = nothing
+    return g
+end
+
+function Base.show(io::IO, g::LazyGraphCapturedOperator)
+    status = g.state == _GRAPH_ACTIVE ? "active" :
+        (g.state == _GRAPH_UNINIT ? "pending" : "inactive")
+    print(io, "LazyGraphCapturedOperator(", status, ", op=", typeof(g.op))
+    isnothing(g.x_buf) || print(io, ", space=", space(g.x_buf))
+    print(io, ")")
+    return nothing
 end
 
 end

@@ -15,6 +15,15 @@ struct ProjectionDerivativeOperator{L, O <: Tuple, R, B <: AbstractBackend, A} <
     backend::B
     allocator::A
 end
+function VectorInterface.scalartype(
+        ::Type{<:ProjectionDerivativeOperator{L, O, R}}
+    ) where {L, O <: Tuple, R}
+    T = promote_type(scalartype(L), scalartype(R))
+    for Ot in fieldtypes(O)
+        T = promote_type(T, scalartype(Ot))
+    end
+    return T
+end
 
 const Projection_AC_Hamiltonian{L, O, R, B, A} = ProjectionDerivativeOperator{L, Tuple{O}, R, B, A}
 Projection_AC_Hamiltonian(

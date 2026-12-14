@@ -12,25 +12,19 @@ end
 Compute the fixed point of a given linear operator `A` with initial guess `x₀`.
 The dominant eigenvector is assumed to be unique.
 """
-function fixedpoint(A, x₀, which::Symbol, alg::Lanczos)
-    A_run, owned = _prepare_solver_operator(A, x₀)
-    A_krylov, x_krylov = _wrap_krylov_problem(A_run, x₀)
-    try
-        vals, vecs, info = eigsolve(A_krylov, x_krylov, 1, which, alg)
-        return vals[1], _unwrap_krylov_vec(vecs[1]), _unwrap_krylov_vec(info)
-    finally
-        owned && release!(A_run)
-    end
+function _fixedpoint(A, x₀, which::Symbol, alg::Lanczos)
+    vals, vecs, info = eigsolve(A, x₀, 1, which, alg)
+    return vals[1], vecs[1], info
 end
-function fixedpoint(A, x₀, which::Symbol, alg::Arnoldi)
-    A_run, owned = _prepare_solver_operator(A, x₀)
-    A_krylov, x_krylov = _wrap_krylov_problem(A_run, x₀)
-    try
-        TT, vecs, vals, info = schursolve(A_krylov, x_krylov, 1, which, alg)
-        size(TT, 2) > 1 && TT[2, 1] != 0 && @warn "non-unique fixed point detected" _group = :mpskit_warning
-        return vals[1], _unwrap_krylov_vec(vecs[1]), _unwrap_krylov_vec(info)
-    finally
-        owned && release!(A_run)
+function _fixedpoint(A, x₀, which::Symbol, alg::Arnoldi)
+    TT, vecs, vals, info = schursolve(A, x₀, 1, which, alg)
+    size(TT, 2) > 1 && TT[2, 1] != 0 && @warn "non-unique fixed point detected" _group = :mpskit_warning
+    return vals[1], vecs[1], info
+end
+
+function fixedpoint(A, x₀, which::Symbol, alg::Union{Lanczos, Arnoldi})
+    return _with_krylov_context(A, x₀, alg) do op, x
+        _fixedpoint(op, x, which, alg)
     end
 end
 
@@ -119,30 +113,55 @@ _is_graph_captured(op::Base.Fix2) = _is_graph_captured(op.f)
 _with_cached_cutensor(op, x) = op
 
 _wrap_krylov_problem(op, x) = (op, x)
-_unwrap_krylov_vec(x) = x
-_unwrap_krylov_vec(x::AbstractArray{<:Number}) = x
-_unwrap_krylov_vec(x::AbstractVector{<:Number}) = x
+@inline _unwrap_krylov_vec(x) = x
+@inline _unwrap_krylov_vec(x::AbstractArray{<:Number}) = x
+@inline _unwrap_krylov_vec(x::AbstractTensorMap) = x
+@inline function _unwrap_krylov_vec(x::Tuple{A, B}) where {A, B}
+    a = _unwrap_krylov_vec(x[1])
+    b = _unwrap_krylov_vec(x[2])
+    return (a === x[1] && b === x[2]) ? x : (a, b)
+end
+@inline function _unwrap_krylov_vec(x::Tuple{A, B, C}) where {A, B, C}
+    a = _unwrap_krylov_vec(x[1])
+    b = _unwrap_krylov_vec(x[2])
+    c = _unwrap_krylov_vec(x[3])
+    return (a === x[1] && b === x[2] && c === x[3]) ? x : (a, b, c)
+end
+@inline function _unwrap_krylov_vec(x::Tuple{A, B, C, D}) where {A, B, C, D}
+    a = _unwrap_krylov_vec(x[1])
+    b = _unwrap_krylov_vec(x[2])
+    c = _unwrap_krylov_vec(x[3])
+    d = _unwrap_krylov_vec(x[4])
+    return (a === x[1] && b === x[2] && c === x[3] && d === x[4]) ? x : (a, b, c, d)
+end
 function _unwrap_krylov_vec(x::Tuple)
     out = map(_unwrap_krylov_vec, x)
     return all(splat(===), zip(out, x)) ? x : out
 end
 function _unwrap_krylov_vec(x::AbstractVector)
-    out = map(_unwrap_krylov_vec, x)
-    return all(splat(===), zip(out, x)) ? x : out
+    for i in eachindex(x)
+        xi = @inbounds x[i]
+        ui = _unwrap_krylov_vec(xi)
+        if ui !== xi
+            out = Vector{typeof(ui)}(undef, length(x))
+            for j in eachindex(x)
+                @inbounds out[j] = j < i ? x[j] : (j == i ? ui : _unwrap_krylov_vec(x[j]))
+            end
+            return out
+        end
+    end
+    return x
 end
-function _unwrap_krylov_vec(info::KrylovKit.ConvergenceInfo)
+function _unwrap_krylov_vec(b::KrylovKit.Block)
+    vec = _unwrap_krylov_vec(b.vec)
+    return vec === b.vec ? b : KrylovKit.Block(vec)
+end
+@inline function _unwrap_krylov_vec(info::KrylovKit.ConvergenceInfo)
     residual = _unwrap_krylov_vec(info.residual)
     residual === info.residual && return info
     return KrylovKit.ConvergenceInfo(
         info.converged, residual, info.normres, info.numiter, info.numops
     )
-end
-
-@inline function _prepare_solver_operator(op, x₀)
-    op_cached = _with_cached_cutensor(op, x₀)
-    Defaults.graph_capture_enabled() || return op_cached, false
-    op_gc = graph_captured_operator(op_cached, x₀)
-    return op_gc, op_gc !== op_cached
 end
 
 """
@@ -155,9 +174,9 @@ other allocator falls back on the plain solve. The returned vectors never refer 
 space.
 """
 fixedpoint(A, x₀, which::Symbol, alg, scratch) = fixedpoint(A, x₀, which, alg)
-function fixedpoint(A, x₀, which::Symbol, alg, scratch::BufferAllocator)
-    return with_scratch(scratch) do
-        fixedpoint(ScratchOutputOperator(A, scratch, scratch_outputs(alg)), x₀, which, alg)
+function fixedpoint(A, x₀, which::Symbol, alg::Union{Lanczos, Arnoldi}, scratch::BufferAllocator)
+    return _with_krylov_context(A, x₀, alg; scratch) do op, x
+        _fixedpoint(op, x, which, alg)
     end
 end
 
@@ -170,8 +189,10 @@ these outputs as its Krylov basis.
 """
 linsolve_scratch(A, b, x₀, alg, a₀, a₁, scratch) = linsolve(A, b, x₀, alg, a₀, a₁)
 function linsolve_scratch(A, b, x₀, alg, a₀, a₁, scratch::BufferAllocator)
-    return with_scratch(scratch) do
-        linsolve(ScratchOutputOperator(A, scratch, scratch_outputs(alg)), b, x₀, alg, a₀, a₁)
+    return _with_krylov_context(
+        A, (b, x₀), alg; scratch, extra_scalars = (a₀, a₁)
+    ) do op, (b_k, x_k)
+        linsolve(op, b_k, x_k, alg, a₀, a₁)
     end
 end
 
@@ -205,13 +226,44 @@ function with_scratch(f, allocator::BufferAllocator)
 end
 
 # copy anything that refers to the buffer's memory out of it
-detach_scratch(x, ::BufferAllocator) = x
-detach_scratch(x::AbstractArray{<:Number}, ::BufferAllocator) = x
-detach_scratch(x::AbstractVector{<:Number}, ::BufferAllocator) = x
+@inline detach_scratch(x, ::BufferAllocator) = x
+@inline detach_scratch(x::AbstractArray{<:Number}, ::BufferAllocator) = x
+@inline function detach_scratch(x::Tuple{A, B}, buffer::BufferAllocator) where {A, B}
+    a = detach_scratch(x[1], buffer)
+    b = detach_scratch(x[2], buffer)
+    return (a === x[1] && b === x[2]) ? x : (a, b)
+end
+@inline function detach_scratch(x::Tuple{A, B, C}, buffer::BufferAllocator) where {A, B, C}
+    a = detach_scratch(x[1], buffer)
+    b = detach_scratch(x[2], buffer)
+    c = detach_scratch(x[3], buffer)
+    return (a === x[1] && b === x[2] && c === x[3]) ? x : (a, b, c)
+end
+@inline function detach_scratch(x::Tuple{A, B, C, D}, buffer::BufferAllocator) where {A, B, C, D}
+    a = detach_scratch(x[1], buffer)
+    b = detach_scratch(x[2], buffer)
+    c = detach_scratch(x[3], buffer)
+    d = detach_scratch(x[4], buffer)
+    return (a === x[1] && b === x[2] && c === x[3] && d === x[4]) ? x : (a, b, c, d)
+end
 detach_scratch(x::Tuple, buffer::BufferAllocator) = map(y -> detach_scratch(y, buffer), x)
 function detach_scratch(x::AbstractVector, buffer::BufferAllocator)
-    out = map(y -> detach_scratch(y, buffer), x)
-    return all(splat(===), zip(out, x)) ? x : out
+    for i in eachindex(x)
+        xi = @inbounds x[i]
+        di = detach_scratch(xi, buffer)
+        if di !== xi
+            out = similar(x)
+            for j in eachindex(x)
+                @inbounds out[j] = j < i ? x[j] : (j == i ? di : detach_scratch(x[j], buffer))
+            end
+            return out
+        end
+    end
+    return x
+end
+function detach_scratch(b::KrylovKit.Block, buffer::BufferAllocator)
+    vec = detach_scratch(b.vec, buffer)
+    return vec === b.vec ? b : KrylovKit.Block(vec)
 end
 detach_scratch(x::Number, ::BufferAllocator) = x
 function detach_scratch(t::TensorMap, buffer::BufferAllocator)

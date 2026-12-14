@@ -1,12 +1,4 @@
-# Given a state and it's environments, we can act on it
-"""
-    DerivativeOperator
-
-Abstract supertype for derivative operators acting on MPS. These operators are used to represent
-the effective local operators obtained from taking the partial derivative of an MPS-MPO-MPS sandwich.
-"""
-abstract type DerivativeOperator end
-
+# Given a state and its environments, we can act on it
 Base.:*(h::DerivativeOperator, v) = h(v)
 (h::DerivativeOperator)(v, ::Number) = h(v)
 apply_into_scratch(f_t::Base.Fix2{<:DerivativeOperator, <:Number}, x, allocator) =

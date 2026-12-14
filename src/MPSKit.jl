@@ -102,6 +102,29 @@ using TimerOutputs: TimerOutput, NoTimerOutput, @timeit, timeit, print_timer
 # --------
 include("algorithms/algorithm.jl")
 
+"""
+    AbstractMPSOperator
+
+Abstract supertype for local effective and transfer operators defined by `MPSKit`
+(such as [`DerivativeOperator`](@ref) and [`AbstractTransferMatrix`](@ref)).
+"""
+abstract type AbstractMPSOperator end
+
+"""
+    DerivativeOperator <: AbstractMPSOperator
+
+Abstract supertype for derivative operators acting on MPS. These operators are used to represent
+the effective local operators obtained from taking the partial derivative of an MPS-MPO-MPS sandwich.
+"""
+abstract type DerivativeOperator <: AbstractMPSOperator end
+
+"""
+    AbstractTransferMatrix <: AbstractMPSOperator
+
+Abstract supertype for transfer matrices acting on MPS boundary vectors.
+"""
+abstract type AbstractTransferMatrix <: AbstractMPSOperator end
+
 # submodules
 include("utility/dynamictols.jl")
 using .DynamicTols
@@ -161,6 +184,7 @@ include("algorithms/derivatives/derivatives.jl")
 include("algorithms/derivatives/mpo_derivatives.jl")
 include("algorithms/derivatives/hamiltonian_derivatives.jl")
 include("algorithms/derivatives/projection_derivatives.jl")
+include("algorithms/krylov_dispatch.jl")
 include("algorithms/expval.jl")
 include("algorithms/toolbox.jl")
 include("algorithms/transfer_spectrum.jl")

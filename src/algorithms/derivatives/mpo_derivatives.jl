@@ -425,6 +425,19 @@ const PrecomputedAC2Derivative{T, S, M, B, A} = PrecomputedDerivative{
 VectorInterface.scalartype(::Type{<:PrecomputedDerivative{T}}) where {T} = T
 TensorKit.storagetype(::Type{<:PrecomputedDerivative{T, S, M}}) where {T, S, M} = M
 
+@inline _mpo_op_scalartype(::Type{Nothing}) = Bool
+@inline _mpo_op_scalartype(::Type{T}) where {T <: Number} = T
+@inline _mpo_op_scalartype(::Type{T}) where {T} = scalartype(T)
+@inline function VectorInterface.scalartype(
+        ::Type{<:MPODerivativeOperator{L, O, R}}
+    ) where {L, O <: Tuple, R}
+    T = promote_type(scalartype(L), scalartype(R))
+    for Ot in fieldtypes(O)
+        T = promote_type(T, _mpo_op_scalartype(Ot))
+    end
+    return T
+end
+
 Base.@assume_effects :foldable function prepared_operator_type(
         ::Type{<:MPO_C_Hamiltonian{L, R, B, A}}
     ) where {L, R, B, A}

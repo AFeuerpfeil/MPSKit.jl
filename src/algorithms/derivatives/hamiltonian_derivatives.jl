@@ -23,6 +23,7 @@ struct JordanMPO_C_Hamiltonian{O1, O2, Bk <: AbstractBackend, Al} <: DerivativeO
     backend::Bk
     allocator::Al
 end
+VectorInterface.scalartype(::Type{<:JordanMPO_C_Hamiltonian{O1}}) where {O1} = scalartype(O1)
 function JordanMPO_C_Hamiltonian{O1, O2}(
         I, E, A, GL_I, GR_E, backend = DefaultBackend(), allocator = DefaultAllocator()
     ) where {O1, O2}
@@ -160,6 +161,7 @@ struct JordanMPO_AC_Hamiltonian{O1, O2, O3, Bk <: AbstractBackend, Al} <: Deriva
         )
     end
 end
+VectorInterface.scalartype(::Type{<:JordanMPO_AC_Hamiltonian{O1}}) where {O1} = scalartype(O1)
 function JordanMPO_AC_Hamiltonian{O1, O2, O3}(
         D, I, E, C, B, A, GL_I, GR_E, backend = DefaultBackend(), allocator = DefaultAllocator();
         prepermute::Bool = true,
@@ -279,6 +281,7 @@ struct JordanMPO_AC2_Hamiltonian{O1, O2, O3, O4, Bk <: AbstractBackend, Al} <: D
         )
     end
 end
+VectorInterface.scalartype(::Type{<:JordanMPO_AC2_Hamiltonian{O1}}) where {O1} = scalartype(O1)
 function JordanMPO_AC2_Hamiltonian{O1, O2, O3, O4}(
         II, IC, ID, CB, CA, AB, AA, BE, DE, EE, GL_I, GR_E,
         backend = DefaultBackend(), allocator = DefaultAllocator();
