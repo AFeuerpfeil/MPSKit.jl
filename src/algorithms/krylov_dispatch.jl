@@ -15,18 +15,43 @@ end
 @inline (w::_KrylovRawOp)(x, t::Number) = w.op(x, t)
 @inline (w::_KrylovRawOp)(x, flag::Val) = w.op(x, flag)
 
-const _GRAPH_CAPTURE_AFTER = Ref(4)
-@inline _graph_capture_after() = _GRAPH_CAPTURE_AFTER[]
-function _set_graph_capture_after!(n::Int)
-    n >= 1 || throw(ArgumentError("capture_after must be >= 1, got $n"))
-    _GRAPH_CAPTURE_AFTER[] = n
-    return n
+"""
+    graph_captured_operator(op, x_template; kwargs...) -> op′
+
+Wrap the linear operator `op` in a CUDA Graph replay wrapper (`GraphCapturedOperator` in
+`MPSKitCUDAExt`) when `CUDA` is loaded and `x_template` resides on a GPU. Returns `op`
+unchanged on CPU, for unbound `TimedOperator`s, or when `CUDA` is not loaded.
+"""
+graph_captured_operator(op, x_template; kwargs...) = op
+
+"""
+    release!(op) -> op
+
+Release backend resources (such as CUDA graphs and dedicated scratch buffers) owned by an
+operator wrapper like `GraphCapturedOperator`. A no-op for ordinary operators.
+"""
+release!(op) = op
+release!(S::ScratchOutputOperator) = release!(S.op)
+
+"""
+    cached_cutensor_backend(; max_entries = 512, shared = true) -> backend
+
+Return a `TensorOperations.AbstractBackend` that caches `cuTENSOR` plans across calls when
+both `CUDA` and `cuTENSOR` are loaded, or `DefaultBackend()` otherwise.
+"""
+function cached_cutensor_backend(; kwargs...)
+    ext = Base.get_extension(@__MODULE__, :MPSKitCUDAExt)
+    return isnothing(ext) ? DefaultBackend() : ext._cached_cutensor_backend(; kwargs...)
 end
 
-@inline _worth_graph_capture(alg) = true
-@inline function _worth_graph_capture(alg::Union{KrylovKit.Lanczos, KrylovKit.Arnoldi})
-    return !(alg.maxiter == 1 && alg.krylovdim <= 6)
-end
+_is_graph_captured(op) = false
+_is_graph_captured(op::Base.Fix2) = _is_graph_captured(op.f)
+
+_with_cached_cutensor(op, x) = op
+
+_wrap_krylov_problem(op, x) = (op, x)
+@inline _unwrap_krylov_leaf(x) = x
+@inline _unwrap_krylov_vec(x) = _map_krylov_result(_unwrap_krylov_leaf, x)
 
 # Pure compile-time / zero-alloc operator traits
 @inline _operator_allocator(op::MPODerivativeOperator) = op.allocator
@@ -67,18 +92,11 @@ end
 # On CPU, `_can_graph_capture` const-folds to `false`, dead-code-eliminating GPU/graph paths.
 @inline _can_graph_capture(::Type, ::Type) = false
 @inline _can_graph_capture_instance(op, x) = false
-@inline _lazy_graph_captured_operator(op, x_template, ::Type, capture_after::Int) = op
+@inline _can_graph_capture_instance(op, x, alg) = false
+@inline _lazy_graph_captured_operator(op, x_template, ::Type) = op
 
 # Safe scalar-type extraction for Krylov basis scalar promotion
-@inline _op_scalartype(op::PrecomputedDerivative) = VectorInterface.scalartype(op)
-@inline _op_scalartype(op::JordanMPO_C_Hamiltonian) = VectorInterface.scalartype(op)
-@inline _op_scalartype(op::JordanMPO_AC_Hamiltonian) = VectorInterface.scalartype(op)
-@inline _op_scalartype(op::JordanMPO_AC2_Hamiltonian) = VectorInterface.scalartype(op)
-@inline _op_scalartype(op::MPODerivativeOperator) = VectorInterface.scalartype(op)
-@inline _op_scalartype(op::ProjectionDerivativeOperator) = VectorInterface.scalartype(op)
-@inline _op_scalartype(op::SingleTransferMatrix) = VectorInterface.scalartype(op)
-@inline _op_scalartype(op::ProductTransferMatrix) = VectorInterface.scalartype(op)
-@inline _op_scalartype(op::RegTransferMatrix) = VectorInterface.scalartype(op)
+@inline _op_scalartype(op::AbstractMPSOperator) = VectorInterface.scalartype(op)
 @inline function _op_scalartype(op::MultipliedOperator)
     return op.f isa Number ? promote_type(_op_scalartype(op.op), typeof(op.f)) : _op_scalartype(op.op)
 end
@@ -149,11 +167,11 @@ function _run_krylov_direct(solver::F, op, vecs, alg, scratch) where {F}
 end
 
 function _run_krylov_with_graph(
-        solver::F, op, vecs, alg, scratch, extra_scalars::Tuple, capture_after::Int
+        solver::F, op, vecs, alg, scratch, extra_scalars::Tuple
     ) where {F}
     x₀ = _lead_vec(vecs)
     T_krylov = _promoted_krylov_scalartype(op, vecs, extra_scalars)
-    op_gc = _lazy_graph_captured_operator(op, x₀, T_krylov, capture_after)
+    op_gc = _lazy_graph_captured_operator(op, x₀, T_krylov)
     return try
         _run_krylov_direct(solver, op_gc, vecs, alg, scratch)
     finally
@@ -166,16 +184,14 @@ function _with_krylov_context(
         scratch = _default_scratch(op),
         extra_scalars::Tuple = (),
         graph_capture::Bool = true,
-        capture_after::Int = _graph_capture_after(),
     ) where {F, O}
     x₀ = _lead_vec(vecs)
     op_cached = _with_cached_cutensor(op, x₀)
     if graph_capture &&
             _can_graph_capture(typeof(op_cached), typeof(x₀)) &&
-            _worth_graph_capture(alg) &&
             Defaults.graph_capture_enabled() &&
-            _can_graph_capture_instance(op_cached, x₀)
-        return _run_krylov_with_graph(solver, op_cached, vecs, alg, scratch, extra_scalars, capture_after)
+            _can_graph_capture_instance(op_cached, x₀, alg)
+        return _run_krylov_with_graph(solver, op_cached, vecs, alg, scratch, extra_scalars)
     else
         return _run_krylov_direct(solver, op_cached, vecs, alg, scratch)
     end

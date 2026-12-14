@@ -18,6 +18,18 @@ using Aqua
 using LinearAlgebra
 using Random
 
+struct _OffsetTestVec{T} <: AbstractVector{T}
+    data::Vector{T}
+end
+Base.size(v::_OffsetTestVec) = size(v.data)
+Base.axes(v::_OffsetTestVec) = (0:(length(v.data) - 1),)
+Base.getindex(v::_OffsetTestVec, i::Int) = v.data[i + 1]
+Base.setindex!(v::_OffsetTestVec, val, i::Int) = (v.data[i + 1] = val; v)
+Base.similar(v::_OffsetTestVec, ::Type{S}, dims::Tuple{Base.OneTo{Int}}) where {S} =
+    _OffsetTestVec(Vector{S}(undef, length(dims[1])))
+Base.similar(v::_OffsetTestVec, ::Type{S}, axs::Tuple{UnitRange{Int}}) where {S} =
+    _OffsetTestVec(Vector{S}(undef, length(axs[1])))
+
 struct _RoutingTestHermitianOp{M <: TensorMap} <: MPSKit.DerivativeOperator
     mat::M
 end
@@ -77,6 +89,47 @@ MPSKit.VectorInterface.scalartype(::Type{_RoutingTestHermitianOp{M}}) where {M} 
         @test (@allocated detach_scratch(v_num, buf)) == 0
         @test (@allocated _unwrap_krylov_vec(v_tm)) == 0
         @test (@allocated detach_scratch(v_tm, buf)) == 0
+
+        # Heterogeneous & non-1-based AbstractVector handling in `_map_krylov_result` / `detach_scratch`
+        c0_scr = TensorOperations.tensoralloc(typeof(c0), space(c0), Val(true), buf)
+        copy!(c0_scr, c0)
+        @test in_scratch(c0_scr, buf)
+        try
+            het1 = Any[nothing, c0_scr]
+            out1 = detach_scratch(het1, buf)
+            @test out1[1] === nothing && out1[2] ≈ c0 && !in_scratch(out1[2], buf)
+
+            het2 = Any[c0_scr, nothing]
+            out2 = detach_scratch(het2, buf)
+            @test out2[1] ≈ c0 && !in_scratch(out2[1], buf) && out2[2] === nothing
+
+            het3 = Any[nothing, c0_scr, "tag"]
+            out3 = detach_scratch(het3, buf)
+            @test out3[1] === nothing && out3[2] ≈ c0 && !in_scratch(out3[2], buf) && out3[3] == "tag"
+
+            het4 = Union{Nothing, typeof(c0)}[nothing, c0_scr]
+            out4 = detach_scratch(het4, buf)
+            @test out4[1] === nothing && out4[2] ≈ c0 && !in_scratch(out4[2], buf)
+
+            # Offset 0-based AbstractVector (both homogeneous type-changing and heterogeneous)
+            ov = _OffsetTestVec(Any[nothing, c0_scr])
+            out_ov = detach_scratch(ov, buf)
+            @test axes(out_ov) == (0:1,)
+            @test out_ov[0] === nothing && out_ov[1] ≈ c0 && !in_scratch(out_ov[1], buf)
+
+            ov_hom = _OffsetTestVec([copy(c0), c0_scr])
+            out_ov_hom = detach_scratch(ov_hom, buf)
+            @test axes(out_ov_hom) == (0:1,)
+            @test out_ov_hom[0] === ov_hom[0] && out_ov_hom[1] ≈ c0 && !in_scratch(out_ov_hom[1], buf)
+
+            # Type-changing map on 0-based AbstractVector
+            ov_map = _OffsetTestVec(Any[nothing, :a])
+            out_ov_map = MPSKit._map_krylov_result(x -> x isa Symbol ? string(x) : x, ov_map)
+            @test axes(out_ov_map) == (0:1,) && out_ov_map[0] === nothing && out_ov_map[1] == "a"
+        finally
+            TensorOperations.tensorfree!(c0_scr, buf)
+            empty!(buf)
+        end
 
         # Exact-match allocation parity between raw KrylovKit and routed KrylovKit on CPU
         Hc_def = MPSKit.C_hamiltonian(2, ψ, H_mpo, ψ, envs_mpo; allocator = DefaultAllocator())
@@ -229,14 +282,6 @@ MPSKit.VectorInterface.scalartype(::Type{_RoutingTestHermitianOp{M}}) where {M} 
         @test length(vals_f1) >= 1
         y_f2 = MPSKit.integrate((v, t) -> (1 + t) * Hac_def(v), ac0, 0.0, 0.05, alg_arn)
         @test norm(y_f2) ≈ norm(ac0) rtol = 1e-8
-
-        # Graph-capture defaults & short-budget gating
-        @test MPSKit._graph_capture_after() == 4
-        @test !MPSKit._worth_graph_capture(KrylovKit.Lanczos(; krylovdim = 6, maxiter = 1))
-        @test !MPSKit._worth_graph_capture(KrylovKit.Arnoldi(; krylovdim = 3, maxiter = 1))
-        @test MPSKit._worth_graph_capture(KrylovKit.Lanczos(; krylovdim = 7, maxiter = 1))
-        @test MPSKit._worth_graph_capture(KrylovKit.Lanczos(; krylovdim = 4, maxiter = 2))
-        @test MPSKit._worth_graph_capture(alg_gmres)
 
         # JordanMPO cached halves reuse pre-permuted tensors (non-missing, heap-backed) across assemblies
         H_lr = long_range_heisenberg(ComplexF64, Trivial; L = 6)

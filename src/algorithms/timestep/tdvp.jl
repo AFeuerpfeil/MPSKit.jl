@@ -72,19 +72,8 @@ function TDVP(;
     )
 end
 
-# Raise untouched default solver tolerances for lower-precision states (e.g. Float32) so
-# Krylov integration and gauge fixing do not stall below machine precision.
-function _precision_integrator(integrator::Union{Lanczos, Arnoldi}, ψ)
-    T = real(scalartype(ψ))
-    T === Float64 && return integrator
-    (integrator == Defaults.alg_expsolve() || integrator == Defaults.alg_expsolve(; ishermitian = false)) ||
-        return integrator
-    tol = max(integrator.tol, Defaults.default_tol(T))
-    tol == integrator.tol && return integrator
-    return Accessors.@set integrator.tol = tol
-end
-_precision_integrator(integrator, ψ) = integrator
-
+# Raise untouched default gauge tolerance for lower-precision states (e.g. Float32) so
+# gauge fixing does not stall below machine precision.
 function _precision_tolgauge(tolgauge::Float64, ψ)
     T = real(scalartype(ψ))
     (T === Float64 || tolgauge != Defaults.tolgauge) && return tolgauge
@@ -169,8 +158,7 @@ end
 function _timestep!(alg::TDVP, state::TimeStepState{<:InfiniteMPS}; leftorthflag = true)
     ACs, Cs = localupdate_step!(alg, state)
     ψ = gauge_step!(alg, state, ACs, Cs; leftorthflag)
-    backend = alg.backend isa DefaultBackend ? _with_cached_cutensor(alg.backend, ψ.AL[1]) : alg.backend
-    recalculate!(state.envs, ψ, state.operator; state.timeroutput, backend, state.scheduler)
+    recalculate!(state.envs, ψ, state.operator; state.timeroutput, alg.backend, state.scheduler)
     return _with_mps(state, ψ; t = state.t + state.dt)
 end
 
@@ -179,17 +167,16 @@ function localupdate_step!(alg::TDVP, state::TimeStepState)
     ψ, H = mps, operator
     temp_ACs = similar(ψ.AC)
     temp_Cs = similar(ψ.C)
-    integrator = _precision_integrator(alg.integrator, ψ)
 
     # both sweeps together are a single unit of concurrent work, and share one allocator
     ac_sweep!() = tforeach(1:length(ψ); scheduler) do loc
         Hac = AC_hamiltonian(loc, ψ, H, ψ, envs; alg.backend, allocator)
-        temp_ACs[loc] = integrate(Hac, ψ.AC[loc], t, dt, integrator, allocator; imaginary_evolution)
+        temp_ACs[loc] = integrate(Hac, ψ.AC[loc], t, dt, alg.integrator, allocator; imaginary_evolution)
         return nothing
     end
     c_sweep!() = tforeach(1:length(ψ); scheduler) do loc
         Hc = C_hamiltonian(loc, ψ, H, ψ, envs; alg.backend, allocator)
-        temp_Cs[loc] = integrate(Hc, ψ.C[loc], t, dt, integrator, allocator; imaginary_evolution)
+        temp_Cs[loc] = integrate(Hc, ψ.C[loc], t, dt, alg.integrator, allocator; imaginary_evolution)
         return nothing
     end
 
@@ -261,12 +248,11 @@ function local_update!(site, direction::Val, ψ, alg::TDVP, state::TimeStepState
     (; operator, envs, t, dt, allocator, imaginary_evolution, normalize) = state
     H = operator
     t_AC, t_C = t, t + dt / 2
-    integrator = _precision_integrator(alg.integrator, ψ)
 
     # at the far end of the sweep there is no bond ahead: only evolve the center tensor
     if site == _sweep_end(ψ, direction)
         Hac = AC_hamiltonian(site, ψ, H, ψ, envs; alg.backend, allocator)
-        ψ.AC[site] = integrate(Hac, ψ.AC[site], t_AC, dt / 2, integrator, allocator; imaginary_evolution)
+        ψ.AC[site] = integrate(Hac, ψ.AC[site], t_AC, dt / 2, alg.integrator, allocator; imaginary_evolution)
         return ψ, zero(real(scalartype(ψ)))
     end
 
@@ -276,23 +262,22 @@ function local_update!(site, direction::Val, ψ, alg::TDVP, state::TimeStepState
 
     # 2. evolve the (possibly expanded) center tensor forward
     Hac = AC_hamiltonian(site, ψ, H, ψ, envs; alg.backend, allocator)
-    AC = integrate(Hac, ψ.AC[site], t_AC, dt / 2, integrator, allocator; imaginary_evolution)
+    AC = integrate(Hac, ψ.AC[site], t_AC, dt / 2, alg.integrator, allocator; imaginary_evolution)
 
     # 3. gauge: split AC onto the bond ahead and move the center.
     #    By default the norm is preserved; `normalize` renormalizes.
     #    `AC` is freshly owned solver output and unused afterwards.
-    alg_gauge = _resolve_orth_alg(alg.alg_gauge, AC)
     if direction === Val(:right)
-        _, ϵ = left_gauge!(ψ, site, AC, alg_gauge; normalize, destroy = true)
+        _, ϵ = left_gauge!(ψ, site, AC, alg.alg_gauge; normalize, destroy = true)
         bond = site
     else
-        _, ϵ = right_gauge!(ψ, site, AC, alg_gauge; normalize, destroy = true)
+        _, ϵ = right_gauge!(ψ, site, AC, alg.alg_gauge; normalize, destroy = true)
         bond = site - 1
     end
 
     # 4. evolve the bond tensor backward
     Hc = C_hamiltonian(bond, ψ, H, ψ, envs; alg.backend, allocator)
-    ψ.C[bond] = integrate(Hc, ψ.C[bond], t_C, -dt / 2, integrator, allocator; imaginary_evolution)
+    ψ.C[bond] = integrate(Hc, ψ.C[bond], t_C, -dt / 2, alg.integrator, allocator; imaginary_evolution)
 
     return ψ, ϵ
 end
@@ -347,7 +332,6 @@ function local_update!(pos, direction::Val, ψ, alg::TDVP2, state::TimeStepState
     (; operator, envs, t, dt, allocator, imaginary_evolution, normalize) = state
     H = operator
     t_AC2, t_AC = t, t + dt / 2
-    integrator = _precision_integrator(alg.integrator, ψ)
 
     # 1. evolve the two-site center tensor at `(pos, pos + 1)` forward
     ac2 = if direction === Val(:right)
@@ -356,18 +340,18 @@ function local_update!(pos, direction::Val, ψ, alg::TDVP2, state::TimeStepState
         _transpose_front(ψ.AL[pos]) * _transpose_tail(ψ.AC[pos + 1])
     end
     Hac2 = AC2_hamiltonian(pos, ψ, H, ψ, envs; alg.backend, allocator)
-    ac2′ = integrate(Hac2, ac2, t_AC2, dt / 2, integrator, allocator; imaginary_evolution)
+    ac2′ = integrate(Hac2, ac2, t_AC2, dt / 2, alg.integrator, allocator; imaginary_evolution)
 
     # 2. gauge: the two-site center always has to be split back up, so this is always a
     #    truncated SVD, and the norm of the discarded singular values is the truncation error
-    alg_gauge = MatrixAlgebraKit.TruncatedAlgorithm(_resolve_svd_alg(alg.alg_svd, ac2′), alg.trunc)
+    alg_gauge = MatrixAlgebraKit.TruncatedAlgorithm(alg.alg_svd, alg.trunc)
     _, ϵ = gauge2!(ψ, pos, direction, ac2′, alg_gauge; normalize)
 
     # 3. evolve the new single-site center backward, except at the far end of the sweep
     if direction === Val(:right) ? pos != length(ψ) - 1 : pos != 1
         site = direction === Val(:right) ? pos + 1 : pos
         Hac = AC_hamiltonian(site, ψ, H, ψ, envs; alg.backend, allocator)
-        ψ.AC[site] = integrate(Hac, ψ.AC[site], t_AC, -dt / 2, integrator, allocator; imaginary_evolution)
+        ψ.AC[site] = integrate(Hac, ψ.AC[site], t_AC, -dt / 2, alg.integrator, allocator; imaginary_evolution)
     end
 
     return ψ, ϵ

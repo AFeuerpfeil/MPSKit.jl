@@ -106,24 +106,27 @@ function alg_eigsolve(
     return dynamic_tols ? DynamicTol(alg, tol_min, max(tol_max, tol_min), tol_factor) : alg
 end
 
-function alg_linsolve(;
-        isposdef = false, tol = tol, maxiter = maxiter,
+function alg_linsolve(
+        ::Type{T} = eltype;
+        isposdef = false, tol = default_tol(T), maxiter = maxiter,
         krylovdim = krylovdim, verbosity = 0, dynamic_tols = dynamic_tols,
-        tol_min = tol_min, tol_max = tol_max, tol_factor = eigs_tolfactor, truncation_factor = 1.0e-1
-    )
+        tol_min = default_tol_min(T), tol_max = tol_max, tol_factor = eigs_tolfactor,
+        truncation_factor = 1.0e-1
+    ) where {T <: Number}
     # KrylovKit has no `linsolve` for `MINRES`, so the hermitian-indefinite case also uses GMRES
     base = isposdef ? CG(; tol, maxiter, verbosity) :
         GMRES(; tol, maxiter, krylovdim, verbosity)
-    return dynamic_tols ? DynamicTol(base, tol_min, tol_max, tol_factor, truncation_factor) : base
+    return dynamic_tols ? DynamicTol(base, tol_min, max(tol_max, tol_min), tol_factor, truncation_factor) : base
 end
 
-function alg_environments(;
-        tol = tol, maxiter = maxiter, verbosity = 0, krylovdim = krylovdim, eager = true,
-        dynamic_tols = dynamic_tols, tol_min = tol_min, tol_max = tol_max,
+function alg_environments(
+        ::Type{T} = eltype;
+        tol = default_tol(T), maxiter = maxiter, verbosity = 0, krylovdim = krylovdim, eager = true,
+        dynamic_tols = dynamic_tols, tol_min = default_tol_min(T), tol_max = tol_max,
         tol_factor = envs_tolfactor
-    )
+    ) where {T <: Number}
     alg = DefaultAlgorithm(; tol, maxiter, verbosity, eager, krylovdim)
-    return dynamic_tols ? DynamicTol(alg, tol_min, tol_max, tol_factor) : alg
+    return dynamic_tols ? DynamicTol(alg, tol_min, max(tol_max, tol_min), tol_factor) : alg
 end
 
 function alg_expsolve(

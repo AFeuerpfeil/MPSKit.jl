@@ -687,4 +687,53 @@ end
             end
         end
     end
+
+    @testset "project_complement! / project_complement_right! & Float32 Defaults/BUG" begin
+        buf = BufferAllocator()
+        for (V_cod, V_mid, V_dom) in (
+                (ℂ^6 ⊗ ℂ^2, ℂ^4, ℂ^5 ⊗ ℂ^2),
+                (
+                    U1Space(-1 => 2, 0 => 3, 1 => 2) ⊗ U1Space(0 => 1, 1 => 1),
+                    U1Space(-1 => 1, 0 => 2, 1 => 1),
+                    U1Space(-1 => 2, 0 => 2, 1 => 2) ⊗ U1Space(0 => 1, 1 => 1),
+                ),
+                (
+                    SU2Space(0 => 2, 1 // 2 => 2, 1 => 1) ⊗ SU2Space(1 // 2 => 1),
+                    SU2Space(0 => 1, 1 // 2 => 2, 1 => 1),
+                    SU2Space(0 => 2, 1 // 2 => 2, 1 => 1) ⊗ SU2Space(1 // 2 => 1),
+                ),
+            )
+            X_l, _ = left_orth(randn(rng, ComplexF64, V_cod ← V_mid))
+            Y_l = randn(rng, ComplexF64, V_cod ← V_dom)
+            ref_l = Y_l - X_l * (X_l' * Y_l)
+            @test MPSKit.project_complement!(copy(Y_l), X_l) ≈ ref_l rtol = 1.0e-12
+            @test MPSKit.project_complement!(copy(Y_l), X_l; allocator = buf) ≈ ref_l rtol = 1.0e-12
+            @test norm(X_l' * MPSKit.project_complement!(copy(Y_l), X_l; allocator = buf)) < 1.0e-12
+
+            _, X_r = right_orth(randn(rng, ComplexF64, V_mid ← V_dom))
+            Y_r = randn(rng, ComplexF64, V_cod ← V_dom)
+            ref_r = Y_r - (Y_r * X_r') * X_r
+            @test MPSKit.project_complement_right!(copy(Y_r), X_r) ≈ ref_r rtol = 1.0e-12
+            @test MPSKit.project_complement_right!(copy(Y_r), X_r; allocator = buf) ≈ ref_r rtol = 1.0e-12
+            Y_adj = adjoint(randn(rng, ComplexF64, V_dom ← V_cod))
+            ref_adj = Y_adj - (Y_adj * X_r') * X_r
+            @test MPSKit.project_complement_right!(copy(Y_adj), X_r) ≈ ref_adj rtol = 1.0e-12
+        end
+
+        f32_tol = Defaults.default_tol(Float32)
+        f32_min = Defaults.default_tol_min(Float32)
+        lin32 = Defaults.alg_linsolve(Float32)
+        env32 = Defaults.alg_environments(Float32)
+        @test lin32.alg.tol ≈ f32_tol
+        @test lin32.tol_min ≈ f32_min
+        @test env32.alg.tol ≈ f32_tol
+        @test env32.tol_min ≈ f32_min
+        @test Defaults.alg_linsolve().alg.tol == Defaults.tol
+        @test Defaults.alg_environments().alg.tol == Defaults.tol
+
+        H_f32 = transverse_field_ising(Float32, Trivial; g = 1.5f0, L = 4)
+        ψ_f32 = FiniteMPS(randn, Float32, 4, physicalspace(H_f32, 1), ℂ^4)
+        ψ_bug, _, _ = timestep(ψ_f32, H_f32, 0.0f0, 0.05f0, BUG())
+        @test isfinite(real(expectation_value(ψ_bug, H_f32)))
+    end
 end

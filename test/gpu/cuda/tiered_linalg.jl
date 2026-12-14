@@ -73,11 +73,13 @@ end
 function _make_graded_tensor(rng, ::Type{T}, W) where {T}
     T64 = T <: Complex ? ComplexF64 : Float64
     t64 = TensorMap{T64}(undef, W)
-    for (_, b) in blocks(t64)
+    for (idx, (_, b)) in enumerate(blocks(t64))
         m, n = size(b); k = min(m, n)
         Q1 = Matrix(qr(randn(rng, T64, m, k)).Q)
         Q2 = Matrix(qr(randn(rng, T64, n, k)).Q)
-        sv = k == 1 ? [1.0] : 10.0 .^ range(0.0, -5.0; length = k)
+        # Distinct per-sector scale prevents artificial exact inter-sector ties at `truncrank` cutoffs
+        scale = 1.0 / (1.0 + 0.13 * (idx - 1))
+        sv = k == 1 ? [scale] : scale .* (10.0 .^ range(0.0, -5.0; length = k))
         copyto!(b, Q1 * Diagonal(sv) * Q2')
     end
     t = T === T64 ? t64 : TensorMap(T.(t64.data), W)
@@ -135,6 +137,8 @@ end
     @test TieredGPUSVD().gram_max_dim == 1024
     @test TieredGPUSVD().cond_guard === nothing
     @test TieredGPUSVD().promote_f64 === true
+    @test TieredGPUSVD().tier1_promote_f64 === false
+    @test TieredGPUSVD(; tier1_promote_f64 = true).tier1_promote_f64 === true
     @test_throws ArgumentError TieredGPUSVD(; cpu_max_elems = -1)
     @test_throws ArgumentError TieredGPUSVD(; cpu_total_max = -1)
     @test_throws ArgumentError TieredGPUSVD(; gram_max_dim = -1)
@@ -169,13 +173,16 @@ end
             @test _resolve_svd_alg(TruncatedAlgorithm(DefaultAlgorithm(), tr), t) == TruncatedAlgorithm(DefaultAlgorithm(), tr)
             @test _resolve_orth_alg(Householder(; positive = true), t) == Householder(; positive = true)
 
+            for t1_f64 in (false, true)
+                U, S, Vh, ϵ = svd_trunc!(copy(t); alg = TieredGPUSVD(; tier1_promote_f64 = t1_f64), trunc = tr)
+                U0, S0, Vh0, ϵ0 = svd_trunc!(copy(t64); trunc = tr)
+                @test scalartype(U) === T && scalartype(S) === real(T) && scalartype(Vh) === T
+                @test norm(U' * U - id(domain(U))) <= tol
+                @test norm(Vh * Vh' - id(codomain(Vh))) <= tol
+                @test isapprox(_svd_svs_sorted(S), _svd_svs_sorted(S0); rtol = tol * 5, atol = tol * 5)
+                @test abs(Float64(ϵ) - Float64(ϵ0)) <= tol * 5 * max(norm(t64), 1.0)
+            end
             U, S, Vh, ϵ = svd_trunc!(copy(t); alg = TieredGPUSVD(), trunc = tr)
-            U0, S0, Vh0, ϵ0 = svd_trunc!(copy(t64); trunc = tr)
-            @test scalartype(U) === T && scalartype(S) === real(T) && scalartype(Vh) === T
-            @test norm(U' * U - id(domain(U))) <= tol
-            @test norm(Vh * Vh' - id(codomain(Vh))) <= tol
-            @test isapprox(_svd_svs_sorted(S), _svd_svs_sorted(S0); rtol = tol * 5, atol = tol * 5)
-            @test abs(Float64(ϵ) - Float64(ϵ0)) <= tol * 5 * max(norm(t64), 1.0)
 
             U_ne, S_ne, Vh_ne = svd_trunc_no_error!(copy(t), TruncatedAlgorithm(TieredGPUSVD(), tr))
             @test isapprox(_svd_svs_sorted(S_ne), _svd_svs_sorted(S); rtol = tol, atol = tol)
@@ -430,6 +437,18 @@ if CUDA.functional()
                 end
             end
 
+            # Tier-2 f64 Gram bucket merging for SU2Irrep-like block dims ([7, 53, 125, 150, 229] -> 1 batch)
+            ext_svd = Base.get_extension(MPSKit, :MPSKitCUDAExt)
+            su2_descs = [ext_svd._BlockDesc(i, m, m, m, 0, m * m) for (i, m) in enumerate((7, 53, 125, 150, 229))]
+            b_su2 = ext_svd._bucket_tier2_gram_f64(collect(1:5), su2_descs)
+            @test length(b_su2) == 1 && sort(b_su2[1]) == [1, 2, 3, 4, 5]
+            all_single_descs = [ext_svd._BlockDesc(i, m, m, m, 0, m * m) for (i, m) in enumerate((7, 53, 125, 229))]
+            b_as = ext_svd._bucket_tier2_gram_f64(collect(1:4), all_single_descs)
+            @test length(b_as) == 1 && sort(b_as[1]) == [1, 2, 3, 4]
+            mixed_gt256 = [ext_svd._BlockDesc(i, m, m, m, 0, m * m) for (i, m) in enumerate((7, 53, 300))]
+            b_gt = ext_svd._bucket_tier2_gram_f64(collect(1:3), mixed_gt256)
+            @test length(b_gt) == 2 && sort(b_gt[1]) == [1, 2] && b_gt[2] == [3]
+
             # promote_f64 = false Jacobi fallback
             W_jac = ComplexSpace(160) ← ComplexSpace(128)
             A_jac = randn(rng, Float32, 160, 128)
@@ -491,6 +510,64 @@ if CUDA.functional()
             ht = _rand_cpu_tensor(rng, Float32, Wtall)
             Lt, Qtl = right_orth!(TensorMap(CuVector{Float32}(ht.data), Wtall); alg = alg_cqr)
             @test norm(_to_host_tm(Lt) * _to_host_tm(Qtl) - ht) <= 5.0e-4 * max(norm(ht), 1.0f0)
+
+            # Adversarial conditioning: unit-diagonal shear & Kahan (80×80 embedded in 128×80)
+            # where dmin == dmax == 1 hides κ(R) ≫ 1 unless off-diagonal Frobenius norm & Pass 2 are checked
+            W_adv_qr = ComplexSpace(128) ← ComplexSpace(80)
+            W_adv_lq = ComplexSpace(80) ← ComplexSpace(128)
+            for T in (Float32, ComplexF32, Float64, ComplexF64)
+                tol_orth = real(T) === Float64 ? 1.0e-12 : 1.0e-4
+                tol_rec = real(T) === Float64 ? 1.0e-12 : 1.0e-4
+                # 1. Shear matrix: R = I + c * e_1 e_2^T (dmin = dmax = 1, offdiag = c)
+                c_vals = real(T) === Float64 ? (1.0e6, 1.0e7) : (1.0e6,)
+                for c_shear in c_vals
+                    A_sh = zeros(T, 128, 80)
+                    for i in 1:80
+                        A_sh[i, i] = one(T)
+                    end
+                    A_sh[1, 2] = T(c_shear)
+                    h_sh_qr = TensorMap(vec(A_sh), W_adv_qr)
+                    Q_sh, R_sh = left_orth!(TensorMap(CuVector{T}(vec(A_sh)), W_adv_qr); alg = alg_cqr)
+                    Qh_sh, Rh_sh = _to_host_tm(Q_sh), _to_host_tm(R_sh)
+                    @test norm(Qh_sh' * Qh_sh - id(domain(Qh_sh))) <= tol_orth
+                    @test norm(Qh_sh * Rh_sh - h_sh_qr) <= tol_rec * norm(h_sh_qr)
+                    _check_pos_diag(Rh_sh, tol_orth)
+
+                    A_sh_lq = Matrix{T}(A_sh')
+                    h_sh_lq = TensorMap(vec(A_sh_lq), W_adv_lq)
+                    L_sh, Qr_sh = right_orth!(TensorMap(CuVector{T}(vec(A_sh_lq)), W_adv_lq); alg = alg_cqr)
+                    Lh_sh, Qrh_sh = _to_host_tm(L_sh), _to_host_tm(Qr_sh)
+                    @test norm(Qrh_sh * Qrh_sh' - id(codomain(Qrh_sh))) <= tol_orth
+                    @test norm(Lh_sh * Qrh_sh - h_sh_lq) <= tol_rec * norm(h_sh_lq)
+                    _check_pos_diag(Lh_sh, tol_orth)
+                end
+
+                # 2. Unscaled & scaled Kahan 80×80 embedded in 128×80 (and adjoint for LQ)
+                A_kahan_unit = zeros(T, 128, 80)
+                A_kahan_scaled = zeros(T, 128, 80)
+                s_k, c_k = sin(1.2), cos(1.2)
+                for j in 1:80, i in 1:j
+                    A_kahan_unit[i, j] = i == j ? one(T) : T(-0.285)
+                    sc_i = s_k^(i - 1)
+                    A_kahan_scaled[i, j] = i == j ? T(sc_i) : T(-c_k * sc_i)
+                end
+                for A_k in (A_kahan_unit, A_kahan_scaled)
+                    h_k_qr = TensorMap(vec(A_k), W_adv_qr)
+                    Q_k, R_k = left_orth!(TensorMap(CuVector{T}(vec(A_k)), W_adv_qr); alg = alg_cqr)
+                    Qh_k, Rh_k = _to_host_tm(Q_k), _to_host_tm(R_k)
+                    @test norm(Qh_k' * Qh_k - id(domain(Qh_k))) <= tol_orth
+                    @test norm(Qh_k * Rh_k - h_k_qr) <= tol_rec * norm(h_k_qr)
+                    _check_pos_diag(Rh_k, tol_orth)
+
+                    A_k_lq = Matrix{T}(A_k')
+                    h_k_lq = TensorMap(vec(A_k_lq), W_adv_lq)
+                    L_k, Qr_k = right_orth!(TensorMap(CuVector{T}(vec(A_k_lq)), W_adv_lq); alg = alg_cqr)
+                    Lh_k, Qrh_k = _to_host_tm(L_k), _to_host_tm(Qr_k)
+                    @test norm(Qrh_k * Qrh_k' - id(codomain(Qrh_k))) <= tol_orth
+                    @test norm(Lh_k * Qrh_k - h_k_lq) <= tol_rec * norm(h_k_lq)
+                    _check_pos_diag(Lh_k, tol_orth)
+                end
+            end
 
             # Mixed split-tier U1Irrep χ=256 (subset CPU + subset GPU CholeskyQR2 in one tensor)
             P_u1 = U1Space(0 => 1, 1 => 1)
@@ -558,9 +635,15 @@ if CUDA.functional()
             @test isempty(ext._HOST_SCRATCH)
             @test isempty(ext._SVD_PARAMS)
             @test all(b -> b.freed, bufs)
-            # Reuse after reclaim works cleanly
+            # Reuse after reclaim works cleanly (including _QrScratch pool reclaim)
             Q_after, R_after = left_orth!(TensorMap(CuVector{Float32}(randn(rng, Float32, dim(Wsmall))), Wsmall); alg = TieredGPUQR())
             @test norm(_to_host_tm(Q_after)' * _to_host_tm(Q_after) - id(domain(Q_after))) <= 1.0e-5
+            Wqr_pool = ComplexSpace(96) ← ComplexSpace(72)
+            Q_pool, R_pool = left_orth!(TensorMap(CuVector{Float32}(randn(rng, Float32, dim(Wqr_pool))), Wqr_pool); alg = TieredGPUQR())
+            @test norm(_to_host_tm(Q_pool)' * _to_host_tm(Q_pool) - id(domain(Q_pool))) <= 1.0e-5
+            @test !isempty(ext._QR_POOL)
+            MPSKit.reclaim_gpu_caches!()
+            @test isempty(ext._QR_POOL)
             ext._reclaim_host_scratch!()
         end
 

@@ -103,7 +103,165 @@ function _reclaim_host_scratch!()::Nothing
     return nothing
 end
 
-# Triangular-zeroing & diagonal-extract kernels (zero scalar indexing)
+# Stream-keyed pooled device/pinned scratch for GPU CholeskyQR / CholeskyQR2
+const _QR_POOL_MAX_PER_KEY = 2
+const _QR_POOL_MAX_TOTAL = 8
+const _CHOL_STATS_LEN = 5
+const _QR_LOCK = ReentrantLock()
+const _QR_POOL = Dict{Tuple{UInt, UInt64, DataType}, Vector{Any}}()
+
+mutable struct _QrScratch{M}
+    const ctx::CUDA.CuContext
+    const ctx_id::UInt
+    const stream_id::UInt64
+    const buf_alloc::TensorOperations.BufferAllocator{CuVector{UInt8, M}}
+    h_stats::_PinnedHostBuf{Float64}
+end
+
+@inline _aligned_qr_bytes(nbytes::Int)::Int = (nbytes + 255) & ~255
+
+@inline function _ensure_qr_alloc_bytes!(alloc::TensorOperations.BufferAllocator, needed::Int)
+    empty!(alloc)
+    if needed > length(alloc.buffer)
+        resize!(alloc, needed)
+    end
+    return alloc
+end
+
+function _free_qr_scratch!(sc::_QrScratch; sync::Bool = false)::Nothing
+    if sync
+        _sync_context!(sc.ctx) || return nothing
+    end
+    _free_pinned_buf!(sc.h_stats)
+    if _cuda_ctx_isvalid(sc.ctx)
+        _with_valid_ctx(sc.ctx) do
+            empty!(sc.buf_alloc)
+            !isempty(sc.buf_alloc.buffer) && _safe_unsafe_free!(sc.buf_alloc.buffer)
+        end
+    end
+    return nothing
+end
+
+function _checkout_qr_scratch(::Type{M})::_QrScratch{M} where {M}
+    ctx = _cuda_ctx()
+    ctx_id = _gemm_ctx_id(ctx)
+    stream_id = _gemm_stream_id()
+    key = (ctx_id, stream_id, M)
+    sc = @lock _QR_LOCK begin
+        stack = get(_QR_POOL, key, nothing)
+        picked = nothing
+        if !isnothing(stack)
+            while !isempty(stack)
+                cand = pop!(stack)::_QrScratch{M}
+                if _cuda_ctx_isvalid(cand.ctx)
+                    picked = cand
+                    break
+                end
+            end
+            isempty(stack) && delete!(_QR_POOL, key)
+        end
+        picked
+    end
+    if sc !== nothing
+        sc.h_stats.freed && (sc.h_stats = _alloc_pinned_buf(Float64, _CHOL_STATS_LEN))
+        return sc
+    end
+    return _QrScratch{M}(
+        ctx, ctx_id, stream_id,
+        TensorOperations.CUDABufferAllocator(; memory = M),
+        _alloc_pinned_buf(Float64, _CHOL_STATS_LEN),
+    )
+end
+
+function _checkin_qr_scratch!(sc::_QrScratch{M})::Nothing where {M}
+    empty!(sc.buf_alloc)
+    capturing = _is_gemm_capturing()
+    if !_cuda_ctx_isvalid(sc.ctx) || _cuda_ctx_id() != sc.ctx_id || _gemm_stream_id() != sc.stream_id
+        capturing && return nothing
+        _free_qr_scratch!(sc; sync = true)
+        return nothing
+    end
+    key = (sc.ctx_id, sc.stream_id, M)
+    evicted = Any[]
+    stored = @lock _QR_LOCK begin
+        stack = get(_QR_POOL, key, nothing)
+        if !isnothing(stack) && length(stack) >= _QR_POOL_MAX_PER_KEY
+            false
+        else
+            total = sum(length, values(_QR_POOL); init = 0)
+            if !capturing
+                while total >= _QR_POOL_MAX_TOTAL
+                    victim_key = nothing
+                    for (k, st) in _QR_POOL
+                        isempty(st) && continue
+                        if k != key
+                            victim_key = k
+                            break
+                        elseif isnothing(victim_key)
+                            victim_key = k
+                        end
+                    end
+                    isnothing(victim_key) && break
+                    vst = _QR_POOL[victim_key]
+                    push!(evicted, popfirst!(vst))
+                    isempty(vst) && delete!(_QR_POOL, victim_key)
+                    total -= 1
+                end
+            end
+            dst = get!(_QR_POOL, key) do
+                Any[]
+            end
+            if length(dst) < _QR_POOL_MAX_PER_KEY && (capturing || total < _QR_POOL_MAX_TOTAL)
+                push!(dst, sc)
+                true
+            else
+                false
+            end
+        end
+    end
+    if !capturing
+        for ev in evicted
+            _free_qr_scratch!(ev::_QrScratch; sync = true)
+        end
+        stored || _free_qr_scratch!(sc; sync = true)
+    end
+    return nothing
+end
+
+function _reclaim_qr_scratch!()::Nothing
+    CUDA.functional() && _is_gemm_capturing() && return nothing
+    entries = @lock _QR_LOCK begin
+        out = Tuple{Tuple{UInt, UInt64, DataType}, Any}[]
+        for (k, stack) in _QR_POOL
+            for sc in stack
+                push!(out, (k, sc))
+            end
+        end
+        empty!(_QR_POOL)
+        out
+    end
+    isempty(entries) && return nothing
+    ctxs = CUDA.CuContext[]
+    for (_, sc) in entries
+        ctx = (sc::_QrScratch).ctx
+        CUDA.CUDACore.isvalid(ctx) && !any(c -> c == ctx, ctxs) && push!(ctxs, ctx)
+    end
+    synced = CUDA.CuContext[]
+    for ctx in ctxs
+        _sync_context!(ctx) && push!(synced, ctx)
+    end
+    for (k, item) in entries
+        sc = item::_QrScratch
+        if !CUDA.CUDACore.isvalid(sc.ctx) || any(c -> c == sc.ctx, synced)
+            _free_qr_scratch!(sc)
+        else
+            @lock _QR_LOCK push!(get!(_QR_POOL, k, Any[]), sc)
+        end
+    end
+    return nothing
+end
+
+# Triangular-zeroing, triangular-cast, & fused Cholesky status/condition kernels (zero scalar indexing)
 function _tri_zero_kernel!(A, m::Int32, n::Int32, ::Val{UPPER}) where {UPPER}
     idx = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
     idx > m * n && return nothing
@@ -112,9 +270,95 @@ function _tri_zero_kernel!(A, m::Int32, n::Int32, ::Val{UPPER}) where {UPPER}
     return nothing
 end
 
-function _extract_diag_kernel!(d, A, k::Int32)
-    i = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
-    i <= k && (@inbounds d[i] = A[i, i])
+function _tri_cast_kernel!(dst, src, m::Int32, n::Int32, ::Val{UPPER}) where {UPPER}
+    idx = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
+    idx > m * n && return nothing
+    i, j = (idx - Int32(1)) % m + Int32(1), (idx - Int32(1)) ÷ m + Int32(1)
+    @inbounds dst[i, j] = (UPPER ? (i > j) : (i < j)) ? zero(eltype(dst)) : convert(eltype(dst), src[i, j])
+    return nothing
+end
+
+function _chol_check_kernel!(stats, G, info_buf, k::Int32, ::Val{UPPER}) where {UPPER}
+    tid = Int(threadIdx().x)
+    bdim = Int(blockDim().x)
+    kn = Int(k)
+    sh_min = CuStaticSharedArray(Float64, 256)
+    sh_max = CuStaticSharedArray(Float64, 256)
+    sh_diag = CuStaticSharedArray(Float64, 256)
+    sh_off = CuStaticSharedArray(Float64, 256)
+    sh_ok = CuStaticSharedArray(Int32, 256)
+    info_ok = @inbounds (info_buf[1] == Cint(0))
+    local_min = Inf
+    local_max = 0.0
+    local_diag = 0.0
+    local_off = 0.0
+    local_ok = info_ok ? Int32(1) : Int32(0)
+    if info_ok
+        idx = tid
+        while idx <= kn
+            @inbounds v = Float64(real(G[idx, idx]))
+            if !(isfinite(v) && v > 0.0)
+                local_ok = Int32(0)
+            else
+                v < local_min && (local_min = v)
+                v > local_max && (local_max = v)
+                local_diag += v * v
+            end
+            idx += bdim
+        end
+        tot = kn * kn
+        p = tid - 1
+        while p < tot
+            j = (p ÷ kn) + 1
+            i = (p % kn) + 1
+            if (UPPER ? (i < j) : (i > j))
+                @inbounds val = G[i, j]
+                vr = Float64(real(val))
+                vi = Float64(imag(val))
+                a2 = vr * vr + vi * vi
+                if !isfinite(a2)
+                    local_ok = Int32(0)
+                else
+                    local_off += a2
+                end
+            end
+            p += bdim
+        end
+    end
+    @inbounds sh_min[tid] = local_min
+    @inbounds sh_max[tid] = local_max
+    @inbounds sh_diag[tid] = local_diag
+    @inbounds sh_off[tid] = local_off
+    @inbounds sh_ok[tid] = local_ok
+    sync_threads()
+    s = 128
+    while s >= 1
+        if tid <= s
+            @inbounds begin
+                a = sh_min[tid]; b = sh_min[tid + s]
+                sh_min[tid] = b < a ? b : a
+                c = sh_max[tid]; d = sh_max[tid + s]
+                sh_max[tid] = d > c ? d : c
+                sh_diag[tid] += sh_diag[tid + s]
+                sh_off[tid] += sh_off[tid + s]
+                sh_ok[tid] = sh_ok[tid] & sh_ok[tid + s]
+            end
+        end
+        sync_threads()
+        s >>= 1
+    end
+    if tid == 1
+        @inbounds begin
+            frob = sqrt(sh_diag[1] + sh_off[1])
+            off = sqrt(sh_off[1])
+            ok = (sh_ok[1] == Int32(1)) && isfinite(frob) && isfinite(off)
+            stats[1] = ok ? 1.0 : 0.0
+            stats[2] = sh_min[1]
+            stats[3] = sh_max[1]
+            stats[4] = frob
+            stats[5] = off
+        end
+    end
     return nothing
 end
 
@@ -123,20 +367,6 @@ function _tri_inplace!(A::StridedCuMatrix, ::Val{UPPER}) where {UPPER}
     tot == 0 && return A
     @cuda threads = 256 blocks = cld(tot, 256) _tri_zero_kernel!(A, Int32(m), Int32(n), Val(UPPER))
     return A
-end
-
-function _check_chol_diag_cond(R::StridedCuMatrix{T}, d_buf::CuVector{T}, h_buf::Vector{T}, cond_tol::Real)::Bool where {T}
-    k = min(size(R, 1), size(R, 2))
-    k == 0 && return true
-    @cuda threads = min(k, 256) blocks = cld(k, 256) _extract_diag_kernel!(d_buf, R, Int32(k))
-    copyto!(h_buf, 1, d_buf, 1, k)
-    dmax = 0.0; dmin = Inf
-    @inbounds for i in 1:k
-        v = Float64(real(h_buf[i]))
-        (isfinite(v) && v > 0.0) || return false
-        v > dmax && (dmax = v); v < dmin && (dmin = v)
-    end
-    return dmax == 0.0 || (dmin / dmax) >= Float64(cond_tol)
 end
 
 for (bname, fname, elty) in (
@@ -293,29 +523,150 @@ function _cpu_hybrid_orth_subset!(t::TensorMap{T, S, N₁, N₂, <:CuVector{T}},
     return out1, out2
 end
 
-function _chol_pass!(Q, G, P, info_buf, h_info, d_diag, h_diag, cond_tol, check_cond::Bool, ::Val{IS_LQ})::Bool where {IS_LQ}
-    T = eltype(Q); uplo = IS_LQ ? 'L' : 'U'
-    IS_LQ ? mul!(G, Q, Q') : mul!(G, Q', Q)
-    _potrf_noallow!(uplo, G, info_buf)
-    copyto!(h_info, 1, info_buf, 1, 1); h_info[1] == 0 || return false
-    copyto!(P, G); _tri_inplace!(P, Val(!IS_LQ))
-    check_cond && (_check_chol_diag_cond(P, d_diag, h_diag, cond_tol) || return false)
-    cuBLAS.trsm!(IS_LQ ? 'L' : 'R', uplo, 'N', 'N', one(T), P, Q)
-    return true
-end
-
-function _gpu_cholqr2_block!(F1::StridedCuMatrix{T}, F2::StridedCuMatrix{T}, A::StridedCuMatrix{T},
-    G::StridedCuMatrix{T}, P1::StridedCuMatrix{T}, P2::StridedCuMatrix{T},
-    info_buf::CuVector{Cint}, h_info::Vector{Cint}, d_diag::CuVector{T}, h_diag::Vector{T},
-    cond_tol::Float64, ::Val{IS_LQ})::Bool where {T, IS_LQ}
+function _gpu_cholqr_block_f64!(
+        F1::StridedCuMatrix{T}, F2::StridedCuMatrix{T}, A::StridedCuMatrix{T},
+        sc::_QrScratch, ::Val{IS_LQ},
+    )::Bool where {T, IS_LQ}
     m, n = size(A); k = IS_LQ ? m : n
     (IS_LQ ? (m <= n) : (m >= n)) || return false
     k == 0 && return true
-    Q = IS_LQ ? F2 : F1; copyto!(Q, A)
-    _chol_pass!(Q, G, P1, info_buf, h_info, d_diag, h_diag, cond_tol, true, Val(IS_LQ)) || return false
-    _chol_pass!(Q, G, P2, info_buf, h_info, d_diag, h_diag, cond_tol, false, Val(IS_LQ)) || return false
-    IS_LQ ? (mul!(F1, P1, P2); _tri_inplace!(F1, Val(false))) : (mul!(F2, P2, P1); _tri_inplace!(F2, Val(true)))
-    return true
+    T64 = _promote_f64_type(T)
+    uplo = IS_LQ ? 'L' : 'U'
+    side = IS_LQ ? 'L' : 'R'
+    need_bytes = _aligned_qr_bytes(m * n * sizeof(T64)) +
+        3 * _aligned_qr_bytes(k * k * sizeof(T64)) +
+        _aligned_qr_bytes(sizeof(Cint)) +
+        _aligned_qr_bytes(_CHOL_STATS_LEN * sizeof(Float64))
+    _ensure_qr_alloc_bytes!(sc.buf_alloc, need_bytes)
+    Q64 = TensorOperations.tensoralloc(CuMatrix{T64}, (m, n), Val(true), sc.buf_alloc)
+    G64 = TensorOperations.tensoralloc(CuMatrix{T64}, (k, k), Val(true), sc.buf_alloc)
+    info_d = TensorOperations.tensoralloc(CUDA.CuVector{Cint}, (1,), Val(true), sc.buf_alloc)
+    d_stats = TensorOperations.tensoralloc(CUDA.CuVector{Float64}, (_CHOL_STATS_LEN,), Val(true), sc.buf_alloc)
+    sc.h_stats.freed && (sc.h_stats = _alloc_pinned_buf(Float64, _CHOL_STATS_LEN))
+    h_stats = sc.h_stats.data
+    try
+        @cuda threads = 256 blocks = cld(m * n, 256) _cast_mat_kernel!(Q64, A, Int32(m), Int32(n))
+        IS_LQ ? mul!(G64, Q64, Q64') : mul!(G64, Q64', Q64)
+        _potrf_noallow!(uplo, G64, info_d)
+        @cuda threads = 256 blocks = 1 _chol_check_kernel!(d_stats, G64, info_d, Int32(k), Val(!IS_LQ))
+        copyto!(h_stats, 1, d_stats, 1, _CHOL_STATS_LEN)
+        @inbounds ok1 = (h_stats[1] == 1.0)
+        ok1 || return false
+        @inbounds dmin, frob, off = h_stats[2], h_stats[4], h_stats[5]
+        ratio = frob > 0.0 ? (dmin / frob) : 0.0
+        ratio >= 1.0e-7 || return false
+        cuBLAS.trsm!(side, uplo, 'N', 'N', one(T64), G64, Q64)
+        if ratio >= 1.0e-3 && off < 0.5 * dmin
+            # Strictly diagonally dominant & well-conditioned: σ_min(R) > 0.5*dmin, κ(R) < 2/ratio ≤ 2e3
+            # ⇒ 1-pass CholeskyQR in Float64 has ‖QᵀQ - I‖ ≲ 10⁻⁹ ≪ ε₃₂
+            if IS_LQ
+                @cuda threads = 256 blocks = cld(m * n, 256) _cast_mat_kernel!(F2, Q64, Int32(m), Int32(n))
+                @cuda threads = 256 blocks = cld(k * k, 256) _tri_cast_kernel!(F1, G64, Int32(k), Int32(k), Val(false))
+            else
+                @cuda threads = 256 blocks = cld(m * n, 256) _cast_mat_kernel!(F1, Q64, Int32(m), Int32(n))
+                @cuda threads = 256 blocks = cld(k * k, 256) _tri_cast_kernel!(F2, G64, Int32(k), Int32(k), Val(true))
+            end
+            return true
+        end
+        P1_64 = TensorOperations.tensoralloc(CuMatrix{T64}, (k, k), Val(true), sc.buf_alloc)
+        P2_64 = TensorOperations.tensoralloc(CuMatrix{T64}, (k, k), Val(true), sc.buf_alloc)
+        try
+            @cuda threads = 256 blocks = cld(k * k, 256) _tri_cast_kernel!(P1_64, G64, Int32(k), Int32(k), Val(!IS_LQ))
+            IS_LQ ? mul!(G64, Q64, Q64') : mul!(G64, Q64', Q64)
+            _potrf_noallow!(uplo, G64, info_d)
+            @cuda threads = 256 blocks = 1 _chol_check_kernel!(d_stats, G64, info_d, Int32(k), Val(!IS_LQ))
+            copyto!(h_stats, 1, d_stats, 1, _CHOL_STATS_LEN)
+            @inbounds ok2 = (h_stats[1] == 1.0)
+            @inbounds dmin2, dmax2, off2 = h_stats[2], h_stats[3], h_stats[5]
+            (ok2 && dmin2 >= 0.5 && dmax2 <= 2.0 && off2 < min(0.5, 0.5 * dmin2)) || return false
+            cuBLAS.trsm!(side, uplo, 'N', 'N', one(T64), G64, Q64)
+            _tri_inplace!(G64, Val(!IS_LQ))
+            if IS_LQ
+                mul!(P2_64, P1_64, G64)
+                @cuda threads = 256 blocks = cld(m * n, 256) _cast_mat_kernel!(F2, Q64, Int32(m), Int32(n))
+                @cuda threads = 256 blocks = cld(k * k, 256) _tri_cast_kernel!(F1, P2_64, Int32(k), Int32(k), Val(false))
+            else
+                mul!(P2_64, G64, P1_64)
+                @cuda threads = 256 blocks = cld(m * n, 256) _cast_mat_kernel!(F1, Q64, Int32(m), Int32(n))
+                @cuda threads = 256 blocks = cld(k * k, 256) _tri_cast_kernel!(F2, P2_64, Int32(k), Int32(k), Val(true))
+            end
+            return true
+        finally
+            TensorOperations.tensorfree!(P2_64, sc.buf_alloc)
+            TensorOperations.tensorfree!(P1_64, sc.buf_alloc)
+        end
+    finally
+        TensorOperations.tensorfree!(d_stats, sc.buf_alloc)
+        TensorOperations.tensorfree!(info_d, sc.buf_alloc)
+        TensorOperations.tensorfree!(G64, sc.buf_alloc)
+        TensorOperations.tensorfree!(Q64, sc.buf_alloc)
+        empty!(sc.buf_alloc)
+    end
+end
+
+function _gpu_cholqr_block_native!(
+        F1::StridedCuMatrix{T}, F2::StridedCuMatrix{T}, A::StridedCuMatrix{T},
+        sc::_QrScratch, cond_tol::Float64, skip_pass2_tol::Float64, ::Val{IS_LQ},
+    )::Bool where {T, IS_LQ}
+    m, n = size(A); k = IS_LQ ? m : n
+    (IS_LQ ? (m <= n) : (m >= n)) || return false
+    k == 0 && return true
+    uplo = IS_LQ ? 'L' : 'U'
+    side = IS_LQ ? 'L' : 'R'
+    need_bytes = 3 * _aligned_qr_bytes(k * k * sizeof(T)) +
+        _aligned_qr_bytes(sizeof(Cint)) +
+        _aligned_qr_bytes(_CHOL_STATS_LEN * sizeof(Float64))
+    _ensure_qr_alloc_bytes!(sc.buf_alloc, need_bytes)
+    G = TensorOperations.tensoralloc(CuMatrix{T}, (k, k), Val(true), sc.buf_alloc)
+    info_d = TensorOperations.tensoralloc(CUDA.CuVector{Cint}, (1,), Val(true), sc.buf_alloc)
+    d_stats = TensorOperations.tensoralloc(CUDA.CuVector{Float64}, (_CHOL_STATS_LEN,), Val(true), sc.buf_alloc)
+    sc.h_stats.freed && (sc.h_stats = _alloc_pinned_buf(Float64, _CHOL_STATS_LEN))
+    h_stats = sc.h_stats.data
+    try
+        Q = IS_LQ ? F2 : F1
+        copyto!(Q, A)
+        IS_LQ ? mul!(G, Q, Q') : mul!(G, Q', Q)
+        _potrf_noallow!(uplo, G, info_d)
+        @cuda threads = 256 blocks = 1 _chol_check_kernel!(d_stats, G, info_d, Int32(k), Val(!IS_LQ))
+        copyto!(h_stats, 1, d_stats, 1, _CHOL_STATS_LEN)
+        @inbounds ok1 = (h_stats[1] == 1.0)
+        ok1 || return false
+        @inbounds dmin, dmax, frob, off = h_stats[2], h_stats[3], h_stats[4], h_stats[5]
+        ratio = frob > 0.0 ? (dmin / frob) : 0.0
+        ratio >= cond_tol || return false
+        cuBLAS.trsm!(side, uplo, 'N', 'N', one(T), G, Q)
+        diag_ratio = dmax > 0.0 ? (dmin / dmax) : 0.0
+        if diag_ratio >= skip_pass2_tol && off < 0.1 * dmin
+            # Nearly-diagonal-isometric block: κ(R) < 1.1 / (0.9 * skip_pass2_tol) ≲ 1.53 ⇒ 1-pass exact
+            R_out = IS_LQ ? F1 : F2
+            @cuda threads = 256 blocks = cld(k * k, 256) _tri_cast_kernel!(R_out, G, Int32(k), Int32(k), Val(!IS_LQ))
+            return true
+        end
+        P1 = TensorOperations.tensoralloc(CuMatrix{T}, (k, k), Val(true), sc.buf_alloc)
+        P2 = TensorOperations.tensoralloc(CuMatrix{T}, (k, k), Val(true), sc.buf_alloc)
+        try
+            @cuda threads = 256 blocks = cld(k * k, 256) _tri_cast_kernel!(P1, G, Int32(k), Int32(k), Val(!IS_LQ))
+            IS_LQ ? mul!(G, Q, Q') : mul!(G, Q', Q)
+            _potrf_noallow!(uplo, G, info_d)
+            @cuda threads = 256 blocks = 1 _chol_check_kernel!(d_stats, G, info_d, Int32(k), Val(!IS_LQ))
+            copyto!(h_stats, 1, d_stats, 1, _CHOL_STATS_LEN)
+            @inbounds ok2 = (h_stats[1] == 1.0)
+            @inbounds dmin2, dmax2, off2 = h_stats[2], h_stats[3], h_stats[5]
+            (ok2 && dmin2 >= 0.5 && dmax2 <= 2.0 && off2 < min(0.5, 0.5 * dmin2)) || return false
+            @cuda threads = 256 blocks = cld(k * k, 256) _tri_cast_kernel!(P2, G, Int32(k), Int32(k), Val(!IS_LQ))
+            cuBLAS.trsm!(side, uplo, 'N', 'N', one(T), P2, Q)
+            IS_LQ ? (mul!(F1, P1, P2); _tri_inplace!(F1, Val(false))) : (mul!(F2, P2, P1); _tri_inplace!(F2, Val(true)))
+            return true
+        finally
+            TensorOperations.tensorfree!(P2, sc.buf_alloc)
+            TensorOperations.tensorfree!(P1, sc.buf_alloc)
+        end
+    finally
+        TensorOperations.tensorfree!(d_stats, sc.buf_alloc)
+        TensorOperations.tensorfree!(info_d, sc.buf_alloc)
+        TensorOperations.tensorfree!(G, sc.buf_alloc)
+        empty!(sc.buf_alloc)
+    end
 end
 
 function _fallback_orth_block!(F1::StridedCuMatrix{T}, F2::StridedCuMatrix{T}, A::StridedCuMatrix{T}, alg::TieredGPUQR, ::Val{IS_LQ}) where {T, IS_LQ}
@@ -338,33 +689,36 @@ function _tiered_orth_impl!(t::TensorMap{T, S, N₁, N₂, <:CuVector{T}}, out, 
     sectors, descs, total_elems = _collect_block_descs(W)
     isempty(descs) && return F1, F2
     Tw = (alg.promote_f64 && real(T) === Float32) ? _promote_f64_type(T) : T
-    if total_elems <= alg.cpu_total_max && all(d -> d.minmn <= alg.cpu_max_dim, descs)
+    eff_cpu_max_dim = (alg.cpu_max_dim > 0 && length(descs) >= 2 && total_elems <= alg.cpu_total_max) ?
+        max(alg.cpu_max_dim, 128) : alg.cpu_max_dim
+    if total_elems <= alg.cpu_total_max && all(d -> d.minmn <= eff_cpu_max_dim, descs)
         return _cpu_hybrid_orth_work!(t, F1, F2, sectors, descs, total_elems, alg.positive, Val(IS_LQ), Tw)
     end
     small_idxs, large_idxs = Int[], Int[]; small_elems = 0
     for d in descs
-        (d.minmn <= alg.cpu_max_dim && small_elems + d.len <= alg.cpu_total_max) ? (push!(small_idxs, d.idx); small_elems += d.len) : push!(large_idxs, d.idx)
+        (d.minmn <= eff_cpu_max_dim && small_elems + d.len <= alg.cpu_total_max) ? (push!(small_idxs, d.idx); small_elems += d.len) : push!(large_idxs, d.idx)
     end
     !isempty(small_idxs) && _cpu_hybrid_orth_subset!(t, F1, F2, sectors, descs, small_idxs, small_elems, alg.positive, Val(IS_LQ), Tw)
     isempty(large_idxs) && return F1, F2
-    cond_tol = real(T) === Float32 ? 1.0e-3 : 1.0e-7
     need_chol = alg.use_cholesky_qr2 && any(i -> let d = descs[i]; IS_LQ ? d.m <= d.n : d.m >= d.n; end, large_idxs)
     if !need_chol
         for i in large_idxs; c = sectors[i]; _fallback_orth_block!(block(F1, c), block(F2, c), block(t, c), alg, Val(IS_LQ)); end
         return F1, F2
     end
-    max_k = maximum(i -> descs[i].minmn, large_idxs)
-    G_buf, P1_buf, P2_buf = CUDA.CuVector{T}(undef, max_k * max_k), CUDA.CuVector{T}(undef, max_k * max_k), CUDA.CuVector{T}(undef, max_k * max_k)
-    info_buf, h_info, d_diag, h_diag = CUDA.CuVector{Cint}(undef, 1), Vector{Cint}(undef, 1), CUDA.CuVector{T}(undef, max_k), Vector{T}(undef, max_k)
+    use_f64_chol = alg.promote_f64 && real(T) === Float32
+    cond_tol = real(T) === Float32 ? 1.0e-3 : 1.0e-7
+    skip_pass2_tol = real(T) === Float64 ? 0.8 : Inf
+    qr_sc = _checkout_qr_scratch(_memory_type(t.data))
     try
         for i in large_idxs
-            c = sectors[i]; k = descs[i].minmn; A_c, F1_c, F2_c = block(t, c), block(F1, c), block(F2, c)
-            G_k, P1_k, P2_k = reshape(view(G_buf, 1:(k * k)), k, k), reshape(view(P1_buf, 1:(k * k)), k, k), reshape(view(P2_buf, 1:(k * k)), k, k)
-            ok = _gpu_cholqr2_block!(F1_c, F2_c, A_c, G_k, P1_k, P2_k, info_buf, h_info, d_diag, h_diag, cond_tol, Val(IS_LQ))
+            c = sectors[i]; A_c, F1_c, F2_c = block(t, c), block(F1, c), block(F2, c)
+            ok = use_f64_chol ?
+                _gpu_cholqr_block_f64!(F1_c, F2_c, A_c, qr_sc, Val(IS_LQ)) :
+                _gpu_cholqr_block_native!(F1_c, F2_c, A_c, qr_sc, cond_tol, skip_pass2_tol, Val(IS_LQ))
             ok || _fallback_orth_block!(F1_c, F2_c, A_c, alg, Val(IS_LQ))
         end
     finally
-        CUDA.unsafe_free!(d_diag); CUDA.unsafe_free!(info_buf); CUDA.unsafe_free!(P2_buf); CUDA.unsafe_free!(P1_buf); CUDA.unsafe_free!(G_buf)
+        _checkin_qr_scratch!(qr_sc)
     end
     return F1, F2
 end

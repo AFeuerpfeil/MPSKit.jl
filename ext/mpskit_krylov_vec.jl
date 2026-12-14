@@ -467,8 +467,8 @@ function Base.deepcopy_internal(v::GPUKrylovVec, dict::IdDict)
 end
 
 MPSKit.in_scratch(v::GPUKrylovVec, buffer::MPSKit.BufferAllocator) = MPSKit.in_scratch(v.tensor, buffer)
-function MPSKit.detach_scratch(v::GPUKrylovVec, buffer::MPSKit.BufferAllocator)
-    t = MPSKit.detach_scratch(v.tensor, buffer)
+function MPSKit._detach_scratch_leaf(v::GPUKrylovVec, buffer::MPSKit.BufferAllocator)
+    t = MPSKit._detach_scratch_leaf(v.tensor, buffer)
     return t === v.tensor ? v : GPUKrylovVec(t, v.weights)
 end
 
@@ -592,13 +592,15 @@ const _GPUKrylovScalar = Union{Float32, Float64, ComplexF32, ComplexF64}
         VectorInterface.scalartype(x) <: _GPUKrylovScalar
 end
 
-function MPSKit._wrap_krylov_problem(op, x₀::TensorMap)
+const _CuKrylovTensorMap = TensorMap{<:Any, <:Any, <:Any, <:Any, <:CuVector}
+
+function MPSKit._wrap_krylov_problem(op, x₀::_CuKrylovTensorMap)
     _can_wrap_krylov_vec(x₀) || return (op, x₀)
     w = _krylov_weights_for(x₀)
     return GPUKrylovOperator(op, w), GPUKrylovVec(x₀, w)
 end
 
-function MPSKit._wrap_krylov_problem(op, vecs::Tuple{TensorMap, Vararg{TensorMap}})
+function MPSKit._wrap_krylov_problem(op, vecs::Tuple{_CuKrylovTensorMap, Vararg{_CuKrylovTensorMap}})
     all(_can_wrap_krylov_vec, vecs) || return (op, vecs)
     v₁ = first(vecs)
     sp₁ = TensorKit.space(v₁)
@@ -610,7 +612,7 @@ function MPSKit._wrap_krylov_problem(op, vecs::Tuple{TensorMap, Vararg{TensorMap
     return GPUKrylovOperator(op, w₁), wrapped
 end
 
-function MPSKit._wrap_krylov_problem(op, b::KrylovKit.Block)
+function MPSKit._wrap_krylov_problem(op, b::KrylovKit.Block{<:_CuKrylovTensorMap})
     all(_can_wrap_krylov_vec, b.vec) || return (op, b)
     v₁ = first(b.vec)
     sp₁ = TensorKit.space(v₁)
@@ -622,5 +624,39 @@ function MPSKit._wrap_krylov_problem(op, b::KrylovKit.Block)
     return GPUKrylovOperator(op, w₁), KrylovKit.Block(wrapped)
 end
 
-MPSKit._unwrap_krylov_vec(v::GPUKrylovVec) = v.tensor
-MPSKit._unwrap_krylov_vec(x::AbstractVector{<:GPUKrylovVec{T}}) where {T} = T[v.tensor for v in x]
+MPSKit._unwrap_krylov_leaf(v::GPUKrylovVec) = v.tensor
+MPSKit._map_krylov_result(::typeof(MPSKit._unwrap_krylov_leaf), x::AbstractVector{<:GPUKrylovVec{T}}) where {T} =
+    T[v.tensor for v in x]
+
+function _gpu_tensor_norm2_f64(
+        t::TensorMap{T, S, N₁, N₂, <:CuVector{T}},
+        w::Union{Nothing, _KrylovBlockWeights},
+    )::Float64 where {T <: _GPUKrylovScalar, S, N₁, N₂}
+    n = length(t.data)
+    n == 0 && return 0.0
+    threads = 256
+    nblocks = clamp(cld(n, threads * 4), 1, _KRYLOV_REDUCE_MAX_BLOCKS)
+    block_ends, block_weights = isnothing(w) ? (nothing, nothing) : w
+    key, sc = _checkout_reduce_scratch()
+    try
+        CUDA.@cuda threads = threads blocks = nblocks _gpu_krylov_norm2_kernel!(
+            sc.dev, t.data, block_ends, block_weights, n, Val(false)
+        )
+        copyto!(sc.host, 1, sc.dev, 1, nblocks)
+        s = 0.0
+        @inbounds for b in 1:nblocks
+            s += sc.host[b]
+        end
+        return s
+    finally
+        _checkin_reduce_scratch!(key, sc)
+    end
+end
+
+function MPSKit._tensor_norm2_f64(
+        t::TensorMap{T, S, N₁, N₂, <:CuVector{T}}
+    )::Float64 where {T <: _GPUKrylovScalar, S, N₁, N₂}
+    TensorKit.InnerProductStyle(t) === TensorKit.EuclideanInnerProduct() ||
+        return Float64(LinearAlgebra.norm(t))^2
+    return _gpu_tensor_norm2_f64(t, _krylov_weights_for(t))
+end
