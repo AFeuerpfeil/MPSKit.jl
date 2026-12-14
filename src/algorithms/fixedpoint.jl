@@ -165,16 +165,83 @@ function _map_krylov_result(f::F, x::Tuple) where {F}
     out = map(y -> _map_krylov_result(f, y), x)
     return all(splat(===), zip(out, x)) ? x : out
 end
+@inline _widen_krylov_eltype(::Type{A}, ::Type{B}) where {A, B} =
+    (A === Nothing || B === Nothing || A === Missing || B === Missing) ? Union{A, B} : typejoin(A, B)
+
+function _map_krylov_result_widen(
+        f::F, x::AbstractVector, prev::AbstractVector,
+        split_idx, y_split, fail_idx, fail_val,
+    ) where {F}
+    Tnew = _widen_krylov_eltype(eltype(prev), typeof(fail_val))
+    out = similar(x, Tnew)
+    seen_fail = false
+    seen_split = false
+    for j in eachindex(x)
+        if j == split_idx
+            seen_split = true
+        end
+        if !seen_fail
+            if j == fail_idx
+                seen_fail = true
+                @inbounds out[j] = fail_val
+            else
+                @inbounds out[j] = prev[j]
+            end
+        else
+            val = j == split_idx ? y_split :
+                (!seen_split ? (@inbounds x[j]) : _map_krylov_result(f, @inbounds x[j]))
+            if !(val isa eltype(out))
+                return _map_krylov_result_widen(f, x, out, split_idx, y_split, j, val)
+            end
+            @inbounds out[j] = val
+        end
+    end
+    return out
+end
+
+function _map_krylov_result_rest(f::F, x::AbstractVector, split_idx, y_split) where {F}
+    T0 = typeof(y_split)
+    out = similar(x, T0)
+    if split_idx == firstindex(x)
+        @inbounds out[split_idx] = y_split
+        first_skipped = false
+        for j in eachindex(x)
+            if !first_skipped
+                first_skipped = true
+                continue
+            end
+            yj = _map_krylov_result(f, @inbounds x[j])
+            if !(yj isa T0)
+                return _map_krylov_result_widen(f, x, out, split_idx, y_split, j, yj)
+            end
+            @inbounds out[j] = yj
+        end
+        return out
+    end
+    seen_split = false
+    for j in eachindex(x)
+        if j == split_idx
+            val = y_split
+            seen_split = true
+        elseif !seen_split
+            val = @inbounds x[j]
+        else
+            val = _map_krylov_result(f, @inbounds x[j])
+        end
+        if !(val isa T0)
+            return _map_krylov_result_widen(f, x, out, split_idx, y_split, j, val)
+        end
+        @inbounds out[j] = val
+    end
+    return out
+end
+
 function _map_krylov_result(f::F, x::AbstractVector) where {F}
     for i in eachindex(x)
         xi = @inbounds x[i]
         yi = _map_krylov_result(f, xi)
         if yi !== xi
-            out = typeof(yi) === eltype(x) ? similar(x) : Vector{typeof(yi)}(undef, length(x))
-            for j in eachindex(x)
-                @inbounds out[j] = j < i ? x[j] : (j == i ? yi : _map_krylov_result(f, x[j]))
-            end
-            return out
+            return _map_krylov_result_rest(f, x, i, yi)
         end
     end
     return x

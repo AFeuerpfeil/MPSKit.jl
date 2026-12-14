@@ -35,8 +35,12 @@ function project_complement!(
         try
             E = TensorKit.similarstoragetype(TensorKit.storagetype(Y), T)
             tmp = TensorOperations.tensoralloc(tensormaptype(spacetype(Y), numout(W), numin(W), E), W, Val(true), allocator)
-            _block_mul!(tmp, X', Y, true, false, backend_eff)
-            return _block_mul!(Y, X, tmp, -1, +1, backend_eff)
+            try
+                _block_mul!(tmp, X', Y, true, false, backend_eff)
+                return _block_mul!(Y, X, tmp, -1, +1, backend_eff)
+            finally
+                TensorOperations.tensorfree!(tmp, allocator)
+            end
         finally
             allocator_reset!(allocator, cp)
         end
@@ -67,8 +71,12 @@ function project_complement_right!(
         try
             E = TensorKit.similarstoragetype(TensorKit.storagetype(Y), T)
             tmp = TensorOperations.tensoralloc(tensormaptype(spacetype(Y), numout(W), numin(W), E), W, Val(true), allocator)
-            _block_mul!(tmp, Y, X', true, false, backend_eff)
-            return _block_mul!(Y, tmp, X, -1, +1, backend_eff)
+            try
+                _block_mul!(tmp, Y, X', true, false, backend_eff)
+                return _block_mul!(Y, tmp, X, -1, +1, backend_eff)
+            finally
+                TensorOperations.tensorfree!(tmp, allocator)
+            end
         finally
             allocator_reset!(allocator, cp)
         end

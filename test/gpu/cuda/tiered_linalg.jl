@@ -511,6 +511,64 @@ if CUDA.functional()
             Lt, Qtl = right_orth!(TensorMap(CuVector{Float32}(ht.data), Wtall); alg = alg_cqr)
             @test norm(_to_host_tm(Lt) * _to_host_tm(Qtl) - ht) <= 5.0e-4 * max(norm(ht), 1.0f0)
 
+            # Adversarial conditioning: unit-diagonal shear & Kahan (80×80 embedded in 128×80)
+            # where dmin == dmax == 1 hides κ(R) ≫ 1 unless off-diagonal Frobenius norm & Pass 2 are checked
+            W_adv_qr = ComplexSpace(128) ← ComplexSpace(80)
+            W_adv_lq = ComplexSpace(80) ← ComplexSpace(128)
+            for T in (Float32, ComplexF32, Float64, ComplexF64)
+                tol_orth = real(T) === Float64 ? 1.0e-12 : 1.0e-4
+                tol_rec = real(T) === Float64 ? 1.0e-12 : 1.0e-4
+                # 1. Shear matrix: R = I + c * e_1 e_2^T (dmin = dmax = 1, offdiag = c)
+                c_vals = real(T) === Float64 ? (1.0e6, 1.0e7) : (1.0e6,)
+                for c_shear in c_vals
+                    A_sh = zeros(T, 128, 80)
+                    for i in 1:80
+                        A_sh[i, i] = one(T)
+                    end
+                    A_sh[1, 2] = T(c_shear)
+                    h_sh_qr = TensorMap(vec(A_sh), W_adv_qr)
+                    Q_sh, R_sh = left_orth!(TensorMap(CuVector{T}(vec(A_sh)), W_adv_qr); alg = alg_cqr)
+                    Qh_sh, Rh_sh = _to_host_tm(Q_sh), _to_host_tm(R_sh)
+                    @test norm(Qh_sh' * Qh_sh - id(domain(Qh_sh))) <= tol_orth
+                    @test norm(Qh_sh * Rh_sh - h_sh_qr) <= tol_rec * norm(h_sh_qr)
+                    _check_pos_diag(Rh_sh, tol_orth)
+
+                    A_sh_lq = Matrix{T}(A_sh')
+                    h_sh_lq = TensorMap(vec(A_sh_lq), W_adv_lq)
+                    L_sh, Qr_sh = right_orth!(TensorMap(CuVector{T}(vec(A_sh_lq)), W_adv_lq); alg = alg_cqr)
+                    Lh_sh, Qrh_sh = _to_host_tm(L_sh), _to_host_tm(Qr_sh)
+                    @test norm(Qrh_sh * Qrh_sh' - id(codomain(Qrh_sh))) <= tol_orth
+                    @test norm(Lh_sh * Qrh_sh - h_sh_lq) <= tol_rec * norm(h_sh_lq)
+                    _check_pos_diag(Lh_sh, tol_orth)
+                end
+
+                # 2. Unscaled & scaled Kahan 80×80 embedded in 128×80 (and adjoint for LQ)
+                A_kahan_unit = zeros(T, 128, 80)
+                A_kahan_scaled = zeros(T, 128, 80)
+                s_k, c_k = sin(1.2), cos(1.2)
+                for j in 1:80, i in 1:j
+                    A_kahan_unit[i, j] = i == j ? one(T) : T(-0.285)
+                    sc_i = s_k^(i - 1)
+                    A_kahan_scaled[i, j] = i == j ? T(sc_i) : T(-c_k * sc_i)
+                end
+                for A_k in (A_kahan_unit, A_kahan_scaled)
+                    h_k_qr = TensorMap(vec(A_k), W_adv_qr)
+                    Q_k, R_k = left_orth!(TensorMap(CuVector{T}(vec(A_k)), W_adv_qr); alg = alg_cqr)
+                    Qh_k, Rh_k = _to_host_tm(Q_k), _to_host_tm(R_k)
+                    @test norm(Qh_k' * Qh_k - id(domain(Qh_k))) <= tol_orth
+                    @test norm(Qh_k * Rh_k - h_k_qr) <= tol_rec * norm(h_k_qr)
+                    _check_pos_diag(Rh_k, tol_orth)
+
+                    A_k_lq = Matrix{T}(A_k')
+                    h_k_lq = TensorMap(vec(A_k_lq), W_adv_lq)
+                    L_k, Qr_k = right_orth!(TensorMap(CuVector{T}(vec(A_k_lq)), W_adv_lq); alg = alg_cqr)
+                    Lh_k, Qrh_k = _to_host_tm(L_k), _to_host_tm(Qr_k)
+                    @test norm(Qrh_k * Qrh_k' - id(codomain(Qrh_k))) <= tol_orth
+                    @test norm(Lh_k * Qrh_k - h_k_lq) <= tol_rec * norm(h_k_lq)
+                    _check_pos_diag(Lh_k, tol_orth)
+                end
+            end
+
             # Mixed split-tier U1Irrep χ=256 (subset CPU + subset GPU CholeskyQR2 in one tensor)
             P_u1 = U1Space(0 => 1, 1 => 1)
             V256 = U1Space(-3 => 4, -2 => 20, -1 => 56, 0 => 96, 1 => 56, 2 => 20, 3 => 4)

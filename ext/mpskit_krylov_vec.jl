@@ -627,7 +627,6 @@ end
 MPSKit._unwrap_krylov_leaf(v::GPUKrylovVec) = v.tensor
 MPSKit._map_krylov_result(::typeof(MPSKit._unwrap_krylov_leaf), x::AbstractVector{<:GPUKrylovVec{T}}) where {T} =
     T[v.tensor for v in x]
-MPSKit._unwrap_krylov_vec(x::AbstractVector{<:GPUKrylovVec{T}}) where {T} = T[v.tensor for v in x]
 
 function _gpu_tensor_norm2_f64(
         t::TensorMap{T, S, N₁, N₂, <:CuVector{T}},
