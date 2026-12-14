@@ -57,6 +57,9 @@ function _ensure_svd_f64_pack!(sc::_SvdF64Scratch, nbytes::Int)::_PinnedHostBuf{
 end
 
 function _free_svd_f64_scratch!(sc::_SvdF64Scratch; sync::Bool = false)::Nothing
+    if sync
+        _sync_context!(sc.ctx) || return nothing
+    end
     if sc.h_pack !== nothing
         _free_pinned_buf!(sc.h_pack)
         sc.h_pack = nothing
@@ -64,7 +67,6 @@ function _free_svd_f64_scratch!(sc::_SvdF64Scratch; sync::Bool = false)::Nothing
     _free_pinned_buf!(sc.h_qr_info)
     if _cuda_ctx_isvalid(sc.ctx)
         _with_valid_ctx(sc.ctx) do
-            sync && _sync_context!(sc.ctx)
             empty!(sc.persist_alloc)
             !isempty(sc.persist_alloc.buffer) && _safe_unsafe_free!(sc.persist_alloc.buffer)
             empty!(sc.temp_alloc)
@@ -166,22 +168,34 @@ function _checkin_svd_f64_scratch!(sc::_SvdF64Scratch{M})::Nothing where {M}
 end
 
 function _reclaim_svd_f64_scratch!()::Nothing
+    CUDA.functional() && _is_gemm_capturing() && return nothing
     entries = @lock _SVD_F64_LOCK begin
-        out = Any[]
-        for stack in values(_SVD_F64_POOL)
-            append!(out, stack)
+        out = Tuple{Tuple{UInt, UInt64, DataType}, Any}[]
+        for (k, stack) in _SVD_F64_POOL
+            for sc in stack
+                push!(out, (k, sc))
+            end
         end
         empty!(_SVD_F64_POOL)
         out
     end
     isempty(entries) && return nothing
     ctxs = CUDA.CuContext[]
-    _collect_valid_ctxs!(ctxs, entries)
-    for ctx in ctxs
-        _sync_context!(ctx)
+    for (_, sc) in entries
+        ctx = (sc::_SvdF64Scratch).ctx
+        CUDA.CUDACore.isvalid(ctx) && !any(c -> c == ctx, ctxs) && push!(ctxs, ctx)
     end
-    for sc in entries
-        _free_svd_f64_scratch!(sc::_SvdF64Scratch)
+    synced = CUDA.CuContext[]
+    for ctx in ctxs
+        _sync_context!(ctx) && push!(synced, ctx)
+    end
+    for (k, item) in entries
+        sc = item::_SvdF64Scratch
+        if !CUDA.CUDACore.isvalid(sc.ctx) || any(c -> c == sc.ctx, synced)
+            _free_svd_f64_scratch!(sc)
+        else
+            @lock _SVD_F64_LOCK push!(get!(_SVD_F64_POOL, k, Any[]), sc)
+        end
     end
     return nothing
 end
@@ -393,10 +407,9 @@ function _svd_gesvdp_f64!(
     m, n = size(A_d); p = min(m, n); Tr = real(T)
     p == 0 && return (CuMatrix{T}(undef, m, 0), Tr[], CuMatrix{T}(undef, 0, n))
     T64 = _promote_f64_type(T)
-    U_d, Vh_d = CuMatrix{T}(undef, m, p), CuMatrix{T}(undef, p, n)
     own_sc = false
     if sc === nothing
-        sc = _checkout_svd_f64_scratch(_memory_type(U_d))
+        sc = _checkout_svd_f64_scratch(_memory_type(A_d))
         own_sc = true
     end
     need_bytes = _aligned_svd_bytes(m * n * sizeof(T64)) +
@@ -404,14 +417,23 @@ function _svd_gesvdp_f64!(
         _aligned_svd_bytes(p * sizeof(Float64)) +
         _aligned_svd_bytes(n * p * sizeof(T64)) +
         _aligned_svd_bytes(sizeof(Cint))
-    _ensure_svd_alloc_bytes!(sc.temp_alloc, need_bytes)
-    A64_d = TensorOperations.tensoralloc(CuMatrix{T64}, (m, n), Val(true), sc.temp_alloc)
-    U64_d = (T === T64) ? U_d : TensorOperations.tensoralloc(CuMatrix{T64}, (m, p), Val(true), sc.temp_alloc)
-    S64_d = TensorOperations.tensoralloc(CUDA.CuVector{Float64}, (p,), Val(true), sc.temp_alloc)
-    V64_d = TensorOperations.tensoralloc(CuMatrix{T64}, (n, p), Val(true), sc.temp_alloc)
-    info_d = TensorOperations.tensoralloc(CUDA.CuVector{Cint}, (1,), Val(true), sc.temp_alloc)
+    U_d = nothing
+    Vh_d = nothing
+    A64_d = nothing
+    U64_d = nothing
+    S64_d = nothing
+    V64_d = nothing
+    info_d = nothing
     ok = false
     try
+        U_d = CuMatrix{T}(undef, m, p)
+        Vh_d = CuMatrix{T}(undef, p, n)
+        _ensure_svd_alloc_bytes!(sc.temp_alloc, need_bytes)
+        A64_d = TensorOperations.tensoralloc(CuMatrix{T64}, (m, n), Val(true), sc.temp_alloc)
+        U64_d = (T === T64) ? U_d : TensorOperations.tensoralloc(CuMatrix{T64}, (m, p), Val(true), sc.temp_alloc)
+        S64_d = TensorOperations.tensoralloc(CUDA.CuVector{Float64}, (p,), Val(true), sc.temp_alloc)
+        V64_d = TensorOperations.tensoralloc(CuMatrix{T64}, (n, p), Val(true), sc.temp_alloc)
+        info_d = TensorOperations.tensoralloc(CUDA.CuVector{Cint}, (1,), Val(true), sc.temp_alloc)
         T === T64 ? copyto!(A64_d, A_d) :
             @cuda threads = 256 blocks = cld(m * n, 256) _cast_mat_kernel!(A64_d, A_d, Int32(m), Int32(n))
         dh, params = cuSOLVER.dense_handle(), _get_cusolver_params()
@@ -441,14 +463,17 @@ function _svd_gesvdp_f64!(
         end
         ok = true; return (U_d, S_h, Vh_d)
     finally
-        TensorOperations.tensorfree!(info_d, sc.temp_alloc)
-        TensorOperations.tensorfree!(V64_d, sc.temp_alloc)
-        TensorOperations.tensorfree!(S64_d, sc.temp_alloc)
-        U64_d === U_d || TensorOperations.tensorfree!(U64_d, sc.temp_alloc)
-        TensorOperations.tensorfree!(A64_d, sc.temp_alloc)
+        info_d !== nothing && TensorOperations.tensorfree!(info_d, sc.temp_alloc)
+        V64_d !== nothing && TensorOperations.tensorfree!(V64_d, sc.temp_alloc)
+        S64_d !== nothing && TensorOperations.tensorfree!(S64_d, sc.temp_alloc)
+        (U64_d !== nothing && U64_d !== U_d) && TensorOperations.tensorfree!(U64_d, sc.temp_alloc)
+        A64_d !== nothing && TensorOperations.tensorfree!(A64_d, sc.temp_alloc)
         empty!(sc.temp_alloc)
         own_sc && _checkin_svd_f64_scratch!(sc)
-        ok || (CUDA.unsafe_free!(Vh_d); CUDA.unsafe_free!(U_d))
+        if !ok
+            Vh_d !== nothing && CUDA.unsafe_free!(Vh_d)
+            U_d !== nothing && CUDA.unsafe_free!(U_d)
+        end
     end
 end
 
@@ -661,7 +686,8 @@ function _run_tier2_gram_f64!(
 
     if tot_w > 0
         w_bytes = tot_w * sizeof(Float64)
-        info_off = _aligned_svd_bytes(w_bytes)
+        align = sc !== nothing ? max(Int(TensorOperations.buffer_alignment(sc.temp_alloc)), sizeof(Cint)) : 256
+        info_off = TensorOperations._alignup(w_bytes, align)
         pack_bytes = info_off + tot_info * sizeof(Cint)
         if sc !== nothing
             _ensure_svd_alloc_bytes!(sc.temp_alloc, pack_bytes)
@@ -707,10 +733,18 @@ function _run_tier2_gram_f64!(
             end
             if sc !== nothing
                 hp = _ensure_svd_f64_pack!(sc, pack_bytes)
-                copyto!(hp.data, 1, sc.temp_alloc.buffer, 1, pack_bytes)
+                base_off = sc.temp_alloc.buffer.offset
+                combined_ok = W_all.offset == base_off && info_all.offset == base_off + info_off
+                if combined_ok
+                    copyto!(hp.data, 1, sc.temp_alloc.buffer, 1, pack_bytes)
+                end
                 GC.@preserve hp begin
                     h_W_all = unsafe_wrap(Array, convert(Ptr{Float64}, pointer(hp.data)), tot_w)
                     h_info_all = unsafe_wrap(Array, convert(Ptr{Cint}, pointer(hp.data) + info_off), tot_info)
+                    if !combined_ok
+                        copyto!(h_W_all, 1, W_all, 1, tot_w)
+                        copyto!(h_info_all, 1, info_all, 1, tot_info)
+                    end
                     for (idxs, d_pad, G_arr, w_off, i_off) in b_meta
                         nb_g = length(idxs)
                         h_W = reshape(view(h_W_all, w_off + 1:w_off + d_pad * nb_g), d_pad, nb_g)

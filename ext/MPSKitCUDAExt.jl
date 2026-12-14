@@ -56,7 +56,13 @@ function _free_pinned_buf!(buf::_PinnedHostBuf)
     buf.freed && return nothing
     buf.freed = true
     mem = buf.mem
-    pointer(mem) != C_NULL && _cuda_ctx_isvalid(buf.ctx) && CUDA.context!(() -> CUDA.CUDACore.free(mem), buf.ctx)
+    if pointer(mem) != C_NULL && _cuda_ctx_isvalid(buf.ctx)
+        try
+            CUDA.context!(() -> CUDA.CUDACore.free(mem), buf.ctx)
+        catch e
+            e isa CUDA.CuError || rethrow()
+        end
+    end
     return nothing
 end
 
@@ -100,7 +106,18 @@ const _CAPTURE_EVENT_LOCK = ReentrantLock()
 function _checkout_capture_event(ctx_id::UInt)
     ev = @lock _CAPTURE_EVENT_LOCK begin
         stack = get(_CAPTURE_EVENT_POOL, ctx_id, nothing)
-        (!isnothing(stack) && !isempty(stack)) ? pop!(stack) : nothing
+        picked = nothing
+        if !isnothing(stack)
+            while !isempty(stack)
+                cand = pop!(stack)
+                if _cuda_ctx_isvalid(cand.ctx) && _gemm_ctx_id(cand.ctx) == ctx_id
+                    picked = cand
+                    break
+                end
+            end
+            isempty(stack) && delete!(_CAPTURE_EVENT_POOL, ctx_id)
+        end
+        picked
     end
     return isnothing(ev) ? CUDA.CuEvent(CUDA.EVENT_DISABLE_TIMING) : ev
 end
@@ -111,6 +128,7 @@ function _checkin_capture_event!(ctx::CUDA.CuContext, ctx_id::UInt, ev::Union{No
         @lock _CAPTURE_EVENT_LOCK delete!(_CAPTURE_EVENT_POOL, ctx_id)
         return nothing
     end
+    (_cuda_ctx_isvalid(ev.ctx) && _gemm_ctx_id(ev.ctx) == ctx_id && _cuda_ctx_id() == ctx_id) || return nothing
     @lock _CAPTURE_EVENT_LOCK begin
         stack = get!(_CAPTURE_EVENT_POOL, ctx_id) do
             CUDA.CuEvent[]

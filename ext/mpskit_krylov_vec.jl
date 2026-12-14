@@ -127,10 +127,12 @@ function _krylov_weights_for(t::TensorMap)
 end
 
 function _free_reduce_scratch!(sc::_KrylovReduceScratch; sync::Bool = false)::Nothing
+    if sync
+        _sync_context!(sc.ctx) || return nothing
+    end
     _free_pinned_buf!(sc.host_buf)
     if _cuda_ctx_isvalid(sc.ctx)
         _with_valid_ctx(sc.ctx) do
-            sync && _sync_context!(sc.ctx)
             _safe_unsafe_free!(sc.dev)
         end
     end
@@ -150,6 +152,7 @@ function _checkout_reduce_scratch()
                     break
                 end
             end
+            isempty(stack) && delete!(_KRYLOV_REDUCE_POOL, key)
         end
         picked
     end
@@ -183,9 +186,17 @@ function _checkin_reduce_scratch!(key::Tuple{UInt, UInt}, sc::_KrylovReduceScrat
             false
         end
     end
-    if !isnothing(evicted)
+    if !isnothing(evicted) && !isempty(evicted)
+        ctxs = CUDA.CuContext[]
+        _collect_valid_ctxs!(ctxs, evicted)
+        synced = CUDA.CuContext[]
+        for ctx in ctxs
+            _sync_context!(ctx) && push!(synced, ctx)
+        end
         for e in evicted
-            _free_reduce_scratch!(e; sync = true)
+            if !CUDA.CUDACore.isvalid(e.ctx) || any(c -> c == e.ctx, synced)
+                _free_reduce_scratch!(e)
+            end
         end
     end
     stored || _free_reduce_scratch!(sc)
@@ -193,22 +204,33 @@ function _checkin_reduce_scratch!(key::Tuple{UInt, UInt}, sc::_KrylovReduceScrat
 end
 
 function _reclaim_reduce_scratch!()::Nothing
+    CUDA.functional() && _is_gemm_capturing() && return nothing
     entries = @lock _KRYLOV_REDUCE_LOCK begin
-        out = _KrylovReduceScratch[]
-        for stack in values(_KRYLOV_REDUCE_POOL)
-            append!(out, stack)
+        out = Tuple{Tuple{UInt, UInt}, _KrylovReduceScratch}[]
+        for (k, stack) in _KRYLOV_REDUCE_POOL
+            for sc in stack
+                push!(out, (k, sc))
+            end
         end
         empty!(_KRYLOV_REDUCE_POOL)
         out
     end
     isempty(entries) && return nothing
     ctxs = CUDA.CuContext[]
-    _collect_valid_ctxs!(ctxs, entries)
-    for ctx in ctxs
-        _sync_context!(ctx)
+    for (_, sc) in entries
+        ctx = sc.ctx
+        CUDA.CUDACore.isvalid(ctx) && !any(c -> c == ctx, ctxs) && push!(ctxs, ctx)
     end
-    for sc in entries
-        _free_reduce_scratch!(sc)
+    synced = CUDA.CuContext[]
+    for ctx in ctxs
+        _sync_context!(ctx) && push!(synced, ctx)
+    end
+    for (k, sc) in entries
+        if !CUDA.CUDACore.isvalid(sc.ctx) || any(c -> c == sc.ctx, synced)
+            _free_reduce_scratch!(sc)
+        else
+            @lock _KRYLOV_REDUCE_LOCK push!(get!(_KRYLOV_REDUCE_POOL, k, _KrylovReduceScratch[]), sc)
+        end
     end
     return nothing
 end

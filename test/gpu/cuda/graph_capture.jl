@@ -536,7 +536,10 @@ end
                 @test g.fallbacks == cap_after - 1
                 @test !isnothing(g.plan_backend)
                 pb_ref = g.plan_backend
+                @test pb_ref === MPSKit.cached_cutensor_backend()
                 MPSKit.release!(g)
+                @test all(e -> !ext_cuda._is_entry_pinned(e), values(pb_ref.cache.plans))
+                MPSKit.reclaim_gpu_caches!()
                 @test isempty(pb_ref.cache.plans)
             finally
                 MPSKit.release!(g)
