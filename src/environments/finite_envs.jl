@@ -317,7 +317,8 @@ function lefthalf(
     GL = leftenv(envs, site, state; backend, allocator)
     halves = halfstorage(envs, n)
     if halves.lsources[site] !== GL
-        halves.left[site] = prepare_operator_left(n, envs.operator, envs, GL, site, backend, allocator)
+        backend_eff = backend isa DefaultBackend ? _with_cached_cutensor(backend, envs.ldependencies[site]) : backend
+        halves.left[site] = prepare_operator_left(n, envs.operator, envs, GL, site, backend_eff, allocator)
         halves.lsources[site] = GL
     end
     return something(halves.left[site])
@@ -329,7 +330,8 @@ function righthalf(
     GR = rightenv(envs, site, state; backend, allocator)
     halves = halfstorage(envs, n)
     if halves.rsources[site] !== GR
-        halves.right[site] = prepare_operator_right(n, envs.operator, envs, GR, site, backend, allocator)
+        backend_eff = backend isa DefaultBackend ? _with_cached_cutensor(backend, envs.rdependencies[site]) : backend
+        halves.right[site] = prepare_operator_right(n, envs.operator, envs, GR, site, backend_eff, allocator)
         halves.rsources[site] = GR
     end
     return something(halves.right[site])

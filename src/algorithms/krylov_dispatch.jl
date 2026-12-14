@@ -15,12 +15,17 @@ end
 @inline (w::_KrylovRawOp)(x, t::Number) = w.op(x, t)
 @inline (w::_KrylovRawOp)(x, flag::Val) = w.op(x, flag)
 
-const _GRAPH_CAPTURE_AFTER = Ref(2)
+const _GRAPH_CAPTURE_AFTER = Ref(4)
 @inline _graph_capture_after() = _GRAPH_CAPTURE_AFTER[]
 function _set_graph_capture_after!(n::Int)
     n >= 1 || throw(ArgumentError("capture_after must be >= 1, got $n"))
     _GRAPH_CAPTURE_AFTER[] = n
     return n
+end
+
+@inline _worth_graph_capture(alg) = true
+@inline function _worth_graph_capture(alg::Union{KrylovKit.Lanczos, KrylovKit.Arnoldi})
+    return !(alg.maxiter == 1 && alg.krylovdim <= 6)
 end
 
 # Pure compile-time / zero-alloc operator traits
@@ -167,6 +172,7 @@ function _with_krylov_context(
     op_cached = _with_cached_cutensor(op, x₀)
     if graph_capture &&
             _can_graph_capture(typeof(op_cached), typeof(x₀)) &&
+            _worth_graph_capture(alg) &&
             Defaults.graph_capture_enabled() &&
             _can_graph_capture_instance(op_cached, x₀)
         return _run_krylov_with_graph(solver, op_cached, vecs, alg, scratch, extra_scalars, capture_after)

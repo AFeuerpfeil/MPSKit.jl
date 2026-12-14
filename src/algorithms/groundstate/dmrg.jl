@@ -273,9 +273,14 @@ function local_update!(
 
     kind = direction === Val(:right) ? :ACAR : :ALAC
     ac2 = AC2(ψ, pos; kind)
-    AC2′ = normalize!(_with_cached_cutensor(Heff, ac2) * ac2)
-    project_complement!(AC2′, ψ.AL[pos])
-    ϵ_local = norm(AC2′)
+    Heff_cached = _with_cached_cutensor(Heff, ac2)
+    ϵ_local = with_scratch(allocator) do
+        AC2′ = allocator isa BufferAllocator ?
+            apply_into_scratch(Heff_cached, ac2, allocator) : Heff_cached * ac2
+        normalize!(AC2′)
+        project_complement!(AC2′, ψ.AL[pos])
+        return norm(AC2′)
+    end
 
     # 1. local two-site update
     tol_floor = Float64(10 * eps(real(scalartype(ψ))))

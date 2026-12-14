@@ -4,7 +4,7 @@
 # -----------------------------------------------------------------------------
 
 """
-    TieredGPUSVD(; cpu_max_elems = 8192, cpu_total_max = 131072,
+    TieredGPUSVD(; cpu_max_elems = 24576, cpu_total_max = 131072,
                    gram_max_dim = 1024, cond_guard = nothing,
                    promote_f64 = true) <: MatrixAlgebraKit.AbstractAlgorithm
 
@@ -38,7 +38,7 @@ struct TieredGPUSVD <: MatrixAlgebraKit.AbstractAlgorithm
     cond_guard::Union{Nothing, Float64}
     promote_f64::Bool
     function TieredGPUSVD(;
-            cpu_max_elems::Int = 8192,
+            cpu_max_elems::Int = 24576,
             cpu_total_max::Int = 131072,
             gram_max_dim::Int = 1024,
             cond_guard::Union{Nothing, Real} = nothing,
@@ -56,7 +56,7 @@ struct TieredGPUSVD <: MatrixAlgebraKit.AbstractAlgorithm
 end
 
 """
-    TieredGPUQR(; cpu_max_dim = 128, cpu_total_max = 131072,
+    TieredGPUQR(; cpu_max_dim = 64, cpu_total_max = 131072,
                   use_cholesky_qr2 = true, positive = true,
                   promote_f64 = true) <: MatrixAlgebraKit.AbstractAlgorithm
 
@@ -83,7 +83,7 @@ struct TieredGPUQR <: MatrixAlgebraKit.AbstractAlgorithm
     positive::Bool
     promote_f64::Bool
     function TieredGPUQR(;
-            cpu_max_dim::Int = 128,
+            cpu_max_dim::Int = 64,
             cpu_total_max::Int = 131072,
             use_cholesky_qr2::Bool = true,
             positive::Bool = true,

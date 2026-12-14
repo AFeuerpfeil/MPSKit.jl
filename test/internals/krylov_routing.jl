@@ -229,5 +229,25 @@ MPSKit.VectorInterface.scalartype(::Type{_RoutingTestHermitianOp{M}}) where {M} 
         @test length(vals_f1) >= 1
         y_f2 = MPSKit.integrate((v, t) -> (1 + t) * Hac_def(v), ac0, 0.0, 0.05, alg_arn)
         @test norm(y_f2) ≈ norm(ac0) rtol = 1e-8
+
+        # Graph-capture defaults & short-budget gating
+        @test MPSKit._graph_capture_after() == 4
+        @test !MPSKit._worth_graph_capture(KrylovKit.Lanczos(; krylovdim = 6, maxiter = 1))
+        @test !MPSKit._worth_graph_capture(KrylovKit.Arnoldi(; krylovdim = 3, maxiter = 1))
+        @test MPSKit._worth_graph_capture(KrylovKit.Lanczos(; krylovdim = 7, maxiter = 1))
+        @test MPSKit._worth_graph_capture(KrylovKit.Lanczos(; krylovdim = 4, maxiter = 2))
+        @test MPSKit._worth_graph_capture(alg_gmres)
+
+        # JordanMPO cached halves reuse pre-permuted tensors (non-missing, heap-backed) across assemblies
+        H_lr = long_range_heisenberg(ComplexF64, Trivial; L = 6)
+        ψ_lr = FiniteMPS(randn, ComplexF64, 6, ℂ^2, ℂ^4)
+        envs_lr = environments(ψ_lr, H_lr, ψ_lr; storage = MPSKit.MemoryStorage())
+        Hac_j1 = MPSKit.AC_hamiltonian(2, ψ_lr, H_lr, ψ_lr, envs_lr; allocator = buf)
+        Hac_j2 = MPSKit.AC_hamiltonian(2, ψ_lr, H_lr, ψ_lr, envs_lr; allocator = buf)
+        @test !ismissing(Hac_j1._C_perm) && !in_scratch(Hac_j1._C_perm, buf) && Hac_j1._C_perm === Hac_j2._C_perm
+        Hac2_j1 = MPSKit.AC2_hamiltonian(2, ψ_lr, H_lr, ψ_lr, envs_lr; allocator = buf)
+        Hac2_j2 = MPSKit.AC2_hamiltonian(2, ψ_lr, H_lr, ψ_lr, envs_lr; allocator = buf)
+        @test !ismissing(Hac2_j1._CA_perm) && !in_scratch(Hac2_j1._CA_perm, buf) && Hac2_j1._CA_perm === Hac2_j2._CA_perm
+        @test !ismissing(Hac2_j1._AB_perm) && !in_scratch(Hac2_j1._AB_perm, buf) && Hac2_j1._AB_perm === Hac2_j2._AB_perm
     end
 end

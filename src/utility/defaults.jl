@@ -129,10 +129,10 @@ end
 function alg_expsolve(
         ::Type{T} = eltype;
         tol = default_tol(T), maxiter = maxiter, verbosity = 0, ishermitian = true,
-        krylovdim = krylovdim
+        eager::Bool = true, krylovdim = krylovdim
     ) where {T <: Number}
-    return ishermitian ? Lanczos(; tol, maxiter, krylovdim, verbosity) :
-        Arnoldi(; tol, maxiter, krylovdim, verbosity)
+    return ishermitian ? Lanczos(; tol, maxiter, krylovdim, eager, verbosity) :
+        Arnoldi(; tol, maxiter, krylovdim, eager, verbosity)
 end
 
 """

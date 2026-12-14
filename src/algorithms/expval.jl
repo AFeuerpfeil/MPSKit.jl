@@ -154,14 +154,16 @@ function contract_mpo_expval(
         AC::MPSTensor, GL::MPSTensor, O::MPOTensor, GR::MPSTensor, ACbar::MPSTensor = AC;
         backend::AbstractBackend = Defaults.backend(), allocator = DefaultAllocator(),
     )
-    return @plansor backend = backend allocator = allocator GL[1 2; 3] * AC[3 7; 5] * GR[5 8; 6] * O[2 4; 7 8] * conj(ACbar[1 4; 6])
+    backend_eff = backend isa DefaultBackend ? _with_cached_cutensor(backend, AC) : backend
+    return @plansor backend = backend_eff allocator = allocator GL[1 2; 3] * AC[3 7; 5] * GR[5 8; 6] * O[2 4; 7 8] * conj(ACbar[1 4; 6])
 end
 # generic fallback
 function contract_mpo_expval(
         AC, GL, O, GR, ACbar = AC;
         backend::AbstractBackend = Defaults.backend(), allocator = DefaultAllocator(),
     )
-    return dot(ACbar, MPO_AC_Hamiltonian(GL, O, GR, backend, allocator) * AC)
+    backend_eff = backend isa DefaultBackend ? _with_cached_cutensor(backend, AC) : backend
+    return dot(ACbar, MPO_AC_Hamiltonian(GL, O, GR, backend_eff, allocator) * AC)
 end
 
 function contract_mpo_expval1(AC::MPSTensor, O::AbstractTensorMap, ACbar::MPSTensor = AC)
@@ -213,12 +215,13 @@ end
 # The right environments are only needed one after the other, so none of them are stored.
 function _streaming_expval(ψ::FiniteMPS, H::FiniteMPOHamiltonian; backend, allocator)
     AC = ψ.AC[1] # first, as this moves the gauge center all the way to the left
+    backend_eff = backend isa DefaultBackend ? _with_cached_cutensor(backend, AC) : backend
     GR = finite_rightstart(ψ, H, ψ)
     for site in length(ψ):-1:2
         AR = ψ.AR[site]
-        GR = TransferMatrix(AR, H[site], AR; backend, allocator) * GR
+        GR = TransferMatrix(AR, H[site], AR; backend = backend_eff, allocator) * GR
     end
-    return contract_mpo_expval(AC, finite_leftstart(ψ, H, ψ), H[1], GR, AC; backend, allocator)
+    return contract_mpo_expval(AC, finite_leftstart(ψ, H, ψ), H[1], GR, AC; backend = backend_eff, allocator)
 end
 
 function expectation_value(

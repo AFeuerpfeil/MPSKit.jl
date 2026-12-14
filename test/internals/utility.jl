@@ -252,6 +252,9 @@ end
     @test Defaults.alg_eigsolve(Float32; adaptive = true).tol_min ≈ f32_floor
 
     @test Defaults.alg_expsolve().tol == 1.0e-10
+    @test Defaults.alg_expsolve().eager === true
+    @test Defaults.alg_expsolve(; ishermitian = false).eager === true
+    @test Defaults.alg_expsolve(; eager = false).eager === false
     @test Defaults.alg_expsolve(Float32).tol ≈ f32_tol
     @test Defaults.alg_expsolve(ComplexF32; ishermitian = false).tol ≈ f32_tol
     @test Defaults.alg_expsolve(Float32; tol = 1.0e-4).tol == 1.0e-4
@@ -291,9 +294,11 @@ end
     explicit_int = Defaults.alg_expsolve(; tol = 1.0e-7)
     @test _precision_integrator(default_int, ψ64).tol == 1.0e-10
     @test _precision_integrator(default_int, ψ32).tol ≈ f32_tol
+    @test _precision_integrator(default_int, ψ32).eager === true
     @test _precision_integrator(default_int, ψ32).tol >= f32_floor
     @test _precision_integrator(explicit_int, ψ32).tol == 1.0e-7
     @test _precision_integrator(Defaults.alg_expsolve(; ishermitian = false), ψ32).tol ≈ f32_tol
+    @test _precision_integrator(Defaults.alg_expsolve(; ishermitian = false), ψ32).eager === true
     @test _precision_tolgauge(Defaults.tolgauge, ψ64) == 1.0e-13
     @test _precision_tolgauge(Defaults.tolgauge, ψ32) ≈ f32_floor
     @test _precision_tolgauge(1.0e-4, ψ32) == 1.0e-4

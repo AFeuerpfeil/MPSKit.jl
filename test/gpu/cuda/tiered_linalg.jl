@@ -130,7 +130,7 @@ function _heisenberg_chain(::Type{T}, sym::Type{<:Sector}, L::Int) where {T}
 end
 
 @testset "TieredGPUSVD / TieredGPUQR: API, CPU fallback, zero piracy & zero ambiguity" begin
-    @test TieredGPUSVD().cpu_max_elems == 8192
+    @test TieredGPUSVD().cpu_max_elems == 24576
     @test TieredGPUSVD().cpu_total_max == 131072
     @test TieredGPUSVD().gram_max_dim == 1024
     @test TieredGPUSVD().cond_guard === nothing
@@ -141,7 +141,7 @@ end
     @test_throws ArgumentError TieredGPUSVD(; cond_guard = -0.1)
     @test_throws ArgumentError TieredGPUSVD(; cond_guard = Inf)
 
-    @test TieredGPUQR().cpu_max_dim == 128
+    @test TieredGPUQR().cpu_max_dim == 64
     @test TieredGPUQR().cpu_total_max == 131072
     @test TieredGPUQR().use_cholesky_qr2 === true
     @test TieredGPUQR().positive === true
@@ -503,7 +503,7 @@ if CUDA.functional()
                 ht_q = _rand_cpu_tensor(rng, T, W256_qr)
                 ht_q64 = TensorMap(Tref.(ht_q.data), W256_qr)
                 dt_q = TensorMap(CuVector{T}(ht_q.data), W256_qr)
-                for alg_q in (TieredGPUQR(), TieredGPUQR(; cpu_max_dim = 64))
+                for alg_q in (TieredGPUQR(), TieredGPUQR(; cpu_max_dim = 128))
                     Q, R = left_orth!(copy(dt_q); alg = alg_q)
                     Qh, Rh = _to_host_tm(Q), _to_host_tm(R)
                     @test norm(Qh' * Qh - id(domain(Qh))) <= tol
@@ -514,7 +514,7 @@ if CUDA.functional()
                 ht_l = _rand_cpu_tensor(rng, T, W256_lq)
                 ht_l64 = TensorMap(Tref.(ht_l.data), W256_lq)
                 dt_l = TensorMap(CuVector{T}(ht_l.data), W256_lq)
-                for alg_l in (TieredGPUQR(), TieredGPUQR(; cpu_max_dim = 64))
+                for alg_l in (TieredGPUQR(), TieredGPUQR(; cpu_max_dim = 128))
                     L, Qr = right_orth!(copy(dt_l); alg = alg_l)
                     Lh, Qrh = _to_host_tm(L), _to_host_tm(Qr)
                     @test norm(Qrh * Qrh' - id(codomain(Qrh))) <= tol
