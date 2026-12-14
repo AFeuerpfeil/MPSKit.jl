@@ -65,6 +65,7 @@ using Compat: @compat
 @compat public default_allocator
 @compat public graph_captured_operator, release!, cached_cutensor_backend
 @compat public EnvironmentStorage, MemoryStorage, DiskStorage
+@compat public TieredGPUSVD, TieredGPUQR, reclaim_gpu_caches!
 
 # Imports
 # -------
@@ -131,6 +132,7 @@ using .DynamicTols
 
 include("utility/defaults.jl")
 using .Defaults: VERBOSE_NONE, VERBOSE_WARN, VERBOSE_CONV, VERBOSE_ITER, VERBOSE_ALL
+include("utility/gpu_linalg.jl")
 include("utility/allocator.jl")
 include("utility/logging.jl")
 using .IterativeLoggers

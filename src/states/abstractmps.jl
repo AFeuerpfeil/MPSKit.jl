@@ -46,11 +46,12 @@ function makefullrank!(A::PeriodicVector{<:GenericMPSTensor}; alg_orth = Default
         i = findfirst(!isfullrank, A)
         isnothing(i) && break
         if !isfullrank(A[i]; side = :left)
-            L, Q = right_orth!(_transpose_tail(A[i]); alg = alg_orth)
+            A_tail = _transpose_tail(A[i])
+            L, Q = right_orth!(A_tail; alg = _resolve_orth_alg(alg_orth, A_tail))
             A[i] = _transpose_front(Q)
             A[i - 1] = A[i - 1] * L
         else
-            A[i], R = left_orth!(A[i]; alg = alg_orth)
+            A[i], R = left_orth!(A[i]; alg = _resolve_orth_alg(alg_orth, A[i]))
             A[i + 1] = _transpose_front(R * _transpose_tail(A[i + 1]))
         end
     end

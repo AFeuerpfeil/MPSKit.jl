@@ -75,13 +75,13 @@ function _cut_bond!(site::Int, ::Val{:right}, ψ, alg)
     # nothing changes without truncation, so `ψ` is left alone — which is also why the non-mutating
     # `left_orth` is required here: `AC₀` is still the center that gets evolved next
     if !_truncates(alg)
-        AL_old, C₀ = left_orth(AC₀; alg)
+        AL_old, C₀ = left_orth(AC₀; alg = _resolve_orth_alg(alg, AC₀))
         return AL_old, C₀, AR_next, zero(real(scalartype(ψ)))
     end
 
     # `Vᴴ` goes into the neighbour rather than into `C₀`, so the local update happens in the truncated
     # bond space; in-place, as the installs below invalidate the `AC` cache anyway
-    AL_old, C₀, Vᴴ, ϵ = svd_trunc!(AC₀, alg)
+    AL_old, C₀, Vᴴ, ϵ = svd_trunc!(AC₀, _resolve_svd_alg(alg, AC₀))
     AR_next = _mul_front(Vᴴ, AR_next)                    # old right block, rotated into the cut bond
     ψ.AC[site] = (AL_old, C₀)
     ψ.AC[site + 1] = (C₀, AR_next)
@@ -93,12 +93,13 @@ function _cut_bond!(site::Int, ::Val{:left}, ψ, alg)
     AC₀ = ψ.AC[site]
     AL_prev = ψ.AL[site - 1]
 
+    AC₀_tail = _transpose_tail(AC₀)
     if !_truncates(alg)
-        C₀, AR_old_tail = right_orth(_transpose_tail(AC₀); alg)
+        C₀, AR_old_tail = right_orth(AC₀_tail; alg = _resolve_orth_alg(alg, AC₀_tail))
         return AR_old_tail, C₀, AL_prev, zero(real(scalartype(ψ)))
     end
 
-    U, C₀, AR_old_tail, ϵ = svd_trunc!(_transpose_tail(AC₀), alg)
+    U, C₀, AR_old_tail, ϵ = svd_trunc!(AC₀_tail, _resolve_svd_alg(alg, AC₀_tail))
     AL_prev = _mul_tail(AL_prev, U)                      # old left block, rotated into the cut bond
     ψ.AC[site] = (C₀, _transpose_front(AR_old_tail))
     ψ.AC[site - 1] = (AL_prev, C₀)
@@ -114,14 +115,14 @@ _sweep_end(ψ, ::Val{:left}) = 1
 # (old first, and without truncation), and install it — together with the old center `C₀` transported
 # into that basis and absorbed into the neighbouring site, which becomes the new gauge center
 function _augment_basis!(site::Int, dir::Val{:right}, ψ, AL_old, AC, C₀, AR_next, alg_orth)
-    AL_new, _ = left_orth!(catdomain(AL_old, AC); alg = alg_orth)
+    cat_l = catdomain(AL_old, AC)
+    AL_new, _ = left_orth!(cat_l; alg = _resolve_orth_alg(alg_orth, cat_l))
     transport = AL_new' * AL_old                         # old bond, in the augmented basis
     return set_canonical!(ψ, site, dir, AL_new, _mul_front(transport * C₀, AR_next))
 end
 function _augment_basis!(site::Int, dir::Val{:left}, ψ, AR_old_tail, AC, C₀, AL_prev, alg_orth)
-    _, AR_new_tail = right_orth!(
-        catcodomain(AR_old_tail, _transpose_tail(AC)); alg = alg_orth
-    )
+    cat_r = catcodomain(AR_old_tail, _transpose_tail(AC))
+    _, AR_new_tail = right_orth!(cat_r; alg = _resolve_orth_alg(alg_orth, cat_r))
     transport = AR_old_tail * AR_new_tail'
     return set_canonical!(
         ψ, site, dir, _transpose_front(AR_new_tail), _mul_tail(AL_prev, C₀ * transport)

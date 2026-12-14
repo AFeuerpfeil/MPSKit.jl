@@ -324,11 +324,13 @@ left_gauge
 
 left_gauge(AC; destroy::Bool = false) = left_gauge(AC, Defaults.alg_orth(); destroy)
 function left_gauge(AC, alg; destroy::Bool = false)
-    AL, C = destroy ? left_orth!(AC; alg) : left_orth(AC; alg)
+    alg′ = _resolve_orth_alg(alg, AC)
+    AL, C = destroy ? left_orth!(AC; alg = alg′) : left_orth(AC; alg = alg′)
     return AL, C, zero(real(scalartype(AC)))
 end
 function left_gauge(AC, alg::MatrixAlgebraKit.TruncatedAlgorithm; destroy::Bool = false)
-    U, S, Vᴴ, ϵ = destroy ? svd_trunc!(AC, alg) : svd_trunc(AC, alg)
+    alg′ = _resolve_svd_alg(alg, AC)
+    U, S, Vᴴ, ϵ = destroy ? svd_trunc!(AC, alg′) : svd_trunc(AC, alg′)
     C = LinearAlgebra.lmul!(S, Vᴴ) # C = S * Vᴴ, matching `LeftOrthViaSVD`
     return U, C, ϵ
 end
@@ -336,12 +338,14 @@ end
 right_gauge(AC; destroy::Bool = false) = right_gauge(AC, Defaults.alg_orth(); destroy)
 function right_gauge(AC, alg; destroy::Bool = false)
     AC_tail = _transpose_tail(AC)
-    C, AR = destroy ? right_orth!(AC_tail; alg) : right_orth(AC_tail; alg)
+    alg′ = _resolve_orth_alg(alg, AC_tail)
+    C, AR = destroy ? right_orth!(AC_tail; alg = alg′) : right_orth(AC_tail; alg = alg′)
     return C, _transpose_front(AR), zero(real(scalartype(AC)))
 end
 function right_gauge(AC, alg::MatrixAlgebraKit.TruncatedAlgorithm; destroy::Bool = false)
     AC_tail = _transpose_tail(AC)
-    U, S, Vᴴ, ϵ = destroy ? svd_trunc!(AC_tail, alg) : svd_trunc(AC_tail, alg)
+    alg′ = _resolve_svd_alg(alg, AC_tail)
+    U, S, Vᴴ, ϵ = destroy ? svd_trunc!(AC_tail, alg′) : svd_trunc(AC_tail, alg′)
     C = LinearAlgebra.rmul!(U, S) # C = U * S, matching `RightOrthViaSVD`
     return C, _transpose_front(Vᴴ), ϵ
 end
@@ -415,7 +419,8 @@ function gauge2!(
         ψ::AbstractFiniteMPS, pos::Int, ::Val{Dir}, AC2, alg;
         normalize::Bool = false
     ) where {Dir}
-    al, c, ar, ϵ = svd_trunc!(AC2, alg)
+    alg′ = _resolve_svd_alg(alg, AC2)
+    al, c, ar, ϵ = svd_trunc!(AC2, alg′)
     normalize && normalize!(c)
     # the SVD center `c` (singular values) is real-valued; promote it to the state's scalartype so
     # the installed tensors stay consistent, without needlessly forcing a real-valued state complex.

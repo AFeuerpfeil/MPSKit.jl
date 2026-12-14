@@ -281,11 +281,12 @@ function local_update!(site, direction::Val, ψ, alg::TDVP, state::TimeStepState
     # 3. gauge: split AC onto the bond ahead and move the center.
     #    By default the norm is preserved; `normalize` renormalizes.
     #    `AC` is freshly owned solver output and unused afterwards.
+    alg_gauge = _resolve_orth_alg(alg.alg_gauge, AC)
     if direction === Val(:right)
-        _, ϵ = left_gauge!(ψ, site, AC, alg.alg_gauge; normalize, destroy = true)
+        _, ϵ = left_gauge!(ψ, site, AC, alg_gauge; normalize, destroy = true)
         bond = site
     else
-        _, ϵ = right_gauge!(ψ, site, AC, alg.alg_gauge; normalize, destroy = true)
+        _, ϵ = right_gauge!(ψ, site, AC, alg_gauge; normalize, destroy = true)
         bond = site - 1
     end
 
@@ -359,7 +360,7 @@ function local_update!(pos, direction::Val, ψ, alg::TDVP2, state::TimeStepState
 
     # 2. gauge: the two-site center always has to be split back up, so this is always a
     #    truncated SVD, and the norm of the discarded singular values is the truncation error
-    alg_gauge = MatrixAlgebraKit.TruncatedAlgorithm(alg.alg_svd, alg.trunc)
+    alg_gauge = MatrixAlgebraKit.TruncatedAlgorithm(_resolve_svd_alg(alg.alg_svd, ac2′), alg.trunc)
     _, ϵ = gauge2!(ψ, pos, direction, ac2′, alg_gauge; normalize)
 
     # 3. evolve the new single-site center backward, except at the far end of the sweep

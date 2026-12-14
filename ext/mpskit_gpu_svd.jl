@@ -1,0 +1,387 @@
+# -----------------------------------------------------------------------------
+# TieredGPUSVD: Rank-1 + Single-DMA CPU-Hybrid LAPACK + Batched Gram `eigh`
+# -----------------------------------------------------------------------------
+
+# CUDA helper kernels (zero scalar indexing, zero per-column host loops)
+function _pack_gram_pad_kernel!(dst, src, d_b::Int32, d_pad::Int32, bidx::Int32, pad_val)
+    idx = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
+    idx > d_pad * d_pad && return nothing
+    i = (idx - Int32(1)) % d_pad + Int32(1)
+    j = (idx - Int32(1)) ÷ d_pad + Int32(1)
+    @inbounds dst[i, j, bidx] = (i <= d_b && j <= d_b) ? src[i, j] : (i == j ? convert(eltype(dst), pad_val) : zero(eltype(dst)))
+    return nothing
+end
+
+function _gather_vec_kernel!(dst, src, cols, d1::Int32, d2::Int32, d_pad::Int32, bidx::Int32, ::Val{ADJ}, ::Val{CONTIG}) where {ADJ, CONTIG}
+    idx = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
+    idx > d1 * d2 && return nothing
+    i = (idx - Int32(1)) % d1 + Int32(1)
+    j = (idx - Int32(1)) ÷ d1 + Int32(1)
+    @inbounds if ADJ
+        col = CONTIG ? (d_pad - i + Int32(1)) : cols[i]
+        dst[i, j] = conj(src[j, col, bidx])
+    else
+        col = CONTIG ? (d_pad - j + Int32(1)) : cols[j]
+        dst[i, j] = src[i, col, bidx]
+    end
+    return nothing
+end
+
+function _scale_mat_kernel!(A, s_inv, d1::Int32, d2::Int32, ::Val{ROWS}) where {ROWS}
+    idx = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
+    idx > d1 * d2 && return nothing
+    i = (idx - Int32(1)) % d1 + Int32(1)
+    j = (idx - Int32(1)) ÷ d1 + Int32(1)
+    @inbounds A[i, j] *= s_inv[ROWS ? i : j]
+    return nothing
+end
+
+function _set_e1_kernel!(A, len::Int32)
+    idx = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
+    idx > len && return nothing
+    @inbounds A[idx] = idx == Int32(1) ? one(eltype(A)) : zero(eltype(A))
+    return nothing
+end
+
+# Rank-1 analytic SVD on host and GPU (Tier 0)
+function _cpu_rank1_svd!(U::AbstractMatrix{T}, S::AbstractVector{Tr}, Vh::AbstractMatrix{T}, A::AbstractMatrix{T}) where {T, Tr}
+    m, n = size(A); s = Tr(norm(A))
+    @inbounds S[1] = s
+    if iszero(s)
+        fill!(U, zero(T)); U[1, 1] = one(T); fill!(Vh, zero(T)); Vh[1, 1] = one(T)
+    elseif n == 1
+        @inbounds for i in 1:m; U[i, 1] = A[i, 1] / s; end; Vh[1, 1] = one(T)
+    else
+        U[1, 1] = one(T); @inbounds for j in 1:n; Vh[1, j] = A[1, j] / s; end
+    end
+    return nothing
+end
+
+function _gpu_rank1_fill!(U::StridedCuMatrix{T}, Vh::StridedCuMatrix{T}, A::StridedCuMatrix{T}, s::Real) where {T}
+    m, n = size(A)
+    if iszero(s)
+        @cuda threads = min(m, 256) blocks = cld(m, 256) _set_e1_kernel!(U, Int32(m))
+        @cuda threads = min(n, 256) blocks = cld(n, 256) _set_e1_kernel!(Vh, Int32(n))
+    elseif n == 1
+        U .= A ./ real(T)(s); fill!(Vh, one(T))
+    else
+        fill!(U, one(T)); Vh .= A ./ real(T)(s)
+    end
+    return nothing
+end
+
+# Exact CPU SVD of one block (gesdd! with gesvd! fallback, returning (U, S, Vh))
+function _cpu_exact_svd_block(A::Matrix{Tw}) where {Tw}
+    Trw = real(Tw); m, n = size(A); k = min(m, n)
+    if k == 1
+        U = Matrix{Tw}(undef, m, 1); S = Vector{Trw}(undef, 1); Vh = Matrix{Tw}(undef, 1, n)
+        _cpu_rank1_svd!(U, S, Vh, A)
+        return U, S, Vh
+    end
+    A_bak = copy(A)
+    F = try
+        LinearAlgebra.LAPACK.gesdd!('S', A)
+    catch e
+        e isa LinearAlgebra.LAPACKException || rethrow()
+        LinearAlgebra.LAPACK.gesvd!('S', 'S', A_bak)
+    end
+    return F[1]::Matrix{Tw}, F[2]::Vector{Trw}, F[3]::Matrix{Tw}
+end
+
+@inline _normalize_keep_idx(::Colon, minmn::Int)::Vector{Int} = collect(1:minmn)
+@inline _normalize_keep_idx(ind::AbstractVector{Bool}, ::Int)::Vector{Int} = findall(ind)
+@inline _normalize_keep_idx(ind, ::Int)::Vector{Int} = collect(Int, ind)
+@inline _is_prefix_range(keep::Vector{Int})::Bool = all(i -> @inbounds(keep[i] == i), eachindex(keep))
+
+# Batched Hermitian eigendecomposition wrappers (no syevjInfo_t leak, no @allowscalar)
+for (bname, fname, elty, relty) in (
+    (:cusolverDnSsyevjBatched_bufferSize, :cusolverDnSsyevjBatched, :Float32, :Float32),
+    (:cusolverDnDsyevjBatched_bufferSize, :cusolverDnDsyevjBatched, :Float64, :Float64),
+    (:cusolverDnCheevjBatched_bufferSize, :cusolverDnCheevjBatched, :ComplexF32, :Float32),
+    (:cusolverDnZheevjBatched_bufferSize, :cusolverDnZheevjBatched, :ComplexF64, :Float64),
+)
+    @eval function _syevj_batched!(A::CuArray{$elty, 3}, W::CuMatrix{$relty}, info::CuVector{Cint})
+        n, nb, lda = size(A, 1), size(A, 3), size(A, 1)
+        dh = cuSOLVER.dense_handle(); p_ref = Ref{cuSOLVER.syevjInfo_t}(C_NULL)
+        cuSOLVER.cusolverDnCreateSyevjInfo(p_ref)
+        try
+            cuSOLVER.cusolverDnXsyevjSetSortEig(p_ref[], Cint(1))
+            cuSOLVER.cusolverDnXsyevjSetTolerance(p_ref[], Float64(eps($relty)))
+            cuSOLVER.cusolverDnXsyevjSetMaxSweeps(p_ref[], Cint(100))
+            buf_sz = () -> (out = Ref{Cint}(0); cuSOLVER.$bname(dh, 'V', 'U', n, A, lda, W, out, p_ref[], nb); Int(out[]) * sizeof($elty))
+            CUDA.with_workspace(dh.workspace_gpu, buf_sz) do buf
+                cuSOLVER.$fname(dh, 'V', 'U', n, A, lda, W, buf, sizeof(buf) ÷ sizeof($elty), info, p_ref[], nb)
+            end
+        finally
+            p_ref[] != C_NULL && cuSOLVER.cusolverDnDestroySyevjInfo(p_ref[])
+        end
+        return nothing
+    end
+end
+
+function _pack_svd_block!(
+    h_Uo::Vector{T}, h_S_out::Vector{Tr}, h_Vo::Vector{T},
+    U_b::Matrix{Tw}, h_S::Vector{Trw}, Vh_b::Matrix{Tw},
+    u_off::Int, s_dst::Int, s_src::Int, v_off::Int, m::Int, n::Int, keep::Vector{Int},
+) where {T, Tr, Tw, Trw}
+    kb = length(keep)
+    @inbounds for jj in 1:kb
+        j = keep[jj]; h_S_out[s_dst + jj] = convert(Tr, h_S[s_src + j]); bu = u_off + (jj - 1) * m
+        @simd for r in 1:m; h_Uo[bu + r] = convert(T, U_b[r, j]); end
+    end
+    @inbounds for col in 1:n
+        bv = v_off + (col - 1) * kb
+        for rr in 1:kb; h_Vo[bv + rr] = convert(T, Vh_b[keep[rr], col]); end
+    end
+    return nothing
+end
+
+@inline function _svd_tier1_block(h_in::Vector{T}, d::_BlockDesc, ::Type{Tw}) where {T, Tw}
+    A = Matrix{Tw}(undef, d.m, d.n); _copy_cast!(vec(A), 1, h_in, d.offset + 1, d.len)
+    return _cpu_exact_svd_block(A)
+end
+
+# Tier 1: Single-DMA host-hybrid LAPACK SVD + exact host TensorKit truncation (optional f64 + MT)
+function _svd_tier1_hybrid_work!(t::TensorMap{T, S, N₁, N₂, <:CuVector{T}}, sectors, descs::Vector{_BlockDesc},
+    total_elems::Int, V_full, trunc_strat, ::Type{Tw}) where {T, S, N₁, N₂, Tw}
+    Tr, Trw, nb = real(T), real(Tw), length(descs)
+    s_struct = TensorKit.diagonalblockstructure(V_full ← V_full)
+    h_U_list, h_Sb_list, h_Vh_list = Vector{Matrix{Tw}}(undef, nb), Vector{Vector{Trw}}(undef, nb), Vector{Matrix{Tw}}(undef, nb)
+    h_S = Vector{Trw}(undef, TensorKit.reduceddim(V_full))
+    lock(_HOST_LOCK)
+    did_h2d = false
+    try
+        sc = _get_host_scratch_locked(T)
+        h_in = _ensure_pinned!(sc, :in_buf, total_elems).data
+        copyto!(h_in, 1, t.data, 1, total_elems)
+        _run_sectors!(descs, total_elems) do i
+            U, Sb, Vh = _svd_tier1_block(h_in, @inbounds(descs[i]), Tw)
+            @inbounds (h_U_list[i] = U; h_Sb_list[i] = Sb; h_Vh_list[i] = Vh)
+        end
+        for i in 1:nb; @inbounds copyto!(h_S, first(s_struct[sectors[i]]), h_Sb_list[i], 1, descs[i].minmn); end
+        S_sv = TensorKit.SectorVector{Trw, TensorKit.sectortype(V_full), Vector{Trw}}(h_S, s_struct)
+        inds = _MAK.findtruncated_svd(S_sv, trunc_strat)
+        V_trunc = TensorKit.Factorizations.truncate_space(V_full, inds)
+        out_U, out_S, out_Vh = similar(t, codomain(t) ← V_trunc), TensorKit.similar_diagonal(t, Tr, V_trunc), similar(t, V_trunc ← domain(t))
+        nu, ns, nv = length(out_U.data), length(out_S.data), length(out_Vh.data)
+        h_Uo = _ensure_pinned!(sc, :out1_buf, nu).data
+        h_Vo = _ensure_pinned!(sc, :out2_buf, nv).data
+        h_S_out = Vector{Tr}(undef, ns)
+        bs_u, bs_s, bs_v = TensorKit.blockstructure(space(out_U)), TensorKit.diagonalblockstructure(space(out_S)), TensorKit.blockstructure(space(out_Vh))
+        for i in 1:nb
+            c = sectors[i]; d = descs[i]; keep = _normalize_keep_idx(inds[c], d.minmn); isempty(keep) && continue
+            _pack_svd_block!(h_Uo, h_S_out, h_Vo, h_U_list[i], h_S, h_Vh_list[i],
+                first(bs_u[c][2]) - 1, first(bs_s[c]) - 1, first(s_struct[c]) - 1, first(bs_v[c][2]) - 1, d.m, d.n, keep)
+        end
+        ϵ = convert(Tr, _MAK.truncation_error!(S_sv, inds))
+        if nu > 0 || nv > 0
+            did_h2d = true; nu > 0 && copyto!(out_U.data, 1, h_Uo, 1, nu); nv > 0 && copyto!(out_Vh.data, 1, h_Vo, 1, nv)
+        end
+        ns > 0 && copyto!(out_S.data, 1, h_S_out, 1, ns)
+        return out_U, out_S, out_Vh, ϵ
+    finally
+        try; did_h2d && CUDA.synchronize(CUDA.stream()); finally; unlock(_HOST_LOCK); end
+    end
+end
+
+function _svd_tier1_hybrid!(t::TensorMap{T, S, N₁, N₂, <:CuVector{T}}, sectors, descs::Vector{_BlockDesc},
+    total_elems::Int, V_full, trunc_strat, promote_f64::Bool = true) where {T, S, N₁, N₂}
+    if promote_f64 && real(T) === Float32
+        return _svd_tier1_hybrid_work!(t, sectors, descs, total_elems, V_full, trunc_strat, _promote_f64_type(T))
+    end
+    return _svd_tier1_hybrid_work!(t, sectors, descs, total_elems, V_full, trunc_strat, T)
+end
+
+function _exact_fallback_block!(A_c::StridedCuMatrix{T}, d::_BlockDesc, cpu_thresh::Int, promote_f64::Bool = true) where {T}
+    Tr = real(T)
+    if d.len <= cpu_thresh
+        h_A = Matrix{T}(A_c)
+        if promote_f64 && Tr === Float32
+            U64, S64, Vh64 = _cpu_exact_svd_block(Matrix{_promote_f64_type(T)}(h_A))
+            return (:cpu, Matrix{T}(U64), Vector{Tr}(S64), Matrix{T}(Vh64))
+        end
+        U, S, Vh = _cpu_exact_svd_block(h_A)
+        return (:cpu, U, S, Vh)
+    elseif promote_f64
+        U_d, S_h, Vh_d = _svd_gesvdp_f64!(A_c)
+        return (:gpu, U_d, S_h, Vh_d)
+    else
+        U = CuMatrix{T}(undef, d.m, d.minmn); S = CUDA.CuVector{Tr}(undef, d.minmn); Vh = CuMatrix{T}(undef, d.minmn, d.n)
+        A_tmp = copy(A_c)
+        try
+            _MAK.svd_compact!(A_tmp, (U, Diagonal(S), Vh), _MAK.Jacobi())
+            return (:gpu, U, Vector{Tr}(S), Vh)
+        finally
+            CUDA.unsafe_free!(A_tmp); CUDA.unsafe_free!(S)
+        end
+    end
+end
+
+function _store_gram_eigs!(h_S::Vector{Tr}, info_ok::BitVector, eig_meta::Vector{Any}, s_struct, sectors, descs, idxs, G_arr, h_W, h_info, d_pad::Int) where {Tr}
+    for (bi, i) in enumerate(idxs)
+        d = descs[i]; rs = s_struct[sectors[i]]
+        info_ok[i] = (h_info[bi] == 0)
+        @inbounds for j in 1:d.minmn
+            λ = h_W[d_pad - j + 1, bi]
+            isfinite(λ) || (info_ok[i] = false; λ = zero(Tr))
+            h_S[first(rs) + j - 1] = sqrt(max(λ, zero(Tr)))
+        end
+        eig_meta[i] = (G_arr, Int32(bi), Int32(d_pad), d.m <= d.n)
+    end
+    return nothing
+end
+
+function _recover_gram_block!(U_out::StridedCuMatrix{T}, Vh_out::StridedCuMatrix{T}, A_c::StridedCuMatrix{T},
+    eig_arr::CuArray{T, 3}, bidx::Int32, d_pad::Int32, keep::Vector{Int}, s_kept::Vector{Tr}, left_side::Bool) where {T, Tr}
+    k = length(keep); m, n = size(A_c)
+    s_inv_d = CUDA.CuVector{Tr}(Tr[iszero(s) ? zero(Tr) : inv(s) for s in s_kept])
+    contig = _is_prefix_range(keep)
+    cols_d = contig ? s_inv_d : CUDA.CuVector{Int32}(Int32[d_pad - j + 1 for j in keep])
+    try
+        if left_side
+            @cuda threads = 256 blocks = cld(m * k, 256) _gather_vec_kernel!(U_out, eig_arr, cols_d, Int32(m), Int32(k), d_pad, bidx, Val(false), Val(contig))
+            mul!(Vh_out, U_out', A_c)
+            @cuda threads = 256 blocks = cld(k * n, 256) _scale_mat_kernel!(Vh_out, s_inv_d, Int32(k), Int32(n), Val(true))
+        else
+            @cuda threads = 256 blocks = cld(k * n, 256) _gather_vec_kernel!(Vh_out, eig_arr, cols_d, Int32(k), Int32(n), d_pad, bidx, Val(true), Val(contig))
+            mul!(U_out, A_c, Vh_out')
+            @cuda threads = 256 blocks = cld(m * k, 256) _scale_mat_kernel!(U_out, s_inv_d, Int32(m), Int32(k), Val(false))
+        end
+    finally
+        contig || CUDA.unsafe_free!(cols_d)
+        CUDA.unsafe_free!(s_inv_d)
+    end
+    return nothing
+end
+
+function _run_tier2_gram!(t::TensorMap{T}, tier2::Vector{Int}, sectors, descs, s_struct, h_S, info_ok, eig_meta, tmp_allocs) where {T}
+    Tr = real(T); G_list = Dict{Int, CuMatrix{T}}()
+    for i in tier2
+        d = descs[i]; A_c = block(t, sectors[i])
+        G = CuMatrix{T}(undef, d.minmn, d.minmn); push!(tmp_allocs, G)
+        d.m <= d.n ? mul!(G, A_c, A_c') : mul!(G, A_c', A_c)
+        G_list[i] = G
+    end
+    small_le32 = [i for i in tier2 if descs[i].minmn <= 32]
+    large_gt32 = [i for i in tier2 if descs[i].minmn > 32]
+    if length(small_le32) >= 2
+        d_pad = maximum(i -> descs[i].minmn, small_le32); nb_s = length(small_le32)
+        G_pad = CuArray{T, 3}(undef, d_pad, d_pad, nb_s); push!(tmp_allocs, G_pad)
+        W_pad = CuMatrix{Tr}(undef, d_pad, nb_s); push!(tmp_allocs, W_pad)
+        info_d = CUDA.CuVector{Cint}(undef, nb_s); push!(tmp_allocs, info_d)
+        for (bi, i) in enumerate(small_le32)
+            n2 = Float64(norm(block(t, sectors[i])))^2
+            pv = isfinite(n2) ? min(Float64(floatmax(Tr)) / 4.0, max(1.0, 2.0 * n2)) : Float64(floatmax(Tr)) / 4.0
+            @cuda threads = 256 blocks = cld(d_pad * d_pad, 256) _pack_gram_pad_kernel!(G_pad, G_list[i], Int32(descs[i].minmn), Int32(d_pad), Int32(bi), -Tr(pv))
+        end
+        _syevj_batched!(G_pad, W_pad, info_d)
+        _store_gram_eigs!(h_S, info_ok, eig_meta, s_struct, sectors, descs, small_le32, G_pad, Matrix{Tr}(W_pad), Vector{Cint}(info_d), d_pad)
+    elseif length(small_le32) == 1
+        append!(large_gt32, small_le32)
+    end
+    by_dim = Dict{Int, Vector{Int}}()
+    for i in large_gt32; push!(get!(by_dim, descs[i].minmn, Int[]), i); end
+    for (dim_d, idxs) in by_dim
+        nb_g = length(idxs)
+        W_b = CuMatrix{Tr}(undef, dim_d, nb_g); push!(tmp_allocs, W_b)
+        info_d = CUDA.CuVector{Cint}(undef, nb_g); push!(tmp_allocs, info_d)
+        if nb_g == 1
+            G_arr = reshape(G_list[idxs[1]], dim_d, dim_d, 1)
+            _xsyevd_single!(G_list[idxs[1]], view(W_b, :, 1), info_d)
+        else
+            G_arr = CuArray{T, 3}(undef, dim_d, dim_d, nb_g); push!(tmp_allocs, G_arr)
+            for (bi, i) in enumerate(idxs); copyto!(view(G_arr, :, :, bi), G_list[i]); end
+            _xsyev_batched!(G_arr, W_b, info_d)
+        end
+        _store_gram_eigs!(h_S, info_ok, eig_meta, s_struct, sectors, descs, idxs, G_arr, Matrix{Tr}(W_b), Vector{Cint}(info_d), dim_d)
+    end
+    return nothing
+end
+
+function _MAK.svd_trunc!(t::TensorMap{T, S, N₁, N₂, <:CuVector{T}}, out, alg::_MAK.TruncatedAlgorithm{TieredGPUSVD}) where {T <: LinearAlgebra.BlasFloat, S, N₁, N₂}
+    Tr = real(T); salg = alg.alg; trunc_strat = alg.trunc
+    V_full = infimum(fuse(codomain(t)), fuse(domain(t)))
+    sectors, descs, total_elems = _collect_block_descs(space(t))
+    isempty(descs) && return similar(t, codomain(t) ← V_full), TensorKit.similar_diagonal(t, Tr, V_full), similar(t, V_full ← domain(t)), zero(Tr)
+    if total_elems <= salg.cpu_total_max && all(d -> d.minmn == 1 || d.len <= salg.cpu_max_elems, descs)
+        return _svd_tier1_hybrid!(t, sectors, descs, total_elems, V_full, trunc_strat, salg.promote_f64)
+    end
+    tier0 = Int[d.idx for d in descs if d.minmn == 1]
+    tier2 = Int[d.idx for d in descs if 1 < d.minmn <= salg.gram_max_dim]
+    tier3 = Int[d.idx for d in descs if d.minmn > salg.gram_max_dim]
+    if isempty(tier0) && isempty(tier2) && !salg.promote_f64
+        qalg = _MAK.TruncatedAlgorithm(_MAK.Jacobi(), trunc_strat)
+        return out === nothing ? _MAK.svd_trunc!(t, qalg) : _MAK.svd_trunc!(t, out, qalg)
+    end
+    nb = length(descs); s_struct = TensorKit.diagonalblockstructure(V_full ← V_full)
+    h_S = zeros(Tr, TensorKit.reduceddim(V_full))
+    eig_meta = fill!(Vector{Any}(undef, nb), nothing)
+    exact_res = fill!(Vector{Any}(undef, nb), nothing)
+    info_ok = trues(nb); tmp_allocs = Any[]
+    use_f64_gram = salg.promote_f64 && Tr === Float32
+    try
+        for i in tier0; h_S[first(s_struct[sectors[i]])] = Tr(norm(block(t, sectors[i]))); end
+        if !isempty(tier2)
+            use_f64_gram ? _run_tier2_gram_f64!(t, tier2, sectors, descs, s_struct, h_S, info_ok, eig_meta, tmp_allocs) :
+                _run_tier2_gram!(t, tier2, sectors, descs, s_struct, h_S, info_ok, eig_meta, tmp_allocs)
+        end
+        cpu_fb_thresh = max(salg.cpu_max_elems, 16384)
+        for i in tier3
+            res = _exact_fallback_block!(block(t, sectors[i]), descs[i], cpu_fb_thresh, salg.promote_f64)
+            exact_res[i] = res; copyto!(h_S, first(s_struct[sectors[i]]), res[3], 1, descs[i].minmn)
+        end
+        S_sv = TensorKit.SectorVector{Tr, TensorKit.sectortype(V_full), Vector{Tr}}(h_S, s_struct)
+        inds = _MAK.findtruncated_svd(S_sv, trunc_strat)
+        cond_tol = Float64(_svd_cond_guard(salg, Tr))
+        eps_gram = use_f64_gram ? eps(Float64) : Float64(eps(Tr))
+        while true
+            any_fb = false
+            for i in tier2
+                exact_res[i] !== nothing && continue
+                d = descs[i]; c = sectors[i]; rs = s_struct[c]; smax = h_S[first(rs)]
+                keep = _normalize_keep_idx(inds[c], d.minmn)
+                smin = isempty(keep) ? one(Tr) : minimum(j -> h_S[first(rs) + j - 1], keep)
+                cond_bad = !use_f64_gram && !isempty(keep) && (!(smax > zero(Tr)) || !(smin > zero(Tr)) || Float64(smin) / Float64(smax) < max(cond_tol, sqrt(Float64(max(d.m, d.n)) * eps_gram)))
+                if !info_ok[i] || cond_bad
+                    res = _exact_fallback_block!(block(t, c), d, cpu_fb_thresh, salg.promote_f64)
+                    exact_res[i] = res; copyto!(h_S, first(rs), res[3], 1, d.minmn); any_fb = true
+                end
+            end
+            any_fb || break
+            S_sv = TensorKit.SectorVector{Tr, TensorKit.sectortype(V_full), Vector{Tr}}(h_S, s_struct)
+            inds = _MAK.findtruncated_svd(S_sv, trunc_strat)
+        end
+        V_trunc = TensorKit.Factorizations.truncate_space(V_full, inds)
+        out_U = similar(t, codomain(t) ← V_trunc); out_S = TensorKit.similar_diagonal(t, Tr, V_trunc); out_Vh = similar(t, V_trunc ← domain(t))
+        bs_s = TensorKit.diagonalblockstructure(space(out_S)); h_S_out = Vector{Tr}(undef, length(out_S.data))
+        for (c, d) in zip(sectors, descs)
+            keep = _normalize_keep_idx(inds[c], d.minmn); isempty(keep) && continue
+            rs_src = s_struct[c]; s_kept = Tr[h_S[first(rs_src) + j - 1] for j in keep]
+            copyto!(h_S_out, first(bs_s[c]), s_kept, 1, length(keep))
+            U_c = block(out_U, c); Vh_c = block(out_Vh, c); A_c = block(t, c)
+            if exact_res[d.idx] !== nothing
+                kind, Ue, _, Vhe = exact_res[d.idx]
+                if kind === :gpu && _is_prefix_range(keep)
+                    kb = length(keep); copyto!(U_c, view(Ue, :, 1:kb)); copyto!(Vh_c, view(Vhe, 1:kb, :))
+                else
+                    copyto!(U_c, Ue[:, keep]); copyto!(Vh_c, Vhe[keep, :])
+                end
+            elseif d.minmn == 1
+                _gpu_rank1_fill!(U_c, Vh_c, A_c, s_kept[1])
+            elseif eig_meta[d.idx][1] === :f64
+                _, eig_arr, bi, d_pad, left_side, A64_c, s64_b = eig_meta[d.idx]
+                _recover_gram_block_f64!(U_c, Vh_c, A64_c, eig_arr, bi, d_pad, keep, s64_b, left_side)
+            else
+                eig_arr, bi, d_pad, left_side = eig_meta[d.idx]
+                _recover_gram_block!(U_c, Vh_c, A_c, eig_arr, bi, d_pad, keep, s_kept, left_side)
+            end
+        end
+        isempty(h_S_out) || copyto!(out_S.data, 1, h_S_out, 1, length(h_S_out))
+        return out_U, out_S, out_Vh, _MAK.truncation_error!(S_sv, inds)
+    finally
+        for res in exact_res
+            res !== nothing && res[1] === :gpu && (CUDA.unsafe_free!(res[2]); CUDA.unsafe_free!(res[4]))
+        end
+        for buf in tmp_allocs; CUDA.unsafe_free!(buf); end
+    end
+end

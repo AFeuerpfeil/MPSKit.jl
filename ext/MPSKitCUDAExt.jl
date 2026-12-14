@@ -1,12 +1,17 @@
 module MPSKitCUDAExt
 
 using MPSKit
+using MPSKit: TieredGPUSVD, TieredGPUQR, _svd_cond_guard, _promote_f64_type
 using CUDA
+using CUDA.cuBLAS
+using CUDA.cuSOLVER
 using KrylovKit
 using TensorOperations
 using TensorKit
 using LinearAlgebra
 using VectorInterface
+
+const _MAK = MPSKit.MatrixAlgebraKit
 
 if MPSKit.Defaults.buffering
     function MPSKit.default_allocator(
@@ -39,8 +44,13 @@ include("mpskit_cutensor_backend.jl")
 include("mpskit_gpu_gemm.jl")
 include("mpskit_gpu_contract.jl")
 include("mpskit_krylov_vec.jl")
+include("mpskit_gpu_qr.jl")
+include("mpskit_gpu_svd_f64.jl")
+include("mpskit_gpu_svd.jl")
 
 function reclaim_gpu_caches!(; include_pinned::Bool = false)::Nothing
+    _reclaim_host_scratch!()
+    _reclaim_svd_params!()
     _reclaim_gemm_cache!(include_pinned)
     _reclaim_all_cutensor_caches!(include_pinned)
     return nothing
@@ -852,5 +862,18 @@ function Base.show(io::IO, g::LazyGraphCapturedOperator)
     print(io, ")")
     return nothing
 end
+
+# Zero-piracy GPU linalg defaults for CuArray-backed tensors
+const _GPUBlasTensorMap{T <: LinearAlgebra.BlasFloat, S, N₁, N₂} =
+    TensorMap{T, S, N₁, N₂, <:CuVector{T}}
+const _GPUBlasAdjointTensorMap{T <: LinearAlgebra.BlasFloat, S, N₁, N₂} =
+    TensorKit.AdjointTensorMap{T, S, N₁, N₂, <:TensorMap{T, S, N₂, N₁, <:CuVector{T}}}
+
+@inline MPSKit._default_gpu_svd_alg(::_GPUBlasTensorMap) = TieredGPUSVD()
+@inline MPSKit._default_gpu_svd_alg(::_GPUBlasAdjointTensorMap) = TieredGPUSVD()
+@inline MPSKit._default_gpu_orth_alg(::_GPUBlasTensorMap; positive::Bool = true) =
+    TieredGPUQR(; positive)
+@inline MPSKit._default_gpu_orth_alg(::_GPUBlasAdjointTensorMap; positive::Bool = true) =
+    TieredGPUQR(; positive)
 
 end
