@@ -64,31 +64,6 @@ function _run_sectors!(f::F, descs::Vector{_BlockDesc}, total_elems::Int) where 
     return nothing
 end
 
-# Reusable page-locked host scratch buffers backed by CUDA.CUDACore.HostMemory
-mutable struct _PinnedHostBuf{T}
-    data::Vector{T}
-    mem::CUDA.CUDACore.HostMemory
-    ctx::CUDA.CuContext
-    freed::Bool
-end
-
-function _free_pinned_buf!(buf::_PinnedHostBuf)
-    buf.freed && return nothing
-    buf.freed = true
-    mem = buf.mem
-    pointer(mem) != C_NULL && _cuda_ctx_isvalid(buf.ctx) && CUDA.context!(() -> CUDA.CUDACore.free(mem), buf.ctx)
-    return nothing
-end
-
-function _alloc_pinned_buf(::Type{T}, n::Int)::_PinnedHostBuf{T} where {T}
-    need = max(n, 1); ctx = _cuda_ctx()
-    mem = CUDA.CUDACore.alloc(CUDA.CUDACore.HostMemory, need * sizeof(T))
-    data = unsafe_wrap(Array, convert(Ptr{T}, pointer(mem)), (need,); own = false)
-    buf = _PinnedHostBuf{T}(data, mem, ctx, false)
-    finalizer(_free_pinned_buf!, buf)
-    return buf
-end
-
 mutable struct _HostScratch{T}
     ctx::CUDA.CuContext
     in_buf::Union{Nothing, _PinnedHostBuf{T}}

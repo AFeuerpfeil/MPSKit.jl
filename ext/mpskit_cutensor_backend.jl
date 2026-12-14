@@ -332,6 +332,43 @@ _needs_plan_backend(op::MPSKit.RegTransferMatrix) = _needs_plan_backend(op.tm)
 _needs_plan_backend(op::MPSKit.LinearCombination) = any(_needs_plan_backend, op.opps)
 _needs_plan_backend(op::MPSKit.LazySum) = any(_needs_plan_backend, op.ops)
 
+_extract_plan_backend(op) = nothing
+_extract_plan_backend(op::Base.Fix2) = _extract_plan_backend(op.f)
+_extract_plan_backend(op::MPSKit.MultipliedOperator) = _extract_plan_backend(op.op)
+_extract_plan_backend(op::MPSKit.ScratchOutputOperator) = _extract_plan_backend(op.op)
+_extract_plan_backend(op::Union{MPSKit.PrecomputedDerivative, MPSKit.MPODerivativeOperator, MPSKit.ProjectionDerivativeOperator, MPSKit.SingleTransferMatrix}) =
+    op.backend isa CachedCuTENSORBackend ? op.backend : nothing
+function _extract_plan_backend(op::Union{MPSKit.JordanMPO_C_Hamiltonian, MPSKit.JordanMPO_AC_Hamiltonian})
+    op.backend isa CachedCuTENSORBackend && return op.backend
+    return ismissing(op.A) ? nothing : _extract_plan_backend(op.A)
+end
+function _extract_plan_backend(op::MPSKit.JordanMPO_AC2_Hamiltonian)
+    op.backend isa CachedCuTENSORBackend && return op.backend
+    return ismissing(op.AA) ? nothing : _extract_plan_backend(op.AA)
+end
+function _extract_plan_backend(op::MPSKit.ProductTransferMatrix)
+    for tm in op.tms
+        pb = _extract_plan_backend(tm)
+        isnothing(pb) || return pb
+    end
+    return nothing
+end
+_extract_plan_backend(op::MPSKit.RegTransferMatrix) = _extract_plan_backend(op.tm)
+function _extract_plan_backend(op::MPSKit.LinearCombination)
+    for o in op.opps
+        pb = _extract_plan_backend(o)
+        isnothing(pb) || return pb
+    end
+    return nothing
+end
+function _extract_plan_backend(op::MPSKit.LazySum)
+    for o in op.ops
+        pb = _extract_plan_backend(o)
+        isnothing(pb) || return pb
+    end
+    return nothing
+end
+
 _with_backend_and_allocator(op, backend, ws_alloc) = op
 _with_backend_and_allocator(op::Base.Fix2, backend, ws_alloc) =
     Base.Fix2(_with_backend_and_allocator(op.f, backend, ws_alloc), op.x)

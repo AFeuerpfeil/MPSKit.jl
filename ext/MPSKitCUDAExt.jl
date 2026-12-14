@@ -24,6 +24,7 @@ end
 # CUDA Graph replay operator
 # --------------------------
 _memory_type(::CuArray{<:Any, <:Any, M}) where {M} = M
+_memory_type(a::Union{SubArray, Base.ReshapedArray}) = _memory_type(parent(a))
 
 const _CAPTURE_USES_MODE = :mode in Base.kwarg_decl(first(methods(CUDA.capture, Tuple{Function})))
 
@@ -43,6 +44,38 @@ include("mpskit_cutensor_cache.jl")
 include("mpskit_cutensor_backend.jl")
 include("mpskit_gpu_gemm.jl")
 include("mpskit_gpu_contract.jl")
+
+# Reusable page-locked host scratch buffers backed by CUDA.CUDACore.HostMemory
+mutable struct _PinnedHostBuf{T}
+    data::Vector{T}
+    mem::CUDA.CUDACore.HostMemory
+    ctx::CUDA.CuContext
+    freed::Bool
+end
+
+function _free_pinned_buf!(buf::_PinnedHostBuf)
+    buf.freed && return nothing
+    buf.freed = true
+    mem = buf.mem
+    if pointer(mem) != C_NULL && _cuda_ctx_isvalid(buf.ctx)
+        try
+            CUDA.context!(() -> CUDA.CUDACore.free(mem), buf.ctx)
+        catch e
+            e isa CUDA.CuError || rethrow()
+        end
+    end
+    return nothing
+end
+
+function _alloc_pinned_buf(::Type{T}, n::Int)::_PinnedHostBuf{T} where {T}
+    need = max(n, 1); ctx = _cuda_ctx()
+    mem = CUDA.CUDACore.alloc(CUDA.CUDACore.HostMemory, need * sizeof(T))
+    data = unsafe_wrap(Array, convert(Ptr{T}, pointer(mem)), (need,); own = false)
+    buf = _PinnedHostBuf{T}(data, mem, ctx, false)
+    finalizer(_free_pinned_buf!, buf)
+    return buf
+end
+
 include("mpskit_krylov_vec.jl")
 include("mpskit_gpu_qr.jl")
 include("mpskit_gpu_svd_f64.jl")
@@ -51,6 +84,9 @@ include("mpskit_gpu_svd.jl")
 function reclaim_gpu_caches!(; include_pinned::Bool = false)::Nothing
     _reclaim_host_scratch!()
     _reclaim_svd_params!()
+    _reclaim_svd_f64_scratch!()
+    _reclaim_reduce_scratch!()
+    _reclaim_capture_events!()
     _reclaim_gemm_cache!(include_pinned)
     _reclaim_all_cutensor_caches!(include_pinned)
     return nothing
@@ -65,6 +101,48 @@ const _GRAPH_ALLOC_LOCK = ReentrantLock()
 # for CuRefValue / temporary GPU allocations made on cap_stream never target a destroyed stream.
 const _CAPTURE_STREAM_POOL = Dict{UInt, Vector{CUDA.CuStream}}()
 const _CAPTURE_STREAM_LOCK = ReentrantLock()
+const _CAPTURE_EVENT_POOL = Dict{UInt, Vector{CUDA.CuEvent}}()
+const _CAPTURE_EVENT_LOCK = ReentrantLock()
+
+function _checkout_capture_event(ctx_id::UInt)
+    ev = @lock _CAPTURE_EVENT_LOCK begin
+        stack = get(_CAPTURE_EVENT_POOL, ctx_id, nothing)
+        picked = nothing
+        if !isnothing(stack)
+            while !isempty(stack)
+                cand = pop!(stack)
+                if _cuda_ctx_isvalid(cand.ctx) && _gemm_ctx_id(cand.ctx) == ctx_id
+                    picked = cand
+                    break
+                end
+            end
+            isempty(stack) && delete!(_CAPTURE_EVENT_POOL, ctx_id)
+        end
+        picked
+    end
+    return isnothing(ev) ? CUDA.CuEvent(CUDA.EVENT_DISABLE_TIMING) : ev
+end
+
+function _checkin_capture_event!(ctx::CUDA.CuContext, ctx_id::UInt, ev::Union{Nothing, CUDA.CuEvent})
+    isnothing(ev) && return nothing
+    if !_cuda_ctx_isvalid(ctx)
+        @lock _CAPTURE_EVENT_LOCK delete!(_CAPTURE_EVENT_POOL, ctx_id)
+        return nothing
+    end
+    (_cuda_ctx_isvalid(ev.ctx) && _gemm_ctx_id(ev.ctx) == ctx_id && _cuda_ctx_id() == ctx_id) || return nothing
+    @lock _CAPTURE_EVENT_LOCK begin
+        stack = get!(_CAPTURE_EVENT_POOL, ctx_id) do
+            CUDA.CuEvent[]
+        end
+        length(stack) < 16 && push!(stack, ev)
+    end
+    return nothing
+end
+
+function _reclaim_capture_events!()::Nothing
+    @lock _CAPTURE_EVENT_LOCK empty!(_CAPTURE_EVENT_POOL)
+    return nothing
+end
 
 function _checkout_capture_stream(ctx_id::UInt)
     s = @lock _CAPTURE_STREAM_LOCK begin
@@ -537,6 +615,7 @@ end
 end
 
 @inline MPSKit._can_graph_capture_instance(::Any, ::TensorMap) = true
+@inline MPSKit._can_graph_capture_instance(::MPSKit.JordanMPO_C_Hamiltonian, ::TensorMap) = false
 @inline MPSKit._can_graph_capture_instance(op::MPSKit.SingleTransferMatrix, x::TensorMap) =
     !isnothing(MPSKit._transfer_space(op, space(x)))
 @inline function MPSKit._can_graph_capture_instance(op::MPSKit.ProductTransferMatrix, x::TensorMap)
@@ -636,12 +715,17 @@ end
     copy!(x_buf, x)
 
     ws_alloc, out_alloc = _checkout_graph_allocators(g.ctx_id, g.mem_type)
-    plan_backend = _needs_plan_backend(g.op) ? CachedCuTENSORBackend() : nothing
+    plan_backend = if _needs_plan_backend(g.op)
+        existing_pb = _extract_plan_backend(g.op)
+        isnothing(existing_pb) ? MPSKit.cached_cutensor_backend() : existing_pb
+    else
+        nothing
+    end
     op_ws = _with_backend_and_allocator(g.op, plan_backend, ws_alloc)
     cap_stream = _checkout_capture_stream(g.ctx_id)
 
     # Entry stream handoff (caller_stream -> cap_stream) without blocking host CPU.
-    ev_in = CUDA.CuEvent(CUDA.EVENT_DISABLE_TIMING)
+    ev_in = _checkout_capture_event(g.ctx_id)
     CUDA.record(ev_in, caller_stream)
     CUDA.wait(ev_in, cap_stream)
 
@@ -704,10 +788,6 @@ end
             else
                 exec = CUDA.instantiate(graph)
                 finalize(graph)
-                if isdefined(CUDA, :upload)
-                    CUDA.upload(exec, cap_stream)
-                    CUDA.synchronize(cap_stream)
-                end
                 g.graph_exec = exec
                 yc = y_cap[]
                 g.y_buf = isnothing(yc) ? y_warm : yc
@@ -721,6 +801,8 @@ end
         err isa InterruptException && rethrow()
         @debug "LazyGraphCapturedOperator: capture failed; falling back" op = typeof(g.op) exception = (err, catch_backtrace())
         g.state = _GRAPH_FALLBACK
+    finally
+        _checkin_capture_event!(g.ctx, g.ctx_id, ev_in)
     end
 
     g.state == _GRAPH_ACTIVE || MPSKit.release!(g)
@@ -810,17 +892,7 @@ function MPSKit.release!(g::LazyGraphCapturedOperator)
             g.graph_exec = nothing
             isnothing(exec) || finalize(exec)
 
-            pb = g.plan_backend
             g.plan_backend = nothing
-            if !isnothing(pb)
-                if !isnothing(g.stream)
-                    CUDA.stream!(g.stream) do
-                        MPSKit.release!(pb)
-                    end
-                else
-                    MPSKit.release!(pb)
-                end
-            end
             isnothing(g.stream) || _unpin_mpskit_graph_stream!(g.stream)
 
             y_in_out = !isnothing(g.y_buf) && !isnothing(g.out_alloc) &&
