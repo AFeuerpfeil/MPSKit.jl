@@ -212,40 +212,64 @@ function _gpu_krylov_norm2_kernel!(
         block_ends::Union{Nothing, CUDA.CuDeviceVector{Int64}},
         block_weights::Union{Nothing, CUDA.CuDeviceVector{Float64}},
         n::Int,
-    ) where {T}
+        ::Val{TrackNZ},
+    ) where {T, TrackNZ}
     tid = Int(threadIdx().x)
     bdim = Int(blockDim().x)
     idx = (Int(blockIdx().x) - 1) * bdim + tid
     stride = Int(gridDim().x) * bdim
 
     acc = 0.0
+    nz = false
     if block_ends === nothing || block_weights === nothing
         @inbounds while idx <= n
-            acc += _f64_abs2(x[idx])
+            v = x[idx]
+            acc += _f64_abs2(v)
+            if TrackNZ
+                nz |= (v != zero(T))
+            end
             idx += stride
         end
     else
         nbw = length(block_ends)
         @inbounds while idx <= n
             w = _lookup_block_weight(idx, block_ends, block_weights, nbw)
-            acc += w * _f64_abs2(x[idx])
+            v = x[idx]
+            acc += w * _f64_abs2(v)
+            if TrackNZ
+                nz |= (w != 0.0 && v != zero(T))
+            end
             idx += stride
         end
     end
 
     acc = _warp_sum_f64(acc)
-    shared = CUDA.CuStaticSharedArray(Float64, 32)
+    nz_f = TrackNZ ? _warp_sum_f64(nz ? 1.0 : 0.0) : 0.0
+    shared = CUDA.CuStaticSharedArray(Float64, 64)
     wid, lane = fldmod1(tid, 32)
     if lane == 1
         @inbounds shared[wid] = acc
+        if TrackNZ
+            @inbounds shared[32 + wid] = nz_f
+        end
     end
     CUDA.sync_threads()
     if wid == 1
         nwarps = fld1(bdim, 32)
         acc = lane <= nwarps ? (@inbounds shared[lane]) : 0.0
         acc = _warp_sum_f64(acc)
+        if TrackNZ
+            nz_f = lane <= nwarps ? (@inbounds shared[32 + lane]) : 0.0
+            nz_f = _warp_sum_f64(nz_f)
+        end
         if lane == 1
-            @inbounds partial[Int(blockIdx().x)] = acc
+            b = Int(blockIdx().x)
+            if TrackNZ
+                @inbounds partial[2 * b - 1] = acc
+                @inbounds partial[2 * b] = nz_f
+            else
+                @inbounds partial[b] = acc
+            end
         end
     end
     return nothing
@@ -453,17 +477,26 @@ function LinearAlgebra.norm(x::GPUKrylovVec, p::Real = 2)
     key, sc = _checkout_reduce_scratch()
     try
         CUDA.@cuda threads = threads blocks = nblocks _gpu_krylov_norm2_kernel!(
-            sc.dev, x.tensor.data, block_ends, block_weights, n
+            sc.dev, x.tensor.data, block_ends, block_weights, n, Val(T_out === Float64)
         )
-        copyto!(sc.host, 1, sc.dev, 1, nblocks)
-        s = 0.0
-        @inbounds for b in 1:nblocks
-            s += sc.host[b]
+        if T_out === Float64
+            copyto!(sc.host, 1, sc.dev, 1, 2 * nblocks)
+            s = 0.0
+            has_nz = false
+            @inbounds for b in 1:nblocks
+                s += sc.host[2 * b - 1]
+                has_nz |= (sc.host[2 * b] != 0.0)
+            end
+            return !has_nz ? 0.0 :
+                ((isinf(s) || s < 1.0e-290) ? Float64(LinearAlgebra.norm(x.tensor, 2)) : sqrt(s))
+        else
+            copyto!(sc.host, 1, sc.dev, 1, nblocks)
+            s = 0.0
+            @inbounds for b in 1:nblocks
+                s += sc.host[b]
+            end
+            return convert(T_out, sqrt(s))
         end
-        if T_out === Float64 && (isinf(s) || s < 1.0e-290)
-            return LinearAlgebra.norm(x.tensor, 2)
-        end
-        return convert(T_out, sqrt(s))
     finally
         _checkin_reduce_scratch!(key, sc)
     end

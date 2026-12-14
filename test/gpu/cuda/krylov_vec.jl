@@ -156,13 +156,30 @@ const CuVecCF32 = CuVector{ComplexF32, CUDA.DeviceMemory}
             @test inner(x_kv, y_kv) ≈ inner(x_cpu, y_cpu) rtol = 1.0e-12 atol = 1.0e-12
         end
 
-        # Float64 / ComplexF64 norm overflow & underflow safety on SU2Irrep
+        # Non-vacuous Float64 / ComplexF64 norm overflow & underflow safety on UniqueFusion
+        for (V_uf_label, V_uf) in (
+                ("Trivial", ℂ^6),
+                ("U1Irrep", U1Space(-1 => 2, 0 => 2, 1 => 2)),
+            ),
+                T in (Float64, ComplexF64),
+                scale_fac in (1.0e200, 1.0e-200)
+            x_cpu = randn(rng, T, V_uf ← V_uf) * scale_fac
+            x_gpu = adapt(CuVector{T, CUDA.DeviceMemory}, x_cpu)
+            _, x_kv = MPSKit._wrap_krylov_problem(identity, x_gpu)
+            n_cpu = norm(x_cpu, 2)
+            @test isfinite(n_cpu) && n_cpu > 0
+            @test norm(x_kv, 2) ≈ n_cpu rtol = 1.0e-12
+            # Exact-zero Float64/ComplexF64 fast path (no underflow fallback)
+            @test norm(zerovector(x_kv), 2) === 0.0
+        end
+
+        # SU2Irrep scale check: parity with TensorKit's Inf/0 overflow/underflow behavior
         V_ov = Rep[SU₂](0 => 2, 1 // 2 => 3, 1 => 2)
         for T in (Float64, ComplexF64), scale_fac in (1.0e200, 1.0e-200)
             x_cpu = randn(rng, T, V_ov ← V_ov) * scale_fac
             x_gpu = adapt(CuVector{T, CUDA.DeviceMemory}, x_cpu)
             _, x_kv = MPSKit._wrap_krylov_problem(identity, x_gpu)
-            @test norm(x_kv) ≈ norm(x_cpu) rtol = 1.0e-12
+            @test norm(x_kv, 2) ≈ norm(x_cpu, 2) rtol = 1.0e-12
         end
 
         # Zero-alloc pass-through for numeric vectors in _unwrap_krylov_vec & detach_scratch
@@ -271,12 +288,13 @@ const CuVecCF32 = CuVector{ComplexF32, CUDA.DeviceMemory}
             y2 = CUDA.stream!(other_stream) do
                 g2(ac2)
             end
+            @test g2.replay_stream === other_stream
             @test maximum(abs, Array(y2.data) .- Array(op(ac2).data)) < 1.0f-5
         finally
-            CUDA.stream!(other_stream) do
-                MPSKit.release!(g2)
-            end
+            # Release from default stream after replaying on `other_stream` to verify cross-stream sync.
+            MPSKit.release!(g2)
         end
+        @test isnothing(g2.replay_stream)
         @test length(ext_cuda._GRAPH_ALLOC_POOL[key]) == 1
         @test length(ext_cuda._GRAPH_ALLOC_POOL) == 1
 
