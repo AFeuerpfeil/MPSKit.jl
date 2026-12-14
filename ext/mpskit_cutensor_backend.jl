@@ -434,7 +434,7 @@ function _upgrade_backend(op::MPSKit.LazySum{O}, backend) where {O}
         MPSKit.LazySum{MPSKit.DerivativeOrMultiplied}(ops′) : MPSKit.LazySum(ops′)
 end
 
-function MPSKit._with_cached_cutensor(op, x::TensorMap)
-    x.data isa CuArray || return op
+function MPSKit._with_cached_cutensor(op, x::AbstractTensorMap)
+    TensorKit.storagetype(x) <: CuArray || return op
     return _upgrade_backend(op, MPSKit.cached_cutensor_backend())
 end

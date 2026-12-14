@@ -260,6 +260,38 @@ function transfer_right!(
     return @_plansor_inplace backend allocator α β y[-1 -2; -3] := A[-1 2; 1] * τ[-2 4; 2 3] * conj(Ab[-3 4; 5]) * v[1 3; 5]
 end
 
+# QP transfers with no MPO (`O === nothing`): utility leg passed through by braiding
+function transfer_left!(
+        y::MPOTensor, v::MPSTensor, A::MPOTensor, Ab::MPSTensor,
+        α::Number, β::Number;
+        backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator()
+    )
+    return @_plansor_inplace backend allocator α β y[-1 -2; -3 -4] := v[1 3; 4] * A[4 5; -3 -4] * τ[3 2; 5 -2] * conj(Ab[1 2; -1])
+end
+function transfer_right!(
+        y::MPOTensor, v::MPSTensor, A::MPOTensor, Ab::MPSTensor,
+        α::Number, β::Number;
+        backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator()
+    )
+    return @_plansor_inplace backend allocator α β y[-1 -2; -3 -4] := A[-1 4; -3 5] * τ[-2 3; 4 2] * conj(Ab[-4 3; 1]) * v[5 2; 1]
+end
+function transfer_left!(
+        y::MPOTensor{S}, v::MPOTensor{S}, A::MPSTensor{S}, Ab::MPSTensor{S},
+        α::Number, β::Number;
+        backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator()
+    ) where {S}
+    check_unambiguous_braiding(space(v, 2))
+    return @_plansor_inplace backend allocator α β y[-1 -2; -3 -4] := v[1 2; -3 4] * A[4 5; -4] * τ[2 3; 5 -2] * conj(Ab[1 3; -1])
+end
+function transfer_right!(
+        y::MPOTensor{S}, v::MPOTensor{S}, A::MPSTensor{S}, Ab::MPSTensor{S},
+        α::Number, β::Number;
+        backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator()
+    ) where {S}
+    check_unambiguous_braiding(space(v, 2))
+    return @_plansor_inplace backend allocator α β y[-1 -2; -3 -4] := A[-1 2; 1] * τ[-2 4; 2 3] * conj(Ab[-4 4; 5]) * v[1 3; -3 5]
+end
+
 # signatures without a dedicated in-place contraction (e.g. tensors with several physical legs)
 function transfer_left!(y, v, O, A, Ab, α::Number, β::Number; kwargs...)
     return _accumulate!(y, transfer_left(v, O, A, Ab; kwargs...), α, β)
@@ -292,29 +324,77 @@ function transfer_right!(
     return @_plansor_inplace backend allocator α β y[-1 -2; -3] := A[-1 2; 1] * O[-2 4; 2 3] * conj(Ab[-3 4; 5]) * v[1 3; 5]
 end
 
-# Output space of the transfer of a vector with space `Vx`, for the (plain `TensorMap`)
-# signatures that have an in-place implementation; `nothing` if there is none.
-const _InplaceTransferMiddle = Union{Nothing, TensorMap, BraidingTensor}
+# QP mpo transfers (kicked-bond excitation tensor `A::MPOTensor` and propagating `v::MPOTensor`)
+function transfer_left!(
+        y::MPOTensor, v::MPSTensor, O::MPOTensor, A::MPOTensor, Ab::MPSTensor,
+        α::Number, β::Number;
+        backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator()
+    )
+    return @_plansor_inplace backend allocator α β y[-1 -2; -3 -4] := v[4 2; 1] * A[1 3; -3 -4] * O[2 5; 3 -2] * conj(Ab[4 5; -1])
+end
+function transfer_right!(
+        y::MPOTensor, v::MPSTensor, O::MPOTensor, A::MPOTensor, Ab::MPSTensor,
+        α::Number, β::Number;
+        backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator()
+    )
+    return @_plansor_inplace backend allocator α β y[-1 -2; -3 -4] := A[-1 4; -3 5] * O[-2 2; 4 3] * conj(Ab[-4 2; 1]) * v[5 3; 1]
+end
+function transfer_left!(
+        y::MPOTensor, v::MPOTensor, O::MPOTensor, A::MPSTensor, Ab::MPSTensor,
+        α::Number, β::Number;
+        backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator()
+    )
+    return @_plansor_inplace backend allocator α β y[-1 -2; -3 -4] := v[4 2; -3 1] * A[1 3; -4] * O[2 5; 3 -2] * conj(Ab[4 5; -1])
+end
+function transfer_right!(
+        y::MPOTensor, v::MPOTensor, O::MPOTensor, A::MPSTensor, Ab::MPSTensor,
+        α::Number, β::Number;
+        backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator()
+    )
+    return @_plansor_inplace backend allocator α β y[-1 -2; -3 -4] := A[-1 4; 5] * O[-2 2; 4 3] * conj(Ab[-4 2; 1]) * v[5 3; -3 1]
+end
+
+# Output space of the transfer of a vector with space `Vx`, for the signatures that have an
+# in-place implementation (including `JordanMPOTensor` and QP boundary legs); `nothing` if none.
+const _InplaceTransferMiddle = Union{Nothing, TensorMap, BraidingTensor, JordanMPOTensor}
 function _transfer_left_space(Vx, O, A, Ab)
     _has_inplace_transfer(Vx, O, A, Ab) || return nothing
     Vout = O === nothing ? (numout(Vx) == 1 ? nothing : codomain(Vx)[2]) :
         right_virtualspace(O)'
-    return isnothing(Vout) ? (right_virtualspace(Ab) ← right_virtualspace(A)) :
-        (right_virtualspace(Ab) ⊗ Vout ← right_virtualspace(A))
+    cod = isnothing(Vout) ? right_virtualspace(Ab) : (right_virtualspace(Ab) ⊗ Vout)
+    dom = numin(Vx) == 2 ? (domain(Vx)[1] ⊗ right_virtualspace(A)) :
+        numin(A) == 2 ? (domain(A)[1] ⊗ right_virtualspace(A)) :
+        right_virtualspace(A)
+    return cod ← dom
 end
 function _transfer_right_space(Vx, O, A, Ab)
     _has_inplace_transfer(Vx, O, A, Ab) || return nothing
     Vout = O === nothing ? (numout(Vx) == 1 ? nothing : codomain(Vx)[2]) :
         left_virtualspace(O)
-    return isnothing(Vout) ? (left_virtualspace(A) ← left_virtualspace(Ab)) :
-        (left_virtualspace(A) ⊗ Vout ← left_virtualspace(Ab))
+    cod = isnothing(Vout) ? left_virtualspace(A) : (left_virtualspace(A) ⊗ Vout)
+    dom = numin(Vx) == 2 ? (domain(Vx)[1] ⊗ left_virtualspace(Ab)) :
+        numin(A) == 2 ? (domain(A)[1] ⊗ left_virtualspace(Ab)) :
+        left_virtualspace(Ab)
+    return cod ← dom
 end
 function _has_inplace_transfer(Vx, O, A, Ab)
-    Vx isa HomSpace || return false
     (A isa TensorMap && Ab isa TensorMap) || return false
-    (numout(A) == 2 && numin(A) == 1 && numout(Ab) == 2 && numin(Ab) == 1) || return false
+    (numout(A) == 2 && numout(Ab) == 2 && numin(Ab) == 1) || return false
     O isa _InplaceTransferMiddle || return false
-    numin(Vx) == 1 || return false
-    O === nothing && return numout(Vx) in (1, 2)
-    return numout(O) == 2 && numin(O) == 2 && numout(Vx) == 2
+    if O isa JordanMPOTensor
+        Vx isa BlockTensorKit.TensorMapSumSpace || return false
+        (numout(O) == 2 && numin(O) == 2 && numout(Vx) == 2) || return false
+        return (numin(Vx) == 1 && numin(A) in (1, 2)) || (numin(Vx) == 2 && numin(A) == 1)
+    end
+    (Vx isa HomSpace && !(Vx isa BlockTensorKit.TensorMapSumSpace)) || return false
+    if O === nothing
+        numin(Vx) == 1 && numin(A) == 1 && return numout(Vx) in (1, 2)
+        numin(Vx) == 1 && numin(A) == 2 && return numout(Vx) == 2
+        numin(Vx) == 2 && numin(A) == 1 && return numout(Vx) in (1, 2)
+        return false
+    end
+    (numout(O) == 2 && numin(O) == 2 && numout(Vx) == 2) || return false
+    return (numin(Vx) == 1 && numin(A) in (1, 2)) || (numin(Vx) == 2 && numin(A) == 1)
 end
+
+include("jordan_transfer.jl")

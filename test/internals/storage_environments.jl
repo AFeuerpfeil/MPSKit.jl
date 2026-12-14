@@ -960,4 +960,52 @@ if MPSKit.REFCOUNTED_MMAP
         envs = environments(init, super_op, init; storage = DiskStorage())
         @test MPSKit.environment_storage(envs) isa DiskStorage
     end
+
+    @testset "FiniteEnvironments JordanMPOTensor DiskStorage sweep-1 direct alloc, NaN overwrite & scratch" begin
+        L = 6
+        Random.seed!(54321)
+        H = transverse_field_ising(; g = 1.4, L)
+        ψ = FiniteMPS(rand, ComplexF64, L, ℂ^2, ℂ^6)
+        envs_disk = environments(ψ, H, ψ; storage = DiskStorage())
+        envs_mem = environments(ψ, H, ψ; storage = MemoryStorage())
+
+        # Scratch is lazily created on first leftenv / rightenv recalculation
+        @test isnothing(envs_disk.scratch.halves)
+        for i in 1:L
+            @test MPSKit.leftenv(envs_disk, i, ψ) ≈ MPSKit.leftenv(envs_mem, i, ψ)
+        end
+        @test !isnothing(envs_disk.scratch.halves)
+        for i in L:-1:1
+            @test MPSKit.rightenv(envs_disk, i, ψ) ≈ MPSKit.rightenv(envs_mem, i, ψ)
+        end
+        # All blocks already live inside DiskStorage buffers before any compaction
+        all_blocks = [b for v in (envs_disk.GLs, envs_disk.GRs) for t in v for b in _blocks(t)]
+        @test !any(b -> onheap(envs_disk.storage, b), all_blocks)
+
+        # In-place recomputation overwrites NaN cleanly and preserves tensor identity
+        GLs_prev = copy(envs_disk.GLs)
+        foreach(g -> foreach(b -> fill!(b.data, NaN), parent(g)), envs_disk.GLs[2:end])
+        foreach(g -> foreach(b -> fill!(b.data, NaN), parent(g)), envs_disk.GRs[1:(end - 1)])
+        ψ2 = FiniteMPS(rand, ComplexF64, L, ℂ^2, ℂ^6)
+        envs_mem2 = environments(ψ2, H, ψ2; storage = MemoryStorage())
+        for i in 1:L
+            g = MPSKit.leftenv(envs_disk, i, ψ2)
+            @test all(b -> all(isfinite, b.data), parent(g))
+            @test g ≈ MPSKit.leftenv(envs_mem2, i, ψ2)
+        end
+        @test all(i -> envs_disk.GLs[i] === GLs_prev[i], 2:L)
+        for i in L:-1:1
+            g = MPSKit.rightenv(envs_disk, i, ψ2)
+            @test all(b -> all(isfinite, b.data), parent(g))
+            @test g ≈ MPSKit.rightenv(envs_mem2, i, ψ2)
+        end
+
+        # Backwards-compatible 8-arg FiniteEnvironments constructor
+        e8 = MPSKit.FiniteEnvironments(
+            envs_mem.above, envs_mem.operator, envs_mem.ldependencies, envs_mem.rdependencies,
+            envs_mem.GLs, envs_mem.GRs, envs_mem.halves, envs_mem.storage
+        )
+        @test e8.scratch isa MPSKit.EnvironmentScratch
+        @test isnothing(e8.scratch.halves)
+    end
 end

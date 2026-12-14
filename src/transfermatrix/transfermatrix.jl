@@ -49,12 +49,17 @@ Base.:*(vec, tm::AbstractTransferMatrix) = flip(tm)(vec);
 function (d::ProductTransferMatrix)(vec)
     length(d.tms) > 1 || return foldr((a, b) -> a(b), d.tms; init = vec)
     allocator = last(d.tms).allocator
-    if !(vec isa TensorMap) || allocator isa DefaultAllocator ||
+    if !(vec isa Union{TensorMap, BlockTensorMap}) || allocator isa DefaultAllocator ||
             !all(tm -> tm isa SingleTransferMatrix && tm.allocator === allocator, d.tms)
         return foldr((a, b) -> a(b), d.tms; init = vec)
     end
     return _apply_buffered(d.tms, vec, allocator)
 end
+
+_transfer_tensortype(W::BlockTensorKit.TensorMapSumSpace, ::Type{M}) where {M} =
+    BlockTensorKit.blocktensormaptype(spacetype(W), numout(W), numin(W), M)
+_transfer_tensortype(W, ::Type{M}) where {M} =
+    tensormaptype(spacetype(W), numout(W), numin(W), M)
 
 # Apply a product of single-site transfer matrices, holding the intermediate (per-site) results
 # in temporary scratch memory of `allocator` rather than leaving them to the garbage collector.
@@ -62,7 +67,7 @@ end
 # temporary of that allocator which the caller releases. Falls back to the out-of-place
 # application whenever no in-place transfer is available.
 function _apply_buffered(
-        tms::Union{AbstractVector, Tuple}, vec::TensorMap, allocator, outalloc = nothing
+        tms::Union{AbstractVector, Tuple}, vec::Union{TensorMap, BlockTensorMap}, allocator, outalloc = nothing
     )
     isempty(tms) && return isnothing(outalloc) ? copy(vec) :
         copy!(TensorOperations.tensoralloc(typeof(vec), space(vec), Val(true), outalloc), vec)
@@ -79,7 +84,7 @@ function _apply_buffered(
     end
     T = TensorKit.promote_permute(T, sectortype(vec))
     M = TensorKit.similarstoragetype(storagetype(vec), T)
-    TT(W) = tensormaptype(spacetype(W), numout(W), numin(W), M)
+    TT(W) = _transfer_tensortype(W, M)
 
     # the output has to outlive the intermediates, so it is allocated before them
     out = isnothing(outalloc) ? TT(V)(undef, V) :
@@ -105,15 +110,15 @@ function _apply_buffered(
 end
 
 # outputs of transfer matrices in the scratch space of a Krylov solve, see `apply_into_scratch`
-function apply_into_scratch(tm::SingleTransferMatrix, x::TensorMap, scratch::BufferAllocator)
+function apply_into_scratch(tm::SingleTransferMatrix, x::Union{TensorMap, BlockTensorMap}, scratch::BufferAllocator)
     isnothing(_transfer_space(tm, space(x))) && return tm(x)
     return _apply_buffered((tm,), x, scratch, scratch)
 end
-function apply_into_scratch(d::ProductTransferMatrix, x::TensorMap, scratch::BufferAllocator)
+function apply_into_scratch(d::ProductTransferMatrix, x::Union{TensorMap, BlockTensorMap}, scratch::BufferAllocator)
     all(tm -> tm isa SingleTransferMatrix, d.tms) || return d(x)
     return _apply_buffered(d.tms, x, scratch, scratch)
 end
-function apply_into_scratch(d::RegTransferMatrix, x::TensorMap, scratch::BufferAllocator)
+function apply_into_scratch(d::RegTransferMatrix, x::Union{TensorMap, BlockTensorMap}, scratch::BufferAllocator)
     return regularize!(apply_into_scratch(d.tm, x, scratch), d.lvec, d.rvec)
 end
 
@@ -179,7 +184,8 @@ function TransferMatrix(
         a::AbstractTensorMap, b, c::AbstractTensorMap, isflipped = false;
         backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator()
     )
-    return SingleTransferMatrix(a, b, c, isflipped, backend, allocator)
+    backend_eff = backend isa DefaultBackend ? _with_cached_cutensor(backend, a) : backend
+    return SingleTransferMatrix(a, b, c, isflipped, backend_eff, allocator)
 end
 function TransferMatrix(
         a::AbstractVector, b, c::AbstractVector, isflipped = false;

@@ -677,6 +677,18 @@ update_slot!(storage::MemoryStorage, slots, i, T, x) = (slots[i] = T(x))
 function update_slot!(storage::DiskStorage, slots, i, T, x)
     y = slots[i]
     _isinplace_destination(y, T, x) && return transfer_into!(y, T, x)
+    if T isa SingleTransferMatrix && x isa Union{TensorMap, BlockTensorMap}
+        W = _transfer_space(T, space(x))
+        if !isnothing(W) && space(y) != W
+            Ty = _transfer_scalartype(x, T.middle, T.above, T.below)
+            TT = _transfer_tensortype(W, TensorKit.similarstoragetype(storagetype(x), Ty))
+            if TT <: eltype(slots) && TensorKit.storagetype(TT) <: Vector && isbitstype(Ty)
+                y′ = allocate_tensor(storage, TT, W)
+                _apply_inplace!(y′, T, x)
+                return (slots[i] = y′)
+            end
+        end
+    end
     return setslot!(storage, slots, i, T(x))
 end
 
