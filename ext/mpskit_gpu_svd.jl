@@ -2,13 +2,47 @@
 # TieredGPUSVD: Rank-1 + Single-DMA CPU-Hybrid LAPACK + Batched Gram `eigh`
 # -----------------------------------------------------------------------------
 
+@inline function _svd_cond_guard(alg::TieredGPUSVD, ::Type{Tr})::Tr where {Tr <: AbstractFloat}
+    alg.cond_guard !== nothing && return convert(Tr, alg.cond_guard)
+    return Tr === Float32 ? convert(Tr, 1.0e-2) : convert(Tr, 1.0e-6)
+end
+
 # CUDA helper kernels (zero scalar indexing, zero per-column host loops)
-function _pack_gram_pad_kernel!(dst, src, d_b::Int32, d_pad::Int32, bidx::Int32, pad_val)
-    idx = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
-    idx > d_pad * d_pad && return nothing
-    i = (idx - Int32(1)) % d_pad + Int32(1)
-    j = (idx - Int32(1)) ÷ d_pad + Int32(1)
-    @inbounds dst[i, j, bidx] = (i <= d_b && j <= d_b) ? src[i, j] : (i == j ? convert(eltype(dst), pad_val) : zero(eltype(dst)))
+function _pack_gram_pad_kernel!(dst, src, d_b::Int32, d_pad::Int32, bidx::Int32)
+    tid = Int(threadIdx().x)
+    sh = CuStaticSharedArray(Float64, 256)
+    local_tr = 0.0
+    idx_d = tid
+    while idx_d <= Int(d_b)
+        @inbounds local_tr += abs(Float64(real(src[idx_d, idx_d])))
+        idx_d += Int(blockDim().x)
+    end
+    @inbounds sh[tid] = local_tr
+    sync_threads()
+    s = 128
+    while s >= 1
+        if tid <= s
+            @inbounds sh[tid] += sh[tid + s]
+        end
+        sync_threads()
+        s >>= 1
+    end
+    if tid == 1
+        tr_g = @inbounds sh[1]
+        max_pv = Float64(floatmax(real(eltype(dst)))) / 4.0
+        pv = isfinite(tr_g) ? (tr_g > 0.0 ? min(max_pv, 2.0 * tr_g) : 1.0) : max_pv
+        @inbounds sh[1] = -pv
+    end
+    sync_threads()
+    pad_val = convert(eltype(dst), @inbounds sh[1])
+    tot = Int(d_pad) * Int(d_pad)
+    idx = tid
+    while idx <= tot
+        i = (idx - 1) % Int(d_pad) + 1
+        j = (idx - 1) ÷ Int(d_pad) + 1
+        @inbounds dst[i, j, bidx] = (i <= Int(d_b) && j <= Int(d_b)) ? src[i, j] : (i == j ? pad_val : zero(eltype(dst)))
+        idx += Int(blockDim().x)
+    end
     return nothing
 end
 
@@ -273,9 +307,7 @@ function _run_tier2_gram!(t::TensorMap{T}, tier2::Vector{Int}, sectors, descs, s
         W_pad = CuMatrix{Tr}(undef, d_pad, nb_s); push!(tmp_allocs, W_pad)
         info_d = CUDA.CuVector{Cint}(undef, nb_s); push!(tmp_allocs, info_d)
         for (bi, i) in enumerate(small_le32)
-            n2 = Float64(norm(block(t, sectors[i])))^2
-            pv = isfinite(n2) ? min(Float64(floatmax(Tr)) / 4.0, max(1.0, 2.0 * n2)) : Float64(floatmax(Tr)) / 4.0
-            @cuda threads = 256 blocks = cld(d_pad * d_pad, 256) _pack_gram_pad_kernel!(G_pad, G_list[i], Int32(descs[i].minmn), Int32(d_pad), Int32(bi), -Tr(pv))
+            @cuda threads = 256 blocks = 1 _pack_gram_pad_kernel!(G_pad, G_list[i], Int32(descs[i].minmn), Int32(d_pad), Int32(bi))
         end
         _syevj_batched!(G_pad, W_pad, info_d)
         _store_gram_eigs!(h_S, info_ok, eig_meta, s_struct, sectors, descs, small_le32, G_pad, Matrix{Tr}(W_pad), Vector{Cint}(info_d), d_pad)
@@ -307,7 +339,7 @@ function _MAK.svd_trunc!(t::TensorMap{T, S, N₁, N₂, <:CuVector{T}}, out, alg
     sectors, descs, total_elems = _collect_block_descs(space(t))
     isempty(descs) && return similar(t, codomain(t) ← V_full), TensorKit.similar_diagonal(t, Tr, V_full), similar(t, V_full ← domain(t)), zero(Tr)
     if total_elems <= salg.cpu_total_max && all(d -> d.minmn == 1 || d.len <= salg.cpu_max_elems, descs)
-        return _svd_tier1_hybrid!(t, sectors, descs, total_elems, V_full, trunc_strat, salg.promote_f64)
+        return _svd_tier1_hybrid!(t, sectors, descs, total_elems, V_full, trunc_strat, salg.promote_f64 && salg.tier1_promote_f64)
     end
     tier0 = Int[d.idx for d in descs if d.minmn == 1]
     tier2 = Int[d.idx for d in descs if 1 < d.minmn <= salg.gram_max_dim]

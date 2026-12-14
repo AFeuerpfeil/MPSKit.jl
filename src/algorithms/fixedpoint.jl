@@ -79,92 +79,6 @@ calls `op(x)`.
 apply_into_scratch(op, x, allocator) = op(x)
 
 """
-    graph_captured_operator(op, x_template; kwargs...) -> op′
-
-Wrap the linear operator `op` in a CUDA Graph replay wrapper (`GraphCapturedOperator` in
-`MPSKitCUDAExt`) when `CUDA` is loaded and `x_template` resides on a GPU. Returns `op`
-unchanged on CPU, for unbound `TimedOperator`s, or when `CUDA` is not loaded.
-"""
-graph_captured_operator(op, x_template; kwargs...) = op
-
-"""
-    release!(op) -> op
-
-Release backend resources (such as CUDA graphs and dedicated scratch buffers) owned by an
-operator wrapper like `GraphCapturedOperator`. A no-op for ordinary operators.
-"""
-release!(op) = op
-release!(S::ScratchOutputOperator) = release!(S.op)
-
-"""
-    cached_cutensor_backend(; max_entries = 512, shared = true) -> backend
-
-Return a `TensorOperations.AbstractBackend` that caches `cuTENSOR` plans across calls when
-both `CUDA` and `cuTENSOR` are loaded, or `DefaultBackend()` otherwise.
-"""
-function cached_cutensor_backend(; kwargs...)
-    ext = Base.get_extension(@__MODULE__, :MPSKitCUDAExt)
-    return isnothing(ext) ? DefaultBackend() : ext._cached_cutensor_backend(; kwargs...)
-end
-
-_is_graph_captured(op) = false
-_is_graph_captured(op::Base.Fix2) = _is_graph_captured(op.f)
-
-_with_cached_cutensor(op, x) = op
-
-_wrap_krylov_problem(op, x) = (op, x)
-@inline _unwrap_krylov_vec(x) = x
-@inline _unwrap_krylov_vec(x::AbstractArray{<:Number}) = x
-@inline _unwrap_krylov_vec(x::AbstractTensorMap) = x
-@inline function _unwrap_krylov_vec(x::Tuple{A, B}) where {A, B}
-    a = _unwrap_krylov_vec(x[1])
-    b = _unwrap_krylov_vec(x[2])
-    return (a === x[1] && b === x[2]) ? x : (a, b)
-end
-@inline function _unwrap_krylov_vec(x::Tuple{A, B, C}) where {A, B, C}
-    a = _unwrap_krylov_vec(x[1])
-    b = _unwrap_krylov_vec(x[2])
-    c = _unwrap_krylov_vec(x[3])
-    return (a === x[1] && b === x[2] && c === x[3]) ? x : (a, b, c)
-end
-@inline function _unwrap_krylov_vec(x::Tuple{A, B, C, D}) where {A, B, C, D}
-    a = _unwrap_krylov_vec(x[1])
-    b = _unwrap_krylov_vec(x[2])
-    c = _unwrap_krylov_vec(x[3])
-    d = _unwrap_krylov_vec(x[4])
-    return (a === x[1] && b === x[2] && c === x[3] && d === x[4]) ? x : (a, b, c, d)
-end
-function _unwrap_krylov_vec(x::Tuple)
-    out = map(_unwrap_krylov_vec, x)
-    return all(splat(===), zip(out, x)) ? x : out
-end
-function _unwrap_krylov_vec(x::AbstractVector)
-    for i in eachindex(x)
-        xi = @inbounds x[i]
-        ui = _unwrap_krylov_vec(xi)
-        if ui !== xi
-            out = Vector{typeof(ui)}(undef, length(x))
-            for j in eachindex(x)
-                @inbounds out[j] = j < i ? x[j] : (j == i ? ui : _unwrap_krylov_vec(x[j]))
-            end
-            return out
-        end
-    end
-    return x
-end
-function _unwrap_krylov_vec(b::KrylovKit.Block)
-    vec = _unwrap_krylov_vec(b.vec)
-    return vec === b.vec ? b : KrylovKit.Block(vec)
-end
-@inline function _unwrap_krylov_vec(info::KrylovKit.ConvergenceInfo)
-    residual = _unwrap_krylov_vec(info.residual)
-    residual === info.residual && return info
-    return KrylovKit.ConvergenceInfo(
-        info.converged, residual, info.normres, info.numiter, info.numops
-    )
-end
-
-"""
     fixedpoint(A, x₀, which::Symbol, alg, scratch) -> val, vec, info
 
 Variant of `fixedpoint` that serves the outputs of `A` from the scratch allocator `scratch`.
@@ -225,64 +139,67 @@ function with_scratch(f, allocator::BufferAllocator)
     return result
 end
 
-# copy anything that refers to the buffer's memory out of it
-@inline detach_scratch(x, ::BufferAllocator) = x
-@inline detach_scratch(x::AbstractArray{<:Number}, ::BufferAllocator) = x
-@inline function detach_scratch(x::Tuple{A, B}, buffer::BufferAllocator) where {A, B}
-    a = detach_scratch(x[1], buffer)
-    b = detach_scratch(x[2], buffer)
+# Identity-preserving recursive mapper shared by `detach_scratch` and `_unwrap_krylov_vec`
+@inline _map_krylov_result(f::F, x) where {F} = f(x)
+@inline _map_krylov_result(::F, x::Number) where {F} = x
+@inline _map_krylov_result(::F, x::AbstractArray{<:Number}) where {F} = x
+@inline function _map_krylov_result(f::F, x::Tuple{A, B}) where {F, A, B}
+    a = _map_krylov_result(f, x[1])
+    b = _map_krylov_result(f, x[2])
     return (a === x[1] && b === x[2]) ? x : (a, b)
 end
-@inline function detach_scratch(x::Tuple{A, B, C}, buffer::BufferAllocator) where {A, B, C}
-    a = detach_scratch(x[1], buffer)
-    b = detach_scratch(x[2], buffer)
-    c = detach_scratch(x[3], buffer)
+@inline function _map_krylov_result(f::F, x::Tuple{A, B, C}) where {F, A, B, C}
+    a = _map_krylov_result(f, x[1])
+    b = _map_krylov_result(f, x[2])
+    c = _map_krylov_result(f, x[3])
     return (a === x[1] && b === x[2] && c === x[3]) ? x : (a, b, c)
 end
-@inline function detach_scratch(x::Tuple{A, B, C, D}, buffer::BufferAllocator) where {A, B, C, D}
-    a = detach_scratch(x[1], buffer)
-    b = detach_scratch(x[2], buffer)
-    c = detach_scratch(x[3], buffer)
-    d = detach_scratch(x[4], buffer)
+@inline function _map_krylov_result(f::F, x::Tuple{A, B, C, D}) where {F, A, B, C, D}
+    a = _map_krylov_result(f, x[1])
+    b = _map_krylov_result(f, x[2])
+    c = _map_krylov_result(f, x[3])
+    d = _map_krylov_result(f, x[4])
     return (a === x[1] && b === x[2] && c === x[3] && d === x[4]) ? x : (a, b, c, d)
 end
-detach_scratch(x::Tuple, buffer::BufferAllocator) = map(y -> detach_scratch(y, buffer), x)
-function detach_scratch(x::AbstractVector, buffer::BufferAllocator)
+function _map_krylov_result(f::F, x::Tuple) where {F}
+    out = map(y -> _map_krylov_result(f, y), x)
+    return all(splat(===), zip(out, x)) ? x : out
+end
+function _map_krylov_result(f::F, x::AbstractVector) where {F}
     for i in eachindex(x)
         xi = @inbounds x[i]
-        di = detach_scratch(xi, buffer)
-        if di !== xi
-            out = similar(x)
+        yi = _map_krylov_result(f, xi)
+        if yi !== xi
+            out = typeof(yi) === eltype(x) ? similar(x) : Vector{typeof(yi)}(undef, length(x))
             for j in eachindex(x)
-                @inbounds out[j] = j < i ? x[j] : (j == i ? di : detach_scratch(x[j], buffer))
+                @inbounds out[j] = j < i ? x[j] : (j == i ? yi : _map_krylov_result(f, x[j]))
             end
             return out
         end
     end
     return x
 end
-function detach_scratch(b::KrylovKit.Block, buffer::BufferAllocator)
-    vec = detach_scratch(b.vec, buffer)
+function _map_krylov_result(f::F, b::KrylovKit.Block) where {F}
+    vec = _map_krylov_result(f, b.vec)
     return vec === b.vec ? b : KrylovKit.Block(vec)
 end
-detach_scratch(x::Number, ::BufferAllocator) = x
-function detach_scratch(t::TensorMap, buffer::BufferAllocator)
-    return in_scratch(t, buffer) ? copy(t) : t
-end
-function detach_scratch(t::AbstractBlockTensorMap, buffer::BufferAllocator)
-    return in_scratch(t, buffer) ? copy(t) : t
-end
-function detach_scratch(t::TensorKit.AdjointTensorMap, buffer::BufferAllocator)
-    p = detach_scratch(parent(t), buffer)
-    return p === parent(t) ? t : adjoint(p)
-end
-function detach_scratch(info::KrylovKit.ConvergenceInfo, buffer::BufferAllocator)
-    residual = detach_scratch(info.residual, buffer)
+@inline function _map_krylov_result(f::F, info::KrylovKit.ConvergenceInfo) where {F}
+    residual = _map_krylov_result(f, info.residual)
     residual === info.residual && return info
     return KrylovKit.ConvergenceInfo(
         info.converged, residual, info.normres, info.numiter, info.numops
     )
 end
+
+# copy anything that refers to the buffer's memory out of it
+@inline _detach_scratch_leaf(x, ::BufferAllocator) = x
+@inline _detach_scratch_leaf(t::TensorMap, buffer::BufferAllocator) = in_scratch(t, buffer) ? copy(t) : t
+@inline _detach_scratch_leaf(t::AbstractBlockTensorMap, buffer::BufferAllocator) = in_scratch(t, buffer) ? copy(t) : t
+@inline function _detach_scratch_leaf(t::TensorKit.AdjointTensorMap, buffer::BufferAllocator)
+    p = _detach_scratch_leaf(parent(t), buffer)
+    return p === parent(t) ? t : adjoint(p)
+end
+@inline detach_scratch(x, buffer::BufferAllocator) = _map_krylov_result(Base.Fix2(_detach_scratch_leaf, buffer), x)
 
 in_scratch(t::TensorMap, buffer::BufferAllocator) = in_scratch(t.data, buffer)
 in_scratch(t::AbstractBlockTensorMap, buffer::BufferAllocator) =

@@ -27,6 +27,19 @@ function _eval_t(f::LazySum{<:DerivativeOrMultiplied}, t::Number)
 end
 _eval_x(f, x) = Base.Fix1(f, x)
 
+# Raise untouched default solver tolerances for lower-precision states (e.g. Float32) so
+# Krylov integration does not stall below machine precision.
+function _precision_integrator(integrator::Union{Lanczos, Arnoldi}, x)
+    T = real(scalartype(x))
+    T === Float64 && return integrator
+    (integrator == Defaults.alg_expsolve() || integrator == Defaults.alg_expsolve(; ishermitian = false)) ||
+        return integrator
+    tol = max(integrator.tol, Defaults.default_tol(T))
+    tol == integrator.tol && return integrator
+    return Accessors.@set integrator.tol = tol
+end
+_precision_integrator(integrator, x) = integrator
+
 function integrate(
         f, y₀, t::Number, dt::Number, alg::Union{Arnoldi, Lanczos};
         imaginary_evolution::Bool = false
@@ -38,10 +51,11 @@ function integrate(
         f, y₀, t::Number, dt::Number, alg::Union{Arnoldi, Lanczos}, scratch;
         imaginary_evolution::Bool = false
     )
+    alg′ = _precision_integrator(alg, y₀)
     dt′ = imaginary_evolution ? -dt : -1im * dt
     f_t = _eval_t(f, t + dt / 2)
-    y, convhist = _with_krylov_context(f_t, y₀, alg; scratch, extra_scalars = (dt′,)) do op, y_k
-        exponentiate(op, dt′, y_k, alg)
+    y, convhist = _with_krylov_context(f_t, y₀, alg′; scratch, extra_scalars = (dt′,)) do op, y_k
+        exponentiate(op, dt′, y_k, alg′)
     end
     convhist.converged == 0 &&
         @warn "integrator failed to converge: normres = $(convhist.normres)"

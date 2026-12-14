@@ -157,7 +157,7 @@ function local_update!(
         fixedpoint(H_effective, ac_old, :SR, alg_eigsolve, allocator)
     end
 
-    alg_gauge = _resolve_orth_alg(_update_alg_gauge(alg.alg_gauge, iter, ϵ_global), AC′)
+    alg_gauge = _update_alg_gauge(alg.alg_gauge, iter, ϵ_global)
 
     # 3. gauge (`AC′` is freshly owned solver output and unused afterwards)
     ψ, ϵ_trunc = @timeit timeroutput "gauge" gauge!(
@@ -193,7 +193,7 @@ function galerkin_expand!(site, direction, ψ, O, alg_expand::OptimalExpand, env
     AC2 = AC2_projection(bond, ψ, O, ψ, envs; alg_expand.backend, allocator)
     AC´ = direction === Val(:right) ? AC2 * adjoint(_transpose_tail(ψ.AR[site + 1])) :
         _transpose_front(adjoint(ψ.AL[site - 1]) * AC2)
-    ϵ = norm(project_complement!(normalize!(AC´), ψ.AL[site]))
+    ϵ = norm(project_complement!(normalize!(AC´), ψ.AL[site]; backend, allocator))
     expand_from_projection!(site, direction, ψ, AC2, alg_expand)
     return ϵ
 end
@@ -278,7 +278,7 @@ function local_update!(
         AC2′ = allocator isa BufferAllocator ?
             apply_into_scratch(Heff_cached, ac2, allocator) : Heff_cached * ac2
         normalize!(AC2′)
-        project_complement!(AC2′, ψ.AL[pos])
+        project_complement!(AC2′, ψ.AL[pos]; alg.backend, allocator)
         return norm(AC2′)
     end
 
@@ -293,7 +293,7 @@ function local_update!(
         (newA2center, info)
     end
 
-    alg_gauge = _resolve_svd_alg(_update_alg_gauge(alg.alg_gauge, iter, ϵ_global), newA2center)
+    alg_gauge = _update_alg_gauge(alg.alg_gauge, iter, ϵ_global)
 
     # 2. gauge: truncated SVD split back into single-site tensors and install;
     #           the norm of the discarded singular values is the truncation error

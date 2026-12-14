@@ -11,8 +11,11 @@ end
 _mul_front(C, A) = mul_front(C, A) # _transpose_front(C * _transpose_tail(A))
 _mul_tail(A, C) = mul_tail(A, C) # A * C
 
+@inline _unwrap_backend_target(x::TensorKit.AdjointTensorMap) = parent(x)
+@inline _unwrap_backend_target(x) = x
+
 """
-    project_complement!(Y, X) -> Y
+    project_complement!(Y, X; backend = DefaultBackend(), allocator = DefaultAllocator()) -> Y
 
 In-place projection of `Y` onto the orthogonal complement of the range of the left-isometry `X`
 (`X' X = I`): `Y ← (I - X X') Y = Y - X (X' Y)`. `Y` is overwritten and returned.
@@ -20,9 +23,31 @@ In-place projection of `Y` onto the orthogonal complement of the range of the le
 See also [`project_complement_right!`](@ref).
 """
 project_complement!(Y, X) = mul!(Y, X, X' * Y, -1, +1)
+function project_complement!(
+        Y::AbstractTensorMap, X::AbstractTensorMap;
+        backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator(),
+    )
+    backend_eff = backend isa DefaultBackend ? _with_cached_cutensor(backend, _unwrap_backend_target(Y)) : backend
+    W = TensorKit.compose(space(X'), space(Y))
+    T = promote_type(scalartype(X), scalartype(Y))
+    if allocator isa BufferAllocator && Y isa TensorMap
+        cp = allocator_checkpoint!(allocator)
+        try
+            E = TensorKit.similarstoragetype(TensorKit.storagetype(Y), T)
+            tmp = TensorOperations.tensoralloc(tensormaptype(spacetype(Y), numout(W), numin(W), E), W, Val(true), allocator)
+            _block_mul!(tmp, X', Y, true, false, backend_eff)
+            return _block_mul!(Y, X, tmp, -1, +1, backend_eff)
+        finally
+            allocator_reset!(allocator, cp)
+        end
+    end
+    tmp = similar(Y, T, W)
+    _block_mul!(tmp, X', Y, true, false, backend_eff)
+    return _block_mul!(Y, X, tmp, -1, +1, backend_eff)
+end
 
 """
-    project_complement_right!(Y, X) -> Y
+    project_complement_right!(Y, X; backend = DefaultBackend(), allocator = DefaultAllocator()) -> Y
 
 In-place projection of `Y` onto the orthogonal complement of the co-range of the right-isometry
 `X` (`X X' = I`): `Y ← Y (I - X' X) = Y - (Y X') X`. `Y` is overwritten and returned.
@@ -30,6 +55,28 @@ In-place projection of `Y` onto the orthogonal complement of the co-range of the
 See also [`project_complement!`](@ref).
 """
 project_complement_right!(Y, X) = mul!(Y, Y * X', X, -1, +1)
+function project_complement_right!(
+        Y::AbstractTensorMap, X::AbstractTensorMap;
+        backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator(),
+    )
+    backend_eff = backend isa DefaultBackend ? _with_cached_cutensor(backend, _unwrap_backend_target(Y)) : backend
+    W = TensorKit.compose(space(Y), space(X'))
+    T = promote_type(scalartype(Y), scalartype(X))
+    if allocator isa BufferAllocator && Y isa TensorMap
+        cp = allocator_checkpoint!(allocator)
+        try
+            E = TensorKit.similarstoragetype(TensorKit.storagetype(Y), T)
+            tmp = TensorOperations.tensoralloc(tensormaptype(spacetype(Y), numout(W), numin(W), E), W, Val(true), allocator)
+            _block_mul!(tmp, Y, X', true, false, backend_eff)
+            return _block_mul!(Y, tmp, X, -1, +1, backend_eff)
+        finally
+            allocator_reset!(allocator, cp)
+        end
+    end
+    tmp = similar(Y, T, W)
+    _block_mul!(tmp, Y, X', true, false, backend_eff)
+    return _block_mul!(Y, tmp, X, -1, +1, backend_eff)
+end
 
 function _similar_tail(A::AbstractTensorMap)
     cod = _firstspace(A)

@@ -6,7 +6,7 @@
 """
     TieredGPUSVD(; cpu_max_elems = 24576, cpu_total_max = 131072,
                    gram_max_dim = 1024, cond_guard = nothing,
-                   promote_f64 = true) <: MatrixAlgebraKit.AbstractAlgorithm
+                   promote_f64 = true, tier1_promote_f64 = false) <: MatrixAlgebraKit.AbstractAlgorithm
 
 Tiered SVD algorithm for `CuArray`-backed `TensorMap`s (with CPU LAPACK fallback):
 
@@ -14,9 +14,10 @@ Tiered SVD algorithm for `CuArray`-backed `TensorMap`s (with CPU LAPACK fallback
 - **Tier 1 (CPU-hybrid, single DMA)**: when every block satisfies
   `min(m, n) == 1 || m * n <= cpu_max_elems` and total elements `<= cpu_total_max`,
   performs one pinned D2H transfer of flat `t.data`, runs CPU `LAPACK.gesdd!`
-  (in `Float64`/`ComplexF64` when `promote_f64 == true` and `real(T) === Float32`,
-  parallelized across independent sectors via `Threads.@threads` when
-  `BLAS.get_num_threads() == 1`), runs exact host `TensorKit` truncation
+  (in native precision `T` by default since direct `gesdd!` does not square `κ(A)`,
+  or promoted to `Float64`/`ComplexF64` when `promote_f64 && tier1_promote_f64` and
+  `real(T) === Float32`, parallelized across independent sectors via `Threads.@threads`
+  when `BLAS.get_num_threads() == 1`), runs exact host `TensorKit` truncation
   (`findtruncated_svd` + `truncation_error!`), and uploads truncated `(U, S, Vᴴ)`
   cast back to `(T, real(T), T)` in one pinned H2D transfer per output factor.
 - **Tier 2 (Batched Gram `eigh` on GPU)**: for `1 < min(m, n) <= gram_max_dim`,
@@ -37,12 +38,14 @@ struct TieredGPUSVD <: MatrixAlgebraKit.AbstractAlgorithm
     gram_max_dim::Int
     cond_guard::Union{Nothing, Float64}
     promote_f64::Bool
+    tier1_promote_f64::Bool
     function TieredGPUSVD(;
             cpu_max_elems::Int = 24576,
             cpu_total_max::Int = 131072,
             gram_max_dim::Int = 1024,
             cond_guard::Union{Nothing, Real} = nothing,
             promote_f64::Bool = true,
+            tier1_promote_f64::Bool = false,
         )
         cpu_max_elems >= 0 || throw(ArgumentError("cpu_max_elems must be >= 0, got $cpu_max_elems"))
         cpu_total_max >= 0 || throw(ArgumentError("cpu_total_max must be >= 0, got $cpu_total_max"))
@@ -51,7 +54,7 @@ struct TieredGPUSVD <: MatrixAlgebraKit.AbstractAlgorithm
         if cg !== nothing && !(cg >= 0.0 && isfinite(cg))
             throw(ArgumentError("cond_guard must be finite and >= 0 or nothing, got $cond_guard"))
         end
-        return new(cpu_max_elems, cpu_total_max, gram_max_dim, cg, promote_f64)
+        return new(cpu_max_elems, cpu_total_max, gram_max_dim, cg, promote_f64, tier1_promote_f64)
     end
 end
 
@@ -64,15 +67,19 @@ Tiered QR/LQ orthogonalization algorithm for `CuArray`-backed `TensorMap`s
 (with CPU LAPACK fallback):
 
 - **Tier 1 (CPU-hybrid, single DMA)**: when total elements `<= cpu_total_max`
-  and every block satisfies `min(m, n) <= cpu_max_dim`, performs one pinned D2H
-  copy, runs CPU `LAPACK.geqrf!`/`ungqr!` or `gelqf!`/`unglq!` (in
-  `Float64`/`ComplexF64` when `promote_f64 == true` and `real(T) === Float32`,
-  parallelized across independent sectors via `Threads.@threads` when
-  `BLAS.get_num_threads() == 1`) with optional positive diagonal gauge fixing,
-  and performs one pinned H2D upload per output factor cast back to `T`.
-- **Tier 2 (CholeskyQR2 on GPU)**: for well-conditioned tall (`m >= n`, QR) or
-  wide (`m <= n`, LQ) blocks when `use_cholesky_qr2 == true`, runs two-pass
-  CholeskyQR directly on GPU (no `orgqr!`, no transpose for LQ).
+  and every block satisfies `min(m, n) <= cpu_max_dim` (automatically relaxed to
+  `max(cpu_max_dim, 128)` when `cpu_max_dim > 0` and the tensor has `>= 2` blocks),
+  performs one pinned D2H copy, runs CPU `LAPACK.geqrf!`/`ungqr!` or
+  `gelqf!`/`unglq!` (in `Float64`/`ComplexF64` when `promote_f64 == true` and
+  `real(T) === Float32`, parallelized across independent sectors via
+  `Threads.@threads` when `BLAS.get_num_threads() == 1`) with optional positive
+  diagonal gauge fixing, and performs one pinned H2D upload per output factor
+  cast back to `T`.
+- **Tier 2 (Adaptive CholeskyQR / CholeskyQR2 on GPU)**: for well-conditioned tall
+  (`m >= n`, QR) or wide (`m <= n`, LQ) blocks when `use_cholesky_qr2 == true`, runs
+  1-pass (when well-conditioned) or 2-pass CholeskyQR directly on GPU using pooled
+  device/pinned scratch (promoted to on-device `Float64`/`ComplexF64` when
+  `promote_f64 == true` and `real(T) === Float32`).
 - **Tier 3 fallback**: non-PD or ill-conditioned blocks fall back cleanly to
   CPU LAPACK (small) or `MatrixAlgebraKit.Householder(; positive)` (large).
 """
@@ -127,11 +134,6 @@ function _copy_tensor_cast!(dst::AbstractTensorMap, src::AbstractTensorMap)
     return dst
 end
 
-@inline function _svd_cond_guard(alg::TieredGPUSVD, ::Type{Tr})::Tr where {Tr <: AbstractFloat}
-    alg.cond_guard !== nothing && return convert(Tr, alg.cond_guard)
-    return Tr === Float32 ? convert(Tr, 1.0e-2) : convert(Tr, 1.0e-6)
-end
-
 # Zero-piracy GPU algorithm resolvers (extended by `MPSKitCUDAExt` for `CuArray`-backed tensors).
 # On CPU (`Vector` storage), `_default_gpu_*` inline to `nothing` and const-fold away.
 @inline _default_gpu_svd_alg(x) = nothing
@@ -166,21 +168,16 @@ end
     return isnothing(g) ? alg : g
 end
 @inline _resolve_orth_alg(alg::MatrixAlgebraKit.TruncatedAlgorithm, x) = _resolve_svd_alg(alg, x)
-@inline function _resolve_orth_alg(alg::MatrixAlgebraKit.LeftOrthViaSVD, x)
-    inner = _resolve_svd_alg(alg.alg, x)
-    return inner === alg.alg ? alg : MatrixAlgebraKit.LeftOrthViaSVD(inner)
-end
-@inline function _resolve_orth_alg(alg::MatrixAlgebraKit.RightOrthViaSVD, x)
-    inner = _resolve_svd_alg(alg.alg, x)
-    return inner === alg.alg ? alg : MatrixAlgebraKit.RightOrthViaSVD(inner)
-end
-@inline function _resolve_orth_alg(alg::MatrixAlgebraKit.LeftOrthViaQR, x)
-    inner = _resolve_orth_alg(alg.alg, x)
-    return inner === alg.alg ? alg : MatrixAlgebraKit.LeftOrthViaQR(inner)
-end
-@inline function _resolve_orth_alg(alg::MatrixAlgebraKit.RightOrthViaLQ, x)
-    inner = _resolve_orth_alg(alg.alg, x)
-    return inner === alg.alg ? alg : MatrixAlgebraKit.RightOrthViaLQ(inner)
+for (W, fn) in (
+        (:LeftOrthViaSVD, :_resolve_svd_alg),
+        (:RightOrthViaSVD, :_resolve_svd_alg),
+        (:LeftOrthViaQR, :_resolve_orth_alg),
+        (:RightOrthViaLQ, :_resolve_orth_alg),
+    )
+    @eval @inline function _resolve_orth_alg(alg::MatrixAlgebraKit.$W, x)
+        inner = $fn(alg.alg, x)
+        return inner === alg.alg ? alg : MatrixAlgebraKit.$W(inner)
+    end
 end
 
 # Register with MatrixAlgebraKit `left_orth_alg` / `right_orth_alg`
@@ -214,7 +211,7 @@ function MatrixAlgebraKit.svd_trunc!(
     )
     cpu_alg = MatrixAlgebraKit.TruncatedAlgorithm(MatrixAlgebraKit.SafeDivideAndConquer(), alg.trunc)
     T = scalartype(t)
-    if alg.alg.promote_f64 && real(T) === Float32
+    if alg.alg.promote_f64 && alg.alg.tier1_promote_f64 && real(T) === Float32
         T64 = _promote_f64_type(T)
         Tr = real(T)
         t64 = _cast_host_tensor(t, T64)

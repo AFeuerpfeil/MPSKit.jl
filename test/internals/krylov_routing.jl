@@ -230,14 +230,6 @@ MPSKit.VectorInterface.scalartype(::Type{_RoutingTestHermitianOp{M}}) where {M} 
         y_f2 = MPSKit.integrate((v, t) -> (1 + t) * Hac_def(v), ac0, 0.0, 0.05, alg_arn)
         @test norm(y_f2) ≈ norm(ac0) rtol = 1e-8
 
-        # Graph-capture defaults & short-budget gating
-        @test MPSKit._graph_capture_after() == 4
-        @test !MPSKit._worth_graph_capture(KrylovKit.Lanczos(; krylovdim = 6, maxiter = 1))
-        @test !MPSKit._worth_graph_capture(KrylovKit.Arnoldi(; krylovdim = 3, maxiter = 1))
-        @test MPSKit._worth_graph_capture(KrylovKit.Lanczos(; krylovdim = 7, maxiter = 1))
-        @test MPSKit._worth_graph_capture(KrylovKit.Lanczos(; krylovdim = 4, maxiter = 2))
-        @test MPSKit._worth_graph_capture(alg_gmres)
-
         # JordanMPO cached halves reuse pre-permuted tensors (non-missing, heap-backed) across assemblies
         H_lr = long_range_heisenberg(ComplexF64, Trivial; L = 6)
         ψ_lr = FiniteMPS(randn, ComplexF64, 6, ℂ^2, ℂ^4)

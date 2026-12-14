@@ -294,6 +294,16 @@ function _get_mul_front_plan(WA, WB, WC, transA::Bool, ::Type{T}, ctx::CUDA.CuCo
     return _cache_gemm_plan!(key, plan)
 end
 
+@inline function _cu_buffers_overlap(a::CuVector{Ta}, b::CuVector{Tb})::Bool where {Ta, Tb}
+    (isempty(a) || isempty(b)) && return false
+    Base.mightalias(a, b) || return false
+    pa = UInt64(_raw_cu_ptr(a))
+    pb = UInt64(_raw_cu_ptr(b))
+    ea = pa + UInt64(length(a)) * UInt64(sizeof(Ta))
+    eb = pb + UInt64(length(b)) * UInt64(sizeof(Tb))
+    return (pa < eb) && (pb < ea)
+end
+
 function _gpu_mul!(
         tC::_CuGemmTensor, tA::_CuGemmTensor, tB::_CuGemmTensor,
         α::Number = true, β::Number = false,
@@ -305,7 +315,7 @@ function _gpu_mul!(
         return LinearAlgebra.mul!(tC, tA, tB, MPSKit._blasscalar(α), MPSKit._blasscalar(β))
     end
     dataC, dataA, dataB = _cu_data(tC), _cu_data(tA), _cu_data(tB)
-    (Base.mightalias(dataC, dataA) || Base.mightalias(dataC, dataB)) &&
+    (_cu_buffers_overlap(dataC, dataA) || _cu_buffers_overlap(dataC, dataB)) &&
         throw(ArgumentError("_gpu_mul! does not support aliased output and input buffers"))
     did = _gemm_device_id(dataC)
     (did == _gemm_device_id(dataA) && did == _gemm_device_id(dataB)) ||
@@ -338,7 +348,7 @@ function _mul_front_or_fallback!(
             (TensorKit.numout(tB) < 2 || codomain(tB)[2] == codomain(tC)[2])
     ) || throw(TensorKit.SpaceMismatch())
     dataC, dataA, dataB = _cu_data(tC), _cu_data(tA), _cu_data(tB)
-    aliased = Base.mightalias(dataC, dataA) || Base.mightalias(dataC, dataB)
+    aliased = _cu_buffers_overlap(dataC, dataA) || _cu_buffers_overlap(dataC, dataB)
     if aliased && throw_on_alias
         throw(ArgumentError("_gpu_mul_front! does not support aliased output and input buffers"))
     end
@@ -380,7 +390,7 @@ function MPSKit._block_mul!(tC::_CuGemmTensor, tA::_CuGemmTensor, tB::_CuGemmTen
     T = TensorKit.scalartype(tC)
     if T <: _GEMM_SUPPORTED_T && TensorKit.scalartype(tA) === T && TensorKit.scalartype(tB) === T
         dataC, dataA, dataB = _cu_data(tC), _cu_data(tA), _cu_data(tB)
-        !(Base.mightalias(dataC, dataA) || Base.mightalias(dataC, dataB)) && return _gpu_mul!(tC, tA, tB, α, β)
+        !(_cu_buffers_overlap(dataC, dataA) || _cu_buffers_overlap(dataC, dataB)) && return _gpu_mul!(tC, tA, tB, α, β)
     end
     return LinearAlgebra.mul!(tC, tA, tB, MPSKit._blasscalar(α), MPSKit._blasscalar(β))
 end

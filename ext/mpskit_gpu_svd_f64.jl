@@ -289,13 +289,42 @@ function _extract_phase_diag_kernel!(ph, R, k::Int32)
     return nothing
 end
 
-function _pad_gram_diag_kernel!(G_arr, db::Int32, d_pad::Int32, bidx::Int32, pad_val::Float64)
-    idx = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
-    idx > d_pad * d_pad && return nothing
-    i = (idx - Int32(1)) % d_pad + Int32(1)
-    j = (idx - Int32(1)) ÷ d_pad + Int32(1)
-    if i > db || j > db
-        @inbounds G_arr[i, j, bidx] = (i == j) ? convert(eltype(G_arr), pad_val) : zero(eltype(G_arr))
+function _pad_gram_diag_kernel!(G_arr, db::Int32, d_pad::Int32, bidx::Int32)
+    tid = Int(threadIdx().x)
+    sh = CuStaticSharedArray(Float64, 256)
+    local_tr = 0.0
+    idx_d = tid
+    while idx_d <= Int(db)
+        @inbounds local_tr += abs(Float64(real(G_arr[idx_d, idx_d, bidx])))
+        idx_d += Int(blockDim().x)
+    end
+    @inbounds sh[tid] = local_tr
+    sync_threads()
+    s = 128
+    while s >= 1
+        if tid <= s
+            @inbounds sh[tid] += sh[tid + s]
+        end
+        sync_threads()
+        s >>= 1
+    end
+    if tid == 1
+        tr_g = @inbounds sh[1]
+        max_pv = Float64(floatmax(Float64)) / 4.0
+        pv = isfinite(tr_g) ? (tr_g > 0.0 ? min(max_pv, 2.0 * tr_g) : 1.0) : max_pv
+        @inbounds sh[1] = -pv
+    end
+    sync_threads()
+    pad_val = @inbounds sh[1]
+    tot = Int(d_pad) * Int(d_pad)
+    idx = tid
+    while idx <= tot
+        i = (idx - 1) % Int(d_pad) + 1
+        j = (idx - 1) ÷ Int(d_pad) + 1
+        if i > Int(db) || j > Int(db)
+            @inbounds G_arr[i, j, bidx] = (i == j) ? convert(eltype(G_arr), pad_val) : zero(eltype(G_arr))
+        end
+        idx += Int(blockDim().x)
     end
     return nothing
 end
@@ -643,19 +672,49 @@ function _recover_gram_block_f64!(
     return nothing
 end
 
+function _bucket_tier2_gram_f64(tier2::Vector{Int}, descs::Vector{_BlockDesc})::Vector{Vector{Int}}
+    buckets = Dict{Int, Vector{Int}}()
+    large_singles = Int[]
+    for i in tier2
+        d = descs[i]
+        if d.minmn <= 256
+            push!(get!(buckets, _gram_f64_bucket(d.minmn), Int[]), i)
+        else
+            push!(large_singles, i)
+        end
+    end
+    multi_keys = sort!(Int[k for (k, v) in buckets if length(v) >= 2])
+    single_keys = sort!(Int[k for (k, v) in buckets if length(v) == 1])
+    rem_singles = Int[]
+    for k in single_keys
+        idxs = buckets[k]
+        target = 0
+        for mk in multi_keys
+            if mk > k
+                target = mk
+                break
+            end
+        end
+        if target != 0
+            append!(buckets[target], idxs)
+        else
+            append!(rem_singles, idxs)
+        end
+    end
+    b_list = Vector{Int}[buckets[k] for k in multi_keys]
+    isempty(rem_singles) || push!(b_list, rem_singles)
+    for i in large_singles
+        push!(b_list, Int[i])
+    end
+    return b_list
+end
+
 function _run_tier2_gram_f64!(
     t::TensorMap{T}, tier2::Vector{Int}, sectors, descs, s_struct, h_S, info_ok, eig_meta, tmp_allocs,
     sc::Union{Nothing, _SvdF64Scratch} = nothing,
 ) where {T}
     T64 = _promote_f64_type(T)
-    buckets = Dict{Int, Vector{Int}}()
-    single_idxs = Int[]
-    for i in tier2
-        d = descs[i]
-        d.minmn <= 128 ? push!(get!(buckets, _gram_f64_bucket(d.minmn), Int[]), i) : push!(single_idxs, i)
-    end
-    b_list = collect(values(buckets))
-    for i in single_idxs; push!(b_list, Int[i]); end
+    b_list = _bucket_tier2_gram_f64(tier2, descs)
     tot_w = 0; tot_info = 0
     b_meta = Vector{Tuple{Vector{Int}, Int, Any, Int, Int}}(undef, length(b_list))
     persist_bytes = 0
@@ -722,9 +781,7 @@ function _run_tier2_gram_f64!(
                         G_sub = view(G_arr, 1:db, 1:db, si)
                         d.m <= d.n ? mul!(G_sub, A64, A64') : mul!(G_sub, A64', A64)
                         if db < d_pad
-                            n2 = Float64(norm(A64))^2
-                            pv = isfinite(n2) ? min(Float64(floatmax(Float64)) / 4.0, max(1.0, 2.0 * n2)) : Float64(floatmax(Float64)) / 4.0
-                            @cuda threads = 256 blocks = cld(d_pad * d_pad, 256) _pad_gram_diag_kernel!(G_arr, Int32(db), Int32(d_pad), Int32(si), -pv)
+                            @cuda threads = 256 blocks = 1 _pad_gram_diag_kernel!(G_arr, Int32(db), Int32(d_pad), Int32(si))
                         end
                     end
                     _xsyev_batched!(G_arr, W_b, info_d)

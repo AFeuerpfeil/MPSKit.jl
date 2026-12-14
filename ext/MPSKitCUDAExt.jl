@@ -1,7 +1,7 @@
 module MPSKitCUDAExt
 
 using MPSKit
-using MPSKit: TieredGPUSVD, TieredGPUQR, _svd_cond_guard, _promote_f64_type
+using MPSKit: TieredGPUSVD, TieredGPUQR, _promote_f64_type
 using CUDA
 using CUDA.cuBLAS
 using CUDA.cuSOLVER
@@ -83,6 +83,7 @@ include("mpskit_gpu_svd.jl")
 
 function reclaim_gpu_caches!(; include_pinned::Bool = false)::Nothing
     _reclaim_host_scratch!()
+    _reclaim_qr_scratch!()
     _reclaim_svd_params!()
     _reclaim_svd_f64_scratch!()
     _reclaim_reduce_scratch!()
@@ -614,7 +615,22 @@ end
     return _supports_capture_type(O, X)
 end
 
+const _GRAPH_CAPTURE_AFTER = Ref(4)
+@inline _graph_capture_after() = _GRAPH_CAPTURE_AFTER[]
+function _set_graph_capture_after!(n::Int)
+    n >= 1 || throw(ArgumentError("capture_after must be >= 1, got $n"))
+    _GRAPH_CAPTURE_AFTER[] = n
+    return n
+end
+
+@inline _worth_graph_capture(alg) = true
+@inline function _worth_graph_capture(alg::Union{KrylovKit.Lanczos, KrylovKit.Arnoldi})
+    return !(alg.maxiter == 1 && alg.krylovdim <= 6)
+end
+
 @inline MPSKit._can_graph_capture_instance(::Any, ::TensorMap) = true
+@inline MPSKit._can_graph_capture_instance(op, x::TensorMap, alg) =
+    _worth_graph_capture(alg) && MPSKit._can_graph_capture_instance(op, x)
 @inline MPSKit._can_graph_capture_instance(::MPSKit.JordanMPO_C_Hamiltonian, ::TensorMap) = false
 @inline MPSKit._can_graph_capture_instance(op::MPSKit.SingleTransferMatrix, x::TensorMap) =
     !isnothing(MPSKit._transfer_space(op, space(x)))
@@ -657,7 +673,7 @@ end
 function LazyGraphCapturedOperator(
         op, x_template::TensorMap, ::Type{T_krylov} = scalartype(x_template);
         mode = CUDA.STREAM_CAPTURE_MODE_RELAXED,
-        capture_after::Int = MPSKit._graph_capture_after(),
+        capture_after::Int = _graph_capture_after(),
     ) where {T_krylov}
     x_template.data isa CuArray || throw(ArgumentError("LazyGraphCapturedOperator requires a CuArray-backed TensorMap"))
     M = _memory_type(x_template.data)
@@ -676,9 +692,9 @@ function LazyGraphCapturedOperator(
 end
 
 function MPSKit._lazy_graph_captured_operator(
-        op, x_template::TensorMap, ::Type{T_krylov}, capture_after::Int
+        op, x_template::TensorMap, ::Type{T_krylov}
     ) where {T_krylov}
-    return LazyGraphCapturedOperator(op, x_template, T_krylov; capture_after)
+    return LazyGraphCapturedOperator(op, x_template, T_krylov)
 end
 
 MPSKit._is_graph_captured(::LazyGraphCapturedOperator) = true

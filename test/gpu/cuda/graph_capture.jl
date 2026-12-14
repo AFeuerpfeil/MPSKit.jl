@@ -646,14 +646,21 @@ end
             MPSKit.Defaults.set_graph_capture!(false)
         end
 
-        # 6. capture_after = 1 vs 2 parity on GPU TDVP and DMRG2
+        # 6. Graph-capture defaults, short-budget gating & capture_after = 1 vs 2 parity on GPU TDVP and DMRG2
+        @test ext_cuda._graph_capture_after() == 4
+        @test !ext_cuda._worth_graph_capture(KrylovKit.Lanczos(; krylovdim = 6, maxiter = 1))
+        @test !ext_cuda._worth_graph_capture(KrylovKit.Arnoldi(; krylovdim = 3, maxiter = 1))
+        @test ext_cuda._worth_graph_capture(KrylovKit.Lanczos(; krylovdim = 7, maxiter = 1))
+        @test ext_cuda._worth_graph_capture(KrylovKit.Lanczos(; krylovdim = 4, maxiter = 2))
+        @test ext_cuda._worth_graph_capture(KrylovKit.GMRES(; tol = 1.0f-4, krylovdim = 10, maxiter = 5))
+
         h2_tdvp = TensorMap(randn(rng, Float32, 4, 4), ℂ^2 ⊗ ℂ^2 ← ℂ^2 ⊗ ℂ^2)
         h2_tdvp = 0.5f0 * (h2_tdvp + h2_tdvp')
         ψ_tdvp0 = adapt(CuVector{ComplexF32, CUDA.DeviceMemory}, complex(FiniteMPS(randn, Float32, L, ℂ^2, ℂ^6)))
         H_tdvp = adapt(CuVector{ComplexF32, CUDA.DeviceMemory}, complex(FiniteMPOHamiltonian(
             fill(ℂ^2, L), [(i, i + 1) => h2_tdvp for i in 1:(L - 1)]
         )))
-        old_after = MPSKit._graph_capture_after()
+        old_after = ext_cuda._graph_capture_after()
         try
             MPSKit.Defaults.set_graph_capture!(false)
             ψ_tdvp_off, _ = timestep(copy(ψ_tdvp0), H_tdvp, 0.0f0, 0.05f0, TDVP())
@@ -661,7 +668,7 @@ end
                 copy(ψ_tdvp0), H_tdvp, DMRG2(; trunc = truncrank(4), maxiter = 1, tol = 1.0f-3, verbosity = 0)
             )
             for cap_after in (1, 2)
-                MPSKit._set_graph_capture_after!(cap_after)
+                ext_cuda._set_graph_capture_after!(cap_after)
                 MPSKit.Defaults.set_graph_capture!(true)
                 ψ_tdvp_on, _ = timestep(copy(ψ_tdvp0), H_tdvp, 0.0f0, 0.05f0, TDVP())
                 ψ_dmrg_on, _, _ = find_groundstate(
@@ -672,7 +679,7 @@ end
             end
         finally
             MPSKit.Defaults.set_graph_capture!(false)
-            MPSKit._set_graph_capture_after!(old_after)
+            ext_cuda._set_graph_capture_after!(old_after)
         end
     end
 end
