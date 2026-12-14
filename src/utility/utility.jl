@@ -270,7 +270,8 @@ function matrix_contract!(
         transpose && (uncoupled_i = dual(uncoupled_i))
         if TensorKit.hasblock(B, uncoupled_i)
             a = A[f₁, f₂]
-            b = Bblocks[uncoupled_i]
+            b_blk = Bblocks[uncoupled_i]
+            b = B isa TensorMap ? TensorKit.StridedView(b_blk) : b_blk
             TensorOperations.tensorcontract!(c, a, pA, false, b, pB, false, pAB, α, β, backend, allocator)
         else
             scale!(c, β)
@@ -349,10 +350,11 @@ function mul_front!(
             b_mat = reshape(view(B.data, (offB + 1):(offB + k * n)), k, n)
             _mat_mul!(c_mat, a, b_mat, α_blas, β_blas, backend)
         else
+            a_view = A isa TensorMap ? TensorKit.StridedView(a) : a
             b = B isa TensorMap ? TensorKit.StridedView(B.data, szB, strB, offB) : B[f₁, f₂]
             tensorcontract!(
                 c,
-                a, pA, false,
+                a_view, pA, false,
                 b, pB, false,
                 pAB,
                 α, β, backend, allocator
@@ -412,10 +414,11 @@ function mul_tail!(
             A[f₁, f₂]
         end
 
+        b_view = B isa TensorMap ? TensorKit.StridedView(b) : b
         tensorcontract!(
             c,
             a, pA, false,
-            b, pB, false,
+            b_view, pB, false,
             pAB,
             α, β, backend, allocator
         )

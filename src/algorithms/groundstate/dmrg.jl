@@ -157,7 +157,7 @@ function local_update!(
         fixedpoint(H_effective, ac_old, :SR, alg_eigsolve, allocator)
     end
 
-    alg_gauge = _update_alg_gauge(alg.alg_gauge, iter, ϵ_global)
+    alg_gauge = _resolve_orth_alg(_update_alg_gauge(alg.alg_gauge, iter, ϵ_global), AC′)
 
     # 3. gauge (`AC′` is freshly owned solver output and unused afterwards)
     ψ, ϵ_trunc = @timeit timeroutput "gauge" gauge!(
@@ -288,7 +288,7 @@ function local_update!(
         (newA2center, info)
     end
 
-    alg_gauge = _update_alg_gauge(alg.alg_gauge, iter, ϵ_global)
+    alg_gauge = _resolve_svd_alg(_update_alg_gauge(alg.alg_gauge, iter, ϵ_global), newA2center)
 
     # 2. gauge: truncated SVD split back into single-site tensors and install;
     #           the norm of the discarded singular values is the truncation error

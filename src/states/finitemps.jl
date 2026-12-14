@@ -234,7 +234,7 @@ function FiniteMPS(As::Vector{<:GenericMPSTensor}; normalize = false, overwrite 
     As[1] = MatrixAlgebraKit.copy_input(qr_compact, As[1])
     local C
     for i in eachindex(As)
-        As[i], C = qr_compact!(As[i]; positive = true)
+        As[i], C = qr_compact!(As[i]; alg = _resolve_orth_alg(Defaults.alg_orth(), As[i]))
         normalize && normalize!(C)
         i == N || (As[i + 1] = _transpose_front(C * _transpose_tail(As[i + 1])))
     end
@@ -539,7 +539,7 @@ function Base.:+(ψ₁::FiniteMPS, ψ₂::FiniteMPS)
     @assert _lastspace(F₂) == _lastspace(AL₂[1])
 
     AL = AL₁[1] * F₁' + AL₂[1] * F₂'
-    ψ.ALs[1], R = left_orth!(AL)
+    ψ.ALs[1], R = left_orth!(AL; alg = _resolve_orth_alg(Defaults.alg_orth(), AL))
 
     for i in 2:halfN
         A₁ = _transpose_front(F₁ * _transpose_tail(AL₁[i]))
@@ -552,7 +552,7 @@ function Base.:+(ψ₁::FiniteMPS, ψ₂::FiniteMPS)
         @assert _lastspace(F₂) == _lastspace(AL₂[i])
 
         AL = _transpose_front(R * _transpose_tail(A₁ * F₁' + A₂ * F₂'))
-        ψ.ALs[i], R = left_orth!(AL)
+        ψ.ALs[i], R = left_orth!(AL; alg = _resolve_orth_alg(Defaults.alg_orth(), AL))
     end
 
     C₁ = F₁ * Cmid₁
@@ -566,7 +566,7 @@ function Base.:+(ψ₁::FiniteMPS, ψ₂::FiniteMPS)
     @assert _lastspace(F₂) == _firstspace(AR₂[end])'
 
     AR = F₁ * _transpose_tail(AR₁[end]) + F₂ * _transpose_tail(AR₂[end])
-    L, AR′ = right_orth!(AR)
+    L, AR′ = right_orth!(AR; alg = _resolve_orth_alg(Defaults.alg_orth(), AR))
     ψ.ARs[end] = _transpose_front(AR′)
 
     for i in Iterators.reverse((halfN + 1):(N - 1))
@@ -580,7 +580,7 @@ function Base.:+(ψ₁::FiniteMPS, ψ₂::FiniteMPS)
         @assert _lastspace(F₂) == _firstspace(A₂)'
 
         AR = _transpose_tail(_transpose_front(F₁ * A₁ + F₂ * A₂) * L)
-        L, AR′ = right_orth!(AR)
+        L, AR′ = right_orth!(AR; alg = _resolve_orth_alg(Defaults.alg_orth(), AR))
         ψ.ARs[i] = _transpose_front(AR′)
     end
 

@@ -106,7 +106,7 @@ function changebond!(
     nrm = norm(g2)
     # nothing to expand here; normalizing a zero g2 would NaN the SVD
     nrm ≤ eps(real(scalartype(g2)))^(3 / 4) && return ψ
-    _, _, Vᴴ = svd_trunc!(scale!(g2, inv(nrm)); trunc = alg.trunc, alg = alg.alg_svd)
+    _, _, Vᴴ = svd_trunc!(scale!(g2, inv(nrm)); trunc = alg.trunc, alg = _resolve_svd_alg(alg.alg_svd, g2))
 
     # optimal vectors at site+1, zero weight at site
     ar_re = Vᴴ * NR
@@ -137,14 +137,15 @@ function changebond!(
     g2 = adjoint(NL) * ac2 * adjoint(NR)
     nrm = norm(g2)
     nrm ≤ eps(real(scalartype(g2)))^(3 / 4) && return ψ
-    U, _, _ = svd_trunc!(scale!(g2, inv(nrm)); trunc = alg.trunc, alg = alg.alg_svd)
+    U, _, _ = svd_trunc!(scale!(g2, inv(nrm)); trunc = alg.trunc, alg = _resolve_svd_alg(alg.alg_svd, g2))
 
     # optimal vectors at site-1, zero weight at site
     Q = NL * U
     # embed `_transpose_tail(right)` into the enlarged codomain (zero weight in the new directions)
     right_tail = _transpose_tail(right)
     nc_space = (codomain(right_tail)[1] ⊕ _lastspace(Q)') ← domain(right_tail)
-    nc, Qr = lq_compact!(absorb!(zerovector!(similar(right_tail, nc_space)), right_tail))
+    rt_exp = absorb!(zerovector!(similar(right_tail, nc_space)), right_tail)
+    nc, Qr = lq_compact!(rt_exp; alg = _resolve_orth_alg(Defaults.alg_orth(), rt_exp))
     AL_exp = catdomain(left, Q)
 
     normalize && normalize!(nc)

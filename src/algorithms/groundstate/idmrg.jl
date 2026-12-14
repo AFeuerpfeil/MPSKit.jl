@@ -245,11 +245,12 @@ function _localupdate_sweep_idmrg!(
             _, ψ.AC[pos] = fixedpoint(h, ψ.AC[pos], :SR, alg_eigsolve, allocator)
         end
         @timeit timeroutput "ortho_step" begin
+            alg_orth = _resolve_orth_alg(Defaults.alg_orth(), ψ.AC[pos])
             if pos == length(ψ)
                 # AC needed in next sweep
-                ψ.AL[pos], ψ.C[pos] = left_orth(ψ.AC[pos]; positive = true)
+                ψ.AL[pos], ψ.C[pos] = left_orth(ψ.AC[pos]; alg = alg_orth)
             else
-                ψ.AL[pos], ψ.C[pos] = left_orth!(ψ.AC[pos]; positive = true)
+                ψ.AL[pos], ψ.C[pos] = left_orth!(ψ.AC[pos]; alg = alg_orth)
             end
         end
         @timeit timeroutput "transfer_env" transfer_leftenv!(envs, ψ, H, ψ, pos + 1; backend, allocator)
@@ -262,7 +263,8 @@ function _localupdate_sweep_idmrg!(
             E, ψ.AC[pos] = fixedpoint(h, ψ.AC[pos], :SR, alg_eigsolve, allocator)
         end
         @timeit timeroutput "ortho_step" begin
-            ψ.C[pos - 1], temp = right_orth!(_transpose_tail(ψ.AC[pos]; copy = (pos == 1)); positive = true)
+            AC_tail = _transpose_tail(ψ.AC[pos]; copy = (pos == 1))
+            ψ.C[pos - 1], temp = right_orth!(AC_tail; alg = _resolve_orth_alg(Defaults.alg_orth(), AC_tail))
             ψ.AR[pos] = _transpose_front(temp)
         end
         @timeit timeroutput "transfer_env" transfer_rightenv!(envs, ψ, H, ψ, pos - 1; backend, allocator)
@@ -285,7 +287,7 @@ function _localupdate_sweep_idmrg2!(
             _, ac2′ = fixedpoint(h_ac2, ac2, :SR, alg_eigsolve, allocator)
         end
         @timeit timeroutput "svd_trunc" begin
-            al, c, ar, ϵ_truncs[pos] = svd_trunc!(ac2′; trunc = alg_trunc, alg = alg_svd)
+            al, c, ar, ϵ_truncs[pos] = svd_trunc!(ac2′; trunc = alg_trunc, alg = _resolve_svd_alg(alg_svd, ac2′))
             normalize!(c)
 
             ψ.AL[pos] = al
@@ -308,7 +310,7 @@ function _localupdate_sweep_idmrg2!(
         _, ac2′ = fixedpoint(h_ac2, ac2, :SR, alg_eigsolve, allocator)
     end
     @timeit timeroutput "svd_trunc" begin
-        al, c, ar, ϵ_truncs[end] = svd_trunc!(ac2′; trunc = alg_trunc, alg = alg_svd)
+        al, c, ar, ϵ_truncs[end] = svd_trunc!(ac2′; trunc = alg_trunc, alg = _resolve_svd_alg(alg_svd, ac2′))
         normalize!(c)
 
         ψ.AL[end] = al
@@ -336,7 +338,7 @@ function _localupdate_sweep_idmrg2!(
             _, ac2′ = fixedpoint(h_ac2, ac2, :SR, alg_eigsolve, allocator)
         end
         @timeit timeroutput "svd_trunc" begin
-            al, c, ar, ϵ_truncs[pos] = svd_trunc!(ac2′; trunc = alg_trunc, alg = alg_svd)
+            al, c, ar, ϵ_truncs[pos] = svd_trunc!(ac2′; trunc = alg_trunc, alg = _resolve_svd_alg(alg_svd, ac2′))
             normalize!(c)
 
             ψ.AL[pos] = al
@@ -360,7 +362,7 @@ function _localupdate_sweep_idmrg2!(
         E, ac2′ = fixedpoint(h_ac2, ac2, :SR, alg_eigsolve, allocator)
     end
     @timeit timeroutput "svd_trunc" begin
-        al, c, ar, ϵ_truncs[end] = svd_trunc!(ac2′; trunc = alg_trunc, alg = alg_svd)
+        al, c, ar, ϵ_truncs[end] = svd_trunc!(ac2′; trunc = alg_trunc, alg = _resolve_svd_alg(alg_svd, ac2′))
         normalize!(c)
 
         ψ.AL[end] = al

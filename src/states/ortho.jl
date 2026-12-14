@@ -189,8 +189,8 @@ regauge!
 function regauge!(
         AC::GenericMPSTensor, C::MPSBondTensor; alg = Defaults.alg_orth()
     )
-    Q_AC, _ = left_orth!(AC; alg)
-    Q_C, _ = left_orth!(C; alg)
+    Q_AC, _ = left_orth!(AC; alg = _resolve_orth_alg(alg, AC))
+    Q_C, _ = left_orth!(C; alg = _resolve_orth_alg(alg, C))
     return mul!(AC, Q_AC, Q_C')
 end
 function regauge!(AC::AbstractVector{<:GenericMPSTensor}, C::AbstractVector{<:MPSBondTensor}; kwargs...)
@@ -203,8 +203,8 @@ function regauge!(
         CL::MPSBondTensor, AC::GenericMPSTensor; alg = Defaults.alg_orth()
     )
     AC_tail = _transpose_tail(AC)
-    _, Q_AC = right_orth!(AC_tail; alg)
-    _, Q_C = right_orth!(CL; alg)
+    _, Q_AC = right_orth!(AC_tail; alg = _resolve_orth_alg(alg, AC_tail))
+    _, Q_C = right_orth!(CL; alg = _resolve_orth_alg(alg, CL))
     AR_tail = mul!(AC_tail, Q_C', Q_AC)
     return repartition!(AC, AR_tail)
 end
@@ -275,7 +275,7 @@ function gauge_eigsolve_step!(it::IterativeSolver{LeftCanonical}, state)
         _, vec = fixedpoint(
             flip(TransferMatrix(A, AL; backend, allocator)), C[end], :LM, alg_eigsolve
         )
-        _, C[end] = left_orth!(vec; alg = it.alg_orth)
+        _, C[end] = left_orth!(vec; alg = _resolve_orth_alg(it.alg_orth, vec))
     end
     return C[end]
 end
@@ -286,7 +286,7 @@ function gauge_orth_step!(it::IterativeSolver{LeftCanonical}, state)
         # repartition!(A_tail[i], AL[i])
         mul!(CA_tail[i], C[i - 1], A_tail[i])
         repartition!(AL[i], CA_tail[i], One(), Zero(), backend, allocator)
-        AL[i], C[i] = left_orth!(AL[i]; alg = it.alg_orth)
+        AL[i], C[i] = left_orth!(AL[i]; alg = _resolve_orth_alg(it.alg_orth, AL[i]))
     end
     normalize!(C[end])
     return C[end]
@@ -340,7 +340,7 @@ function gauge_eigsolve_step!(it::IterativeSolver{RightCanonical}, state)
         _, vec = fixedpoint(
             TransferMatrix(A, AR; backend, allocator), C[end], :LM, alg_eigsolve
         )
-        C[end], _ = right_orth!(vec; alg = it.alg_orth)
+        C[end], _ = right_orth!(vec; alg = _resolve_orth_alg(it.alg_orth, vec))
     end
     return C[end]
 end
@@ -350,7 +350,7 @@ function gauge_orth_step!(it::IterativeSolver{RightCanonical}, state)
     for i in length(AR):-1:1
         AC = mul!(AR[i], A[i], C[i])   # use AR as temporary storage for A * C
         tmp = repartition!(AC_tail[i], AC, One(), Zero(), backend, allocator)
-        C[i - 1], tmp = right_orth!(tmp; alg = it.alg_orth)
+        C[i - 1], tmp = right_orth!(tmp; alg = _resolve_orth_alg(it.alg_orth, tmp))
         repartition!(AR[i], tmp, One(), Zero(), backend, allocator)  # TODO: avoid doing this every iteration
     end
     normalize!(C[end])

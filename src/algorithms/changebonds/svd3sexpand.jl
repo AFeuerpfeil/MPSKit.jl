@@ -130,7 +130,7 @@ function _select_directions(B, alg::SVD3SExpand, side::Symbol)
     nrm = norm(B)
     nrm <= eps(real(scalartype(B)))^(3 / 4) && return nothing
     trunc = truncrank(alg.add_rank) & trunctol(; atol = alg.svd_atol, rtol = alg.svd_rtol)
-    U, _, Vᴴ, _ = svd_trunc!(B; trunc, alg = alg.alg_svd)
+    U, _, Vᴴ, _ = svd_trunc!(B; trunc, alg = _resolve_svd_alg(alg.alg_svd, B))
     Q = side === :left ? U : Vᴴ
     dim(side === :left ? domain(Q) : codomain(Q)) == 0 && return nothing
     return Q
@@ -168,7 +168,7 @@ function _svd3s_right(i::Int, ψ::InfiniteMPS, H::InfiniteMPOHamiltonian, alg::S
     # the same sketch as on the left, applied from the other side
     Ω = range_sketch(T, Vpert, Vavail, alg)
     isnothing(Ω) || (Y = adjoint(Ω) * Y)
-    _, AR_iso = right_orth(ARtt)
+    _, AR_iso = right_orth(ARtt; alg = _resolve_orth_alg(Defaults.alg_orth(), ARtt))
     return _select_directions(project_complement_right!(Y, AR_iso), alg, :right)
 end
 

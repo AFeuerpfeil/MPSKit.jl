@@ -1,0 +1,633 @@
+using Test
+using LinearAlgebra
+using Random
+using Adapt
+using CUDA
+using TensorKit
+using BlockTensorKit
+using MatrixAlgebraKit
+using MatrixAlgebraKit: TruncatedAlgorithm, DefaultAlgorithm, Householder, Jacobi, PolarViaSVD,
+    truncrank, trunctol, notrunc, svd_trunc!, svd_trunc, svd_trunc_no_error!,
+    left_orth!, right_orth!, left_orth, right_orth
+using MPSKit
+using MPSKit: TieredGPUSVD, TieredGPUQR, _resolve_svd_alg, _resolve_orth_alg
+
+_make_test_spaces() = (
+    ("Trivial", ComplexSpace(6) ⊗ ComplexSpace(5) ← ComplexSpace(4) ⊗ ComplexSpace(7)),
+    ("U1Irrep", (U1Space(-1 => 2, 0 => 3, 1 => 2) ⊗ U1Space(-1 => 2, 0 => 2, 1 => 2)) ← (U1Space(-1 => 2, 0 => 3, 1 => 2) ⊗ U1Space(-1 => 2, 0 => 2, 1 => 2))),
+    ("SU2Irrep", (SU2Space(0 => 2, 1 // 2 => 3, 1 => 2) ⊗ SU2Space(1 // 2 => 2)) ← (SU2Space(0 => 2, 1 // 2 => 3, 1 => 2) ⊗ SU2Space(1 // 2 => 2))),
+)
+_make_large_gram_space(s) = s == "Trivial" ? (ComplexSpace(40) ← ComplexSpace(56)) :
+    s == "U1Irrep" ? (U1Space(-1 => 20, 0 => 40, 1 => 12, 2 => 10) ← U1Space(-1 => 24, 0 => 48, 1 => 16, 2 => 14)) :
+    (SU2Space(0 => 16, 1 // 2 => 40, 1 => 20, 3 // 2 => 8) ← SU2Space(0 => 20, 1 // 2 => 48, 1 => 24, 3 // 2 => 10))
+_make_tall_space(s) = s == "Trivial" ? (ComplexSpace(64) ← ComplexSpace(40)) :
+    s == "U1Irrep" ? (U1Space(-1 => 36, 0 => 48, 1 => 36) ← U1Space(-1 => 20, 0 => 36, 1 => 20)) :
+    (SU2Space(0 => 40, 1 // 2 => 44, 1 => 36) ← SU2Space(0 => 24, 1 // 2 => 36, 1 => 20))
+_make_wide_space(s) = s == "Trivial" ? (ComplexSpace(40) ← ComplexSpace(64)) :
+    s == "U1Irrep" ? (U1Space(-1 => 20, 0 => 36, 1 => 20) ← U1Space(-1 => 36, 0 => 48, 1 => 36)) :
+    (SU2Space(0 => 24, 1 // 2 => 36, 1 => 20) ← SU2Space(0 => 40, 1 // 2 => 44, 1 => 36))
+_rand_cpu_tensor(rng, T, W) = (t = TensorMap{T}(undef, W); randn!(rng, t.data); t)
+_check_pos_diag(M, tol) = for (_, b) in blocks(M), j in 1:min(size(b)...)
+    @test real(b[j, j]) >= -tol && abs(imag(b[j, j])) <= tol
+end
+_to_host_tm(t) = TensorMap(Array(t.data), space(t))
+_to_host_diag(d) = DiagonalTensorMap(Array(d.data), d.domain)
+_to_host_any(t::TensorKit.AdjointTensorMap) = adjoint(_to_host_any(parent(t)))
+_to_host_any(t::DiagonalTensorMap) = _to_host_diag(t)
+_to_host_any(t::TensorMap) = _to_host_tm(t)
+_svd_svs_sorted(S) = sort!([Float64(abs(v)) for (_, b) in blocks(S) for v in diag(b)]; rev = true)
+
+function _make_spec_mat(rng, ::Type{T}, m::Int, n::Int, kind::Symbol) where {T}
+    T64 = T <: Complex ? ComplexF64 : Float64
+    p = min(m, n)
+    if kind === :well_cond
+        return randn(rng, T, m, n)
+    elseif kind === :decay_1e8 || kind === :decay_1e12
+        exp_max = kind === :decay_1e8 ? -8.0 : -12.0
+        M64 = zeros(T64, m, n)
+        for i in 1:p
+            M64[i, i] = T64(10.0^(exp_max * (i - 1) / max(p - 1, 1)))
+        end
+        for k in 1:2:(p - 1)
+            c, s = cos(0.37 * k), sin(0.37 * k)
+            ph = T64 <: Complex ? cis(0.53 * k) : one(T64)
+            G = T64[c -s * ph; s * conj(ph) c]
+            M64[k:(k + 1), k:(k + 1)] = G * M64[k:(k + 1), k:(k + 1)] * G'
+        end
+        A = T.(M64[randperm(rng, m), randperm(rng, n)])
+        dr = T <: Complex ? T.(cis.(2pi .* rand(rng, m))) : T.(rand(rng, (-one(real(T)), one(real(T))), m))
+        dc = T <: Complex ? T.(cis.(2pi .* rand(rng, n))) : T.(rand(rng, (-one(real(T)), one(real(T))), n))
+        return Diagonal(dr) * A * Diagonal(dc)
+    elseif kind === :rank0
+        return zeros(T, m, n)
+    elseif kind === :rank1
+        return randn(rng, T, m, 1) * randn(rng, T, 1, n)
+    else # :rank_half
+        r = max(1, p ÷ 2)
+        u = Matrix(qr!(randn(rng, T64, m, r)).Q)
+        v = Matrix(qr!(randn(rng, T64, n, r)).Q)
+        return T.(u * Diagonal(10.0 .^ range(0.0, -3.0; length = r)) * v')
+    end
+end
+
+function _make_graded_tensor(rng, ::Type{T}, W) where {T}
+    T64 = T <: Complex ? ComplexF64 : Float64
+    t64 = TensorMap{T64}(undef, W)
+    for (_, b) in blocks(t64)
+        m, n = size(b); k = min(m, n)
+        Q1 = Matrix(qr(randn(rng, T64, m, k)).Q)
+        Q2 = Matrix(qr(randn(rng, T64, n, k)).Q)
+        sv = k == 1 ? [1.0] : 10.0 .^ range(0.0, -5.0; length = k)
+        copyto!(b, Q1 * Diagonal(sv) * Q2')
+    end
+    t = T === T64 ? t64 : TensorMap(T.(t64.data), W)
+    t_as64 = T === T64 ? t64 : TensorMap(T64.(t.data), W)
+    return t, t_as64
+end
+
+function _heisenberg_two_site(::Type{T}, ::Type{Trivial}) where {T}
+    P = ComplexSpace(2)
+    h = zeros(T, 2, 2, 2, 2)
+    # S⋅S = Sx⊗Sx + Sy⊗Sy + Sz⊗Sz (spin-1/2)
+    h[1, 1, 1, 1] = T(0.25); h[2, 2, 2, 2] = T(0.25)
+    h[1, 2, 1, 2] = T(-0.25); h[2, 1, 2, 1] = T(-0.25)
+    h[1, 2, 2, 1] = T(0.5); h[2, 1, 1, 2] = T(0.5)
+    return P, TensorMap(h, P ⊗ P ← P ⊗ P)
+end
+
+function _heisenberg_two_site(::Type{T}, ::Type{U1Irrep}) where {T}
+    P = U1Space(-1 // 2 => 1, 1 // 2 => 1)
+    h = zeros(T, P ⊗ P ← P ⊗ P)
+    block(h, U1Irrep(1)) .= T(0.25)
+    block(h, U1Irrep(-1)) .= T(0.25)
+    b0 = block(h, U1Irrep(0))
+    b0[1, 1] = T(-0.25); b0[2, 2] = T(-0.25)
+    b0[1, 2] = T(0.5); b0[2, 1] = T(0.5)
+    return P, h
+end
+
+function _heisenberg_two_site(::Type{T}, ::Type{SU2Irrep}) where {T}
+    P = SU2Space(1 // 2 => 1)
+    h = zeros(T, P ⊗ P ← P ⊗ P)
+    # S1⋅S2 = -3/4 on singlet (J=0), +1/4 on triplet (J=1)
+    block(h, SU2Irrep(0)) .= T(-0.75)
+    block(h, SU2Irrep(1)) .= T(0.25)
+    return P, h
+end
+
+function _heisenberg_chain(::Type{T}, sym::Type{<:Sector}, L::Int) where {T}
+    P, h2 = _heisenberg_two_site(T, sym)
+    lattice = fill(P, L)
+    H = FiniteMPOHamiltonian(lattice, (i, i + 1) => h2 for i in 1:(L - 1))
+    V = if sym === Trivial
+        ComplexSpace(6)
+    elseif sym === U1Irrep
+        U1Space(-1 => 2, -1 // 2 => 2, 0 => 3, 1 // 2 => 2, 1 => 2)
+    else
+        SU2Space(0 => 2, 1 // 2 => 2, 1 => 1)
+    end
+    return H, P, V
+end
+
+@testset "TieredGPUSVD / TieredGPUQR: API, CPU fallback, zero piracy & zero ambiguity" begin
+    @test TieredGPUSVD().cpu_max_elems == 8192
+    @test TieredGPUSVD().cpu_total_max == 131072
+    @test TieredGPUSVD().gram_max_dim == 1024
+    @test TieredGPUSVD().cond_guard === nothing
+    @test TieredGPUSVD().promote_f64 === true
+    @test_throws ArgumentError TieredGPUSVD(; cpu_max_elems = -1)
+    @test_throws ArgumentError TieredGPUSVD(; cpu_total_max = -1)
+    @test_throws ArgumentError TieredGPUSVD(; gram_max_dim = -1)
+    @test_throws ArgumentError TieredGPUSVD(; cond_guard = -0.1)
+    @test_throws ArgumentError TieredGPUSVD(; cond_guard = Inf)
+
+    @test TieredGPUQR().cpu_max_dim == 128
+    @test TieredGPUQR().cpu_total_max == 131072
+    @test TieredGPUQR().use_cholesky_qr2 === true
+    @test TieredGPUQR().positive === true
+    @test TieredGPUQR().promote_f64 === true
+    @test_throws ArgumentError TieredGPUQR(; cpu_max_dim = -1)
+    @test_throws ArgumentError TieredGPUQR(; cpu_total_max = -1)
+
+    # Zero method ambiguities involving TieredGPUSVD / TieredGPUQR
+    ambs = Test.detect_ambiguities(MPSKit, MatrixAlgebraKit, TensorKit, BlockTensorKit)
+    tiered_ambs = filter(ambs) do (m1, m2)
+        s = string(m1, m2)
+        occursin("TieredGPUSVD", s) || occursin("TieredGPUQR", s)
+    end
+    @test isempty(tiered_ambs)
+
+    rng = MersenneTwister(42)
+    for (_, W) in _make_test_spaces()
+        for T in (Float32, ComplexF32, Float64, ComplexF64)
+            tol = real(T) === Float64 ? 1.0e-12 : 1.0e-5
+            t, t64 = _make_graded_tensor(rng, T, W)
+            tr = truncrank(8) & trunctol(; atol = 1.0e-4)
+
+            # CPU resolvers are no-ops
+            @test _resolve_svd_alg(DefaultAlgorithm(), t) === DefaultAlgorithm()
+            @test _resolve_svd_alg(TruncatedAlgorithm(DefaultAlgorithm(), tr), t) == TruncatedAlgorithm(DefaultAlgorithm(), tr)
+            @test _resolve_orth_alg(Householder(; positive = true), t) == Householder(; positive = true)
+
+            U, S, Vh, ϵ = svd_trunc!(copy(t); alg = TieredGPUSVD(), trunc = tr)
+            U0, S0, Vh0, ϵ0 = svd_trunc!(copy(t64); trunc = tr)
+            @test scalartype(U) === T && scalartype(S) === real(T) && scalartype(Vh) === T
+            @test norm(U' * U - id(domain(U))) <= tol
+            @test norm(Vh * Vh' - id(codomain(Vh))) <= tol
+            @test isapprox(_svd_svs_sorted(S), _svd_svs_sorted(S0); rtol = tol * 5, atol = tol * 5)
+            @test abs(Float64(ϵ) - Float64(ϵ0)) <= tol * 5 * max(norm(t64), 1.0)
+
+            U_ne, S_ne, Vh_ne = svd_trunc_no_error!(copy(t), TruncatedAlgorithm(TieredGPUSVD(), tr))
+            @test isapprox(_svd_svs_sorted(S_ne), _svd_svs_sorted(S); rtol = tol, atol = tol)
+
+            for pf in (true, false)
+                tol_q = real(T) === Float64 ? 1.0e-12 : (pf ? 5.0e-6 : 5.0e-5)
+                Q, R = left_orth!(copy(t); alg = TieredGPUQR(; positive = true, promote_f64 = pf))
+                @test norm(Q * R - t) <= tol_q * max(norm(t), one(real(T)))
+                @test norm(Q' * Q - id(domain(Q))) <= tol_q
+                _check_pos_diag(R, tol_q)
+
+                L, Qr = right_orth!(copy(t); alg = TieredGPUQR(; positive = true, promote_f64 = pf))
+                @test norm(L * Qr - t) <= tol_q * max(norm(t), one(real(T)))
+                @test norm(Qr * Qr' - id(codomain(Qr))) <= tol_q
+                _check_pos_diag(L, tol_q)
+            end
+
+            Qs, Cs = left_orth(t; alg = TieredGPUSVD())
+            @test norm(Qs * Cs - t) <= tol * 5 * max(norm(t), one(real(T)))
+            @test norm(Qs' * Qs - id(domain(Qs))) <= tol * 5
+            Cs2, Qsr = right_orth(t; alg = TieredGPUSVD())
+            @test norm(Cs2 * Qsr - t) <= tol * 5 * max(norm(t), one(real(T)))
+            @test norm(Qsr * Qsr' - id(codomain(Qsr))) <= tol * 5
+        end
+    end
+
+    # CPU AdjointTensorMap & BlockTensorMap disambiguation
+    h_a = _rand_cpu_tensor(rng, ComplexF32, ComplexSpace(6) ← ComplexSpace(4))
+    h_adj = adjoint(h_a)
+    Ua, Sa, Vha, _ = svd_trunc!(copy(h_adj); alg = TieredGPUSVD(), trunc = truncrank(3))
+    @test norm(Ua' * Ua - id(domain(Ua))) <= 1.0e-5
+    @test norm(Vha * Vha' - id(codomain(Vha))) <= 1.0e-5
+    Qa, Ra = left_orth!(copy(h_adj); alg = TieredGPUQR(; positive = true))
+    @test norm(Qa * Ra - h_adj) <= 1.0e-5 * max(norm(h_adj), 1.0f0)
+    La, Qra = right_orth!(copy(h_adj); alg = TieredGPUQR(; positive = true))
+    @test norm(La * Qra - h_adj) <= 1.0e-5 * max(norm(h_adj), 1.0f0)
+
+    Vsum = SumSpace(ComplexSpace(3), ComplexSpace(3))
+    bt = BlockTensorMap(randn(ComplexF64, Vsum ← Vsum))
+    @test bt isa BlockTensorKit.AbstractBlockTensorMap
+    Qb, Rb = left_orth!(copy(bt); alg = TieredGPUQR(; positive = true))
+    @test norm(Qb * Rb - bt) <= 1.0e-12 * max(norm(bt), 1.0)
+    Lb, Qrb = right_orth!(copy(bt); alg = TieredGPUQR(; positive = true))
+    @test norm(Lb * Qrb - bt) <= 1.0e-12 * max(norm(bt), 1.0)
+end
+
+if CUDA.functional()
+    CUDA.allowscalar(false)
+    @test Base.get_extension(MPSKit, :MPSKitCUDAExt) !== nothing
+
+    @testset "CUDA: Zero-piracy & resolver dispatch on GPU tensors" begin
+        ext = Base.get_extension(MPSKit, :MPSKitCUDAExt)
+        rng = MersenneTwister(123)
+            ambs_gpu = Test.detect_ambiguities(MPSKit, ext, MatrixAlgebraKit, TensorKit, BlockTensorKit)
+            tiered_ambs_gpu = filter(ambs_gpu) do (m1, m2)
+                s = string(m1, m2)
+                occursin("TieredGPUSVD", s) || occursin("TieredGPUQR", s)
+            end
+            @test isempty(tiered_ambs_gpu)
+
+            W = ComplexSpace(8) ← ComplexSpace(8)
+            for T in (Float32, ComplexF32, Float64, ComplexF64)
+                d_t = TensorMap(CuVector{T}(randn(rng, T, dim(W))), W)
+                d_adj = adjoint(d_t)
+                # Zero piracy: MAK.default_algorithm must NOT return TieredGPUSVD / TieredGPUQR
+                @test !(MatrixAlgebraKit.default_algorithm(svd_compact!, typeof(d_t)) isa TieredGPUSVD)
+                @test !(MatrixAlgebraKit.select_algorithm(svd_trunc!, d_t; trunc = truncrank(4)).alg isa TieredGPUSVD)
+                @test !(MatrixAlgebraKit.default_algorithm(qr_compact!, typeof(d_t)) isa TieredGPUQR)
+                # Resolvers substitute defaults on GPU TensorMap and AdjointTensorMap
+                for x in (d_t, d_adj)
+                    @test _resolve_svd_alg(DefaultAlgorithm(), x) isa TieredGPUSVD
+                    tr = truncrank(4)
+                    rt = _resolve_svd_alg(TruncatedAlgorithm(DefaultAlgorithm(), tr), x)
+                    @test rt isa TruncatedAlgorithm{TieredGPUSVD} && rt.trunc == tr
+                    # Explicit user SVD algorithm is never overridden
+                    @test _resolve_svd_alg(Jacobi(), x) === Jacobi()
+                    @test _resolve_svd_alg(TruncatedAlgorithm(Jacobi(), tr), x).alg === Jacobi()
+                    # Orth resolvers substitute plain Householder and preserve positive flag
+                    @test _resolve_orth_alg(Householder(; positive = true), x) == TieredGPUQR(; positive = true)
+                    @test _resolve_orth_alg(Householder(; positive = false), x) == TieredGPUQR(; positive = false)
+                    @test _resolve_orth_alg(Householder(), x) == TieredGPUQR(; positive = true)
+                    # Unsupported Householder kwargs or explicit non-Householder orth algs preserved
+                    @test _resolve_orth_alg(Householder(; pivoted = true), x) == Householder(; pivoted = true)
+                    @test _resolve_orth_alg(Householder(; blocksize = 32), x) == Householder(; blocksize = 32)
+                    @test _resolve_orth_alg(Householder(; driver = MatrixAlgebraKit.CUSOLVER()), x) ==
+                        Householder(; driver = MatrixAlgebraKit.CUSOLVER())
+                    @test _resolve_orth_alg(PolarViaSVD(Jacobi()), x) === PolarViaSVD(Jacobi())
+                end
+            end
+        end
+
+    @testset "CUDA: Tier 0 rank-1 edge cases (Float32/ComplexF32/Float64/ComplexF64)" begin
+        rng = MersenneTwister(124)
+            alg0 = TieredGPUSVD(; cpu_max_elems = 0, cpu_total_max = 0)
+            for W in (ComplexSpace(1) ← ComplexSpace(12), ComplexSpace(12) ← ComplexSpace(1), ComplexSpace(1) ← ComplexSpace(1))
+                for T in (Float32, ComplexF32, Float64, ComplexF64)
+                    tol = real(T) === Float64 ? 1.0e-12 : 1.0e-5
+                    h_t = _rand_cpu_tensor(rng, T, W)
+                    d_t = TensorMap(CuVector{T}(h_t.data), W)
+                    U, S, Vh, ϵ = svd_trunc!(copy(d_t); alg = alg0, trunc = notrunc())
+                    Uh, Sh, Vhh = _to_host_tm(U), _to_host_diag(S), _to_host_tm(Vh)
+                    @test norm(Uh * Sh * Vhh - h_t) <= tol * max(norm(h_t), one(real(T)))
+                    @test norm(Uh' * Uh - id(domain(Uh))) <= tol
+                    @test norm(Vhh * Vhh' - id(codomain(Vhh))) <= tol
+                    @test ϵ == 0
+
+                    dz = TensorMap(CUDA.zeros(T, dim(W)), W)
+                    Uz, Sz, Vhz, ϵz = svd_trunc!(dz; alg = alg0, trunc = notrunc())
+                    Uzh, Szh, Vhzh = _to_host_tm(Uz), _to_host_diag(Sz), _to_host_tm(Vhz)
+                    @test norm(Szh) == 0 && ϵz == 0
+                    @test norm(Uzh' * Uzh - id(domain(Uzh))) <= tol
+                    @test norm(Vhzh * Vhzh' - id(codomain(Vhzh))) <= tol
+                end
+            end
+        end
+
+    @testset "CUDA: Tier 1 CPU-hybrid SVD & QR across symmetries, dtypes & MT parity" begin
+        rng = MersenneTwister(125)
+            for (_, W) in _make_test_spaces()
+                for T in (Float32, ComplexF32, Float64, ComplexF64)
+                    tol = real(T) === Float64 ? 1.0e-12 : 5.0e-5
+                    h_t, h_t64 = _make_graded_tensor(rng, T, W)
+                    d_t = TensorMap(CuVector{T}(h_t.data), W)
+                    for (label, tr) in (
+                            ("truncrank", truncrank(8)),
+                            ("intersection", truncrank(10) & trunctol(; atol = 1.0e-3)),
+                            ("notrunc", notrunc()),
+                        )
+                        U, S, Vh, ϵ = svd_trunc!(copy(d_t); alg = TieredGPUSVD(), trunc = tr)
+                        @test U.data isa CuVector{T} && S.data isa CuVector{real(T)} && Vh.data isa CuVector{T}
+                        Uh, Sh, Vhh = _to_host_tm(U), _to_host_diag(S), _to_host_tm(Vh)
+                        _, S0, _, ϵ0 = svd_trunc!(copy(h_t64); trunc = tr)
+                        @test norm(Uh' * Uh - id(domain(Uh))) <= tol
+                        @test norm(Vhh * Vhh' - id(codomain(Vhh))) <= tol
+                        @test isapprox(_svd_svs_sorted(Sh), _svd_svs_sorted(S0); rtol = tol * 10, atol = tol * 10)
+                        @test abs(Float64(ϵ) - Float64(ϵ0)) <= tol * 10 * max(norm(h_t64), 1.0)
+                        label == "notrunc" && @test norm(Uh * Sh * Vhh - h_t64) <= tol * max(norm(h_t64), 1.0)
+                    end
+
+                    for pf in (true, false)
+                        tol_q = real(T) === Float64 ? 1.0e-12 : (pf ? 5.0e-6 : 5.0e-5)
+                        Q, R = left_orth!(copy(d_t); alg = TieredGPUQR(; positive = true, promote_f64 = pf))
+                        Qh, Rh = _to_host_tm(Q), _to_host_tm(R)
+                        @test norm(Qh * Rh - h_t64) <= tol_q * max(norm(h_t64), 1.0)
+                        @test norm(Qh' * Qh - id(domain(Qh))) <= tol_q
+                        _check_pos_diag(Rh, tol_q)
+
+                        L, Qr = right_orth!(copy(d_t); alg = TieredGPUQR(; positive = true, promote_f64 = pf))
+                        Lh, Qrh = _to_host_tm(L), _to_host_tm(Qr)
+                        @test norm(Lh * Qrh - h_t64) <= tol_q * max(norm(h_t64), 1.0)
+                        @test norm(Qrh * Qrh' - id(codomain(Qrh))) <= tol_q
+                        _check_pos_diag(Lh, tol_q)
+                    end
+                end
+            end
+
+            # U1Irrep χ=128 Tier 1 MT (BLAS=1) vs serial (BLAS=2) parity
+            V128 = U1Space(-2 => 8, -1 => 30, 0 => 52, 1 => 30, 2 => 8)
+            P = U1Space(0 => 1, 1 => 1)
+            W128 = (V128 ⊗ P) ← (V128 ⊗ P)
+            prev_blas = LinearAlgebra.BLAS.get_num_threads()
+            try
+                LinearAlgebra.BLAS.set_num_threads(1)
+                t32, t64 = _make_graded_tensor(rng, ComplexF32, W128)
+                d32 = TensorMap(CuVector{ComplexF32}(t32.data), W128)
+                Up, Sp, Vhp, ϵp = svd_trunc!(copy(d32); alg = TieredGPUSVD(), trunc = truncrank(128))
+                LinearAlgebra.BLAS.set_num_threads(2)
+                Us, Ss, Vhs, ϵs = svd_trunc!(copy(d32); alg = TieredGPUSVD(), trunc = truncrank(128))
+                LinearAlgebra.BLAS.set_num_threads(1)
+                Uph, Sph, Vhph = _to_host_tm(Up), _to_host_diag(Sp), _to_host_tm(Vhp)
+                Ush, Ssh, Vhsh = _to_host_tm(Us), _to_host_diag(Ss), _to_host_tm(Vhs)
+                @test isapprox(_svd_svs_sorted(Sph), _svd_svs_sorted(Ssh); rtol = 1.0e-6, atol = 1.0e-6)
+                @test norm(Uph * Sph * Vhph - Ush * Ssh * Vhsh) < 5.0e-6 * max(norm(t64), 1.0)
+                @test abs(Float64(ϵp) - Float64(ϵs)) < 5.0e-6 * max(norm(t64), 1.0)
+            finally
+                LinearAlgebra.BLAS.set_num_threads(prev_blas)
+            end
+        end
+
+    @testset "CUDA: Tier 2 Batched Gram & Tier 3 Xgesvdp (κ=1e8, κ=1e12, rank-0/1/half, tall & wide)" begin
+        rng = MersenneTwister(126)
+            alg_t2 = TieredGPUSVD(; cpu_max_elems = 0, cpu_total_max = 0, gram_max_dim = 1024)
+            alg_t3 = TieredGPUSVD(; cpu_max_elems = 0, cpu_total_max = 0, gram_max_dim = 0)
+
+            for sym in ("Trivial", "U1Irrep", "SU2Irrep")
+                W = _make_large_gram_space(sym)
+                for T in (Float32, ComplexF32, Float64, ComplexF64)
+                    tol = real(T) === Float64 ? 1.0e-11 : 5.0e-4
+                    h_t = _rand_cpu_tensor(rng, T, W)
+                    Tref = T <: Complex ? ComplexF64 : Float64
+                    h_t64 = TensorMap(Tref.(h_t.data), W)
+                    d_t = TensorMap(CuVector{T}(h_t.data), W)
+                    tr = truncrank(16) & trunctol(; atol = 1.0e-2)
+                    U, S, Vh, ϵ = svd_trunc!(copy(d_t); alg = alg_t2, trunc = tr)
+                    Uh, Sh, Vhh = _to_host_tm(U), _to_host_diag(S), _to_host_tm(Vh)
+                    U0, S0, Vh0, ϵ0 = svd_trunc!(copy(h_t64); trunc = tr)
+                    @test norm(Uh' * Uh - id(domain(Uh))) <= tol
+                    @test norm(Vhh * Vhh' - id(codomain(Vhh))) <= tol
+                    @test norm(Uh * Sh * Vhh - U0 * S0 * Vh0) <= tol * 5 * max(norm(h_t64), 1.0)
+                    @test isapprox(_svd_svs_sorted(Sh), _svd_svs_sorted(S0); rtol = tol * 5, atol = tol * 5)
+                    @test abs(Float64(ϵ) - ϵ0) <= tol * 5 * max(norm(h_t64), 1.0)
+                end
+            end
+
+            # Decaying κ = 1e8 & κ = 1e12, rank-0, rank-1, rank-half across tall, wide & multi-sector
+            P_u1 = U1Space(0 => 1, 1 => 1)
+            W_multi = (U1Space(-1 => 16, 0 => 36, 1 => 16) ⊗ P_u1) ←
+                U1Space(-1 => 16, 0 => 36, 1 => 16)
+            for Wspec in (
+                    ComplexSpace(80) ← ComplexSpace(64),
+                    ComplexSpace(64) ← ComplexSpace(80),
+                    ComplexSpace(24) ← ComplexSpace(32),
+                    W_multi,
+                )
+                for T in (Float32, ComplexF32, Float64, ComplexF64)
+                    tol = real(T) === Float64 ? 1.0e-11 : 1.0e-5
+                    T64 = T <: Complex ? ComplexF64 : Float64
+                    for kind in (:decay_1e8, :decay_1e12, :rank0, :rank1, :rank_half)
+                        t = TensorMap{T}(undef, Wspec)
+                        for (_, b) in blocks(t)
+                            copyto!(b, _make_spec_mat(rng, T, size(b, 1), size(b, 2), kind))
+                        end
+                        t64 = T === T64 ? t : TensorMap(T64.(t.data), Wspec)
+                        d = TensorMap(CuVector{T}(t.data), Wspec)
+                        U, S, Vh, _ = svd_trunc!(copy(d); alg = alg_t2, trunc = notrunc())
+                        Uh, Sh, Vhh = _to_host_tm(U), _to_host_diag(S), _to_host_tm(Vh)
+                        _, Sref, _, _ = svd_trunc!(copy(t64); trunc = notrunc())
+                        @test norm(Uh' * Uh - id(domain(Uh))) <= tol
+                        @test norm(Vhh * Vhh' - id(codomain(Vhh))) <= tol
+                        @test norm(Uh * Sh * Vhh - t64) <= tol * max(norm(t64), 1.0)
+                        @test isapprox(_svd_svs_sorted(Sh), _svd_svs_sorted(Sref); rtol = tol, atol = tol)
+                    end
+                end
+            end
+
+            # Tier 3 direct Xgesvdp (m*n > 16384) for tall & wide across all 4 dtypes + Jacobi fallback
+            for (m, n) in ((160, 128), (128, 160)), T in (Float32, ComplexF32, Float64, ComplexF64)
+                tol = real(T) === Float64 ? 1.0e-11 : 1.0e-5
+                W = ComplexSpace(m) ← ComplexSpace(n)
+                T64 = T <: Complex ? ComplexF64 : Float64
+                for kind in (:decay_1e8, :decay_1e12, :rank1)
+                    A = _make_spec_mat(rng, T, m, n, kind)
+                    t64 = TensorMap(T64.(vec(A)), W)
+                    d = TensorMap(CuVector{T}(vec(A)), W)
+                    U, S, Vh, ϵ = svd_trunc!(copy(d); alg = alg_t3, trunc = truncrank(64))
+                    Uh, Sh, Vhh = _to_host_tm(U), _to_host_diag(S), _to_host_tm(Vh)
+                    _, Sref, _, ϵref = svd_trunc!(copy(t64); trunc = truncrank(64))
+                    @test norm(Uh' * Uh - id(domain(Uh))) <= tol
+                    @test norm(Vhh * Vhh' - id(codomain(Vhh))) <= tol
+                    @test isapprox(_svd_svs_sorted(Sh), _svd_svs_sorted(Sref); rtol = tol, atol = tol)
+                    @test abs(Float64(ϵ) - ϵref) <= tol * max(norm(t64), 1.0)
+                end
+            end
+
+            # promote_f64 = false Jacobi fallback
+            W_jac = ComplexSpace(160) ← ComplexSpace(128)
+            A_jac = randn(rng, Float32, 160, 128)
+            h_jac = TensorMap(vec(A_jac), W_jac)
+            Uj, Sj, Vhj, _ = svd_trunc!(
+                TensorMap(CuVector{Float32}(vec(A_jac)), W_jac);
+                alg = TieredGPUSVD(; cpu_max_elems = 0, cpu_total_max = 0, gram_max_dim = 0, promote_f64 = false),
+                trunc = notrunc(),
+            )
+            @test norm(_to_host_tm(Uj) * _to_host_diag(Sj) * _to_host_tm(Vhj) - h_jac) <= 1.0e-3 * norm(h_jac)
+        end
+
+    @testset "CUDA: TieredGPUQR (CholeskyQR2, k>256, non-PD, fallbacks & mixed split-tier U1Irrep χ=256)" begin
+        rng = MersenneTwister(127)
+            alg_cqr = TieredGPUQR(; cpu_max_dim = 0, cpu_total_max = 0, use_cholesky_qr2 = true, positive = true)
+            for sym in ("Trivial", "U1Irrep", "SU2Irrep")
+                Wt, Ww = _make_tall_space(sym), _make_wide_space(sym)
+                for T in (Float32, ComplexF32, Float64, ComplexF64)
+                    tol = real(T) === Float64 ? 1.0e-11 : 5.0e-4
+                    h_t = _rand_cpu_tensor(rng, T, Wt)
+                    Q, R = left_orth!(TensorMap(CuVector{T}(h_t.data), Wt); alg = alg_cqr)
+                    Qh, Rh = _to_host_tm(Q), _to_host_tm(R)
+                    @test norm(Qh * Rh - h_t) <= tol * max(norm(h_t), one(real(T)))
+                    @test norm(Qh' * Qh - id(domain(Qh))) <= tol
+                    _check_pos_diag(Rh, tol)
+
+                    h_w = _rand_cpu_tensor(rng, T, Ww)
+                    L, Qr = right_orth!(TensorMap(CuVector{T}(h_w.data), Ww); alg = alg_cqr)
+                    Lh, Qrh = _to_host_tm(L), _to_host_tm(Qr)
+                    @test norm(Lh * Qrh - h_w) <= tol * max(norm(h_w), one(real(T)))
+                    @test norm(Qrh * Qrh' - id(codomain(Qrh))) <= tol
+                    _check_pos_diag(Lh, tol)
+                end
+            end
+
+            # k > 256 (well-conditioned + ill-conditioned at index 270)
+            Wk = ComplexSpace(300) ← ComplexSpace(280)
+            sv = ones(Float32, 280); sv[270] = 1.0f-4
+            Qk, _ = qr(randn(rng, Float32, 300, 280))
+            A_ill = Matrix(Qk) * Diagonal(sv)
+            for A_k in (randn(rng, Float32, 300, 280), A_ill)
+                h_k = TensorMap(vec(A_k), Wk)
+                Q, R = left_orth!(TensorMap(CuVector{Float32}(vec(A_k)), Wk); alg = alg_cqr)
+                Qh, Rh = _to_host_tm(Q), _to_host_tm(R)
+                @test norm(Qh * Rh - h_k) <= 1.0e-3 * max(norm(h_k), 1.0f0)
+                @test norm(Qh' * Qh - id(domain(Qh))) <= 1.0e-3
+                _check_pos_diag(Rh, 1.0e-3)
+            end
+
+            # Non-PD zero, wide QR & tall LQ fallbacks
+            Wz = ComplexSpace(48) ← ComplexSpace(40)
+            Q0, _ = left_orth!(TensorMap(CUDA.zeros(Float32, dim(Wz)), Wz); alg = alg_cqr)
+            @test norm(_to_host_tm(Q0)' * _to_host_tm(Q0) - id(domain(Q0))) <= 1.0e-5
+            Wwide = ComplexSpace(40) ← ComplexSpace(64)
+            hw = _rand_cpu_tensor(rng, Float32, Wwide)
+            Qw, Rw = left_orth!(TensorMap(CuVector{Float32}(hw.data), Wwide); alg = alg_cqr)
+            @test norm(_to_host_tm(Qw) * _to_host_tm(Rw) - hw) <= 5.0e-4 * max(norm(hw), 1.0f0)
+            Wtall = ComplexSpace(64) ← ComplexSpace(40)
+            ht = _rand_cpu_tensor(rng, Float32, Wtall)
+            Lt, Qtl = right_orth!(TensorMap(CuVector{Float32}(ht.data), Wtall); alg = alg_cqr)
+            @test norm(_to_host_tm(Lt) * _to_host_tm(Qtl) - ht) <= 5.0e-4 * max(norm(ht), 1.0f0)
+
+            # Mixed split-tier U1Irrep χ=256 (subset CPU + subset GPU CholeskyQR2 in one tensor)
+            P_u1 = U1Space(0 => 1, 1 => 1)
+            V256 = U1Space(-3 => 4, -2 => 20, -1 => 56, 0 => 96, 1 => 56, 2 => 20, 3 => 4)
+            W256_qr = (V256 ⊗ P_u1) ← V256
+            W256_lq = V256 ← (V256 ⊗ P_u1)
+            for T in (Float32, ComplexF32, Float64, ComplexF64)
+                tol = real(T) === Float64 ? 1.0e-11 : 5.0e-4
+                Tref = T <: Complex ? ComplexF64 : Float64
+                ht_q = _rand_cpu_tensor(rng, T, W256_qr)
+                ht_q64 = TensorMap(Tref.(ht_q.data), W256_qr)
+                dt_q = TensorMap(CuVector{T}(ht_q.data), W256_qr)
+                for alg_q in (TieredGPUQR(), TieredGPUQR(; cpu_max_dim = 64))
+                    Q, R = left_orth!(copy(dt_q); alg = alg_q)
+                    Qh, Rh = _to_host_tm(Q), _to_host_tm(R)
+                    @test norm(Qh' * Qh - id(domain(Qh))) <= tol
+                    @test norm(Qh * Rh - ht_q64) <= tol * max(norm(ht_q64), 1.0)
+                    _check_pos_diag(Rh, tol)
+                end
+
+                ht_l = _rand_cpu_tensor(rng, T, W256_lq)
+                ht_l64 = TensorMap(Tref.(ht_l.data), W256_lq)
+                dt_l = TensorMap(CuVector{T}(ht_l.data), W256_lq)
+                for alg_l in (TieredGPUQR(), TieredGPUQR(; cpu_max_dim = 64))
+                    L, Qr = right_orth!(copy(dt_l); alg = alg_l)
+                    Lh, Qrh = _to_host_tm(L), _to_host_tm(Qr)
+                    @test norm(Qrh * Qrh' - id(codomain(Qrh))) <= tol
+                    @test norm(Lh * Qrh - ht_l64) <= tol * max(norm(ht_l64), 1.0)
+                    _check_pos_diag(Lh, tol)
+                end
+            end
+        end
+
+    @testset "CUDA: AdjointTensorMap on GPU & _PinnedHostBuf lifecycle cleanup" begin
+        ext = Base.get_extension(MPSKit, :MPSKitCUDAExt)
+        rng = MersenneTwister(128)
+            Wd = SU2Space(0 => 4, 1 // 2 => 6, 1 => 4) ← SU2Space(0 => 4, 1 // 2 => 6, 1 => 4)
+            ha = _rand_cpu_tensor(rng, ComplexF32, Wd)
+            da_adj = adjoint(TensorMap(CuVector{ComplexF32}(ha.data), Wd))
+            t_h = _to_host_any(da_adj)
+            Ua, Sa, Vha, _ = svd_trunc!(copy(da_adj); alg = TieredGPUSVD(), trunc = truncrank(6))
+            @test norm(_to_host_any(Ua)' * _to_host_any(Ua) - id(domain(Ua))) <= 1.0e-4
+            @test norm(_to_host_any(Vha) * _to_host_any(Vha)' - id(codomain(Vha))) <= 1.0e-4
+            Qa, Ra = left_orth!(copy(da_adj); alg = TieredGPUQR(; positive = true))
+            @test norm(_to_host_any(Qa) * _to_host_any(Ra) - t_h) <= 5.0e-4 * max(norm(t_h), 1.0f0)
+            Qs, Cs = left_orth(da_adj; alg = TieredGPUSVD())
+            @test norm(_to_host_any(Qs) * _to_host_any(Cs) - t_h) <= 1.0e-4 * max(norm(t_h), 1.0f0)
+
+            # PinnedHostBuf growth, reclaim, and reuse
+            ext._reclaim_host_scratch!()
+            ext._reclaim_svd_params!()
+            @test isempty(ext._HOST_SCRATCH)
+            @test isempty(ext._SVD_PARAMS)
+            Wsmall = ComplexSpace(4) ← ComplexSpace(4)
+            Wmed = ComplexSpace(16) ← ComplexSpace(16)
+            left_orth!(TensorMap(CuVector{Float32}(randn(rng, Float32, dim(Wsmall))), Wsmall); alg = TieredGPUQR())
+            @test !isempty(ext._HOST_SCRATCH)
+            # Trigger reallocation growth of pinned buffer
+            left_orth!(TensorMap(CuVector{Float32}(randn(rng, Float32, dim(Wmed))), Wmed); alg = TieredGPUQR())
+            sc_entries = collect(values(ext._HOST_SCRATCH))
+            bufs = Any[getfield(sc, s) for sc in sc_entries for s in (:in_buf, :out1_buf, :out2_buf) if getfield(sc, s) !== nothing]
+            @test !isempty(bufs)
+            ext._reclaim_host_scratch!()
+            ext._reclaim_svd_params!()
+            @test isempty(ext._HOST_SCRATCH)
+            @test isempty(ext._SVD_PARAMS)
+            @test all(b -> b.freed, bufs)
+            # Reuse after reclaim works cleanly
+            Q_after, R_after = left_orth!(TensorMap(CuVector{Float32}(randn(rng, Float32, dim(Wsmall))), Wsmall); alg = TieredGPUQR())
+            @test norm(_to_host_tm(Q_after)' * _to_host_tm(Q_after) - id(domain(Q_after))) <= 1.0e-5
+            ext._reclaim_host_scratch!()
+        end
+
+    @testset "CUDA: Zero-kwarg out-of-the-box GPU DMRG2 & TDVP across Trivial / U1Irrep / SU2Irrep" begin
+        ext = Base.get_extension(MPSKit, :MPSKitCUDAExt)
+            L = 4
+            for (sym_name, sym, Tgpu) in (
+                    ("Trivial/ComplexF32", Trivial, ComplexF32),
+                    ("Trivial/ComplexF64", Trivial, ComplexF64),
+                    ("U1Irrep/ComplexF32", U1Irrep, ComplexF32),
+                    ("SU2Irrep/ComplexF32", SU2Irrep, ComplexF32),
+                )
+                H_cpu, P, V = _heisenberg_chain(ComplexF64, sym, L)
+                Random.seed!(101)
+                ψ0_cpu = FiniteMPS(L, P, V)
+
+                # Reference CPU DMRG2
+                alg_dmrg2 = DMRG2(; trunc = truncrank(8), tol = 1.0e-10, maxiter = 15, verbosity = 0)
+                ψ_ref, _, _ = find_groundstate(ψ0_cpu, H_cpu, alg_dmrg2)
+                E_ref = real(expectation_value(ψ_ref, H_cpu))
+
+                # Adapt to GPU and run ZERO alg_svd/alg_orth kwarg DMRG2
+                ψ0_gpu = adapt(CuVector{Tgpu}, ψ0_cpu)
+                H_gpu = adapt(CuVector{Tgpu}, H_cpu)
+                ext._reclaim_host_scratch!()
+                @test isempty(ext._HOST_SCRATCH)
+                tol_dmrg = real(Tgpu) === Float64 ? 1.0e-9 : 1.0e-5
+                alg_gpu_dmrg2 = DMRG2(; trunc = truncrank(8), tol = tol_dmrg, maxiter = 6, verbosity = 0)
+                ψ_gs_gpu, _, _ = find_groundstate(ψ0_gpu, H_gpu, alg_gpu_dmrg2)
+                # Confirm TieredGPUSVD/TieredGPUQR engaged automatically via host scratch usage
+                @test !isempty(ext._HOST_SCRATCH)
+                E_gpu = real(expectation_value(ψ_gs_gpu, H_gpu))
+                @test abs(Float64(E_gpu) - Float64(E_ref)) < 5.0e-6
+
+                # Zero-kwarg TDVP (1-site, engages TieredGPUQR)
+                dt = 0.05
+                t0_gpu = zero(real(Tgpu))
+                dt_gpu = real(Tgpu)(dt)
+                ψ_tdvp_ref, _ = timestep(ψ0_cpu, H_cpu, 0.0, dt, TDVP())
+                E_t0 = real(expectation_value(ψ0_cpu, H_cpu))
+                ext._reclaim_host_scratch!()
+                ψ_tdvp_gpu, _ = timestep(ψ0_gpu, H_gpu, t0_gpu, dt_gpu, TDVP())
+                @test !isempty(ext._HOST_SCRATCH)
+                @test abs(Float64(real(expectation_value(ψ_tdvp_gpu, H_gpu))) - Float64(E_t0)) < 5.0e-6
+                ov_tdvp = abs(dot(adapt(Vector{ComplexF64}, ψ_tdvp_gpu), ψ_tdvp_ref)) /
+                    (norm(ψ_tdvp_gpu) * norm(ψ_tdvp_ref))
+                @test abs(1.0 - ov_tdvp) < 5.0e-6
+
+                # Also exercise zero-kwarg 1-site DMRG (TieredGPUQR) & 2-site TDVP2 (TieredGPUSVD)
+                if Tgpu === ComplexF32 && sym === Trivial
+                    ext._reclaim_host_scratch!()
+                    ψ_gs1_gpu, _, _ = find_groundstate(
+                        ψ_gs_gpu, H_gpu, DMRG(; tol = tol_dmrg, maxiter = 3, verbosity = 0)
+                    )
+                    @test !isempty(ext._HOST_SCRATCH)
+                    @test abs(Float64(real(expectation_value(ψ_gs1_gpu, H_gpu))) - Float64(E_ref)) < 5.0e-6
+
+                    ψ_tdvp2_ref, _ = timestep(ψ0_cpu, H_cpu, 0.0, dt, TDVP2(; trunc = truncrank(8)))
+                    ext._reclaim_host_scratch!()
+                    ψ_tdvp2_gpu, _ = timestep(ψ0_gpu, H_gpu, t0_gpu, dt_gpu, TDVP2(; trunc = truncrank(8)))
+                    @test !isempty(ext._HOST_SCRATCH)
+                    ov_tdvp2 = abs(dot(adapt(Vector{ComplexF64}, ψ_tdvp2_gpu), ψ_tdvp2_ref)) /
+                        (norm(ψ_tdvp2_gpu) * norm(ψ_tdvp2_ref))
+                    @test abs(1.0 - ov_tdvp2) < 5.0e-6
+                end
+            end
+        ext._reclaim_host_scratch!()
+        ext._reclaim_svd_params!()
+    end
+end
