@@ -24,6 +24,7 @@ end
 # CUDA Graph replay operator
 # --------------------------
 _memory_type(::CuArray{<:Any, <:Any, M}) where {M} = M
+_memory_type(a::Union{SubArray, Base.ReshapedArray}) = _memory_type(parent(a))
 
 const _CAPTURE_USES_MODE = :mode in Base.kwarg_decl(first(methods(CUDA.capture, Tuple{Function})))
 
