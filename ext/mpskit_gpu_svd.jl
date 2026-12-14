@@ -192,7 +192,10 @@ function _svd_tier1_hybrid!(t::TensorMap{T, S, N₁, N₂, <:CuVector{T}}, secto
     return _svd_tier1_hybrid_work!(t, sectors, descs, total_elems, V_full, trunc_strat, T)
 end
 
-function _exact_fallback_block!(A_c::StridedCuMatrix{T}, d::_BlockDesc, cpu_thresh::Int, promote_f64::Bool = true) where {T}
+function _exact_fallback_block!(
+        A_c::StridedCuMatrix{T}, d::_BlockDesc, cpu_thresh::Int, promote_f64::Bool = true,
+        sc::Union{Nothing, _SvdF64Scratch} = nothing,
+    ) where {T}
     Tr = real(T)
     if d.len <= cpu_thresh
         h_A = Matrix{T}(A_c)
@@ -203,7 +206,7 @@ function _exact_fallback_block!(A_c::StridedCuMatrix{T}, d::_BlockDesc, cpu_thre
         U, S, Vh = _cpu_exact_svd_block(h_A)
         return (:cpu, U, S, Vh)
     elseif promote_f64
-        U_d, S_h, Vh_d = _svd_gesvdp_f64!(A_c)
+        U_d, S_h, Vh_d = _svd_gesvdp_f64!(A_c, sc)
         return (:gpu, U_d, S_h, Vh_d)
     else
         U = CuMatrix{T}(undef, d.m, d.minmn); S = CUDA.CuVector{Tr}(undef, d.minmn); Vh = CuMatrix{T}(undef, d.minmn, d.n)
@@ -319,15 +322,17 @@ function _MAK.svd_trunc!(t::TensorMap{T, S, N₁, N₂, <:CuVector{T}}, out, alg
     exact_res = fill!(Vector{Any}(undef, nb), nothing)
     info_ok = trues(nb); tmp_allocs = Any[]
     use_f64_gram = salg.promote_f64 && Tr === Float32
+    f64_sc = (use_f64_gram && !isempty(tier2)) || (salg.promote_f64 && !isempty(tier3)) ?
+        _checkout_svd_f64_scratch(_memory_type(t.data)) : nothing
     try
         for i in tier0; h_S[first(s_struct[sectors[i]])] = Tr(norm(block(t, sectors[i]))); end
         if !isempty(tier2)
-            use_f64_gram ? _run_tier2_gram_f64!(t, tier2, sectors, descs, s_struct, h_S, info_ok, eig_meta, tmp_allocs) :
+            use_f64_gram ? _run_tier2_gram_f64!(t, tier2, sectors, descs, s_struct, h_S, info_ok, eig_meta, tmp_allocs, f64_sc) :
                 _run_tier2_gram!(t, tier2, sectors, descs, s_struct, h_S, info_ok, eig_meta, tmp_allocs)
         end
         cpu_fb_thresh = max(salg.cpu_max_elems, 16384)
         for i in tier3
-            res = _exact_fallback_block!(block(t, sectors[i]), descs[i], cpu_fb_thresh, salg.promote_f64)
+            res = _exact_fallback_block!(block(t, sectors[i]), descs[i], cpu_fb_thresh, salg.promote_f64, f64_sc)
             exact_res[i] = res; copyto!(h_S, first(s_struct[sectors[i]]), res[3], 1, descs[i].minmn)
         end
         S_sv = TensorKit.SectorVector{Tr, TensorKit.sectortype(V_full), Vector{Tr}}(h_S, s_struct)
@@ -343,7 +348,7 @@ function _MAK.svd_trunc!(t::TensorMap{T, S, N₁, N₂, <:CuVector{T}}, out, alg
                 smin = isempty(keep) ? one(Tr) : minimum(j -> h_S[first(rs) + j - 1], keep)
                 cond_bad = !use_f64_gram && !isempty(keep) && (!(smax > zero(Tr)) || !(smin > zero(Tr)) || Float64(smin) / Float64(smax) < max(cond_tol, sqrt(Float64(max(d.m, d.n)) * eps_gram)))
                 if !info_ok[i] || cond_bad
-                    res = _exact_fallback_block!(block(t, c), d, cpu_fb_thresh, salg.promote_f64)
+                    res = _exact_fallback_block!(block(t, c), d, cpu_fb_thresh, salg.promote_f64, f64_sc)
                     exact_res[i] = res; copyto!(h_S, first(rs), res[3], 1, d.minmn); any_fb = true
                 end
             end
@@ -370,7 +375,7 @@ function _MAK.svd_trunc!(t::TensorMap{T, S, N₁, N₂, <:CuVector{T}}, out, alg
                 _gpu_rank1_fill!(U_c, Vh_c, A_c, s_kept[1])
             elseif eig_meta[d.idx][1] === :f64
                 _, eig_arr, bi, d_pad, left_side, A64_c, s64_b = eig_meta[d.idx]
-                _recover_gram_block_f64!(U_c, Vh_c, A64_c, eig_arr, bi, d_pad, keep, s64_b, left_side)
+                _recover_gram_block_f64!(U_c, Vh_c, A64_c, eig_arr, bi, d_pad, keep, s64_b, left_side, f64_sc)
             else
                 eig_arr, bi, d_pad, left_side = eig_meta[d.idx]
                 _recover_gram_block!(U_c, Vh_c, A_c, eig_arr, bi, d_pad, keep, s_kept, left_side)
@@ -383,5 +388,6 @@ function _MAK.svd_trunc!(t::TensorMap{T, S, N₁, N₂, <:CuVector{T}}, out, alg
             res !== nothing && res[1] === :gpu && (CUDA.unsafe_free!(res[2]); CUDA.unsafe_free!(res[4]))
         end
         for buf in tmp_allocs; CUDA.unsafe_free!(buf); end
+        f64_sc !== nothing && _checkin_svd_f64_scratch!(f64_sc)
     end
 end

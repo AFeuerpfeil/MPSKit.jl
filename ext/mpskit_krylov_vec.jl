@@ -20,7 +20,9 @@ const _KRYLOV_WEIGHTS_TICK = Ref(0)
 const _KRYLOV_WEIGHTS_LOCK = ReentrantLock()
 
 struct _KrylovReduceScratch
+    ctx::CUDA.CuContext
     dev::CuVector{Float64, CUDA.DeviceMemory}
+    host_buf::_PinnedHostBuf{Float64}
     host::Vector{Float64}
 end
 
@@ -124,33 +126,89 @@ function _krylov_weights_for(t::TensorMap)
     end
 end
 
+function _free_reduce_scratch!(sc::_KrylovReduceScratch; sync::Bool = false)::Nothing
+    _free_pinned_buf!(sc.host_buf)
+    if _cuda_ctx_isvalid(sc.ctx)
+        _with_valid_ctx(sc.ctx) do
+            sync && _sync_context!(sc.ctx)
+            _safe_unsafe_free!(sc.dev)
+        end
+    end
+    return nothing
+end
+
 function _checkout_reduce_scratch()
     key = (_cuda_ctx_id(), _cuda_stream_id())
     sc = @lock _KRYLOV_REDUCE_LOCK begin
         stack = get(_KRYLOV_REDUCE_POOL, key, nothing)
-        (!isnothing(stack) && !isempty(stack)) ? pop!(stack) : nothing
+        picked = nothing
+        if !isnothing(stack)
+            while !isempty(stack)
+                cand = pop!(stack)
+                if _cuda_ctx_isvalid(cand.ctx) && !cand.host_buf.freed
+                    picked = cand
+                    break
+                end
+            end
+        end
+        picked
     end
     if isnothing(sc)
-        sc = _KrylovReduceScratch(
-            CuVector{Float64, CUDA.DeviceMemory}(undef, _KRYLOV_REDUCE_BUF_LEN),
-            Vector{Float64}(undef, _KRYLOV_REDUCE_BUF_LEN),
-        )
+        ctx = _cuda_ctx()
+        dev = CuVector{Float64, CUDA.DeviceMemory}(undef, _KRYLOV_REDUCE_BUF_LEN)
+        host_buf = _alloc_pinned_buf(Float64, _KRYLOV_REDUCE_BUF_LEN)
+        sc = _KrylovReduceScratch(ctx, dev, host_buf, host_buf.data)
     end
     return key, sc
 end
 
 function _checkin_reduce_scratch!(key::Tuple{UInt, UInt}, sc::_KrylovReduceScratch)
-    key[1] == _cuda_ctx_id() || return nothing
-    @lock _KRYLOV_REDUCE_LOCK begin
+    if key[1] != _cuda_ctx_id() || sc.host_buf.freed || !_cuda_ctx_isvalid(sc.ctx)
+        _free_reduce_scratch!(sc)
+        return nothing
+    end
+    evicted = nothing
+    stored = @lock _KRYLOV_REDUCE_LOCK begin
         stack = get(_KRYLOV_REDUCE_POOL, key, nothing)
         if isnothing(stack)
             if length(_KRYLOV_REDUCE_POOL) >= _KRYLOV_REDUCE_MAX_KEYS
-                pop!(_KRYLOV_REDUCE_POOL)
+                _, evicted = pop!(_KRYLOV_REDUCE_POOL)
             end
             _KRYLOV_REDUCE_POOL[key] = _KrylovReduceScratch[sc]
+            true
         elseif length(stack) < _KRYLOV_REDUCE_MAX_PER_KEY
             push!(stack, sc)
+            true
+        else
+            false
         end
+    end
+    if !isnothing(evicted)
+        for e in evicted
+            _free_reduce_scratch!(e; sync = true)
+        end
+    end
+    stored || _free_reduce_scratch!(sc)
+    return nothing
+end
+
+function _reclaim_reduce_scratch!()::Nothing
+    entries = @lock _KRYLOV_REDUCE_LOCK begin
+        out = _KrylovReduceScratch[]
+        for stack in values(_KRYLOV_REDUCE_POOL)
+            append!(out, stack)
+        end
+        empty!(_KRYLOV_REDUCE_POOL)
+        out
+    end
+    isempty(entries) && return nothing
+    ctxs = CUDA.CuContext[]
+    _collect_valid_ctxs!(ctxs, entries)
+    for ctx in ctxs
+        _sync_context!(ctx)
+    end
+    for sc in entries
+        _free_reduce_scratch!(sc)
     end
     return nothing
 end
