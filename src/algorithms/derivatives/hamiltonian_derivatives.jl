@@ -4,99 +4,17 @@ const _HAM_MPS_TYPES = Union{
     InfiniteMPS{<:MPSTensor},
 }
 
-# Zero site derivative
-# --------------------
-"""
-    JordanMPO_C_Hamiltonian{O1, O2}
+include("jordan_c_hamiltonian.jl")
 
-Efficient operator for representing the zero-site (bond) derivative of an `MPOHamiltonian`
-sandwiched between two MPSs. Exploits the upper-triangular Jordan structure of the MPO
-environments so that corner channels `1` and `end` apply only boundary-bond matrix
-multiplications and `PrecomputedCDerivative` runs solely on the `D_w - 2` bulk channels.
-"""
-struct JordanMPO_C_Hamiltonian{O1, O2, Bk <: AbstractBackend, Al} <: DerivativeOperator
-    I::Union{O1, Missing}
-    E::Union{O1, Missing}
-    A::Union{O2, Missing}
-    GL_I::Union{O1, Missing}
-    GR_E::Union{O1, Missing}
-    backend::Bk
-    allocator::Al
-end
-VectorInterface.scalartype(::Type{<:JordanMPO_C_Hamiltonian{O1}}) where {O1} = scalartype(O1)
-function JordanMPO_C_Hamiltonian{O1, O2}(
-        I, E, A, GL_I, GR_E, backend = DefaultBackend(), allocator = DefaultAllocator()
-    ) where {O1, O2}
-    return JordanMPO_C_Hamiltonian{O1, O2, typeof(backend), typeof(allocator)}(
-        ismissing(I) ? I : convert(O1, I),
-        ismissing(E) ? E : convert(O1, E),
-        ismissing(A) ? A : convert(O2, A),
-        ismissing(GL_I) ? GL_I : convert(O1, GL_I),
-        ismissing(GR_E) ? GR_E : convert(O1, GR_E),
-        backend, allocator,
+function _prepermute_jordan(
+        t::AbstractTensorMap, p,
+        backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator(),
     )
+    BraidingStyle(sectortype(t)) isa Bosonic || return missing
+    backend_eff = backend isa DefaultBackend ? _with_cached_cutensor(backend, t) : backend
+    return permute(t, p; backend = backend_eff, allocator)
 end
-function _rebind(
-        op::JordanMPO_C_Hamiltonian{O1}, backend, allocator, A = op.A
-    ) where {O1}
-    O2′ = ismissing(A) ? Missing : typeof(A)
-    return JordanMPO_C_Hamiltonian{O1, O2′, typeof(backend), typeof(allocator)}(
-        op.I, op.E, A, op.GL_I, op.GR_E, backend, allocator
-    )
-end
-
-function C_hamiltonian(
-        site::Int, below::_HAM_MPS_TYPES, operator::MPOHamiltonian, above::_HAM_MPS_TYPES, envs;
-        prepare::Bool = true,
-        backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator()
-    )
-    GL = leftenv(envs, site + 1, below; backend, allocator)
-    GR = rightenv(envs, site, below; backend, allocator)
-    H_C = if GL isa AbstractBlockTensorMap && GR isa AbstractBlockTensorMap &&
-            (length(GL) <= 2 || length(GL) >= 8)
-        JordanMPO_C_Hamiltonian(GL, GR; samestate = below === above, backend, allocator)
-    else
-        MPO_C_Hamiltonian(GL, GR, backend, allocator)
-    end
-    return prepare ? prepare_operator!!(H_C) : H_C
-end
-
-function JordanMPO_C_Hamiltonian(
-        GL::MPSTensor, GR::MPSTensor; samestate::Bool = true,
-        backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator()
-    )
-    D_w = length(GL)
-    @assert D_w == length(GR) "MPO bond dimensions of GL ($D_w) and GR ($(length(GR))) do not match"
-    S = TensorKit.check_spacetype(GL, GR)
-    T = promote_type(scalartype(GL), scalartype(GR))
-    M = TensorKit.promote_storagetype(T, GL, GR)
-    O1 = tensormaptype(S, 1, 1, M)
-    if D_w == 1
-        I_t = removeunit(GR[1], 2)
-        GL_I_t = removeunit(GL[1], 2)
-        return JordanMPO_C_Hamiltonian{O1, Missing}(
-            I_t, missing, missing, GL_I_t, missing, backend, allocator
-        )
-    end
-    I_t = removeunit(GR[1], 2)
-    E_t = removeunit(GL[end], 2)
-    GL_I_t = samestate ? missing : removeunit(GL[1], 2)
-    GR_E_t = samestate ? missing : removeunit(GR[end], 2)
-    GL_bulk = GL[2:(end - 1)]
-    GR_bulk = GR[2:(end - 1)]
-    A_proto = MPO_C_Hamiltonian(GL_bulk, GR_bulk, backend, allocator)
-    O2 = typeof(A_proto)
-    A = D_w > 2 ? A_proto : missing
-    return JordanMPO_C_Hamiltonian{O1, O2}(I_t, E_t, A, GL_I_t, GR_E_t, backend, allocator)
-end
-
-function prepare_operator!!(H::JordanMPO_C_Hamiltonian{O1, O2}) where {O1, O2}
-    A = ismissing(H.A) ? missing : prepare_operator!!(H.A)
-    O2′ = O2 === Missing ? Missing : prepared_operator_type(O2)
-    return JordanMPO_C_Hamiltonian{O1, O2′, typeof(H.backend), typeof(H.allocator)}(
-        H.I, H.E, A, H.GL_I, H.GR_E, H.backend, H.allocator
-    )
-end
+_prepermute_jordan(::Missing, p, backend = DefaultBackend(), allocator = DefaultAllocator()) = missing
 
 # Single site derivative
 # ----------------------
@@ -110,39 +28,6 @@ In particular, this operator aims to make maximal use of the structure of the `M
 environment in the finished channel. They are identities, stored as `missing`, if both MPSs
 are the same.
 """
-function _prepermute_jordan_c(
-        C::AbstractTensorMap,
-        backend::AbstractBackend = DefaultBackend(),
-        allocator = DefaultAllocator(),
-    )
-    BraidingStyle(sectortype(C)) isa Bosonic || return missing
-    backend_eff = backend isa DefaultBackend ? _with_cached_cutensor(backend, C) : backend
-    return permute(C, ((3, 4), (1, 2)); backend = backend_eff, allocator)
-end
-_prepermute_jordan_c(::Missing, backend = DefaultBackend(), allocator = DefaultAllocator()) = missing
-
-function _prepermute_jordan_ca(
-        CA::AbstractTensorMap,
-        backend::AbstractBackend = DefaultBackend(),
-        allocator = DefaultAllocator(),
-    )
-    BraidingStyle(sectortype(CA)) isa Bosonic || return missing
-    backend_eff = backend isa DefaultBackend ? _with_cached_cutensor(backend, CA) : backend
-    return permute(CA, ((4, 6, 5), (1, 3, 2)); backend = backend_eff, allocator)
-end
-_prepermute_jordan_ca(::Missing, backend = DefaultBackend(), allocator = DefaultAllocator()) = missing
-
-function _prepermute_jordan_ab(
-        AB::AbstractTensorMap,
-        backend::AbstractBackend = DefaultBackend(),
-        allocator = DefaultAllocator(),
-    )
-    BraidingStyle(sectortype(AB)) isa Bosonic || return missing
-    backend_eff = backend isa DefaultBackend ? _with_cached_cutensor(backend, AB) : backend
-    return permute(AB, ((4, 5, 6), (1, 2, 3)); backend = backend_eff, allocator)
-end
-_prepermute_jordan_ab(::Missing, backend = DefaultBackend(), allocator = DefaultAllocator()) = missing
-
 struct JordanMPO_AC_Hamiltonian{O1, O2, O3, Bk <: AbstractBackend, Al} <: DerivativeOperator
     D::Union{O1, Missing} # onsite
     I::Union{O1, Missing} # not started
@@ -172,7 +57,7 @@ struct JordanMPO_AC_Hamiltonian{O1, O2, O3, Bk <: AbstractBackend, Al} <: Deriva
             backend::Bk, allocator::Al
         ) where {O1, O2, O3, Bk <: AbstractBackend, Al}
         return new{O1, O2, O3, Bk, Al}(
-            D, I, E, C, B, A, GL_I, GR_E, _prepermute_jordan_c(C, backend, allocator), backend, allocator
+            D, I, E, C, B, A, GL_I, GR_E, _prepermute_jordan(C, ((3, 4), (1, 2)), backend, allocator), backend, allocator
         )
     end
 end
@@ -189,7 +74,7 @@ function JordanMPO_AC_Hamiltonian{O1, O2, O3}(
         ismissing(E) ? E : convert(O1, E), C_conv,
         ismissing(B) ? B : convert(O2, B), ismissing(A) ? A : convert(O3, A),
         ismissing(GL_I) ? GL_I : convert(O1, GL_I), ismissing(GR_E) ? GR_E : convert(O1, GR_E),
-        prepermute ? _prepermute_jordan_c(C_conv, prepermute_backend, prepermute_allocator) : missing,
+        prepermute ? _prepermute_jordan(C_conv, ((3, 4), (1, 2)), prepermute_backend, prepermute_allocator) : missing,
         backend, allocator
     )
 end
@@ -238,7 +123,7 @@ end
 
 function prepare_operator!!(H::JordanMPO_AC_Hamiltonian{O1, O2, O3}) where {O1, O2, O3}
     A = ismissing(H.A) ? missing : prepare_operator!!(H.A)
-    C_perm = ismissing(H._C_perm) ? _prepermute_jordan_c(H.C, H.backend, H.allocator) : H._C_perm
+    C_perm = ismissing(H._C_perm) ? _prepermute_jordan(H.C, ((3, 4), (1, 2)), H.backend, H.allocator) : H._C_perm
     return JordanMPO_AC_Hamiltonian{O1, O2, prepared_operator_type(O3), typeof(H.backend), typeof(H.allocator)}(
         H.D, H.I, H.E, H.C, H.B, A, H.GL_I, H.GR_E, C_perm, H.backend, H.allocator
     )
@@ -296,8 +181,8 @@ struct JordanMPO_AC2_Hamiltonian{O1, O2, O3, O4, Bk <: AbstractBackend, Al} <: D
         ) where {O1, O2, O3, O4, Bk <: AbstractBackend, Al}
         return new{O1, O2, O3, O4, Bk, Al}(
             II, IC, ID, CB, CA, AB, AA, BE, DE, EE, GL_I, GR_E,
-            _prepermute_jordan_ca(CA, backend, allocator),
-            _prepermute_jordan_ab(AB, backend, allocator),
+            _prepermute_jordan(CA, ((4, 6, 5), (1, 3, 2)), backend, allocator),
+            _prepermute_jordan(AB, ((4, 5, 6), (1, 2, 3)), backend, allocator),
             backend, allocator
         )
     end
@@ -319,8 +204,8 @@ function JordanMPO_AC2_Hamiltonian{O1, O2, O3, O4}(
         ismissing(AA) ? AA : convert(O4, AA), ismissing(BE) ? BE : convert(O2, BE),
         ismissing(DE) ? DE : convert(O1, DE), ismissing(EE) ? EE : convert(O1, EE),
         ismissing(GL_I) ? GL_I : convert(O1, GL_I), ismissing(GR_E) ? GR_E : convert(O1, GR_E),
-        prepermute ? _prepermute_jordan_ca(CA_conv, prepermute_backend, prepermute_allocator) : missing,
-        prepermute ? _prepermute_jordan_ab(AB_conv, prepermute_backend, prepermute_allocator) : missing,
+        prepermute ? _prepermute_jordan(CA_conv, ((4, 6, 5), (1, 3, 2)), prepermute_backend, prepermute_allocator) : missing,
+        prepermute ? _prepermute_jordan(AB_conv, ((4, 5, 6), (1, 2, 3)), prepermute_backend, prepermute_allocator) : missing,
         backend, allocator
     )
 end
@@ -418,8 +303,8 @@ end
 
 function prepare_operator!!(H::JordanMPO_AC2_Hamiltonian{O1, O2, O3, O4}) where {O1, O2, O3, O4}
     AA = ismissing(H.AA) ? missing : prepare_operator!!(H.AA)
-    CA_perm = ismissing(H._CA_perm) ? _prepermute_jordan_ca(H.CA, H.backend, H.allocator) : H._CA_perm
-    AB_perm = ismissing(H._AB_perm) ? _prepermute_jordan_ab(H.AB, H.backend, H.allocator) : H._AB_perm
+    CA_perm = ismissing(H._CA_perm) ? _prepermute_jordan(H.CA, ((4, 6, 5), (1, 3, 2)), H.backend, H.allocator) : H._CA_perm
+    AB_perm = ismissing(H._AB_perm) ? _prepermute_jordan(H.AB, ((4, 5, 6), (1, 2, 3)), H.backend, H.allocator) : H._AB_perm
     return JordanMPO_AC2_Hamiltonian{O1, O2, O3, prepared_operator_type(O4), typeof(H.backend), typeof(H.allocator)}(
         H.II, H.IC, H.ID, H.CB, H.CA, H.AB, AA, H.BE, H.DE, H.EE, H.GL_I, H.GR_E,
         CA_perm, AB_perm, H.backend, H.allocator
@@ -472,70 +357,6 @@ _apply_bulk(A, x, ::Nothing) = A(x)
 _apply_bulk(A, x, out) = apply_into_scratch(A, x, out)
 # The identity in the onsite folds of `prepare_operator!!` is the boundary environment.
 _boundary(G, t, i) = ismissing(G) ? TensorKit.id(storagetype(t), space(t, i)) : G
-
-(H::JordanMPO_C_Hamiltonian)(x::MPSBondTensor) = _jordan_apply(H, x, nothing)
-apply_into_scratch(H::JordanMPO_C_Hamiltonian, x::MPSBondTensor, out) = _jordan_apply(H, x, out)
-
-function _jordan_apply(H::JordanMPO_C_Hamiltonian, x::MPSBondTensor, out)
-    backend, allocator = H.backend, H.allocator
-    y = ismissing(H.A) ? nothing : _apply_bulk(H.A, x, out)
-    written = !isnothing(y)
-    if isnothing(y)
-        cod_y = ismissing(H.GL_I) ? codomain(x) : codomain(H.GL_I)
-        dom_y = ismissing(H.GR_E) ? (ismissing(H.I) ? domain(x) : domain(H.I)) : domain(H.GR_E)
-        V_y = cod_y ← dom_y
-        T_y = promote_type(
-            scalartype(x),
-            ismissing(H.I) ? Bool : scalartype(H.I),
-            ismissing(H.E) ? Bool : scalartype(H.E),
-            ismissing(H.GL_I) ? Bool : scalartype(H.GL_I),
-            ismissing(H.GR_E) ? Bool : scalartype(H.GR_E),
-        )
-        M_y = TensorKit.similarstoragetype(x, T_y)
-        TT_y = tensormaptype(spacetype(x), 1, 1, M_y)
-        y = isnothing(out) ? TT_y(undef, V_y) : TensorOperations.tensoralloc(TT_y, V_y, Val(true), out)
-    end
-
-    cp = allocator_checkpoint!(allocator)
-    try
-        xL = if ismissing(H.GL_I)
-            x
-        else
-            VxL = codomain(H.GL_I) ← domain(x)
-            TxL = TensorOperations.promote_contract(scalartype(H.GL_I), scalartype(x))
-            MxL = TensorKit.promote_storagetype(TxL, H.GL_I, x)
-            buf = TensorOperations.tensoralloc(tensormaptype(spacetype(x), 1, 1, MxL), VxL, Val(true), allocator)
-            _block_mul!(buf, H.GL_I, x, true, false, backend)
-            buf
-        end
-        xR = if ismissing(H.GR_E)
-            x
-        else
-            VxR = codomain(x) ← domain(H.GR_E)
-            TxR = TensorOperations.promote_contract(scalartype(x), scalartype(H.GR_E))
-            MxR = TensorKit.promote_storagetype(TxR, x, H.GR_E)
-            buf = TensorOperations.tensoralloc(tensormaptype(spacetype(x), 1, 1, MxR), VxR, Val(true), allocator)
-            _block_mul!(buf, x, H.GR_E, true, false, backend)
-            buf
-        end
-
-        if !ismissing(H.I)
-            _block_mul!(y, xL, H.I, true, written, backend)
-            written = true
-        end
-        if !ismissing(H.E)
-            _block_mul!(y, H.E, xR, true, written, backend)
-            written = true
-        end
-        written || zerovector!(y)
-
-        xL === x || TensorOperations.tensorfree!(xL, allocator)
-        xR === x || TensorOperations.tensorfree!(xR, allocator)
-    finally
-        allocator_reset!(allocator, cp)
-    end
-    return y
-end
 
 (H::JordanMPO_AC_Hamiltonian)(x::MPSTensor) = _jordan_apply(H, x, nothing)
 apply_into_scratch(H::JordanMPO_AC_Hamiltonian, x::MPSTensor, out) = _jordan_apply(H, x, out)
@@ -888,6 +709,7 @@ function pair_data!(envs::FiniteEnvironments, i::Int)
 end
 
 function prepare_operator_left(n::Val{1}, O::MPOHamiltonian, envs, GL, i, backend, allocator)
+    backend = backend isa DefaultBackend ? _with_cached_cutensor(backend, GL) : backend
     W = O[i]
     WA = W.A
     terms = jordan_hamiltonian_left(n, GL, W, isnothing(envs.above), true, backend, allocator)
@@ -896,6 +718,7 @@ function prepare_operator_left(n::Val{1}, O::MPOHamiltonian, envs, GL, i, backen
     return L(terms, continuing)
 end
 function prepare_operator_right(n::Val{1}, O::MPOHamiltonian, envs, GR, i, backend, allocator)
+    backend = backend isa DefaultBackend ? _with_cached_cutensor(backend, GR) : backend
     W = O[i]
     WA = W.A
     terms = jordan_hamiltonian_right(n, GR, W, isnothing(envs.above), true, backend, allocator)
@@ -904,6 +727,7 @@ function prepare_operator_right(n::Val{1}, O::MPOHamiltonian, envs, GR, i, backe
     return R(terms, continuing)
 end
 function prepare_operator_left(n::Val{2}, O::MPOHamiltonian, envs, GL, i, backend, allocator)
+    backend = backend isa DefaultBackend ? _with_cached_cutensor(backend, GL) : backend
     pair = pair_data!(envs, i)
     terms = jordan_hamiltonian_left(n, GL, pair, isnothing(envs.above), true, backend, allocator)
     rows, mids, _ = pair.channels
@@ -912,6 +736,7 @@ function prepare_operator_left(n::Val{2}, O::MPOHamiltonian, envs, GL, i, backen
     return L(terms, continuing)
 end
 function prepare_operator_right(n::Val{2}, O::MPOHamiltonian, envs, GR, i, backend, allocator)
+    backend = backend isa DefaultBackend ? _with_cached_cutensor(backend, GR) : backend
     pair = pair_data!(envs, i - 1)
     terms = jordan_hamiltonian_right(n, GR, pair, isnothing(envs.above), true, backend, allocator)
     _, mids, cols = pair.channels

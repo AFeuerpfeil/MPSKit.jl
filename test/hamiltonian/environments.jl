@@ -256,3 +256,240 @@ end
     ψ = InfiniteMPS([physicalspace(H, i) for i in 1:L], Vs)
     test_environments(H, ψ)
 end
+
+@testset "Factorized JordanMPOTensor & BraidingTensor transfers + expval" begin
+    using BlockTensorKit: BlockTensorMap, SparseBlockTensorMap, SumSpace
+
+    # 1. Bosonic (Trivial, U1, SU2), Fermionic, and Anyonic (Fibonacci) JordanMPOTensor parity
+    function _check_jordan_transfer_and_expval(
+            label, O::JordanMPOTensor, V, P;
+            allocators = (DefaultAllocator(), BufferAllocator()),
+            check_zero_float::Bool = false
+        )
+        O_ref = SparseBlockTensorMap(O)
+        T = ComplexF64
+        A = randn(T, V ⊗ P ← V)
+        Ab = randn(T, V ⊗ P ← V)
+        VL = left_virtualspace(O)
+        VR = right_virtualspace(O)
+        xL = randn(T, V ⊗ VL' ← V)
+        xR = randn(T, V ⊗ VR ← V)
+        @assert xL isa BlockTensorMap && xR isa BlockTensorMap
+
+        yL_ref = transfer_left(xL, O_ref, A, Ab)
+        yR_ref = transfer_right(xR, O_ref, A, Ab)
+        @test MPSKit._transfer_left_space(space(xL), O, A, Ab) == space(yL_ref)
+        @test MPSKit._transfer_right_space(space(xR), O, A, Ab) == space(yR_ref)
+
+        for allocator in allocators
+            @test transfer_left(xL, O, A, Ab; allocator) ≈ yL_ref
+            @test transfer_right(xR, O, A, Ab; allocator) ≈ yR_ref
+
+            α, β = 0.6 - 0.3im, 1.2 + 0.5im
+            yL0 = randn(T, space(yL_ref))
+            yL = copy(yL0)
+            @test transfer_left!(yL, xL, O, A, Ab, α, β; allocator) ≈ β * yL0 + α * yL_ref
+            yR0 = randn(T, space(yR_ref))
+            yR = copy(yR0)
+            @test transfer_right!(yR, xR, O, A, Ab, α, β; allocator) ≈ β * yR0 + α * yR_ref
+
+            # Exact NaN overwrite on β = Zero() (and β = 0.0 when requested, incl. in_count == 0)
+            yL_nan = similar(yL_ref)
+            foreach(blk -> fill!(blk.data, NaN), parent(yL_nan))
+            transfer_left!(yL_nan, xL, O, A, Ab, One(), Zero(); allocator)
+            @test all(blk -> all(isfinite, blk.data), parent(yL_nan))
+            @test yL_nan ≈ yL_ref
+
+            yR_nan = similar(yR_ref)
+            foreach(blk -> fill!(blk.data, NaN), parent(yR_nan))
+            transfer_right!(yR_nan, xR, O, A, Ab, One(), Zero(); allocator)
+            @test all(blk -> all(isfinite, blk.data), parent(yR_nan))
+            @test yR_nan ≈ yR_ref
+
+            if check_zero_float
+                foreach(blk -> fill!(blk.data, NaN), parent(yL_nan))
+                transfer_left!(yL_nan, xL, O, A, Ab, One(), 0.0; allocator)
+                @test all(blk -> all(isfinite, blk.data), parent(yL_nan))
+                @test yL_nan ≈ yL_ref
+
+                foreach(blk -> fill!(blk.data, NaN), parent(yR_nan))
+                transfer_right!(yR_nan, xR, O, A, Ab, One(), 0.0; allocator)
+                @test all(blk -> all(isfinite, blk.data), parent(yR_nan))
+                @test yR_nan ≈ yR_ref
+
+                # Zero α fast-path with NaN destination
+                yL_z = similar(yL_ref)
+                foreach(blk -> fill!(blk.data, NaN), parent(yL_z))
+                transfer_left!(yL_z, xL, O, A, Ab, Zero(), Zero(); allocator)
+                @test iszero(norm(yL_z))
+            end
+
+            # contract_mpo_expval parity (AC == ACbar and AC != ACbar)
+            ev_ref = MPSKit.contract_mpo_expval(A, xL, O_ref, xR, Ab)
+            @test MPSKit.contract_mpo_expval(A, xL, O, xR, Ab; allocator) ≈ ev_ref
+            ev_same_ref = MPSKit.contract_mpo_expval(A, xL, O_ref, xR, A)
+            @test MPSKit.contract_mpo_expval(A, xL, O, xR, A; allocator) ≈ ev_same_ref
+        end
+        return nothing
+    end
+
+    # Trivial (with empty channel, single-edge scalar/tensor, multi-edge mixed)
+    H_ising = transverse_field_ising(ComplexF64; g = 1.3, L = 4)
+    W_triv = copy(H_ising[2])
+    W_triv[CartesianIndex(2, 1, 1, 2)] = 0.7
+    _check_jordan_transfer_and_expval(
+        "Trivial", W_triv, ℂ^5, ℂ^2;
+        allocators = (DefaultAllocator(), BufferAllocator(), ManualAllocator()),
+        check_zero_float = true,
+    )
+
+    # Trivial with an explicit zero-in_count channel (rows=4, cols=4, col 3 disconnected)
+    V4 = SumSpace(fill(ℂ^1, 4))
+    W_empty = JordanMPOTensor{ComplexF64}(undef, V4 ⊗ ℂ^2 ← ℂ^2 ⊗ V4)
+    W_empty[CartesianIndex(1, 1, 1, 2)] = randn(ComplexF64, ℂ^1 ⊗ ℂ^2 ← ℂ^2 ⊗ ℂ^1)
+    W_empty[CartesianIndex(2, 1, 1, 4)] = randn(ComplexF64, ℂ^1 ⊗ ℂ^2 ← ℂ^2 ⊗ ℂ^1)
+    W_empty[CartesianIndex(1, 1, 1, 4)] = 0.25
+    _check_jordan_transfer_and_expval("Trivial (zero in_count)", W_empty, ℂ^4, ℂ^2; check_zero_float = true)
+
+    # Large D_w > 64 (adjacency-list fallback beyond UInt64 bitmask)
+    D_big = 68
+    Vbig = SumSpace(fill(ℂ^1, D_big))
+    W_big = JordanMPOTensor{ComplexF64}(undef, Vbig ⊗ ℂ^2 ← ℂ^2 ⊗ Vbig)
+    W_big[CartesianIndex(1, 1, 1, 2)] = randn(ComplexF64, ℂ^1 ⊗ ℂ^2 ← ℂ^2 ⊗ ℂ^1)
+    W_big[CartesianIndex(2, 1, 1, D_big)] = randn(ComplexF64, ℂ^1 ⊗ ℂ^2 ← ℂ^2 ⊗ ℂ^1)
+    W_big[CartesianIndex(1, 1, 1, D_big)] = 0.5
+    W_big[CartesianIndex(3, 1, 1, 3)] = 0.3
+    _check_jordan_transfer_and_expval("Trivial (D_w=68 > 64)", W_big, ℂ^3, ℂ^2)
+
+    # U1Irrep
+    H_u1 = heisenberg_XXX(ComplexF64, U1Irrep; spin = 1, L = 4)
+    _check_jordan_transfer_and_expval("U1Irrep", H_u1[2], U1Space(-1 => 2, 0 => 2, 1 => 2), physicalspace(H_u1, 2))
+
+    # SU2Irrep (with scaled identity in bulk)
+    H_su2 = heisenberg_hamiltonian(; L = 2)
+    H_su2[1][CartesianIndex(2, 1, 1, 2)] = 0.4
+    V_su2 = Rep[SU₂](0 => 2, 1 // 2 => 2, 1 => 1)
+    _check_jordan_transfer_and_expval("SU2Irrep", H_su2[1], V_su2, physicalspace(H_su2, 1))
+
+    # Fermionic (FermionParity Kitaev chain with scaled bulk identity)
+    H_ferm = kitaev_model(ComplexF64, Trivial; L = 4)
+    W_ferm = copy(H_ferm[2])
+    W_ferm[CartesianIndex(2, 1, 1, 2)] = 0.4
+    V_ferm = Vect[FermionParity](0 => 2, 1 => 2)
+    _check_jordan_transfer_and_expval("Fermionic", W_ferm, V_ferm, physicalspace(H_ferm, 2); allocators = (DefaultAllocator(),))
+
+    # Anyonic (FibonacciAnyon): BraidingTensor (distinct W != P, both adjoint=false & adjoint=true) and JordanMPOTensor
+    Vfib = Vect[FibonacciAnyon](:I => 2, :τ => 2)
+    Pfib = Vect[FibonacciAnyon](:I => 1, :τ => 1)
+    Wfib = Vect[FibonacciAnyon](:I => 1, :τ => 2)
+    h_fib = randn(ComplexF64, Pfib ⊗ Pfib ← Pfib ⊗ Pfib)
+    H_fib = FiniteMPOHamiltonian(fill(Pfib, 4), [(i, i + 1) => h_fib for i in 1:3])
+    _check_jordan_transfer_and_expval("FibonacciAnyon", H_fib[2], Vfib, Pfib; allocators = (DefaultAllocator(),))
+
+    Afib = randn(ComplexF64, Vfib ⊗ Pfib ← Vfib)
+    Abfib = randn(ComplexF64, Vfib ⊗ Pfib ← Vfib)
+    xLfib = randn(ComplexF64, Vfib ⊗ Wfib' ← Vfib)
+    xRfib = randn(ComplexF64, Vfib ⊗ Wfib ← Vfib)
+    for adj in (false, true)
+        τ_fib = adj ? BraidingTensor{ComplexF64}(Wfib, Pfib, true) : BraidingTensor{ComplexF64}(Pfib, Wfib, false)
+        @test transfer_left(xLfib, τ_fib, Afib, Abfib) ≈ transfer_left(xLfib, TensorMap(τ_fib), Afib, Abfib)
+        @test transfer_right(xRfib, τ_fib, Afib, Abfib) ≈ transfer_right(xRfib, TensorMap(τ_fib), Afib, Abfib)
+        @test MPSKit.contract_mpo_expval(Afib, xLfib, τ_fib, xRfib, Abfib) ≈
+            MPSKit.contract_mpo_expval(Afib, xLfib, TensorMap(τ_fib), xRfib, Abfib)
+    end
+
+    # Mixed real/complex JordanMPOTensor transfers and expval
+    for (T_state, T_op) in ((Float64, ComplexF64), (ComplexF64, Float64))
+        H_mix = transverse_field_ising(T_op; g = 1.2, L = 4)
+        O_mix = copy(H_mix[2])
+        O_mix[CartesianIndex(2, 1, 1, 2)] = T_op(T_op <: Complex ? (0.3 + 0.2im) : 0.3)
+        O_mix_ref = SparseBlockTensorMap(O_mix)
+        A_m = randn(T_state, ℂ^4 ⊗ ℂ^2 ← ℂ^4)
+        Ab_m = randn(T_state, ℂ^4 ⊗ ℂ^2 ← ℂ^4)
+        xL_m = randn(T_state, ℂ^4 ⊗ left_virtualspace(O_mix)' ← ℂ^4)
+        xR_m = randn(T_state, ℂ^4 ⊗ right_virtualspace(O_mix) ← ℂ^4)
+        @test transfer_left(xL_m, O_mix, A_m, Ab_m) ≈ transfer_left(xL_m, O_mix_ref, A_m, Ab_m)
+        @test transfer_right(xR_m, O_mix, A_m, Ab_m) ≈ transfer_right(xR_m, O_mix_ref, A_m, Ab_m)
+        @test MPSKit.contract_mpo_expval(A_m, xL_m, O_mix, xR_m, Ab_m) ≈
+            MPSKit.contract_mpo_expval(A_m, xL_m, O_mix_ref, xR_m, Ab_m)
+    end
+
+    # QP in-place transfers (Nx=1,NA=2 kicked-bond and Nx=2,NA=1 propagating) for O=nothing, TensorMap, BraidingTensor, JordanMPOTensor
+    for (label, O, V, P, Vaux) in (
+            ("QP Trivial", W_triv, ℂ^4, ℂ^2, ℂ^1),
+            ("QP SU2", H_su2[1], V_su2, physicalspace(H_su2, 1), Rep[SU₂](1 => 1)),
+            ("QP Fermionic", W_ferm, V_ferm, physicalspace(H_ferm, 2), Vect[FermionParity](1 => 1)),
+        )
+        T = ComplexF64
+        A = randn(T, V ⊗ P ← V)
+        B = randn(T, V ⊗ P ← Vaux ⊗ V)
+        Ab = randn(T, V ⊗ P ← V)
+        O_ref = SparseBlockTensorMap(O)
+        xL1 = randn(T, V ⊗ left_virtualspace(O)' ← V)
+        xL2 = randn(T, V ⊗ left_virtualspace(O)' ← Vaux ⊗ V)
+        xR1 = randn(T, V ⊗ right_virtualspace(O) ← V)
+        xR2 = randn(T, V ⊗ right_virtualspace(O) ← Vaux ⊗ V)
+        α, β = 0.7 - 0.2im, 0.4 + 0.1im
+
+        # JordanMPOTensor QP transfers
+        yL_k_ref = transfer_left(xL1, O_ref, B, Ab)
+        yL_p_ref = transfer_left(xL2, O_ref, A, Ab)
+        yR_k_ref = transfer_right(xR1, O_ref, B, Ab)
+        yR_p_ref = transfer_right(xR2, O_ref, A, Ab)
+        @test transfer_left(xL1, O, B, Ab) ≈ yL_k_ref
+        @test transfer_left(xL2, O, A, Ab) ≈ yL_p_ref
+        @test transfer_right(xR1, O, B, Ab) ≈ yR_k_ref
+        @test transfer_right(xR2, O, A, Ab) ≈ yR_p_ref
+
+        yL = similar(yL_p_ref)
+        transfer_left!(yL, xL2, O, A, Ab, α, Zero())
+        transfer_left!(yL, xL1, O, B, Ab, α, One())
+        @test yL ≈ α * yL_p_ref + α * yL_k_ref
+
+        yR = similar(yR_p_ref)
+        transfer_right!(yR, xR2, O, A, Ab, α, Zero())
+        transfer_right!(yR, xR1, O, B, Ab, α, One())
+        @test yR ≈ α * yR_p_ref + α * yR_k_ref
+
+        # Dense single-channel TensorMap & nothing QP transfers
+        O_dense = O[1, 1, 1, size(O, 4)]
+        vL1 = xL1[1]
+        vL2 = xL2[1]
+        vR1 = xR1[end]
+        vR2 = xR2[end]
+        for mid in (nothing, O_dense)
+            y1_ref = transfer_left(vL1, mid, B, Ab)
+            y2_ref = transfer_left(vL2, mid, A, Ab)
+            y0 = randn(T, space(y1_ref))
+            @test transfer_left!(copy(y0), vL1, mid, B, Ab, α, β) ≈ β * y0 + α * y1_ref
+            @test transfer_left!(copy(y0), vL2, mid, A, Ab, α, β) ≈ β * y0 + α * y2_ref
+
+            yr1_ref = transfer_right(vR1, mid, B, Ab)
+            yr2_ref = transfer_right(vR2, mid, A, Ab)
+            yr0 = randn(T, space(yr1_ref))
+            @test transfer_right!(copy(yr0), vR1, mid, B, Ab, α, β) ≈ β * yr0 + α * yr1_ref
+            @test transfer_right!(copy(yr0), vR2, mid, A, Ab, α, β) ≈ β * yr0 + α * yr2_ref
+        end
+    end
+
+    # ProductTransferMatrix buffered execution with BlockTensorMap + JordanMPOTensor
+    ψf = FiniteMPS(randn, ComplexF64, 4, ℂ^2, ℂ^5)
+    vL0 = MPSKit.finite_leftstart(ψf, H_ising, ψf)
+    vR0 = MPSKit.finite_rightstart(ψf, H_ising, ψf)
+    for allocator in (BufferAllocator(), ManualAllocator())
+        T_def = TransferMatrix(ψf.AL, H_ising[1:4], ψf.AL)
+        T_buf = TransferMatrix(ψf.AL, H_ising[1:4], ψf.AL; allocator)
+        @test vL0 * T_buf ≈ vL0 * T_def
+        @test T_buf * vR0 ≈ T_def * vR0
+    end
+
+    # ProjectionOperator overflow-safe _normalize_expval on huge Float32 state
+    ψ32 = normalize!(FiniteMPS(randn, Float32, 4, ℂ^2, ℂ^4))
+    ψ32_huge = Float32(2.0e19) * ψ32
+    ϕ32 = Float32(1.0e-10) * ψ32
+    P32 = MPSKit.ProjectionOperator(ϕ32)
+    ev32_ref = expectation_value(ψ32, P32)
+    ev32_huge = expectation_value(ψ32_huge, P32)
+    @test isfinite(ev32_huge) && ev32_huge > 0
+    @test ev32_huge ≈ ev32_ref rtol = 1.0f-4
+end

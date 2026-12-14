@@ -128,11 +128,16 @@ function propagator_value(::Jeckelmann, x, ψ₀, z, H, envs)
     ω, η = real(z), imag(z)
     # equation (11) of Jeckelmann2002: the real part of `G(z)` follows from ⟨ψ₀|H|x⟩
     a = dot(ψ₀, x)
-    cb = leftenv(envs, 1, ψ₀) * TransferMatrix(x.AL, H[1:length(ψ₀.AL)], ψ₀.AL)
+    backend = Defaults.backend()
+    allocator = default_allocator(ψ₀, SerialScheduler())
+    cb = leftenv(envs, 1, ψ₀; backend, allocator) *
+        TransferMatrix(x.AL, H[1:length(ψ₀.AL)], ψ₀.AL; backend, allocator)
+    GR = rightenv(envs, length(ψ₀), ψ₀; backend, allocator)
+    backend_eff = backend isa DefaultBackend ? _with_cached_cutensor(backend, x.C[end]) : backend
     b = zero(a)
     for i in 1:length(cb)
-        b += @plansor cb[i][1 2; 3] * x.C[end][3; 4] *
-            rightenv(envs, length(ψ₀), ψ₀)[i][4 2; 5] * conj(ψ₀.C[end][1; 5])
+        b += @plansor backend = backend_eff allocator = allocator cb[i][1 2; 3] * x.C[end][3; 4] *
+            GR[i][4 2; 5] * conj(ψ₀.C[end][1; 5])
     end
     return b / η - ω / η * a + 1im * a
 end

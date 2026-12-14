@@ -1129,9 +1129,12 @@ function TensorKit.dot(
         findfirst(i -> bra.ARs[i] !== envs.rdependencies[i], 1:length(bra)),
         length(bra) ÷ 2
     )
+    backend = Defaults.backend()
+    allocator = default_allocator(bra, SerialScheduler())
     return contract_mpo_expval(
-        ket.AC[N], leftenv(envs, N, bra), H[N],
-        rightenv(envs, N, bra), bra.AC[N]
+        ket.AC[N], leftenv(envs, N, bra; backend, allocator), H[N],
+        rightenv(envs, N, bra; backend, allocator), bra.AC[N];
+        backend, allocator
     )
 end
 

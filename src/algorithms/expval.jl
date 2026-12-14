@@ -1,3 +1,5 @@
+include("../utility/norm2_f64.jl")
+
 """
     expectation_value(ψ, O, [environments]) -> val
     expectation_value(ψ, inds => O) -> val
@@ -105,38 +107,6 @@ function expectation_value(ψ::AbstractMPS, (inds, O)::Pair)
     return _normalize_expval(E, ψ)
 end
 
-@inline _abs2_f64(x::Number) = abs2(x isa Complex ? ComplexF64(x) : Float64(x))
-@inline _is_host_array(x::HostStorage) = true
-@inline _is_host_array(x::SubArray) = _is_host_array(parent(x))
-@inline _is_host_array(x::Base.ReshapedArray) = _is_host_array(parent(x))
-@inline _is_host_array(x) = false
-@inline function _block_norm2_f64(b::AbstractArray)
-    return _is_host_array(b) ? mapreduce(_abs2_f64, +, b; init = 0.0) : Float64(LinearAlgebra.norm(b))^2
-end
-function _tensor_norm2_f64(t::TensorMap)
-    acc = 0.0
-    for (c, b) in blocks(t)
-        acc += Float64(dim(c)) * _block_norm2_f64(b)
-    end
-    return acc
-end
-_tensor_norm2_f64(t) = Float64(LinearAlgebra.norm(t))^2
-
-function _mps_norm2_f64(ψ::FiniteMPS)
-    c = ψ.center
-    t = isinteger(c) ? ψ.AC[Int(c)] : ψ.C[Int(c - 1 / 2)]
-    return _tensor_norm2_f64(t)
-end
-_mps_norm2_f64(ψ::InfiniteMPS) = _tensor_norm2_f64(ψ.AC[1])
-_mps_norm2_f64(ψ::WindowMPS) = _mps_norm2_f64(ψ.window)
-_mps_norm2_f64(ψ::AbstractMPS) = Float64(LinearAlgebra.norm(ψ))^2
-
-@inline function _normalize_expval(E::Number, ψ::AbstractMPS)
-    n2 = _mps_norm2_f64(ψ)
-    E64 = E isa Complex ? Complex{Float64}(E) : Float64(E)
-    return oftype(E, E64 / n2)
-end
-
 function local_expectation_value1(ψ::AbstractMPS, site, O)
     E = contract_mpo_expval1(ψ.AC[site], O, ψ.AC[site])
     return _normalize_expval(E, ψ)
@@ -150,6 +120,241 @@ end
 
 # MPOHamiltonian
 # --------------
+function contract_mpo_expval(
+        AC::TensorMap{<:Any, S, 2, 1}, GL::TensorMap{<:Any, S, 2, 1},
+        O::BraidingTensor{<:Any, S}, GR::TensorMap{<:Any, S, 2, 1},
+        ACbar::TensorMap{<:Any, S, 2, 1} = AC;
+        backend::AbstractBackend = Defaults.backend(), allocator = DefaultAllocator(),
+    ) where {S}
+    (
+        space(O, 1) == space(GL, 2)' && space(O, 2) == space(ACbar, 2) &&
+            space(O, 3)' == space(AC, 2) && space(O, 4)' == space(GR, 2)
+    ) || throw(SpaceMismatch("Incompatible spaces for braiding contract_mpo_expval: $(space(O))"))
+    backend_eff = backend isa DefaultBackend ? _with_cached_cutensor(backend, AC) : backend
+    val = if BraidingStyle(sectortype(S)) isa Bosonic || !O.adjoint
+        @plansor backend = backend_eff allocator = allocator GL[1 2; 3] * AC[3 7; 5] * τ[2 4; 7 8] * GR[5 8; 6] * conj(ACbar[1 4; 6])
+    else
+        @plansor backend = backend_eff allocator = allocator GL[1 2; 3] * AC[3 7; 5] * τ'[2 4; 7 8] * GR[5 8; 6] * conj(ACbar[1 4; 6])
+    end
+    T = TensorOperations.promote_contract(scalartype(AC), scalartype(GL), scalartype(O), scalartype(GR), scalartype(ACbar))
+    return convert(T, val)
+end
+
+@noinline function _contract_expval_gr!(dst, src, GRk, α, β, backend, allocator)
+    return TensorOperations.tensorcontract!(
+        dst, src, ((1, 3), (4, 2)), false, GRk, ((1, 2), (3,)), false, ((1, 2), (3,)),
+        α, β, backend, allocator
+    )
+end
+
+function _expval_apply_scalar_edge!(out, accs, acc_written, in_count, k::Int, c, T_s, GR, backend_eff, allocator)
+    if @inbounds(in_count[k]) == 1
+        _contract_expval_gr!(out, T_s, GR[k], c, One(), backend_eff, allocator)
+    else
+        acc = @inbounds accs[k]
+        if @inbounds acc_written[k]
+            add!(acc, T_s, c)
+        else
+            isone(c) ? copy!(acc, T_s) : scale!(acc, T_s, c)
+            @inbounds acc_written[k] = true
+        end
+    end
+    return nothing
+end
+
+function _expval_apply_tensor_edge!(
+        ::Type{TT_acc}, out, accs, acc_written, in_count, k::Int, o, T_s, AC, ACbar, GR, backend_eff, allocator
+    ) where {TT_acc}
+    if @inbounds(in_count[k]) == 1
+        V_tmp = (space(ACbar, 1) ⊗ space(GR[k], 2)') ← (space(ACbar, 2)' ⊗ right_virtualspace(AC))
+        tmp = TensorOperations.tensoralloc(TT_acc, V_tmp, Val(true), allocator)
+        try
+            _jordan_contract_op!(Val(:left), tmp, T_s, o, Zero(), backend_eff, allocator)
+            _contract_expval_gr!(out, tmp, GR[k], One(), One(), backend_eff, allocator)
+        finally
+            TensorOperations.tensorfree!(tmp, allocator)
+        end
+    else
+        acc = @inbounds accs[k]
+        β_acc = @inbounds acc_written[k] ? One() : Zero()
+        _jordan_contract_op!(Val(:left), acc, T_s, o, β_acc, backend_eff, allocator)
+        @inbounds acc_written[k] = true
+    end
+    return nothing
+end
+
+function _expval_apply_edges_for_source!(
+        ::Type{TT_acc}, s::Int, O::JordanMPOTensor,
+        scalar_edges::Vector{UInt64}, tensor_edges::Vector{UInt64},
+        out, accs, acc_written, in_count, T_s, AC, ACbar, GR, backend_eff, allocator
+    ) where {TT_acc}
+    m = @inbounds scalar_edges[s]
+    while m != 0
+        k = trailing_zeros(m) + 1
+        m &= m - UInt64(1)
+        K = CartesianIndex(s, 1, 1, k)
+        _expval_apply_scalar_edge!(out, accs, acc_written, in_count, k, O.scalars[K], T_s, GR, backend_eff, allocator)
+    end
+    m = @inbounds tensor_edges[s]
+    while m != 0
+        k = trailing_zeros(m) + 1
+        m &= m - UInt64(1)
+        I = CartesianIndex(s, 1, 1, k)
+        _expval_apply_tensor_edge!(TT_acc, out, accs, acc_written, in_count, k, O.tensors[I], T_s, AC, ACbar, GR, backend_eff, allocator)
+    end
+    return nothing
+end
+
+function _expval_apply_edges_for_source!(
+        ::Type{TT_acc}, s::Int, ::JordanMPOTensor,
+        scalar_edges::Vector{<:Vector}, tensor_edges::Vector{<:Vector},
+        out, accs, acc_written, in_count, T_s, AC, ACbar, GR, backend_eff, allocator
+    ) where {TT_acc}
+    for (k, c) in @inbounds scalar_edges[s]
+        _expval_apply_scalar_edge!(out, accs, acc_written, in_count, k, c, T_s, GR, backend_eff, allocator)
+    end
+    for (k, o) in @inbounds tensor_edges[s]
+        _expval_apply_tensor_edge!(TT_acc, out, accs, acc_written, in_count, k, o, T_s, AC, ACbar, GR, backend_eff, allocator)
+    end
+    return nothing
+end
+
+@noinline function _expval_process_source!(
+        ::Type{TT_xA}, ::Type{TT_acc}, s::Int, O::JordanMPOTensor,
+        scalar_edges, tensor_edges, out, GL, AC, A_p, ACbar, GR,
+        accs, acc_written, in_count, backend_eff, allocator
+    ) where {TT_xA, TT_acc}
+    cp_src = allocator_checkpoint!(allocator)
+    GLs = GL[s]
+    T_s = TensorOperations.tensoralloc(TT_xA, codomain(GLs) ← domain(A_p), Val(true), allocator)
+    try
+        _jordan_contract_xA!(Val(:left), T_s, GLs, A_p, backend_eff, allocator)
+        _expval_apply_edges_for_source!(
+            TT_acc, s, O, scalar_edges, tensor_edges,
+            out, accs, acc_written, in_count, T_s, AC, ACbar, GR, backend_eff, allocator
+        )
+    finally
+        TensorOperations.tensorfree!(T_s, allocator)
+        allocator_reset!(allocator, cp_src)
+    end
+    return nothing
+end
+
+function contract_mpo_expval(
+        AC::TensorMap{<:Any, S, 2, 1},
+        GL::BlockTensorMap{<:TensorMap, <:Any, S, 2, 1},
+        O::JordanMPOTensor{<:Any, S},
+        GR::BlockTensorMap{<:TensorMap, <:Any, S, 2, 1},
+        ACbar::TensorMap{<:Any, S, 2, 1} = AC;
+        backend::AbstractBackend = Defaults.backend(), allocator = DefaultAllocator(),
+    ) where {S}
+    backend_eff = backend isa DefaultBackend ? _with_cached_cutensor(backend, AC) : backend
+    T_res = TensorOperations.promote_contract(
+        scalartype(AC), scalartype(GL), scalartype(O), scalartype(GR), scalartype(ACbar)
+    )
+    if !(BraidingStyle(sectortype(S)) isa Bosonic)
+        val = zero(T_res)
+        for (I, o) in nonzero_pairs(O.tensors)
+            val += contract_mpo_expval(AC, GL[I[1]], o, GR[I[4]], ACbar; backend = backend_eff, allocator)
+        end
+        for (K, c) in O.scalars
+            iszero(c) && continue
+            o = similar_braidingtensor(O, eachspace(O)[K])
+            val += c * contract_mpo_expval(AC, GL[K[1]], o, GR[K[4]], ACbar; backend = backend_eff, allocator)
+        end
+        return convert(T_res, val)
+    end
+
+    n_src, n_dst = size(O, 1), size(O, 4)
+    if n_dst <= 64
+        in_count, tensor_edges, scalar_edges = _jordan_edge_plan_mask(O, Val(:left))
+        return _contract_mpo_expval_bosonic(
+            AC, GL, O, GR, ACbar, T_res, backend_eff, allocator,
+            n_src, n_dst, in_count, tensor_edges, scalar_edges
+        )
+    else
+        in_count, tensor_edges, scalar_edges = _jordan_edge_plan_adj(O, Val(:left))
+        return _contract_mpo_expval_bosonic(
+            AC, GL, O, GR, ACbar, T_res, backend_eff, allocator,
+            n_src, n_dst, in_count, tensor_edges, scalar_edges
+        )
+    end
+end
+
+function _contract_mpo_expval_bosonic(
+        AC::TensorMap{<:Any, S, 2, 1},
+        GL::BlockTensorMap{<:TensorMap, <:Any, S, 2, 1},
+        O::JordanMPOTensor{<:Any, S},
+        GR::BlockTensorMap{<:TensorMap, <:Any, S, 2, 1},
+        ACbar::TensorMap{<:Any, S, 2, 1},
+        ::Type{T_res},
+        backend_eff, allocator,
+        n_src::Int, n_dst::Int,
+        in_count::Vector{Int}, tensor_edges, scalar_edges
+    ) where {S, T_res}
+    all(iszero, in_count) && return zero(T_res)
+
+    T_xA = TensorKit.promote_permute(TensorOperations.promote_contract(scalartype(GL), scalartype(AC)), sectortype(AC))
+    M_xA = TensorKit.promote_storagetype(T_xA, GL, AC)
+    TT_xA = tensormaptype(S, 2, 2, M_xA)
+
+    T_acc = TensorKit.promote_permute(TensorOperations.promote_contract(T_xA, scalartype(O)), sectortype(AC))
+    M_acc = TensorKit.similarstoragetype(M_xA, T_acc)
+    TT_acc = tensormaptype(S, 2, 2, M_acc)
+
+    T_out = TensorKit.promote_permute(TensorOperations.promote_contract(T_acc, scalartype(GR)), sectortype(AC))
+    M_out = TensorKit.similarstoragetype(M_xA, T_out)
+    TT_out = tensormaptype(S, 2, 1, M_out)
+
+    cp_all = allocator_checkpoint!(allocator)
+    A_p, A_p_alloc = _prepermute_A_left(AC, backend_eff, allocator)
+    accs = Vector{Union{Nothing, TT_acc}}(nothing, n_dst)
+    acc_written = falses(n_dst)
+    out = TensorOperations.tensoralloc(TT_out, space(ACbar), Val(true), allocator)
+    zerovector!(out)
+    val = zero(T_res)
+    try
+        for k in 1:n_dst
+            if @inbounds(in_count[k]) >= 2
+                V_acc = (space(ACbar, 1) ⊗ space(GR[k], 2)') ← (space(ACbar, 2)' ⊗ right_virtualspace(AC))
+                @inbounds accs[k] = TensorOperations.tensoralloc(TT_acc, V_acc, Val(true), allocator)
+            end
+        end
+
+        for s in 1:n_src
+            _has_active_edges(s, tensor_edges, scalar_edges) || continue
+            _expval_process_source!(
+                TT_xA, TT_acc, s, O, scalar_edges, tensor_edges,
+                out, GL, AC, A_p, ACbar, GR, accs, acc_written, in_count,
+                backend_eff, allocator
+            )
+        end
+
+        for k in 1:n_dst
+            if @inbounds(in_count[k]) >= 2
+                acc = @inbounds accs[k]
+                cp_fin = allocator_checkpoint!(allocator)
+                try
+                    _contract_expval_gr!(out, acc, GR[k], One(), One(), backend_eff, allocator)
+                finally
+                    allocator_reset!(allocator, cp_fin)
+                end
+            end
+        end
+
+        val = convert(T_res, dot(ACbar, out))
+    finally
+        for k in 1:n_dst
+            acc = @inbounds accs[k]
+            acc === nothing || TensorOperations.tensorfree!(acc, allocator)
+        end
+        TensorOperations.tensorfree!(out, allocator)
+        A_p_alloc && TensorOperations.tensorfree!(A_p, allocator)
+        allocator_reset!(allocator, cp_all)
+    end
+    return val
+end
+
 function contract_mpo_expval(
         AC::MPSTensor, GL::MPSTensor, O::MPOTensor, GR::MPSTensor, ACbar::MPSTensor = AC;
         backend::AbstractBackend = Defaults.backend(), allocator = DefaultAllocator(),
@@ -215,13 +420,12 @@ end
 # The right environments are only needed one after the other, so none of them are stored.
 function _streaming_expval(ψ::FiniteMPS, H::FiniteMPOHamiltonian; backend, allocator)
     AC = ψ.AC[1] # first, as this moves the gauge center all the way to the left
-    backend_eff = backend isa DefaultBackend ? _with_cached_cutensor(backend, AC) : backend
     GR = finite_rightstart(ψ, H, ψ)
     for site in length(ψ):-1:2
         AR = ψ.AR[site]
-        GR = TransferMatrix(AR, H[site], AR; backend = backend_eff, allocator) * GR
+        GR = TransferMatrix(AR, H[site], AR; backend, allocator) * GR
     end
-    return contract_mpo_expval(AC, finite_leftstart(ψ, H, ψ), H[1], GR, AC; backend = backend_eff, allocator)
+    return contract_mpo_expval(AC, finite_leftstart(ψ, H, ψ), H[1], GR, AC; backend, allocator)
 end
 
 function expectation_value(
@@ -363,8 +567,7 @@ function expectation_value(
     for i in 1:length(ψ)
         ens[i] = dot(ψ.AC[i], AC_projection(i, ψ, O, ψ, envs))
     end
-    n = norm(ψ.AC[end])^2
-    return sum(ens) / (n * length(ψ))
+    return _normalize_expval(sum(ens) / length(ψ), ψ)
 end
 
 # Density matrices

@@ -130,6 +130,7 @@ function recalculate!(
     end
 
     tree_point = timer_treepoint(timeroutput)
+    backend = backend isa DefaultBackend ? _with_cached_cutensor(backend, below.AL[1]) : backend
     # concurrency depends on scheduler, but each half takes its own dedicated scratch allocator
     allocators = half_allocators!(envs.scratch, below)
     tforeach(1:2; scheduler) do half
@@ -337,20 +338,24 @@ function left_cyclethrough!(
     # GL[site + 1][index] = ∑_{j ≤ index} GL[site][j] * T(AL, H[site][j, 1, 1, index], AL),
     # accumulated in place into the existing destination block, visiting only the nonzero
     # MPO entries and without materializing identities or slices of the environments
+    backend = backend isa DefaultBackend ? _with_cached_cutensor(backend, above.AL[1]) : backend
     for site in eachindex(GL)
         W = H[site]
         src = GL[site]
         # for a single-site unit cell the destination is one of the sources
         dst = length(GL) == 1 ? similar(src[index]) : GL[site + 1][index]
-        zerovector!(dst)
+        written = false
         for j in 1:index
             K = CartesianIndex(j, 1, 1, index)
             haskey(W, K) || continue
             O, c = _jordan_entry(W, K)
             transfer_left!(
-                dst, src[j], O, above.AL[site], below.AL[site], c, One(); backend, allocator
+                dst, src[j], O, above.AL[site], below.AL[site], c, written ? One() : Zero();
+                backend, allocator
             )
+            written = true
         end
+        written || zerovector!(dst)
         length(GL) == 1 && copy!(GL[site + 1][index], dst)
     end
     return GL
@@ -424,19 +429,23 @@ function right_cyclethrough!(
     )
     # GR[site - 1][index] = ∑_{j ≥ index} T(AR, H[site][index, 1, 1, j], AR) * GR[site][j],
     # accumulated in place (see `left_cyclethrough!`)
+    backend = backend isa DefaultBackend ? _with_cached_cutensor(backend, above.AR[1]) : backend
     for site in reverse(eachindex(GR))
         W = operator[site]
         src = GR[site]
         dst = length(GR) == 1 ? similar(src[index]) : GR[site - 1][index]
-        zerovector!(dst)
+        written = false
         for j in index:length(src)
             K = CartesianIndex(index, 1, 1, j)
             haskey(W, K) || continue
             O, c = _jordan_entry(W, K)
             transfer_right!(
-                dst, src[j], O, above.AR[site], below.AR[site], c, One(); backend, allocator
+                dst, src[j], O, above.AR[site], below.AR[site], c, written ? One() : Zero();
+                backend, allocator
             )
+            written = true
         end
+        written || zerovector!(dst)
         length(GR) == 1 && copy!(GR[site - 1][index], dst)
     end
     return GR

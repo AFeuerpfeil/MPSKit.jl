@@ -23,6 +23,14 @@ struct FiniteEnvironments{A, B, C, D, H, S <: EnvironmentStorage} <: AbstractMPS
     halves::H # prepared halves of the effective Hamiltonians, see `lefthalf`, or `nothing`
 
     storage::S # where `GLs` and `GRs` live
+    scratch::EnvironmentScratch # reused between recalculations
+end
+function FiniteEnvironments(
+        above, operator, ldependencies, rdependencies, GLs, GRs, halves, storage::EnvironmentStorage
+    )
+    return FiniteEnvironments(
+        above, operator, ldependencies, rdependencies, GLs, GRs, halves, storage, EnvironmentScratch()
+    )
 end
 
 """
@@ -246,17 +254,17 @@ See also [`leftenv`](@ref) and [`environments`](@ref).
 """
 function rightenv(
         ca::FiniteEnvironments, ind, state;
-        backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator()
+        backend::AbstractBackend = DefaultBackend(), allocator = nothing
     )
     a = findfirst(i -> !(state.AR[i] === ca.rdependencies[i]), length(state):-1:(ind + 1))
     a = isnothing(a) ? nothing : length(state) - a + 1
 
     if !isnothing(a)
-        backend_eff = backend isa DefaultBackend ? _with_cached_cutensor(backend, state.AR[a]) : backend
+        allocator_eff = isnothing(allocator) ? half_allocators!(ca.scratch, state)[2] : allocator
         #we need to recalculate
         for j in a:-1:(ind + 1)
             above = isnothing(ca.above) ? state.AR[j] : ca.above.AR[j]
-            T = TransferMatrix(above, ca.operator[j], state.AR[j]; backend = backend_eff, allocator)
+            T = TransferMatrix(above, ca.operator[j], state.AR[j]; backend, allocator = allocator_eff)
             update_slot!(ca.storage, ca.GRs, j, T, ca.GRs[j + 1])
             invalidate_righthalves!(ca.halves, j - 1) # `GRs[j]` is `rightenv(ca, j - 1)`
             ca.rdependencies[j] = state.AR[j]
@@ -278,16 +286,16 @@ See also [`rightenv`](@ref) and [`environments`](@ref).
 """
 function leftenv(
         ca::FiniteEnvironments, ind, state;
-        backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator()
+        backend::AbstractBackend = DefaultBackend(), allocator = nothing
     )
     a = findfirst(i -> !(state.AL[i] === ca.ldependencies[i]), 1:(ind - 1))
 
     if !isnothing(a)
-        backend_eff = backend isa DefaultBackend ? _with_cached_cutensor(backend, state.AL[a]) : backend
+        allocator_eff = isnothing(allocator) ? half_allocators!(ca.scratch, state)[1] : allocator
         #we need to recalculate
         for j in a:(ind - 1)
             above = isnothing(ca.above) ? state.AL[j] : ca.above.AL[j]
-            T = TransferMatrix(above, ca.operator[j], state.AL[j]; backend = backend_eff, allocator)
+            T = TransferMatrix(above, ca.operator[j], state.AL[j]; backend, allocator = allocator_eff)
             update_slot!(ca.storage, ca.GLs, j + 1, flip(T), ca.GLs[j])
             invalidate_lefthalves!(ca.halves, j + 1)
             ca.ldependencies[j] = state.AL[j]
@@ -317,8 +325,7 @@ function lefthalf(
     GL = leftenv(envs, site, state; backend, allocator)
     halves = halfstorage(envs, n)
     if halves.lsources[site] !== GL
-        backend_eff = backend isa DefaultBackend ? _with_cached_cutensor(backend, envs.ldependencies[site]) : backend
-        halves.left[site] = prepare_operator_left(n, envs.operator, envs, GL, site, backend_eff, allocator)
+        halves.left[site] = prepare_operator_left(n, envs.operator, envs, GL, site, backend, allocator)
         halves.lsources[site] = GL
     end
     return something(halves.left[site])
@@ -330,8 +337,7 @@ function righthalf(
     GR = rightenv(envs, site, state; backend, allocator)
     halves = halfstorage(envs, n)
     if halves.rsources[site] !== GR
-        backend_eff = backend isa DefaultBackend ? _with_cached_cutensor(backend, envs.rdependencies[site]) : backend
-        halves.right[site] = prepare_operator_right(n, envs.operator, envs, GR, site, backend_eff, allocator)
+        halves.right[site] = prepare_operator_right(n, envs.operator, envs, GR, site, backend, allocator)
         halves.rsources[site] = GR
     end
     return something(halves.right[site])

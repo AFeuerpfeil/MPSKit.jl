@@ -1,3 +1,48 @@
+# Push `cur[src_range]` through one site of `H` in place without materializing identities or slices.
+function _exci_transfer_step_left(cur, W::JordanMPOTensor, A, Ab, src_range, dst_range, α, backend, allocator)
+    T_out = promote_type(_transfer_scalartype(cur[1], W, A, Ab), typeof(α))
+    M = TensorKit.similarstoragetype(storagetype(cur[1]), T_out)
+    TT = tensormaptype(spacetype(cur[1]), 2, 2, M)
+    out = Vector{TT}(undef, length(dst_range))
+    for (idx, k) in enumerate(dst_range)
+        V = right_virtualspace(Ab) ⊗ right_virtualspace(W)[k]' ← domain(cur[1])[1] ⊗ right_virtualspace(A)
+        dst = TT(undef, V)
+        written = false
+        for (j_idx, j) in enumerate(src_range)
+            K = CartesianIndex(j, 1, 1, k)
+            haskey(W, K) || continue
+            O, c = _jordan_entry(W, K)
+            transfer_left!(dst, cur[j_idx], O, A, Ab, α * c, written ? One() : Zero(); backend, allocator)
+            written = true
+        end
+        written || zerovector!(dst)
+        out[idx] = dst
+    end
+    return out
+end
+
+function _exci_transfer_step_right(cur, W::JordanMPOTensor, A, Ab, src_range, dst_range, α, backend, allocator)
+    T_out = promote_type(_transfer_scalartype(cur[1], W, A, Ab), typeof(α))
+    M = TensorKit.similarstoragetype(storagetype(cur[1]), T_out)
+    TT = tensormaptype(spacetype(cur[1]), 2, 2, M)
+    out = Vector{TT}(undef, length(dst_range))
+    for (idx, k) in enumerate(dst_range)
+        V = left_virtualspace(A) ⊗ left_virtualspace(W)[k] ← domain(cur[1])[1] ⊗ left_virtualspace(Ab)
+        dst = TT(undef, V)
+        written = false
+        for (j_idx, j) in enumerate(src_range)
+            K = CartesianIndex(k, 1, 1, j)
+            haskey(W, K) || continue
+            O, c = _jordan_entry(W, K)
+            transfer_right!(dst, cur[j_idx], O, A, Ab, α * c, written ? One() : Zero(); backend, allocator)
+            written = true
+        end
+        written || zerovector!(dst)
+        out[idx] = dst
+    end
+    return out
+end
+
 function left_excitation_transfer_system(
         GBL, H::InfiniteMPOHamiltonian, exci;
         mom = exci.momentum, solver = Defaults.linearsolver,
@@ -6,20 +51,46 @@ function left_excitation_transfer_system(
     len = length(H)
     found = zerovector(GBL)
     odim = length(GBL)
+    backend = backend isa DefaultBackend ? _with_cached_cutensor(backend, exci.left_gs.AL[1]) : backend
+    AR, AL = exci.right_gs.AR, exci.left_gs.AL
 
     if istrivial(exci)
         ρ_left = l_RL(exci.right_gs)
         ρ_right = r_RL(exci.right_gs)
     end
 
+    phase = iszero(mom) ? One() : cis(-mom * len)
     for i in 1:odim
-        # this operation can in principle be even further optimized for larger unit cells
-        # as we only require the terms that end at level i.
-        # this would require to check the finite state machine, and discard non-connected
-        # terms.
-        H_partial = map(h -> getindex(h, 1:i, 1, 1, 1:i), parent(H))
-        T = TransferMatrix(exci.right_gs.AR, H_partial, exci.left_gs.AL; backend, allocator)
-        start = scale!(last(found[1:i] * T), cis(-mom * len))
+        if i == 1
+            start = zerovector(found[i])
+        else
+            # `found[i]` is zero on entry, so site 1 only reads `1:(i - 1)`.
+            if len == 1
+                cur = [found[j] for j in 1:(i - 1)]
+                src_last = 1:(i - 1)
+            else
+                cur = _exci_transfer_step_left(
+                    [found[j] for j in 1:(i - 1)], H[1], AR[1], AL[1], 1:(i - 1), 1:i, One(), backend, allocator
+                )
+                for site in 2:(len - 1)
+                    cur = _exci_transfer_step_left(cur, H[site], AR[site], AL[site], 1:i, 1:i, One(), backend, allocator)
+                end
+                src_last = 1:i
+            end
+            # final site only needs output channel `i`
+            start = similar(found[i])
+            written = false
+            W = H[len]
+            for (j_idx, j) in enumerate(src_last)
+                K = CartesianIndex(j, 1, 1, i)
+                haskey(W, K) || continue
+                O, c = _jordan_entry(W, K)
+                transfer_left!(start, cur[j_idx], O, AR[len], AL[len], phase * c, written ? One() : Zero(); backend, allocator)
+                written = true
+            end
+            written || zerovector!(start)
+        end
+
         if istrivial(exci) && isidentitylevel(H, i)
             regularize!(start, ρ_right, ρ_left)
         end
@@ -28,19 +99,18 @@ function left_excitation_transfer_system(
 
         if !isemptylevel(H, i)
             if isidentitylevel(H, i)
-                T = TransferMatrix(exci.right_gs.AR, exci.left_gs.AL; backend, allocator)
+                λ = one(scalartype(H))
+                T = TransferMatrix(AR, AL; backend, allocator)
                 if istrivial(exci)
                     T = regularize(T, ρ_left, ρ_right)
                 end
             else
-                T = TransferMatrix(
-                    exci.right_gs.AR, map(h -> h[i, 1, 1, i], parent(H)), exci.left_gs.AL;
-                    backend, allocator
-                )
+                diag, λ = _diagonal_entries(H, i)
+                T = TransferMatrix(AR, diag, AL; backend, allocator)
             end
 
             found[i], convhist = linsolve(
-                flip(T), found[i], found[i], solver, 1, -cis(-mom * len)
+                flip(T), found[i], found[i], solver, 1, -λ * phase
             )
             convhist.converged == 0 &&
                 @warn "GBL$i failed to converge: normres = $(convhist.normres)"
@@ -57,20 +127,46 @@ function right_excitation_transfer_system(
     len = length(H)
     found = zerovector(GBR)
     odim = length(GBR)
+    backend = backend isa DefaultBackend ? _with_cached_cutensor(backend, exci.left_gs.AL[1]) : backend
+    AL, AR = exci.left_gs.AL, exci.right_gs.AR
 
     if istrivial(exci)
         ρ_left = l_LR(exci.right_gs)
         ρ_right = r_LR(exci.right_gs)
     end
 
+    phase = iszero(mom) ? One() : cis(mom * len)
     for i in odim:-1:1
-        # this operation can in principle be even further optimized for larger unit cells
-        # as we only require the terms that end at level i.
-        # this would require to check the finite state machine, and discard non-connected
-        # terms.
-        H_partial = map(h -> h[i:end, 1, 1, i:end], parent(H))
-        T = TransferMatrix(exci.left_gs.AL, H_partial, exci.right_gs.AR; backend, allocator)
-        start = scale!(first(T * found[i:odim]), cis(mom * len))
+        if i == odim
+            start = zerovector(found[i])
+        else
+            # `found[i]` is zero on entry, so site `len` only reads `(i + 1):odim`.
+            if len == 1
+                cur = [found[j] for j in (i + 1):odim]
+                src_first = (i + 1):odim
+            else
+                cur = _exci_transfer_step_right(
+                    [found[j] for j in (i + 1):odim], H[len], AL[len], AR[len], (i + 1):odim, i:odim, One(), backend, allocator
+                )
+                for site in (len - 1):-1:2
+                    cur = _exci_transfer_step_right(cur, H[site], AL[site], AR[site], i:odim, i:odim, One(), backend, allocator)
+                end
+                src_first = i:odim
+            end
+            # first site only needs output channel `i`
+            start = similar(found[i])
+            written = false
+            W = H[1]
+            for (j_idx, j) in enumerate(src_first)
+                K = CartesianIndex(i, 1, 1, j)
+                haskey(W, K) || continue
+                O, c = _jordan_entry(W, K)
+                transfer_right!(start, cur[j_idx], O, AL[1], AR[1], phase * c, written ? One() : Zero(); backend, allocator)
+                written = true
+            end
+            written || zerovector!(start)
+        end
+
         if istrivial(exci) && isidentitylevel(H, i)
             regularize!(start, ρ_left, ρ_right)
         end
@@ -79,19 +175,18 @@ function right_excitation_transfer_system(
 
         if !isemptylevel(H, i)
             if isidentitylevel(H, i)
-                tm = TransferMatrix(exci.left_gs.AL, exci.right_gs.AR; backend, allocator)
+                λ = one(scalartype(H))
+                tm = TransferMatrix(AL, AR; backend, allocator)
                 if istrivial(exci)
                     tm = regularize(tm, ρ_left, ρ_right)
                 end
             else
-                tm = TransferMatrix(
-                    exci.left_gs.AL, map(h -> h[i, 1, 1, i], parent(H)), exci.right_gs.AR;
-                    backend, allocator
-                )
+                diag, λ = _diagonal_entries(H, i)
+                tm = TransferMatrix(AL, diag, AR; backend, allocator)
             end
 
             found[i], convhist = linsolve(
-                tm, found[i], found[i], solver, 1, -cis(mom * len)
+                tm, found[i], found[i], solver, 1, -λ * phase
             )
             convhist.converged < 1 &&
                 @warn "GBR$i failed to converge: normres = $(convhist.normres)"
