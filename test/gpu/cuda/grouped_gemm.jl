@@ -1,0 +1,697 @@
+using Test
+using LinearAlgebra
+using Random
+using Adapt
+using Aqua
+using CUDA
+using cuTENSOR
+using KrylovKit
+using TensorKit
+using TensorOperations
+using MPSKit
+
+const _GG_HAS_CUTENSOR = !isnothing(Base.get_extension(TensorOperations, :TensorOperationscuTENSORExt))
+const _CuVecF32 = CuVector{Float32, CUDA.DeviceMemory}
+const _CuVecC32 = CuVector{ComplexF32, CUDA.DeviceMemory}
+
+_gg_rand_tm(rng, T, W) = (t = TensorMap{T}(undef, W); randn!(rng, t.data); t)
+_gg_to_gpu(t::TensorMap{T}) where {T} = TensorMap(CuVector{T}(t.data), space(t))
+_gg_to_host(t::TensorMap) = TensorMap(Array(t.data), space(t))
+_gg_to_host(t::TensorKit.AdjointTensorMap) = adjoint(_gg_to_host(parent(t)))
+_gg_f64_tm(t::TensorMap{T}) where {T} = TensorMap((T <: Complex ? ComplexF64 : Float64).(t.data), space(t))
+
+function _gg_mul_spaces()
+    return (
+        ("Trivial", ComplexSpace(12), ComplexSpace(9), ComplexSpace(14)),
+        (
+            "U1Irrep",
+            U1Space(-2 => 5, -1 => 17, 0 => 33, 1 => 17, 2 => 5),
+            U1Space(-1 => 13, 0 => 25, 1 => 13, 3 => 4),
+            U1Space(-2 => 7, -1 => 19, 0 => 29, 1 => 11, 2 => 6),
+        ),
+        (
+            "SU2Irrep",
+            SU2Space(0 => 6, 1 // 2 => 14, 1 => 9, 3 // 2 => 3),
+            SU2Space(0 => 8, 1 // 2 => 18, 1 => 7),
+            SU2Space(0 => 5, 1 // 2 => 12, 1 => 11, 3 // 2 => 4),
+        ),
+    )
+end
+
+@testset "PR A8 Part 2: Grouped GEMM, Symmetric tensorcontract! & Hardened cuTENSOR Cache" begin
+    CUDA.allowscalar(false)
+    ext = Base.get_extension(MPSKit, :MPSKitCUDAExt)
+    @test !isnothing(ext)
+    rng = MersenneTwister(2026)
+
+    @testset "Zero Ambiguities & Zero Piracies" begin
+        ambs = Test.detect_ambiguities(TensorOperations, TensorKit, MPSKit.BlockTensorKit, MPSKit, ext)
+        mpskit_ambs = [p for p in ambs if any(m -> m.module === ext || occursin("CachedCuTENSORBackend", string(m)), p)]
+        @test isempty(mpskit_ambs)
+        Aqua.test_piracies(MPSKit)
+    end
+
+    @testset "_gpu_mul! & _block_mul! parity (Trivial / U1 / SU2, F32/C32/F64/C64, Adj, k==0, NaN β=0)" begin
+        bk = MPSKit.cached_cutensor_backend()
+        for (name, V1, V2, V3) in _gg_mul_spaces()
+            dtypes = name == "U1Irrep" ? (Float32, ComplexF32, Float64, ComplexF64) : (Float32, ComplexF64)
+            for T in dtypes
+                α = T <: Complex ? T(1.25 - 0.5im) : T(1.25)
+                β_nz = T <: Complex ? T(-0.75 + 0.25im) : T(-0.75)
+                tol = real(T) === Float32 ? 5.0e-5 : 1.0e-12
+
+                hA, hB, hC0 = _gg_rand_tm(rng, T, V1 ← V2), _gg_rand_tm(rng, T, V2 ← V3), _gg_rand_tm(rng, T, V1 ← V3)
+                dA, dB = _gg_to_gpu(hA), _gg_to_gpu(hB)
+                dC_nan = _gg_to_gpu(TensorMap(fill(T(NaN), dim(V1 ← V3)), V1 ← V3))
+                ext._gpu_mul!(dC_nan, dA, dB, α, zero(T))
+                ref0 = mul!(copy(_gg_f64_tm(hC0)), _gg_f64_tm(hA), _gg_f64_tm(hB), α, zero(T))
+                @test all(isfinite, Array(dC_nan.data)) && norm(_gg_to_host(dC_nan) - ref0) <= tol * max(norm(ref0), 1.0)
+
+                dC = _gg_to_gpu(hC0)
+                MPSKit._block_mul!(dC, dA, dB, α, β_nz, bk)
+                ref = mul!(copy(_gg_f64_tm(hC0)), _gg_f64_tm(hA), _gg_f64_tm(hB), α, β_nz)
+                @test norm(_gg_to_host(dC) - ref) <= tol * max(norm(ref), 1.0)
+
+                dC4 = _gg_to_gpu(TensorMap(fill(T(NaN), dim(V1 ← V3)), V1 ← V3))
+                MPSKit._block_mul!(dC4, dA, dB, bk)
+                ref4 = mul!(copy(_gg_f64_tm(hC0)), _gg_f64_tm(hA), _gg_f64_tm(hB), true, false)
+                @test all(isfinite, Array(dC4.data)) && norm(_gg_to_host(dC4) - ref4) <= tol * max(norm(ref4), 1.0)
+
+                hA_t, hB_t = _gg_rand_tm(rng, T, V2 ← V1), _gg_rand_tm(rng, T, V3 ← V2)
+                dA_t, dB_t = _gg_to_gpu(hA_t), _gg_to_gpu(hB_t)
+                for (gA, cA, gB, cB) in (
+                        (adjoint(dA_t), adjoint(_gg_f64_tm(hA_t)), dB, _gg_f64_tm(hB)),
+                        (dA, _gg_f64_tm(hA), adjoint(dB_t), adjoint(_gg_f64_tm(hB_t))),
+                        (adjoint(dA_t), adjoint(_gg_f64_tm(hA_t)), adjoint(dB_t), adjoint(_gg_f64_tm(hB_t))),
+                    )
+                    dCa = _gg_to_gpu(hC0)
+                    ext._gpu_mul!(dCa, gA, gB, α, β_nz)
+                    refa = mul!(copy(_gg_f64_tm(hC0)), cA, cB, α, β_nz)
+                    @test norm(_gg_to_host(dCa) - refa) <= tol * max(norm(refa), 1.0)
+                end
+
+                hCp = _gg_rand_tm(rng, T, V3 ← V1)
+                dCp = _gg_to_gpu(hCp)
+                ext._gpu_mul!(adjoint(dCp), dA, dB, α, β_nz)
+                refp = mul!(adjoint(copy(_gg_f64_tm(hCp))), _gg_f64_tm(hA), _gg_f64_tm(hB), α, β_nz)
+                @test norm(_gg_to_host(adjoint(dCp)) - refp) <= tol * max(norm(refp), 1.0)
+            end
+        end
+
+        # Unmatched sectors (k == 0) + β == 0 NaN overwrite, β == 1, β == 0.5
+        Vu1_big = U1Space(-2 => 72, 0 => 12, 2 => 72)
+        Vu2 = U1Space(0 => 10)
+        Vu3 = U1Space(-2 => 72, 0 => 10, 2 => 72)
+        hAu, hBu, hCu = _gg_rand_tm(rng, Float32, Vu1_big ← Vu2), _gg_rand_tm(rng, Float32, Vu2 ← Vu3), _gg_rand_tm(rng, Float32, Vu1_big ← Vu3)
+        dAu, dBu = _gg_to_gpu(hAu), _gg_to_gpu(hBu)
+        for (βu, use_nan) in ((0.0f0, true), (1.0f0, false), (0.5f0, false))
+            dCu = _gg_to_gpu(use_nan ? TensorMap(fill(NaN32, dim(Vu1_big ← Vu3)), Vu1_big ← Vu3) : hCu)
+            ext._gpu_mul!(dCu, dAu, dBu, 1.3f0, βu)
+            refu = mul!(copy(_gg_f64_tm(hCu)), _gg_f64_tm(hAu), _gg_f64_tm(hBu), 1.3f0, βu)
+            @test all(isfinite, Array(dCu.data))
+            @test norm(_gg_to_host(dCu) - refu) <= 5.0e-5 * max(norm(refu), 1.0)
+        end
+
+        # Mixed small+large batched buckets (> 64)
+        V1 = U1Space(-3 => 16, -2 => 80, -1 => 80, 0 => 128, 1 => 80, 2 => 80, 3 => 16)
+        V2 = U1Space(-3 => 16, -2 => 72, -1 => 72, 0 => 96, 1 => 72, 2 => 72, 3 => 16)
+        V3 = U1Space(-3 => 16, -2 => 96, -1 => 96, 0 => 112, 1 => 96, 2 => 96, 3 => 16)
+        for T in (Float32, ComplexF32, Float64, ComplexF64)
+            tol = real(T) === Float32 ? 2.0e-4 : 1.0e-11
+            hA, hB, hC = _gg_rand_tm(rng, T, V1 ← V2), _gg_rand_tm(rng, T, V2 ← V3), _gg_rand_tm(rng, T, V1 ← V3)
+            dA, dB, dC = _gg_to_gpu(hA), _gg_to_gpu(hB), _gg_to_gpu(hC)
+            α = T <: Complex ? T(0.8 + 0.3im) : T(0.8)
+            β = T <: Complex ? T(0.4 - 0.1im) : T(0.4)
+            ext._gpu_mul!(dC, dA, dB, α, β)
+            ref = mul!(copy(_gg_f64_tm(hC)), _gg_f64_tm(hA), _gg_f64_tm(hB), α, β)
+            @test norm(_gg_to_host(dC) - ref) <= tol * max(norm(ref), 1.0)
+        end
+
+        # Aliasing guard
+        Wa = ComplexSpace(16) ← ComplexSpace(16)
+        da = _gg_to_gpu(_gg_rand_tm(rng, Float32, Wa))
+        db = _gg_to_gpu(_gg_rand_tm(rng, Float32, Wa))
+        @test_throws ArgumentError ext._gpu_mul!(da, da, db)
+        @test_throws ArgumentError ext._gpu_mul!(da, db, da)
+    end
+
+    @testset "_gpu_mul_front! & MPSKit.mul_front! parity (Trivial / U1 / SU2, F32/C32/F64/C64)" begin
+        bk = MPSKit.cached_cutensor_backend()
+        cases = (
+            ("Trivial-d2=2", ComplexSpace(10), ComplexSpace(2), ComplexSpace(12)),
+            ("U1-d2=1", U1Space(-2 => 8, -1 => 20, 0 => 32, 1 => 20, 2 => 8), U1Space(-1 => 1, 1 => 1), U1Space(-2 => 8, -1 => 18, 0 => 28, 1 => 18, 2 => 8)),
+            ("U1-d2=2", U1Space(-1 => 12, 0 => 16, 1 => 12), U1Space(-1 => 2, 1 => 2), U1Space(-1 => 10, 0 => 14, 1 => 10)),
+            ("U1-large", U1Space(-2 => 20, -1 => 72, 0 => 96, 1 => 72, 2 => 20), U1Space(-1 => 1, 1 => 1), U1Space(-2 => 16, -1 => 72, 0 => 84, 1 => 72, 2 => 16)),
+            ("SU2-d2=1", SU2Space(0 => 6, 1 // 2 => 12, 1 => 8), SU2Space(1 // 2 => 1), SU2Space(0 => 5, 1 // 2 => 10, 1 => 7)),
+        )
+        for (lbl, V, P, Vr) in cases
+            dtypes = lbl == "U1-d2=1" ? (Float32, ComplexF32, Float64, ComplexF64) : (Float32, ComplexF64)
+            for T in dtypes
+                tol = real(T) === Float32 ? 2.0e-4 : 1.0e-11
+                hA = _gg_rand_tm(rng, T, V ← V)
+                hB = _gg_rand_tm(rng, T, (V ⊗ P) ← Vr)
+                hC = _gg_rand_tm(rng, T, (V ⊗ P) ← Vr)
+                dA, dB = _gg_to_gpu(hA), _gg_to_gpu(hB)
+                α = T <: Complex ? T(1.1 - 0.3im) : T(1.1)
+                β = T <: Complex ? T(-0.4 + 0.2im) : T(-0.4)
+
+                dCn = _gg_to_gpu(TensorMap(fill(T(NaN), dim((V ⊗ P) ← Vr)), (V ⊗ P) ← Vr))
+                MPSKit.mul_front!(dCn, dA, dB, α, zero(T), bk)
+                ref0 = MPSKit.mul_front!(copy(_gg_f64_tm(hC)), _gg_f64_tm(hA), _gg_f64_tm(hB), α, zero(T))
+                @test all(isfinite, Array(dCn.data))
+                @test norm(_gg_to_host(dCn) - ref0) <= tol * max(norm(ref0), 1.0)
+
+                dC = _gg_to_gpu(hC)
+                MPSKit.mul_front!(dC, dA, dB, α, β, bk)
+                ref = MPSKit.mul_front!(copy(_gg_f64_tm(hC)), _gg_f64_tm(hA), _gg_f64_tm(hB), α, β)
+                @test norm(_gg_to_host(dC) - ref) <= tol * max(norm(ref), 1.0)
+
+                dCa = _gg_to_gpu(hC)
+                ext._gpu_mul_front!(dCa, adjoint(dA), dB, α, β)
+                refa = MPSKit.mul_front!(copy(_gg_f64_tm(hC)), adjoint(_gg_f64_tm(hA)), _gg_f64_tm(hB), α, β)
+                @test norm(_gg_to_host(dCa) - refa) <= tol * max(norm(refa), 1.0)
+            end
+        end
+
+        # Unmatched subblocks + mixed-eltype mul_front! fallback (ComplexF32 * Float32 -> ComplexF32)
+        V_full, V_part, P_u = U1Space(-2 => 8, 0 => 12, 2 => 8), U1Space(0 => 12), U1Space(-1 => 1, 1 => 1)
+        hAp, hBp, hCp = _gg_rand_tm(rng, Float32, V_full ← V_part), _gg_rand_tm(rng, Float32, (V_part ⊗ P_u) ← V_full), _gg_rand_tm(rng, Float32, (V_full ⊗ P_u) ← V_full)
+        dCp = _gg_to_gpu(hCp)
+        MPSKit.mul_front!(dCp, _gg_to_gpu(hAp), _gg_to_gpu(hBp), 1.0f0, 0.5f0, bk)
+        refp = MPSKit.mul_front!(copy(_gg_f64_tm(hCp)), _gg_f64_tm(hAp), _gg_f64_tm(hBp), 1.0f0, 0.5f0)
+        @test norm(_gg_to_host(dCp) - refp) <= 1.0e-4 * max(norm(refp), 1.0)
+
+        hAm = _gg_rand_tm(rng, ComplexF32, V_full ← V_full)
+        hBm = _gg_rand_tm(rng, Float32, (V_full ⊗ P_u) ← V_full)
+        hCm = _gg_rand_tm(rng, ComplexF32, (V_full ⊗ P_u) ← V_full)
+        dCm = _gg_to_gpu(hCm)
+        MPSKit.mul_front!(dCm, _gg_to_gpu(hAm), _gg_to_gpu(hBm), 1.0f0, 0.0f0, bk)
+        refm = MPSKit.mul_front!(copy(hCm), hAm, hBm, 1.0f0, 0.0f0)
+        @test norm(_gg_to_host(dCm) - refm) <= 2.0e-4 * max(norm(refm), 1.0)
+    end
+
+    @testset "Symmetric tensorcontract! & svC.op === conj normalization" begin
+        bk = MPSKit.cached_cutensor_backend()
+        for (lbl, P) in (
+                ("Trivial", ℂ^2),
+                ("U1Irrep", U1Space(-1 => 1, 1 => 1)),
+                ("SU2Irrep", SU2Space(1 // 2 => 1)),
+                ("FermionParity", Vect[FermionParity](0 => 1, 1 => 1)),
+            )
+            for T in (Float32, ComplexF64)
+                tol = real(T) === Float32 ? 1.0e-4 : 1.0e-11
+                tA = _gg_to_gpu(_gg_rand_tm(rng, T, P ⊗ P ← P ⊗ P))
+                tB = _gg_to_gpu(_gg_rand_tm(rng, T, P ⊗ P ← P ⊗ P))
+                @plansor backend = bk tC[-1 -2; -3 -4] := tA[-1 -2; 1 2] * tB[1 2; -3 -4]
+                @plansor tC_ref[-1 -2; -3 -4] := tA[-1 -2; 1 2] * tB[1 2; -3 -4]
+                @test norm(_gg_to_host(tC) - _gg_to_host(tC_ref)) <= tol * max(norm(_gg_to_host(tC_ref)), 1.0)
+            end
+        end
+
+        if _GG_HAS_CUTENSOR
+            V2a, V2b, V2c = ComplexSpace(6), ComplexSpace(5), ComplexSpace(7)
+            for T in (ComplexF32, ComplexF64)
+                tol = real(T) === Float32 ? 1.0e-5 : 1.0e-12
+                hC_base = _gg_rand_tm(rng, T, V2b ← V2a ⊗ V2b)
+                αc, βc = T(1.3 - 0.7im), T(-0.4 + 0.6im)
+                for (βv, cA, cB) in ((zero(T), false, false), (βc, false, false), (βc, true, false), (βc, false, true), (βc, true, true))
+                    VA = cA ? (V2a' ⊗ V2b' ← V2c') : (V2a ⊗ V2b ← V2c)
+                    VB = cB ? (V2c' ← V2b') : (V2c ← V2b)
+                    hA_c, hB_c = _gg_rand_tm(rng, T, VA), _gg_rand_tm(rng, T, VB)
+                    hC_adj = adjoint(copy(hC_base))
+                    dC_adj = adjoint(_gg_to_gpu(copy(hC_base)))
+                    dA_c, dB_c = _gg_to_gpu(hA_c), _gg_to_gpu(hB_c)
+                    TensorOperations.tensorcontract!(dC_adj, dA_c, ((1, 2), (3,)), cA, dB_c, ((1,), (2,)), cB, ((1, 2), (3,)), αc, βv, bk)
+                    TensorOperations.tensorcontract!(hC_adj, hA_c, ((1, 2), (3,)), cA, hB_c, ((1,), (2,)), cB, ((1, 2), (3,)), αc, βv)
+                    @test norm(_gg_to_host(dC_adj) - hC_adj) / max(norm(hC_adj), 1.0) < tol
+                end
+            end
+
+            αc, βc = ComplexF32(1.3 - 0.7im), ComplexF32(-0.4 + 0.6im)
+            hM_src = randn(rng, ComplexF32, 6, 8)
+            hM_dst = randn(rng, ComplexF32, 8, 6)
+            dM_src = CuArray(hM_src)
+            for (βv, cA) in ((ComplexF32(0), false), (ComplexF32(0), true), (βc, false), (βc, true))
+                dM_dst = CuArray(copy(hM_dst))
+                hM_ref = copy(hM_dst)
+                TensorOperations.tensoradd!(adjoint(dM_dst), dM_src, ((1, 2), ()), cA, αc, βv, bk)
+                TensorOperations.tensoradd!(adjoint(hM_ref), hM_src, ((1, 2), ()), cA, αc, βv)
+                @test norm(Array(dM_dst) - hM_ref) / max(norm(hM_ref), 1.0f0) < 1.0e-5
+            end
+            hT_src = randn(rng, ComplexF32, 5, 6, 5, 7)
+            hT_dst = randn(rng, ComplexF32, 7, 6)
+            dT_src = CuArray(hT_src)
+            for (βv, cA) in ((ComplexF32(0), false), (βc, false), (βc, true))
+                dT_dst = CuArray(copy(hT_dst))
+                hT_ref = copy(hT_dst)
+                TensorOperations.tensortrace!(adjoint(dT_dst), dT_src, ((2, 4), ()), ((1,), (3,)), cA, αc, βv, bk)
+                TensorOperations.tensortrace!(adjoint(hT_ref), hT_src, ((2, 4), ()), ((1,), (3,)), cA, αc, βv)
+                @test norm(Array(dT_dst) - hT_ref) / max(norm(hT_ref), 1.0f0) < 1.0e-5
+            end
+            hCA, hCB, hCC = randn(rng, ComplexF32, 5, 4), randn(rng, ComplexF32, 4, 7), randn(rng, ComplexF32, 7, 5)
+            dCA, dCB, dCC = CuArray(hCA), CuArray(hCB), CuArray(copy(hCC))
+            TensorOperations.tensorcontract!(adjoint(dCC), dCA, ((1,), (2,)), false, dCB, ((1,), (2,)), true, ((1,), (2,)), αc, βc, bk)
+            TensorOperations.tensorcontract!(adjoint(hCC), hCA, ((1,), (2,)), false, hCB, ((1,), (2,)), true, ((1,), (2,)), αc, βc)
+            @test norm(Array(dCC) - hCC) / max(norm(hCC), 1.0f0) < 1.0e-5
+        end
+    end
+
+    @testset "U1Irrep & SU2Irrep JordanMPO_C/AC/AC2 GraphCaptured & LazyGraphCaptured (<60 µs replay, 0 warnings)" begin
+        for (lbl, P, D_mps, L, pos) in (
+                ("U1Irrep", U1Space(-1 => 1, 1 => 1), U1Space(-2 => 8, -1 => 24, 0 => 72, 1 => 24, 2 => 8), 6, 3),
+                ("SU2Irrep", SU2Space(1 // 2 => 1), SU2Space(0 => 6, 1 // 2 => 10, 1 => 6, 3 // 2 => 2), 6, 3),
+            )
+            ψ = adapt(_CuVecF32, FiniteMPS(randn, Float32, L, P, D_mps))
+            h2 = _gg_rand_tm(rng, Float32, P ⊗ P ← P ⊗ P)
+            h2 = (h2 + h2') * 0.25f0
+            H_j = adapt(
+                _CuVecF32,
+                FiniteMPOHamiltonian(
+                    fill(P, L),
+                    [(i, i + 1) => h2 for i in 1:(L - 1)]...,
+                    (1, 3) => h2, (2, 4) => h2, (1, 4) => h2,
+                ),
+            )
+            envs = environments(ψ, H_j, ψ)
+            alloc = MPSKit.default_allocator(ψ, MPSKit.SerialScheduler())
+
+            # Test JordanMPO_C, JordanMPO_AC, and JordanMPO_AC2 with zero explicit backend kwarg!
+            ops_and_vecs = (
+                ("C", MPSKit.C_hamiltonian(pos, ψ, H_j, ψ, envs; allocator = alloc), copy(ψ.C[pos])),
+                ("AC", MPSKit.AC_hamiltonian(pos, ψ, H_j, ψ, envs; allocator = alloc), copy(ψ.AC[pos])),
+                ("AC2", MPSKit.AC2_hamiltonian(pos, ψ, H_j, ψ, envs; allocator = alloc), MPSKit.AC2(ψ, pos; kind = :ACAR)),
+            )
+            for (kind, Heff_def, x0) in ops_and_vecs
+                x_alt = adapt(_CuVecF32, _gg_rand_tm(rng, Float32, space(x0)))
+                y_ref = Array(Heff_def(x0).data)
+                y_alt_ref = Array(Heff_def(x_alt).data)
+
+                # Eager GraphCapturedOperator (zero warnings, active[] == true on BOTH CUDA 6.4.2 and 6.5.1!)
+                g = @test_logs min_level = Base.CoreLogging.Warn MPSKit.graph_captured_operator(Heff_def, x0)
+                try
+                    @test g.active[]
+                    @test maximum(abs, Array(g(x0).data) .- y_ref) < 1.0f-4
+                    @test maximum(abs, Array(g(x_alt).data) .- y_alt_ref) < 1.0f-4
+                finally
+                    MPSKit.release!(g)
+                end
+
+                # LazyGraphCapturedOperator (zero warnings, active on BOTH CUDA 6.4.2 and 6.5.1, < 60 µs replay!)
+                lg = @test_logs min_level = Base.CoreLogging.Warn ext.LazyGraphCapturedOperator(
+                    MPSKit._with_cached_cutensor(Heff_def, x0), x0; capture_after = 1
+                )
+                try
+                    y_lg = @test_logs min_level = Base.CoreLogging.Warn begin
+                        empty!(alloc)
+                        MPSKit.apply_into_scratch(lg, x0, alloc)
+                    end
+                    @test lg.state == ext._GRAPH_ACTIVE
+                    @test lg.captures == 1
+                    @test maximum(abs, Array(y_lg.data) .- y_ref) < 1.0f-4
+
+                    empty!(alloc)
+                    y_lg_alt = MPSKit.apply_into_scratch(lg, x_alt, alloc)
+                    @test lg.replays == 1
+                    @test maximum(abs, Array(y_lg_alt.data) .- y_alt_ref) < 1.0f-4
+
+                    # Warmup + measure pure graph replay launch+exec latency (min across 5 batches to filter GC/slot jitter)
+                    for _ in 1:10
+                        empty!(alloc)
+                        MPSKit.apply_into_scratch(lg, x0, alloc)
+                    end
+                    CUDA.synchronize()
+                    n_rep = 50
+                    batch_us = Float64[]
+                    for _ in 1:5
+                        t_rep = @elapsed begin
+                            for _ in 1:n_rep
+                                empty!(alloc)
+                                MPSKit.apply_into_scratch(lg, x0, alloc)
+                            end
+                            CUDA.synchronize()
+                        end
+                        push!(batch_us, 1.0e6 * t_rep / n_rep)
+                    end
+                    replay_us = minimum(batch_us)
+                    @info "LazyGraphCapturedOperator JordanMPO replay" sector = lbl kind replay_us batches_us = round.(batch_us; digits = 2) captures = lg.captures replays = lg.replays
+                    @test replay_us < 60.0
+                finally
+                    MPSKit.release!(lg)
+                end
+            end
+        end
+    end
+
+    @testset "Zero-kwarg DMRG2 & TDVP parity on GPU (U1Irrep & SU2Irrep, graph_capture off vs on)" begin
+        # Shared ComplexF32 per symmetry tests zero-kwarg DMRG2 + TDVP (with NNN terms on U1Irrep)
+        # while avoiding compiling duplicate real+complex MPS/MPO/environment stacks.
+        P_u, D_u, L_u = U1Space(-1 => 1, 1 => 1), U1Space(-1 => 4, 0 => 6, 1 => 4), 6
+        h2_u = _gg_rand_tm(rng, Float32, P_u ⊗ P_u ← P_u ⊗ P_u)
+        h2_u = (h2_u + h2_u') * 0.25f0
+        H_uc = adapt(
+            _CuVecC32,
+            complex(
+                FiniteMPOHamiltonian(
+                    fill(P_u, L_u),
+                    [(i, i + 1) => h2_u for i in 1:(L_u - 1)]...,
+                    [(i, i + 2) => 0.1f0 * h2_u for i in 1:(L_u - 2)]...,
+                ),
+            ),
+        )
+        ψ0_uc = adapt(_CuVecC32, complex(FiniteMPS(randn, Float32, L_u, P_u, D_u)))
+        alg_u = DMRG2(; tol = 1.0e-4, maxiter = 1, verbosity = 0, trunc = truncrank(10))
+
+        P_s, D_s, L_s = SU2Space(1 // 2 => 1), SU2Space(0 => 3, 1 // 2 => 4, 1 => 2), 4
+        h2_s = _gg_rand_tm(rng, Float32, P_s ⊗ P_s ← P_s ⊗ P_s)
+        h2_s = (h2_s + h2_s') * 0.25f0
+        ψ0_sc = adapt(_CuVecC32, complex(FiniteMPS(randn, Float32, L_s, P_s, D_s)))
+        H_sc = adapt(_CuVecC32, complex(FiniteMPOHamiltonian(fill(P_s, L_s), [(i, i + 1) => h2_s for i in 1:(L_s - 1)]...)))
+        alg_s = DMRG2(; tol = 1.0e-4, maxiter = 1, verbosity = 0, trunc = truncrank(8))
+
+        for (lbl, ψ_d0, H_d, alg_d) in (
+                ("U1Irrep", ψ0_uc, H_uc, alg_u),
+                ("SU2Irrep", ψ0_sc, H_sc, alg_s),
+            )
+            try
+                MPSKit.Defaults.set_graph_capture!(false)
+                ψ_d_off, envs_d_off, _ = find_groundstate(deepcopy(ψ_d0), H_d, alg_d)
+                E_off = real(expectation_value(ψ_d_off, H_d, envs_d_off))
+                ψ_t_off, _ = timestep(deepcopy(ψ_d0), H_d, 0.0f0, 0.05f0, TDVP())
+
+                MPSKit.Defaults.set_graph_capture!(true)
+                ψ_d_on, envs_d_on, _ = find_groundstate(deepcopy(ψ_d0), H_d, alg_d)
+                E_on = real(expectation_value(ψ_d_on, H_d, envs_d_on))
+                ψ_t_on, _ = timestep(deepcopy(ψ_d0), H_d, 0.0f0, 0.05f0, TDVP())
+
+                @info "Zero-kwarg GPU DMRG2 & TDVP parity" sector = lbl E_off E_on dE = abs(E_on - E_off)
+                @test isfinite(E_on) && abs(E_on - E_off) < 1.0e-3
+                @test abs(dot(ψ_t_off, ψ_t_on)) ≈ norm(ψ_t_off) * norm(ψ_t_on) rtol = 1.0e-3
+            finally
+                MPSKit.Defaults.set_graph_capture!(false)
+            end
+        end
+    end
+
+    @testset "Stream-independent _GemmPlan, signed-zero/-1 capture, capture miss & graph pin regressions" begin
+        ctx = ext._cuda_ctx()
+        cid = ext._gemm_ctx_id(ctx)
+        bk = MPSKit.cached_cutensor_backend()
+        _gg_capture(f, s) = ext._cuda_capture(f, s, CUDA.STREAM_CAPTURE_MODE_RELAXED)
+
+        # Stream-independent plan & per-stream ptr scratch & scalar normalization
+        ext.reclaim_gpu_caches!(; include_pinned = true)
+        V_lg = U1Space(-1 => 72, 0 => 96, 1 => 72)
+        dA1, dB1, dC1 = _gg_to_gpu(_gg_rand_tm(rng, ComplexF32, V_lg ← V_lg)), _gg_to_gpu(_gg_rand_tm(rng, ComplexF32, V_lg ← V_lg)), _gg_to_gpu(_gg_rand_tm(rng, ComplexF32, V_lg ← V_lg))
+        dA2, dB2, dC2 = _gg_to_gpu(_gg_rand_tm(rng, ComplexF32, V_lg ← V_lg)), _gg_to_gpu(_gg_rand_tm(rng, ComplexF32, V_lg ← V_lg)), _gg_to_gpu(_gg_rand_tm(rng, ComplexF32, V_lg ← V_lg))
+        CUDA.synchronize()
+        s1, s2 = CUDA.CuStream(; flags = CUDA.STREAM_NON_BLOCKING), CUDA.CuStream(; flags = CUDA.STREAM_NON_BLOCKING)
+        CUDA.stream!(s1) do
+            ext._gpu_mul!(dC1, dA1, dB1, ComplexF32(0.9 - 0.2im), ComplexF32(0.35 + 0.1im))
+        end
+        CUDA.stream!(s2) do
+            ext._gpu_mul!(dC2, dA2, dB2, ComplexF32(0.9 - 0.2im), ComplexF32(0.35 + 0.1im))
+        end
+        CUDA.synchronize(s1)
+        CUDA.synchronize(s2)
+        p1 = CUDA.stream!(() -> ext._get_mul_plan(space(dA1), space(dB1), space(dC1), false, false, ComplexF32, ctx), s1)
+        p2 = CUDA.stream!(() -> ext._get_mul_plan(space(dA2), space(dB2), space(dC2), false, false, ComplexF32, ctx), s2)
+        @test p1 === p2 && p1.max_dim > 64
+        ps1 = CUDA.stream!(() -> ext._get_ptr_scratch(ctx, 1), s1)
+        ps2 = CUDA.stream!(() -> ext._get_ptr_scratch(ctx, 1), s2)
+        @test ps1 !== ps2 && ps1.ptrA !== ps2.ptrA && length(ext._MPSKIT_GEMM_PTR_SCRATCH) == 2
+        for v0 in (zero(ComplexF32), one(ComplexF32), convert(ComplexF32, -1))
+            @test haskey(ext._MPSKIT_GEMM_SCALAR_REFS, (cid, ComplexF32, v0))
+        end
+        @test ext._gemm_scalar_ref(ctx, ComplexF32, -one(ComplexF32)) === ext._gemm_scalar_ref(ctx, ComplexF32, ComplexF32(-1))
+        @test ext._gemm_scalar_ref(ctx, ComplexF32, ComplexF32(-0.0f0, -0.0f0)) === ext._gemm_scalar_ref(ctx, ComplexF32, zero(ComplexF32))
+        @test ext._gemm_scalar_ref(ctx, Float32, -0.0f0) === ext._gemm_scalar_ref(ctx, Float32, 0.0f0)
+        @test ext._gemm_scalar_ref(ctx, Float64, -0.0) === ext._gemm_scalar_ref(ctx, Float64, 0.0)
+
+        # Capture miss with fresh scalar throws cleanly without poisoning cache; pre-seeded -1 & signed-zero hit inside capture!
+        ext.reclaim_gpu_caches!(; include_pinned = true)
+        W80 = ComplexSpace(80) ← ComplexSpace(80)
+        hA80, hB80, hC80 = _gg_rand_tm(rng, Float32, W80), _gg_rand_tm(rng, Float32, W80), _gg_rand_tm(rng, Float32, W80)
+        dA80, dB80, dC80 = _gg_to_gpu(hA80), _gg_to_gpu(hB80), _gg_to_gpu(hC80)
+        cap_s = CUDA.CuStream(; flags = CUDA.STREAM_NON_BLOCKING)
+        CUDA.stream!(cap_s) do
+            ext._gpu_mul!(dC80, dA80, dB80, 1.0f0, 0.0f0)
+        end
+        CUDA.synchronize(cap_s)
+        α_fresh = 0.314159f0
+        @test !haskey(ext._MPSKIT_GEMM_SCALAR_REFS, (cid, Float32, α_fresh))
+        @test_throws ErrorException _gg_capture(cap_s) do
+            ext._gpu_mul!(dC80, dA80, dB80, α_fresh, 0.0f0)
+        end
+        @test !haskey(ext._MPSKIT_GEMM_SCALAR_REFS, (cid, Float32, α_fresh))
+        # Also verify _mat_mul! throws on capture miss with fresh scalar
+        M80a, M80b, M80c = CUDA.randn(Float32, 8, 8), CUDA.randn(Float32, 8, 8), CUDA.zeros(Float32, 8, 8)
+        @test_throws ErrorException _gg_capture(cap_s) do
+            MPSKit._mat_mul!(M80c, M80a, M80b, α_fresh, 0.0f0, bk)
+        end
+        @test !haskey(ext._MPSKIT_GEMM_SCALAR_REFS, (cid, Float32, α_fresh))
+        # Post-miss non-captured call succeeds cleanly
+        dC80_post = _gg_to_gpu(hC80)
+        ext._gpu_mul!(dC80_post, dA80, dB80, α_fresh, 0.0f0)
+        CUDA.synchronize()
+        ref80 = mul!(copy(_gg_f64_tm(hC80)), _gg_f64_tm(hA80), _gg_f64_tm(hB80), α_fresh, 0.0f0)
+        @test norm(_gg_to_host(dC80_post) - ref80) <= 5.0e-5 * max(norm(ref80), 1.0)
+
+        # Pre-seeded ComplexF32(-1), -one(ComplexF32), signed zero hit inside capture WITHOUT prior warmup of -1!
+        ext.reclaim_gpu_caches!(; include_pinned = true)
+        hA80c, hB80c, hC80c = _gg_rand_tm(rng, ComplexF32, W80), _gg_rand_tm(rng, ComplexF32, W80), _gg_rand_tm(rng, ComplexF32, W80)
+        dA80c, dB80c, dC80c = _gg_to_gpu(hA80c), _gg_to_gpu(hB80c), _gg_to_gpu(hC80c)
+        CUDA.stream!(cap_s) do
+            ext._gpu_mul!(dC80c, dA80c, dB80c, one(ComplexF32), zero(ComplexF32))
+        end
+        CUDA.synchronize(cap_s)
+        g_neg1 = _gg_capture(cap_s) do
+            ext._gpu_mul!(dC80c, dA80c, dB80c, -one(ComplexF32), ComplexF32(-0.0f0, -0.0f0))
+        end
+        @test !isnothing(g_neg1)
+        exec_neg1 = CUDA.instantiate(g_neg1)
+        CUDA.launch(exec_neg1, CUDA.stream())
+        CUDA.synchronize()
+        ref_neg1 = mul!(copy(_gg_f64_tm(hC80c)), _gg_f64_tm(hA80c), _gg_f64_tm(hB80c), ComplexF32(-1), zero(ComplexF32))
+        @test norm(_gg_to_host(dC80c) - ref_neg1) <= 5.0e-5 * max(norm(ref_neg1), 1.0)
+        finalize(exec_neg1)
+        finalize(g_neg1)
+        ext._unpin_mpskit_graph_stream!(cap_s)
+
+        # Cold cuTENSOR plan miss during capture throws without poisoning cache
+        if _GG_HAS_CUTENSOR
+            cb_miss = MPSKit.cached_cutensor_backend(; max_entries = 16, shared = false)
+            A_cold, B_cold, C_cold = CUDA.randn(Float32, 7, 5, 3), CUDA.randn(Float32, 3, 5, 9), CUDA.zeros(Float32, 7, 9)
+            @test_throws ErrorException _gg_capture(cap_s) do
+                TensorOperations.tensorcontract!(C_cold, A_cold, ((1,), (2, 3)), false, B_cold, ((2, 1), (3,)), false, ((1,), (2,)), 1.0f0, 0.0f0, cb_miss)
+            end
+            @test ext.cache_stats(cb_miss).size == 0
+            MPSKit.release!(cb_miss)
+        end
+
+        # Live GraphCapturedOperator & LazyGraphCapturedOperator survive reclaim_gpu_caches!() + LRU shrink,
+        # and release!(g) deterministically unpins g.stream so reclaim_gpu_caches!() empties caches to 0!
+        for (lbl_p, Pp, Dp, check_cut) in (
+                ("U1Irrep", U1Space(-1 => 1, 1 => 1), U1Space(-2 => 8, -1 => 24, 0 => 72, 1 => 24, 2 => 8), false),
+                ("Trivial", ℂ^2, ℂ^12, true),
+            )
+            ext.reclaim_gpu_caches!(; include_pinned = true)
+            ψp = adapt(_CuVecF32, FiniteMPS(randn, Float32, 6, Pp, Dp))
+            h2p = _gg_rand_tm(rng, Float32, Pp ⊗ Pp ← Pp ⊗ Pp)
+            h2p = (h2p + h2p') * 0.25f0
+            Hp = adapt(_CuVecF32, FiniteMPOHamiltonian(fill(Pp, 6), [(i, i + 1) => h2p for i in 1:5]...))
+            envp = environments(ψp, Hp, ψp)
+            allocp = MPSKit.default_allocator(ψp, MPSKit.SerialScheduler())
+            Heff_p = MPSKit.AC2_hamiltonian(3, ψp, Hp, ψp, envp; allocator = allocp)
+            ac2p = MPSKit.AC2(ψp, 3; kind = :ACAR)
+            ac2p_alt = adapt(_CuVecF32, _gg_rand_tm(rng, Float32, space(ac2p)))
+            y_ref_p, y_alt_p = Array(Heff_p(ac2p).data), Array(Heff_p(ac2p_alt).data)
+
+            gp = MPSKit.graph_captured_operator(Heff_p, ac2p)
+            try
+                @test gp.active[]
+                ext.reclaim_gpu_caches!()
+                check_cut && _GG_HAS_CUTENSOR && !isnothing(gp.plan_backend) &&
+                    ext._set_cutensor_cache_cap!(gp.plan_backend.cache, 1)
+                if check_cut && _GG_HAS_CUTENSOR
+                    @test !isempty(gp.plan_backend.cache.plans)
+                else
+                    @test !isempty(ext._MPSKIT_GEMM_CACHE)
+                end
+                @test maximum(abs, Array(gp(ac2p).data) .- y_ref_p) < 1.0f-4
+                @test maximum(abs, Array(gp(ac2p_alt).data) .- y_alt_p) < 1.0f-4
+                CUDA.synchronize()
+            finally
+                MPSKit.release!(gp)
+            end
+            # Deterministic unpin in release!(gp): immediate reclaim empties GEMM caches WITHOUT GC!
+            ext.reclaim_gpu_caches!()
+            @test isempty(ext._MPSKIT_GEMM_CACHE)
+            @test isempty(ext._MPSKIT_GEMM_PTR_SCRATCH)
+            @test isempty(ext._MPSKIT_GEMM_SCALAR_REFS)
+        end
+    end
+
+    @testset "Cross-stream UAF, unique_id reuse, cuBLAS TLS guard & sid==0 sentinel regressions" begin
+        ctx = ext._cuda_ctx()
+        cid = ext._gemm_ctx_id(ctx)
+        _gg_capture(f, s) = ext._cuda_capture(f, s, CUDA.STREAM_CAPTURE_MODE_RELAXED)
+        _poison_hs!(nbytes::Int = 16384) = ext._alloc_on_helper_stream(ctx) do
+            buf = CuVector{UInt8}(undef, nbytes)
+            copyto!(buf, fill(0xff, nbytes))
+            buf
+        end
+
+        # (a) Async single-stream _gpu_mul! burst + immediate reclaim/clear/resize + hs overwrite
+        V_uaf = U1Space(-2 => 96, -1 => 128, 0 => 192, 1 => 128, 2 => 96)
+        hA_u, hB_u, hC_u = _gg_rand_tm(rng, Float32, V_uaf ← V_uaf), _gg_rand_tm(rng, Float32, V_uaf ← V_uaf), _gg_rand_tm(rng, Float32, V_uaf ← V_uaf)
+        ref_u = mul!(copy(_gg_f64_tm(hC_u)), _gg_f64_tm(hA_u), _gg_f64_tm(hB_u), 1.15f0, 0.35f0)
+        dA_u, dB_u = _gg_to_gpu(hA_u), _gg_to_gpu(hB_u)
+        s_uaf = CUDA.CuStream(; flags = CUDA.STREAM_NON_BLOCKING)
+        for mode in (:clear, :reclaim, :resize)
+            ext.reclaim_gpu_caches!(; include_pinned = true)
+            outs = [_gg_to_gpu(copy(hC_u)) for _ in 1:6]
+            CUDA.synchronize()
+            CUDA.stream!(s_uaf) do
+                for out_i in outs
+                    ext._gpu_mul!(out_i, dA_u, dB_u, 1.15f0, 0.35f0)
+                end
+                mode === :resize && ext._get_ptr_scratch(ctx, 128)
+            end
+            mode === :clear && ext.reclaim_gpu_caches!(; include_pinned = true)
+            mode === :reclaim && ext.reclaim_gpu_caches!()
+            poison = _poison_hs!(32768)
+            CUDA.synchronize(s_uaf)
+            CUDA.unsafe_free!(poison)
+            for out_i in outs
+                @test norm(_gg_to_host(out_i) - ref_u) <= 2.0e-4 * max(norm(ref_u), 1.0)
+            end
+        end
+
+        # (b) Async nonzero-workspace cuTENSOR under cap=1 same-stream & foreign-stream churn + hs poison
+        if _GG_HAS_CUTENSOR
+            cb_uaf = MPSKit.cached_cutensor_backend(; max_entries = 16, shared = false)
+            hA1, hB1 = randn(rng, Float32, 32, 24, 16, 12), randn(rng, Float32, 24, 28, 12, 16)
+            hA2, hB2 = randn(rng, Float32, 28, 20, 18, 14), randn(rng, Float32, 20, 24, 14, 18)
+            dA1, dB1, dA2, dB2 = CuArray(hA1), CuArray(hB1), CuArray(hA2), CuArray(hB2)
+            pA_c, pB_c, pAB_c = ((1, 3), (2, 4)), ((1, 3), (2, 4)), ((1, 3), (2, 4))
+            ref_c1 = TensorOperations.tensorcontract!(zeros(Float32, 32, 28, 16, 16), hA1, pA_c, false, hB1, pB_c, false, pAB_c, 1.0f0, 0.0f0)
+            ref_c2 = TensorOperations.tensorcontract!(zeros(Float32, 28, 24, 18, 18), hA2, pA_c, false, hB2, pB_c, false, pAB_c, 1.0f0, 0.0f0)
+            s_c1 = CUDA.CuStream(; flags = CUDA.STREAM_NON_BLOCKING)
+            s_c2 = CUDA.CuStream(; flags = CUDA.STREAM_NON_BLOCKING)
+            try
+                ext._set_cutensor_cache_cap!(cb_uaf.cache, 1)
+                C1_fx = CUDA.zeros(Float32, 32, 28, 16, 16)
+                C2_fx = CUDA.zeros(Float32, 28, 24, 18, 18)
+                CUDA.stream!(s_c1) do
+                    TensorOperations.tensorcontract!(C1_fx, dA1, pA_c, false, dB1, pB_c, false, pAB_c, 1.0f0, 0.0f0, cb_uaf)
+                end
+                CUDA.stream!(s_c2) do
+                    TensorOperations.tensorcontract!(C2_fx, dA2, pA_c, false, dB2, pB_c, false, pAB_c, 1.0f0, 0.0f0, cb_uaf)
+                end
+                pbuf = _poison_hs!(65536)
+                CUDA.synchronize(s_c1)
+                CUDA.synchronize(s_c2)
+                CUDA.unsafe_free!(pbuf)
+                @test isapprox(Array(C1_fx), ref_c1; rtol = 1.0e-4, atol = 1.0e-4)
+                @test isapprox(Array(C2_fx), ref_c2; rtol = 1.0e-4, atol = 1.0e-4)
+            finally
+                MPSKit.release!(cb_uaf)
+            end
+        end
+
+        # (c) unique_id non-reuse & cuBLAS TLS OOM guard
+        if isdefined(CUDA.CUDACore, :unique_id)
+            seen_ids = Set{UInt64}()
+            for _ in 1:32
+                st_tmp = CUDA.CuStream(; flags = CUDA.STREAM_NON_BLOCKING)
+                uid = ext._gemm_stream_id(st_tmp)
+                @test uid != UInt64(0) && !(uid in seen_ids)
+                push!(seen_ids, uid)
+                finalize(st_tmp)
+            end
+        end
+        dC_cb = _gg_to_gpu(copy(hC_u))
+        ext._gpu_mul!(dC_cb, dA_u, dB_u, 1.0f0, 0.0f0)
+        CUDA.synchronize()
+        @test !isempty(ext._MPSKIT_GEMM_CACHE)
+        had_before, had_after = fetch(@async begin
+            b0 = haskey(task_local_storage(), :CUBLAS)
+            ext.reclaim_gpu_caches!()
+            b1 = haskey(task_local_storage(), :CUBLAS)
+            (b0, b1)
+        end)
+        @test !had_before && !had_after
+        @test isempty(ext._MPSKIT_GEMM_CACHE)
+
+        # (d) Two unwarmed small-block capture streams, resized _GRAPH_PINNED_REFS, and dead-stream sid==0 safety
+        ext.reclaim_gpu_caches!(; include_pinned = true)
+        W_sm = U1Space(-1 => 8, 0 => 12, 1 => 8) ← U1Space(-1 => 8, 0 => 12, 1 => 8)
+        dA_sm, dB_sm, dC_sm = _gg_to_gpu(_gg_rand_tm(rng, Float32, W_sm)), _gg_to_gpu(_gg_rand_tm(rng, Float32, W_sm)), _gg_to_gpu(_gg_rand_tm(rng, Float32, W_sm))
+        ext._gpu_mul!(dC_sm, dA_sm, dB_sm, 1.0f0, 0.0f0)
+        CUDA.synchronize()
+        plan_sm = first(values(ext._MPSKIT_GEMM_CACHE))
+        @test plan_sm.max_dim <= 64
+
+        sa = CUDA.CuStream(; flags = CUDA.STREAM_NON_BLOCKING)
+        sb = CUDA.CuStream(; flags = CUDA.STREAM_NON_BLOCKING)
+        ga = _gg_capture(sa) do
+            ext._gpu_mul!(dC_sm, dA_sm, dB_sm, 1.0f0, 0.0f0)
+        end
+        gb = _gg_capture(sb) do
+            ext._gpu_mul!(dC_sm, dA_sm, dB_sm, 1.0f0, 0.0f0)
+        end
+        @test plan_sm.pinned_for_graph && plan_sm.pinned_streams !== nothing && length(plan_sm.pinned_streams) == 2
+        finalize(ga)
+        finalize(sa)
+        sa = nothing
+        GC.gc()
+        ext.reclaim_gpu_caches!()
+        GC.@preserve sb begin
+            @test length(ext._MPSKIT_GEMM_CACHE) == 1 && plan_sm.pinned_for_graph
+            finalize(gb)
+            ext._unpin_mpskit_graph_stream!(sb)
+            @test !plan_sm.pinned_for_graph && plan_sm.pinned_streams === nothing
+            ext.reclaim_gpu_caches!()
+            @test isempty(ext._MPSKIT_GEMM_CACHE)
+        end
+
+        # Resized pinned scratch in _GRAPH_PINNED_REFS freed cleanly once stream dies
+        ext.reclaim_gpu_caches!(; include_pinned = true)
+        sp = CUDA.CuStream(; flags = CUDA.STREAM_NON_BLOCKING)
+        ps_small = CUDA.stream!(() -> ext._get_ptr_scratch(ctx, 4), sp)
+        g_sp = _gg_capture(sp) do
+            ext._get_ptr_scratch(ctx, 4)
+        end
+        finalize(g_sp)
+        old_ptrs = (ps_small.ptrA, ps_small.ptrB, ps_small.ptrC)
+        CUDA.stream!(() -> ext._get_ptr_scratch(ctx, 128), sp)
+        @test !isempty(ext._GRAPH_PINNED_REFS) && !old_ptrs[1].data.freed
+        finalize(sp)
+        sp = nothing
+        GC.gc()
+        ext.reclaim_gpu_caches!()
+        @test isempty(ext._GRAPH_PINNED_REFS)
+        @test old_ptrs[1].data.freed && old_ptrs[2].data.freed && old_ptrs[3].data.freed
+
+        # Dead stream unpin does NOT throw CUDA_ERROR_INVALID_HANDLE and does NOT unpin live streams (sid==0 safe!)
+        ext.reclaim_gpu_caches!(; include_pinned = true)
+        ext._gpu_mul!(dC_sm, dA_sm, dB_sm, 1.0f0, 0.0f0)
+        CUDA.synchronize()
+        s_live_pin = CUDA.CuStream(; flags = CUDA.STREAM_NON_BLOCKING)
+        g_live_pin = _gg_capture(s_live_pin) do
+            ext._gpu_mul!(dC_sm, dA_sm, dB_sm, 1.0f0, 0.0f0)
+        end
+        s_dead_u = CUDA.CuStream(; flags = CUDA.STREAM_NON_BLOCKING)
+        ext._gemm_stream_id(s_dead_u)
+        finalize(s_dead_u)
+        isdefined(CUDA.CUDACore, :drain_retired) && CUDA.CUDACore.drain_retired()
+        @test !CUDA.CUDACore.isvalid(s_dead_u)
+        ext.reclaim_gpu_caches!()
+        ext._unpin_mpskit_graph_stream!(s_dead_u)
+        @test !isempty(ext._MPSKIT_GEMM_CACHE) && first(values(ext._MPSKIT_GEMM_CACHE)).pinned_for_graph
+        finalize(g_live_pin)
+        ext._unpin_mpskit_graph_stream!(s_live_pin)
+        @test !first(values(ext._MPSKIT_GEMM_CACHE)).pinned_for_graph
+        ext.reclaim_gpu_caches!(; include_pinned = true)
+    end
+end

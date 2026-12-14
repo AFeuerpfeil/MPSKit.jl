@@ -476,8 +476,8 @@ end
         end
 
         # U1Irrep JordanMPO_AC2_Hamiltonian with CachedCuTENSORBackend:
-        # On CUDA.jl < 6.5, TensorKit.mul! allocates CuRefValues -> rejected cleanly (`active[] == false`).
-        # On CUDA.jl >= 6.5, CUDA.capture handles pool allocations safely -> exact parity either way.
+        # Grouped GEMM + pre-seeded scalar refs eliminate CuRefValue allocations during capture,
+        # so capture succeeds (`active[] == true`) on BOTH CUDA.jl 6.4.x and 6.5.x!
         h2_u1 = randn(rng, Float32, P_u1 ⊗ P_u1 ← P_u1 ⊗ P_u1)
         H_u1 = adapt(CuVecF32, FiniteMPOHamiltonian(
             fill(P_u1, 4), [(i, i + 1) => h2_u1 for i in 1:3]..., (1, 3) => h2_u1, (2, 4) => h2_u1, (1, 4) => h2_u1
@@ -490,12 +490,8 @@ end
         y_u1_j_ref = Array(op_u1_j_cached(ac2_u1_j).data)
         g_u1_j = MPSKit.graph_captured_operator(op_u1_j_cached, ac2_u1_j)
         try
-            if !ext_cuda._CAPTURE_USES_MODE
-                @test !g_u1_j.active[]
-                @test isnothing(g_u1_j.graph_exec)
-            else
-                @test g_u1_j.active[]
-            end
+            @test g_u1_j.active[]
+            @test !isnothing(g_u1_j.graph_exec)
             @test maximum(abs, Array(g_u1_j(ac2_u1_j).data) .- y_u1_j_ref) < 1f-5
         finally
             MPSKit.release!(g_u1_j)

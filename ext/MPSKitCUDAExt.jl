@@ -32,8 +32,19 @@ function _cuda_capture(f::Function, cap_stream::CUDA.CuStream, mode)
     end
 end
 
+include("mpskit_gpu_gemm_cache.jl")
+include("mpskit_gpu_gemm_reclaim.jl")
 include("mpskit_cutensor_cache.jl")
+include("mpskit_cutensor_backend.jl")
+include("mpskit_gpu_gemm.jl")
+include("mpskit_gpu_contract.jl")
 include("mpskit_krylov_vec.jl")
+
+function reclaim_gpu_caches!(; include_pinned::Bool = false)::Nothing
+    _reclaim_gemm_cache!(include_pinned)
+    _reclaim_all_cutensor_caches!(include_pinned)
+    return nothing
+end
 
 const _GRAPH_ALLOC_POOL_MAX_PER_KEY = 4
 const _GRAPH_ALLOC_POOL_MAX_TOTAL = 16
@@ -242,8 +253,7 @@ function GraphCapturedOperator(
     # evicted while `graph_exec` is active and are freed cleanly only after `finalize(graph_exec)`.
     # Only allocate a dedicated plan cache when at least one leaf upgrades; custom backends
     # (e.g. QSGpuMPSBackend) are preserved intact while rebinding allocator to `ws_alloc`.
-    plan_backend = !isnothing(_cutensor_ext()) && _needs_plan_backend(op) ?
-        CachedCuTENSORBackend() : nothing
+    plan_backend = _needs_plan_backend(op) ? CachedCuTENSORBackend() : nothing
     op_ws = _with_backend_and_allocator(op, plan_backend, ws_alloc)
     cap_stream = _checkout_capture_stream(ctx_id)
     # Ensure any pending writes to `op` environments or `x_template` complete before warmup on `cap_stream`.
@@ -428,6 +438,7 @@ function MPSKit.release!(g::GraphCapturedOperator)
             MPSKit.release!(pb)
         end
     end
+    isnothing(g.stream) || _unpin_mpskit_graph_stream!(g.stream)
 
     y_in_out = !isnothing(g.y_buf) && !isnothing(g.out_alloc) &&
         MPSKit.in_scratch(g.y_buf, g.out_alloc)
@@ -615,8 +626,7 @@ end
     copy!(x_buf, x)
 
     ws_alloc, out_alloc = _checkout_graph_allocators(g.ctx_id, g.mem_type)
-    plan_backend = !isnothing(_cutensor_ext()) && _needs_plan_backend(g.op) ?
-        CachedCuTENSORBackend() : nothing
+    plan_backend = _needs_plan_backend(g.op) ? CachedCuTENSORBackend() : nothing
     op_ws = _with_backend_and_allocator(g.op, plan_backend, ws_alloc)
     cap_stream = _checkout_capture_stream(g.ctx_id)
 
@@ -801,6 +811,7 @@ function MPSKit.release!(g::LazyGraphCapturedOperator)
                     MPSKit.release!(pb)
                 end
             end
+            isnothing(g.stream) || _unpin_mpskit_graph_stream!(g.stream)
 
             y_in_out = !isnothing(g.y_buf) && !isnothing(g.out_alloc) &&
                 MPSKit.in_scratch(g.y_buf, g.out_alloc)
@@ -816,6 +827,7 @@ function MPSKit.release!(g::LazyGraphCapturedOperator)
         g.graph_exec = nothing
         isnothing(exec) || finalize(exec)
         g.plan_backend = nothing
+        isnothing(g.stream) || _unpin_mpskit_graph_stream!(g.stream)
     end
 
     for alloc in (g.ws_alloc, g.out_alloc)
