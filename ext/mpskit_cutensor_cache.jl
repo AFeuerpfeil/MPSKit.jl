@@ -15,13 +15,79 @@ const _CUTENSOR_CAP_MISS_MSG =
 
 @inline _cutensor_ext() = Base.get_extension(TensorOperations, :TensorOperationscuTENSORExt)
 
-@inline function _cut_stream(ct = nothing)::CUDA.CuStream
-    if ct === nothing
-        ext = _cutensor_ext()
-        ct = ext === nothing ? nothing : ext.cuTENSOR
-    end
-    return ct === nothing ? CUDA.stream() : ct.stream()
+# Cache the world age at which `TensorOperationscuTENSORExt` (and `cuTENSOR`) finished
+# defining its methods and bindings. On Julia 1.12/1.13, binding partitions can expose
+# `Base.get_extension(...)` before an older-world compiled caller can see `ext.cuTENSOR`
+# or extension methods, causing `UndefVarError`/`MethodError` unless gated by `invokelatest`.
+# Packing `(ext, world)` into a single immutable entry stored in an atomic `Union{Nothing, ...}`
+# pointer slot gives a single pointer-width acquire load with no torn-read window.
+struct _CuTensorWorldEntry
+    ext::Module
+    world::UInt
 end
+
+mutable struct _CuTensorWorldCache
+    @atomic entry::Union{Nothing, _CuTensorWorldEntry}
+end
+const _CUTENSOR_WORLD_CACHE = _CuTensorWorldCache(nothing)
+const _CUTENSOR_WORLD_LOCK = ReentrantLock()
+
+const _HAS_TLS_WORLD_AGE_CCALL = !isdefined(Base, :tls_world_age) &&
+    (try; cglobal(:jl_get_tls_world_age, Cvoid) != C_NULL; catch; false; end)
+
+@inline function _current_world_age()::UInt
+    @static if isdefined(Base, :tls_world_age)
+        return UInt(Base.tls_world_age())
+    else
+        return _HAS_TLS_WORLD_AGE_CCALL ? ccall(:jl_get_tls_world_age, UInt, ()) : UInt(0)
+    end
+end
+
+@noinline function _init_cutensor_ext_world(ext::Module)::UInt
+    return lock(_CUTENSOR_WORLD_LOCK) do
+        c = _CUTENSOR_WORLD_CACHE
+        e = @atomic :acquire c.entry
+        if e !== nothing && e.ext === ext
+            return e.world
+        end
+        w = Base.invokelatest() do
+            w_max = UInt(0)
+            if hasfield(Method, :primary_world)
+                for f in (TensorOperations.tensoradd!, TensorOperations.tensorcontract!, TensorOperations.tensortrace!)
+                    for m in methods(f)
+                        if m.module === ext
+                            mw = reinterpret(UInt, m.primary_world)
+                            mw > w_max && (w_max = mw)
+                        end
+                    end
+                end
+                if isdefined(ext, :cuTENSOR)
+                    ext_ct = ext.cuTENSOR
+                    if ext_ct isa Module
+                        for m in methods(CUDA.unsafe_free!)
+                            if m.module === ext_ct
+                                mw = reinterpret(UInt, m.primary_world)
+                                mw > w_max && (w_max = mw)
+                            end
+                        end
+                    end
+                end
+            end
+            w_max == UInt(0) ? UInt(Base.get_world_counter()) : w_max
+        end
+        @atomic :release c.entry = _CuTensorWorldEntry(ext, w)
+        return w
+    end
+end
+
+@inline function _cutensor_needs_invokelatest(ext::Module)::Bool
+    e = @atomic :acquire _CUTENSOR_WORLD_CACHE.entry
+    w = (e !== nothing && e.ext === ext) ? e.world : _init_cutensor_ext_world(ext)
+    return _current_world_age() < w
+end
+
+@inline _cut_stream(::Nothing = nothing)::CUDA.CuStream = CUDA.stream()
+@inline _cut_stream(ct)::CUDA.CuStream = ct.stream()
 
 @inline _cut_stream_id(ct = nothing)::UInt64 = _gemm_stream_id(_cut_stream(ct))
 @inline _is_cut_capturing(ct = nothing)::Bool = CUDA.CUDACore.is_capturing(_cut_stream(ct))
@@ -39,7 +105,7 @@ end
 @inline _cut_dtype_tag(::Type{ComplexF16}) = Int8(0)
 @inline _cut_dtype_tag(::Type) = Int8(0)
 
-@inline function _to_cu_strided_view(ext::Module, a)
+@inline function _to_cu_strided_view_raw(ext::Module, a)
     a isa ext.CuStridedView && return a
     TensorOperations.isstrided(a) || return nothing
     sv = ext.StridedView(a)
@@ -137,10 +203,20 @@ function _evict_lru_locked!(c::CuTensorPlanCache, target_cap::Int)::Vector{_CuTe
     return victims
 end
 
-@inline function _destroy_cutensor_plan!(e::_CuTensorPlanEntry)::Nothing
+function _free_cutensor_plan_handle!(plan)::Nothing
+    plan.handle != C_NULL && CUDA.unsafe_free!(plan)
+    return nothing
+end
+
+function _destroy_cutensor_plan!(e::_CuTensorPlanEntry)::Nothing
     _with_valid_ctx(e.ctx) do
         try
-            e.plan.handle != C_NULL && CUDA.unsafe_free!(e.plan)
+            ext = _cutensor_ext()
+            if ext !== nothing && _cutensor_needs_invokelatest(ext)
+                Base.invokelatest(_free_cutensor_plan_handle!, e.plan)
+            else
+                _free_cutensor_plan_handle!(e.plan)
+            end
         catch err
             err isa CUDA.CuError || rethrow()
         end
@@ -277,6 +353,7 @@ function _unpin_mpskit_graph_stream!(stream::CUDA.CuStream)::Nothing
 end
 
 function _reclaim_cutensor_cache!(c::CuTensorPlanCache, include_pinned::Bool)::Nothing
+    lock(() -> isempty(c.plans), c.lock) && return nothing
     CUDA.functional() && _is_cut_capturing() && return nothing
     _drain_retired_streams!()
     entries = lock(c.lock) do

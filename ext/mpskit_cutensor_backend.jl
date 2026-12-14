@@ -97,7 +97,7 @@ end
     end
 end
 
-function _cached_tensoradd!(
+function _cached_tensoradd_raw!(
         ext::Module, svC, svA, pA::TensorOperations.Index2Tuple, conjA::Bool,
         α::Number, β::Number, backend::CachedCuTENSORBackend, allocator,
     )
@@ -152,7 +152,7 @@ end
     end
 end
 
-function _cached_tensorcontract!(
+function _cached_tensorcontract_raw!(
         ext::Module, svC, svA, pA::TensorOperations.Index2Tuple, conjA::Bool,
         svB, pB::TensorOperations.Index2Tuple, conjB::Bool, pAB::TensorOperations.Index2Tuple,
         α::Number, β::Number, backend::CachedCuTENSORBackend, allocator,
@@ -198,11 +198,11 @@ end
     end
 end
 
-function _cached_tensortrace!(
+function _cached_tensortrace_raw!(
         ext::Module, svC, svA, p::TensorOperations.Index2Tuple, q::TensorOperations.Index2Tuple,
         conjA::Bool, α::Number, β::Number, backend::CachedCuTENSORBackend, allocator,
     )
-    isempty(q[1]) && return _cached_tensoradd!(ext, svC, svA, p, conjA, α, β, backend, allocator)
+    isempty(q[1]) && return _cached_tensoradd_raw!(ext, svC, svA, p, conjA, α, β, backend, allocator)
     TA, TC = eltype(svA), eltype(svC)
     if TA !== TC && _needs_trace_promotion(ext.cuTENSOR, TA, TC)
         return _cached_tensortrace_promote!(ext, svC, svA, p, q, conjA, α, β, backend, allocator)
@@ -232,15 +232,40 @@ function _cached_tensortrace_same!(
     return svC
 end
 
+@inline function _tensoradd_cutensor!(
+        ext::Module, C::AbstractArray, A::AbstractArray, pA::TensorOperations.Index2Tuple, conjA::Bool,
+        α::Number, β::Number, backend::CachedCuTENSORBackend, allocator,
+    )
+    svC, svA = _to_cu_strided_view_raw(ext, C), _to_cu_strided_view_raw(ext, A)
+    (isnothing(svC) || isnothing(svA)) &&
+        return TensorOperations.tensoradd!(C, A, pA, conjA, α, β, TensorOperations.DefaultBackend(), allocator)
+    _cached_tensoradd_raw!(ext, svC, svA, pA, conjA, α, β, backend, allocator)
+    return C
+end
+
 function TensorOperations.tensoradd!(
         C::AbstractArray, A::AbstractArray, pA::TensorOperations.Index2Tuple, conjA::Bool,
         α::Number, β::Number, backend::CachedCuTENSORBackend, allocator = TensorOperations.DefaultAllocator(),
     )
     ext = _cutensor_ext()
-    svC, svA = isnothing(ext) ? (nothing, nothing) : (_to_cu_strided_view(ext, C), _to_cu_strided_view(ext, A))
-    (isnothing(ext) || isnothing(svC) || isnothing(svA)) &&
+    isnothing(ext) &&
         return TensorOperations.tensoradd!(C, A, pA, conjA, α, β, TensorOperations.DefaultBackend(), allocator)
-    _cached_tensoradd!(ext, svC, svA, pA, conjA, α, β, backend, allocator)
+    if _cutensor_needs_invokelatest(ext)
+        Base.invokelatest(_tensoradd_cutensor!, ext, C, A, pA, conjA, α, β, backend, allocator)
+        return C
+    end
+    return _tensoradd_cutensor!(ext, C, A, pA, conjA, α, β, backend, allocator)
+end
+
+@inline function _tensorcontract_cutensor!(
+        ext::Module, C::AbstractArray, A::AbstractArray, pA::TensorOperations.Index2Tuple, conjA::Bool,
+        B::AbstractArray, pB::TensorOperations.Index2Tuple, conjB::Bool, pAB::TensorOperations.Index2Tuple,
+        α::Number, β::Number, backend::CachedCuTENSORBackend, allocator,
+    )
+    svC, svA, svB = _to_cu_strided_view_raw(ext, C), _to_cu_strided_view_raw(ext, A), _to_cu_strided_view_raw(ext, B)
+    (isnothing(svC) || isnothing(svA) || isnothing(svB)) &&
+        return TensorOperations.tensorcontract!(C, A, pA, conjA, B, pB, conjB, pAB, α, β, TensorOperations.DefaultBackend(), allocator)
+    _cached_tensorcontract_raw!(ext, svC, svA, pA, conjA, svB, pB, conjB, pAB, α, β, backend, allocator)
     return C
 end
 
@@ -250,11 +275,25 @@ function TensorOperations.tensorcontract!(
         α::Number, β::Number, backend::CachedCuTENSORBackend, allocator = TensorOperations.DefaultAllocator(),
     )
     ext = _cutensor_ext()
-    svC, svA, svB = isnothing(ext) ? (nothing, nothing, nothing) :
-        (_to_cu_strided_view(ext, C), _to_cu_strided_view(ext, A), _to_cu_strided_view(ext, B))
-    (isnothing(ext) || isnothing(svC) || isnothing(svA) || isnothing(svB)) &&
+    isnothing(ext) &&
         return TensorOperations.tensorcontract!(C, A, pA, conjA, B, pB, conjB, pAB, α, β, TensorOperations.DefaultBackend(), allocator)
-    _cached_tensorcontract!(ext, svC, svA, pA, conjA, svB, pB, conjB, pAB, α, β, backend, allocator)
+    if _cutensor_needs_invokelatest(ext)
+        Base.invokelatest(
+            _tensorcontract_cutensor!, ext, C, A, pA, conjA, B, pB, conjB, pAB, α, β, backend, allocator,
+        )
+        return C
+    end
+    return _tensorcontract_cutensor!(ext, C, A, pA, conjA, B, pB, conjB, pAB, α, β, backend, allocator)
+end
+
+@inline function _tensortrace_cutensor!(
+        ext::Module, C::AbstractArray, A::AbstractArray, p::TensorOperations.Index2Tuple, q::TensorOperations.Index2Tuple,
+        conjA::Bool, α::Number, β::Number, backend::CachedCuTENSORBackend, allocator,
+    )
+    svC, svA = _to_cu_strided_view_raw(ext, C), _to_cu_strided_view_raw(ext, A)
+    (isnothing(svC) || isnothing(svA)) &&
+        return TensorOperations.tensortrace!(C, A, p, q, conjA, α, β, TensorOperations.DefaultBackend(), allocator)
+    _cached_tensortrace_raw!(ext, svC, svA, p, q, conjA, α, β, backend, allocator)
     return C
 end
 
@@ -263,11 +302,13 @@ function TensorOperations.tensortrace!(
         conjA::Bool, α::Number, β::Number, backend::CachedCuTENSORBackend, allocator = TensorOperations.DefaultAllocator(),
     )
     ext = _cutensor_ext()
-    svC, svA = isnothing(ext) ? (nothing, nothing) : (_to_cu_strided_view(ext, C), _to_cu_strided_view(ext, A))
-    (isnothing(ext) || isnothing(svC) || isnothing(svA)) &&
+    isnothing(ext) &&
         return TensorOperations.tensortrace!(C, A, p, q, conjA, α, β, TensorOperations.DefaultBackend(), allocator)
-    _cached_tensortrace!(ext, svC, svA, p, q, conjA, α, β, backend, allocator)
-    return C
+    if _cutensor_needs_invokelatest(ext)
+        Base.invokelatest(_tensortrace_cutensor!, ext, C, A, p, q, conjA, α, β, backend, allocator)
+        return C
+    end
+    return _tensortrace_cutensor!(ext, C, A, p, q, conjA, α, β, backend, allocator)
 end
 
 const _UpgradeableBackend = Union{TensorOperations.DefaultBackend, TensorOperations.cuTENSORBackend}
