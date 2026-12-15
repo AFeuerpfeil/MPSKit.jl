@@ -278,11 +278,7 @@ function local_update!(
         AC2′ = allocator isa BufferAllocator ?
             apply_into_scratch(Heff_cached, ac2, allocator) : Heff_cached * ac2
         normalize!(AC2′)
-        if direction === Val(:right)
-            project_complement_right!(AC2′, _transpose_tail(ψ.AR[pos + 1]); alg.backend, allocator)
-        else
-            project_complement!(AC2′, ψ.AL[pos]; alg.backend, allocator)
-        end
+        project_complement!(AC2′, ψ.AL[pos]; alg.backend, allocator)
         return norm(AC2′)
     end
 

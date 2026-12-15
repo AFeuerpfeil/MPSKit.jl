@@ -738,7 +738,7 @@ end
         @test isfinite(real(expectation_value(ψ_bug, H_f32)))
 
         # Float32 / ComplexF32 DMRG & DMRG2 with verbosity = 4 (loginit!/logiter!/logfinish!/logcancel!)
-        # and right-sweep project_complement_right! across Trivial, U1Irrep, SU2Irrep
+        # across Trivial, U1Irrep, SU2Irrep
         function _heis_f32_ham(::Type{T}, ::Type{Trivial}, L::Int) where {T}
             P = ℂ^2
             h = zeros(T, 2, 2, 2, 2)
