@@ -50,7 +50,12 @@ function _ensure_svd_f64_pack!(sc::_SvdF64Scratch, nbytes::Int)::_PinnedHostBuf{
     need = max(nbytes, 1)
     buf = sc.h_pack
     buf !== nothing && !buf.freed && length(buf.data) >= need && return buf
-    buf !== nothing && (sc.h_pack = nothing; _free_pinned_buf!(buf))
+    if buf !== nothing
+        sc.h_pack = nothing
+        if !_is_gemm_capturing() && _sync_context!(sc.ctx)
+            _free_pinned_buf!(buf)
+        end
+    end
     nb = _alloc_pinned_buf(UInt8, need)
     sc.h_pack = nb
     return nb
@@ -120,8 +125,10 @@ end
 function _checkin_svd_f64_scratch!(sc::_SvdF64Scratch{M})::Nothing where {M}
     empty!(sc.persist_alloc)
     empty!(sc.temp_alloc)
+    capturing = _is_gemm_capturing()
     if !_cuda_ctx_isvalid(sc.ctx) || _cuda_ctx_id() != sc.ctx_id || _gemm_stream_id() != sc.stream_id
-        _free_svd_f64_scratch!(sc)
+        capturing && return nothing
+        _free_svd_f64_scratch!(sc; sync = !capturing)
         return nothing
     end
     key = (sc.ctx_id, sc.stream_id, M)
@@ -132,27 +139,29 @@ function _checkin_svd_f64_scratch!(sc::_SvdF64Scratch{M})::Nothing where {M}
             false
         else
             total = sum(length, values(_SVD_F64_POOL); init = 0)
-            while total >= _SVD_F64_POOL_MAX_TOTAL
-                victim_key = nothing
-                for (k, st) in _SVD_F64_POOL
-                    isempty(st) && continue
-                    if k != key
-                        victim_key = k
-                        break
-                    elseif isnothing(victim_key)
-                        victim_key = k
+            if !capturing
+                while total >= _SVD_F64_POOL_MAX_TOTAL
+                    victim_key = nothing
+                    for (k, st) in _SVD_F64_POOL
+                        isempty(st) && continue
+                        if k != key
+                            victim_key = k
+                            break
+                        elseif isnothing(victim_key)
+                            victim_key = k
+                        end
                     end
+                    isnothing(victim_key) && break
+                    vst = _SVD_F64_POOL[victim_key]
+                    push!(evicted, popfirst!(vst))
+                    isempty(vst) && delete!(_SVD_F64_POOL, victim_key)
+                    total -= 1
                 end
-                isnothing(victim_key) && break
-                vst = _SVD_F64_POOL[victim_key]
-                push!(evicted, popfirst!(vst))
-                isempty(vst) && delete!(_SVD_F64_POOL, victim_key)
-                total -= 1
             end
             dst = get!(_SVD_F64_POOL, key) do
                 Any[]
             end
-            if length(dst) < _SVD_F64_POOL_MAX_PER_KEY
+            if length(dst) < _SVD_F64_POOL_MAX_PER_KEY && (capturing || total < _SVD_F64_POOL_MAX_TOTAL)
                 push!(dst, sc)
                 true
             else
@@ -160,10 +169,12 @@ function _checkin_svd_f64_scratch!(sc::_SvdF64Scratch{M})::Nothing where {M}
             end
         end
     end
-    for ev in evicted
-        _free_svd_f64_scratch!(ev::_SvdF64Scratch; sync = true)
+    if !capturing
+        for ev in evicted
+            _free_svd_f64_scratch!(ev::_SvdF64Scratch; sync = !capturing)
+        end
+        stored || _free_svd_f64_scratch!(sc; sync = !capturing)
     end
-    stored || _free_svd_f64_scratch!(sc)
     return nothing
 end
 

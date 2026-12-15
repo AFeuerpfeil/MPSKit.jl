@@ -4,7 +4,7 @@
 # -----------------------------------------------------------------------------
 
 """
-    TieredGPUSVD(; cpu_max_elems = 24576, cpu_total_max = 131072,
+    TieredGPUSVD(; cpu_max_elems = 65536, cpu_total_max = 131072,
                    gram_max_dim = 1024, cond_guard = nothing,
                    promote_f64 = true, tier1_promote_f64 = false) <: MatrixAlgebraKit.AbstractAlgorithm
 
@@ -40,7 +40,7 @@ struct TieredGPUSVD <: MatrixAlgebraKit.AbstractAlgorithm
     promote_f64::Bool
     tier1_promote_f64::Bool
     function TieredGPUSVD(;
-            cpu_max_elems::Int = 24576,
+            cpu_max_elems::Int = 65536,
             cpu_total_max::Int = 131072,
             gram_max_dim::Int = 1024,
             cond_guard::Union{Nothing, Real} = nothing,

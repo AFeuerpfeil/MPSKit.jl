@@ -278,7 +278,11 @@ function local_update!(
         AC2′ = allocator isa BufferAllocator ?
             apply_into_scratch(Heff_cached, ac2, allocator) : Heff_cached * ac2
         normalize!(AC2′)
-        project_complement!(AC2′, ψ.AL[pos]; alg.backend, allocator)
+        if direction === Val(:right)
+            project_complement_right!(AC2′, _transpose_tail(ψ.AR[pos + 1]); alg.backend, allocator)
+        else
+            project_complement!(AC2′, ψ.AL[pos]; alg.backend, allocator)
+        end
         return norm(AC2′)
     end
 
@@ -417,17 +421,17 @@ function find_groundstate_sweep!(
     it = IterativeSolver(alg, DMRGState(ψ, H, alg, envs, allocator, timeroutput))
 
     with_verbosity(; alg.verbosity) do
-        @log_initialization loginit!(log, it.ϵ, expectation_value(ψ, H, envs))
+        @log_initialization loginit!(log, Float64(it.ϵ), expectation_value(ψ, H, envs))
         for (ψ, envs, ϵ) in Iterators.take(it, alg.maxiter)
             if sweep_converged(alg, it.state) && it.iter >= alg.miniter
                 @info TimerReport(timeroutput) _group = :mpskit_timing
-                @log_convergence logfinish!(log, it.iter, ϵ, expectation_value(ψ, H, envs))
+                @log_convergence logfinish!(log, it.iter, Float64(ϵ), expectation_value(ψ, H, envs))
                 break
             elseif it.iter == alg.maxiter
                 @info TimerReport(timeroutput) _group = :mpskit_timing
-                @log_nonconvergence logcancel!(log, it.iter, ϵ, expectation_value(ψ, H, envs))
+                @log_nonconvergence logcancel!(log, it.iter, Float64(ϵ), expectation_value(ψ, H, envs))
             else
-                @log_iteration logiter!(log, it.iter, ϵ, expectation_value(ψ, H, envs))
+                @log_iteration logiter!(log, it.iter, Float64(ϵ), expectation_value(ψ, H, envs))
             end
         end
     end

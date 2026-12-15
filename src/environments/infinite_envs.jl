@@ -467,9 +467,8 @@ function transfer_leftenv!(
         envs::InfiniteEnvironments, below, operator, above, site::Int;
         backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator()
     )
-    backend_eff = backend isa DefaultBackend ? _with_cached_cutensor(backend, below.AL[site - 1]) : backend
     T = TransferMatrix(
-        above.AL[site - 1], operator[site - 1], below.AL[site - 1]; backend = backend_eff, allocator
+        above.AL[site - 1], operator[site - 1], below.AL[site - 1]; backend, allocator
     )
     update_slot!(envs.storage, envs.GLs, site, flip(T), envs.GLs[site - 1])
     return envs
@@ -479,9 +478,8 @@ function transfer_rightenv!(
         envs::InfiniteEnvironments, below, operator, above, site::Int;
         backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator()
     )
-    backend_eff = backend isa DefaultBackend ? _with_cached_cutensor(backend, below.AR[site + 1]) : backend
     T = TransferMatrix(
-        above.AR[site + 1], operator[site + 1], below.AR[site + 1]; backend = backend_eff, allocator
+        above.AR[site + 1], operator[site + 1], below.AR[site + 1]; backend, allocator
     )
     update_slot!(envs.storage, envs.GRs, site, T, envs.GRs[site + 1])
     return envs

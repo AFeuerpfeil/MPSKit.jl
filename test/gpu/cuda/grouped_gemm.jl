@@ -693,5 +693,19 @@ end
         ext._unpin_mpskit_graph_stream!(s_live_pin)
         @test !first(values(ext._MPSKIT_GEMM_CACHE)).pinned_for_graph
         ext.reclaim_gpu_caches!(; include_pinned = true)
+
+        # Raised GEMM plan cache cap & strict LRU eviction (never evict recently warmed entries)
+        @test ext._MPSKIT_GEMM_CACHE_CAP == 4096
+        p_old = ext._build_gemm_plan(ext.GemmBlockDesc[], ctx)
+        p_mid = ext._build_gemm_plan(ext.GemmBlockDesc[], ctx)
+        p_new = ext._build_gemm_plan(ext.GemmBlockDesc[], ctx)
+        ext._cache_gemm_plan!(:lru_test_old, p_old)
+        ext._cache_gemm_plan!(:lru_test_mid, p_mid)
+        ext._cache_gemm_plan!(:lru_test_new, p_new)
+        lock(ext._MPSKIT_GEMM_LOCK) do
+            p_old.last_used = ext._next_gemm_tick_locked!()
+            @test ext._find_unpinned_key(ext._MPSKIT_GEMM_CACHE) === :lru_test_mid
+        end
+        ext.reclaim_gpu_caches!(; include_pinned = true)
     end
 end

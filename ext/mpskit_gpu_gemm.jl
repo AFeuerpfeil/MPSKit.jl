@@ -3,7 +3,7 @@
 # -----------------------------------------------------------------------------
 
 function _build_gemm_plan(host_descs::Vector{GemmBlockDesc}, ctx::CUDA.CuContext; supported::Bool = true)::_GemmPlan
-    supported || return _GemmPlan(ctx, false, nothing, nothing, nothing, 0, nothing, _GemmBatchBucket[], 0, false, nothing)
+    supported || return _GemmPlan(ctx, false, nothing, nothing, nothing, 0, nothing, _GemmBatchBucket[], 0, false, nothing, UInt64(0))
     small_h, tiles_h, zero_h = GemmBlockDesc[], _GemmTileDesc[], GemmBlockDesc[]
     large_groups = Dict{NTuple{6, Int32}, Vector{GemmBlockDesc}}()
     max_dim, zero_max_tiles = 0, 0
@@ -44,7 +44,7 @@ function _build_gemm_plan(host_descs::Vector{GemmBlockDesc}, ctx::CUDA.CuContext
     end
     return _GemmPlan(
         ctx, true, small_d, tiles_d, zero_d, min(zero_max_tiles, 1024),
-        large_d, buckets, max_dim, false, nothing,
+        large_d, buckets, max_dim, false, nothing, UInt64(0),
     )
 end
 
@@ -196,6 +196,7 @@ function _get_mul_plan(WA, WB, WC, transA::Bool, transB::Bool, ::Type{T}, ctx::C
     hit = lock(_MPSKIT_GEMM_LOCK) do
         p = get(_MPSKIT_GEMM_CACHE, key, nothing)
         if p !== nothing && CUDA.CUDACore.isvalid(p.ctx)
+            p.last_used = _next_gemm_tick_locked!()
             capturing && _pin_shared_entry_locked!(p, st, sid)
             return p
         end
@@ -248,6 +249,7 @@ function _get_mul_front_plan(WA, WB, WC, transA::Bool, ::Type{T}, ctx::CUDA.CuCo
     hit = lock(_MPSKIT_GEMM_LOCK) do
         p = get(_MPSKIT_GEMM_CACHE, key, nothing)
         if p !== nothing && CUDA.CUDACore.isvalid(p.ctx)
+            p.last_used = _next_gemm_tick_locked!()
             capturing && _pin_shared_entry_locked!(p, st, sid)
             return p
         end

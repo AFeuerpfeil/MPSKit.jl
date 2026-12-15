@@ -132,7 +132,7 @@ function _heisenberg_chain(::Type{T}, sym::Type{<:Sector}, L::Int) where {T}
 end
 
 @testset "TieredGPUSVD / TieredGPUQR: API, CPU fallback, zero piracy & zero ambiguity" begin
-    @test TieredGPUSVD().cpu_max_elems == 24576
+    @test TieredGPUSVD().cpu_max_elems == 65536
     @test TieredGPUSVD().cpu_total_max == 131072
     @test TieredGPUSVD().gram_max_dim == 1024
     @test TieredGPUSVD().cond_guard === nothing

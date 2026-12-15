@@ -8,6 +8,21 @@ using TensorKit
 using TensorOperations
 using VectorInterface
 using MPSKit
+if !isdefined(@__MODULE__, :heisenberg_XXX)
+    if isdefined(@__MODULE__, :TestSetup)
+        using .TestSetup: heisenberg_XXX
+    elseif isdefined(parentmodule(@__MODULE__), :TestSetup)
+        using ..TestSetup: heisenberg_XXX
+    elseif !isnothing(Base.find_package("MPSKitModels"))
+        using MPSKitModels: MPSKitModels
+        heisenberg_XXX(T::Type{<:Number}, sym::Type{<:Sector}; spin = 1, L = Inf) =
+            L == Inf ? MPSKitModels.heisenberg_XXX(T, sym; spin) :
+            MPSKitModels.heisenberg_XXX(T, sym, MPSKitModels.FiniteChain(L); spin)
+    else
+        include(joinpath(@__DIR__, "..", "..", "setup", "testsetup.jl"))
+        using .TestSetup: heisenberg_XXX
+    end
+end
 
 const CuVecF32 = CuVector{Float32, CUDA.DeviceMemory}
 const CuVecF64 = CuVector{Float64, CUDA.DeviceMemory}

@@ -648,11 +648,15 @@ end
 
         # 6. Graph-capture defaults, short-budget gating & capture_after = 1 vs 2 parity on GPU TDVP and DMRG2
         @test ext_cuda._graph_capture_after() == 4
-        @test !ext_cuda._worth_graph_capture(KrylovKit.Lanczos(; krylovdim = 6, maxiter = 1))
+        @test !ext_cuda._worth_graph_capture(KrylovKit.Lanczos(; krylovdim = 8, maxiter = 1))
         @test !ext_cuda._worth_graph_capture(KrylovKit.Arnoldi(; krylovdim = 3, maxiter = 1))
-        @test ext_cuda._worth_graph_capture(KrylovKit.Lanczos(; krylovdim = 7, maxiter = 1))
+        @test ext_cuda._worth_graph_capture(KrylovKit.Lanczos(; krylovdim = 9, maxiter = 1))
         @test ext_cuda._worth_graph_capture(KrylovKit.Lanczos(; krylovdim = 4, maxiter = 2))
         @test ext_cuda._worth_graph_capture(KrylovKit.GMRES(; tol = 1.0f-4, krylovdim = 10, maxiter = 5))
+        @test !MPSKit._worth_integrate_graph_capture(ψ_r.AC[pos], KrylovKit.Lanczos(; krylovdim = 30, maxiter = 200))
+        @test !MPSKit._worth_integrate_graph_capture(ψ_r.C[pos], KrylovKit.Lanczos(; krylovdim = 30, maxiter = 200))
+        @test !MPSKit._worth_integrate_graph_capture(MPSKit.AC2(ψ_r, pos), KrylovKit.Lanczos(; krylovdim = 20, maxiter = 1))
+        @test MPSKit._worth_integrate_graph_capture(MPSKit.AC2(ψ_r, pos), KrylovKit.Lanczos(; krylovdim = 30, maxiter = 200))
 
         h2_tdvp = TensorMap(randn(rng, Float32, 4, 4), ℂ^2 ⊗ ℂ^2 ← ℂ^2 ⊗ ℂ^2)
         h2_tdvp = 0.5f0 * (h2_tdvp + h2_tdvp')

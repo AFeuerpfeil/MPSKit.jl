@@ -47,6 +47,16 @@ function integrate(
     return integrate(f, y₀, t, dt, alg, _default_scratch(f); imaginary_evolution)
 end
 
+# Single-site / bond exponential solves (`TDVP`) typically converge in 3–8 matvecs on a
+# single-use local operator, where CUDA Graph capture/instantiation overhead outweighs replay
+# savings. Skip graph capture for 1-site/bond `integrate` and short single-cycle budgets while
+# preserving graph capture for multi-cycle 2-site (`TDVP2`) solves and all `DMRG`/`DMRG2` solves.
+@inline function _worth_integrate_graph_capture(y₀, alg::Union{Arnoldi, Lanczos})
+    (y₀ isa MPSTensor || y₀ isa MPSBondTensor) && return false
+    return !(alg.maxiter == 1 && alg.krylovdim <= 20)
+end
+@inline _worth_integrate_graph_capture(y₀, alg) = !(y₀ isa MPSTensor || y₀ isa MPSBondTensor)
+
 function integrate(
         f, y₀, t::Number, dt::Number, alg::Union{Arnoldi, Lanczos}, scratch;
         imaginary_evolution::Bool = false
@@ -54,7 +64,11 @@ function integrate(
     alg′ = _precision_integrator(alg, y₀)
     dt′ = imaginary_evolution ? -dt : -1im * dt
     f_t = _eval_t(f, t + dt / 2)
-    y, convhist = _with_krylov_context(f_t, y₀, alg′; scratch, extra_scalars = (dt′,)) do op, y_k
+    y, convhist = _with_krylov_context(
+        f_t, y₀, alg′;
+        scratch, extra_scalars = (dt′,),
+        graph_capture = _worth_integrate_graph_capture(y₀, alg′),
+    ) do op, y_k
         exponentiate(op, dt′, y_k, alg′)
     end
     convhist.converged == 0 &&

@@ -148,12 +148,16 @@ function _prune_dead_gemm_caches_locked!()::Union{Nothing, Vector{Tuple{CUDA.CuC
 end
 
 function _find_unpinned_key(dict::Dict; skip_common::Bool = false)
+    oldest_k = nothing
+    oldest_t = typemax(UInt64)
     for (k, v) in dict
-        if !_is_entry_pinned(v) && (!skip_common || !_is_common_gemm_scalar(k[3]))
-            return k
+        if !_is_entry_pinned(v) && (!skip_common || !_is_common_gemm_scalar(k[3])) &&
+                (oldest_k === nothing || v.last_used < oldest_t)
+            oldest_t = v.last_used
+            oldest_k = k
         end
     end
-    return nothing
+    return oldest_k
 end
 
 function _evict_unpinned_to_cap_locked!(dict::Dict, target::Int, ::Type{V})::Union{Nothing, Vector{V}} where {V}

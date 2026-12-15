@@ -156,6 +156,7 @@ include("states/windowmps.jl")
 include("states/orthoview.jl")
 include("states/quasiparticle_state.jl")
 include("states/ortho.jl")
+include("utility/norm2_f64.jl")
 
 include("operators/abstractmpo.jl")
 include("operators/mpo.jl")

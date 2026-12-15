@@ -636,7 +636,7 @@ function _gpu_cholqr_block_native!(
         ratio >= cond_tol || return false
         cuBLAS.trsm!(side, uplo, 'N', 'N', one(T), G, Q)
         diag_ratio = dmax > 0.0 ? (dmin / dmax) : 0.0
-        if diag_ratio >= skip_pass2_tol && off < 0.1 * dmin
+        if diag_ratio >= skip_pass2_tol && off < 0.1 * dmin && dmin >= 1.0e-150
             # Nearly-diagonal-isometric block: κ(R) < 1.1 / (0.9 * skip_pass2_tol) ≲ 1.53 ⇒ 1-pass exact
             R_out = IS_LQ ? F1 : F2
             @cuda threads = 256 blocks = cld(k * k, 256) _tri_cast_kernel!(R_out, G, Int32(k), Int32(k), Val(!IS_LQ))

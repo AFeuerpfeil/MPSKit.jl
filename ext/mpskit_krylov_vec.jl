@@ -166,15 +166,17 @@ function _checkout_reduce_scratch()
 end
 
 function _checkin_reduce_scratch!(key::Tuple{UInt, UInt}, sc::_KrylovReduceScratch)
+    capturing = _is_gemm_capturing()
     if key[1] != _cuda_ctx_id() || sc.host_buf.freed || !_cuda_ctx_isvalid(sc.ctx)
-        _free_reduce_scratch!(sc)
+        capturing && return nothing
+        _free_reduce_scratch!(sc; sync = !capturing)
         return nothing
     end
     evicted = nothing
     stored = @lock _KRYLOV_REDUCE_LOCK begin
         stack = get(_KRYLOV_REDUCE_POOL, key, nothing)
         if isnothing(stack)
-            if length(_KRYLOV_REDUCE_POOL) >= _KRYLOV_REDUCE_MAX_KEYS
+            if !capturing && length(_KRYLOV_REDUCE_POOL) >= _KRYLOV_REDUCE_MAX_KEYS
                 _, evicted = pop!(_KRYLOV_REDUCE_POOL)
             end
             _KRYLOV_REDUCE_POOL[key] = _KrylovReduceScratch[sc]
@@ -186,20 +188,22 @@ function _checkin_reduce_scratch!(key::Tuple{UInt, UInt}, sc::_KrylovReduceScrat
             false
         end
     end
-    if !isnothing(evicted) && !isempty(evicted)
-        ctxs = CUDA.CuContext[]
-        _collect_valid_ctxs!(ctxs, evicted)
-        synced = CUDA.CuContext[]
-        for ctx in ctxs
-            _sync_context!(ctx) && push!(synced, ctx)
-        end
-        for e in evicted
-            if !CUDA.CUDACore.isvalid(e.ctx) || any(c -> c == e.ctx, synced)
-                _free_reduce_scratch!(e)
+    if !capturing
+        if !isnothing(evicted) && !isempty(evicted)
+            ctxs = CUDA.CuContext[]
+            _collect_valid_ctxs!(ctxs, evicted)
+            synced = CUDA.CuContext[]
+            for ctx in ctxs
+                _sync_context!(ctx) && push!(synced, ctx)
+            end
+            for e in evicted
+                if !CUDA.CUDACore.isvalid(e.ctx) || any(c -> c == e.ctx, synced)
+                    _free_reduce_scratch!(e)
+                end
             end
         end
+        stored || _free_reduce_scratch!(sc; sync = !capturing)
     end
-    stored || _free_reduce_scratch!(sc)
     return nothing
 end
 

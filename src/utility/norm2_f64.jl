@@ -9,9 +9,20 @@
     return _is_host_array(b) ? mapreduce(_abs2_f64, +, b; init = 0.0) : Float64(LinearAlgebra.norm(b))^2
 end
 function _tensor_norm2_f64(t::TensorMap)
+    TensorKit.InnerProductStyle(spacetype(t)) === TensorKit.EuclideanInnerProduct() ||
+        return Float64(LinearAlgebra.norm(t))^2
     acc = 0.0
     for (c, b) in blocks(t)
         acc += Float64(dim(c)) * _block_norm2_f64(b)
+    end
+    return acc
+end
+function _tensor_norm2_f64(t::AbstractBlockTensorMap)
+    TensorKit.InnerProductStyle(spacetype(t)) === TensorKit.EuclideanInnerProduct() ||
+        return Float64(LinearAlgebra.norm(t))^2
+    acc = 0.0
+    for b in nonzero_values(t)
+        acc += _tensor_norm2_f64(b)
     end
     return acc
 end

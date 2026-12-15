@@ -1,5 +1,3 @@
-include("../utility/norm2_f64.jl")
-
 """
     expectation_value(ψ, O, [environments]) -> val
     expectation_value(ψ, inds => O) -> val

@@ -51,6 +51,7 @@ mutable struct _GemmPlan
     max_dim::Int
     pinned_for_graph::Bool
     pinned_streams::Union{Nothing, Vector{Tuple{UInt64, WeakRef}}}
+    last_used::UInt64
 end
 
 mutable struct _GemmPtrScratch
@@ -60,6 +61,7 @@ mutable struct _GemmPtrScratch
     ptrC::CuVector{UInt64}
     pinned_for_graph::Bool
     pinned_stream::Union{Nothing, WeakRef}
+    last_used::UInt64
 end
 
 mutable struct _GemmScalarEntry
@@ -67,11 +69,14 @@ mutable struct _GemmScalarEntry
     ref::Any
     pinned_for_graph::Bool
     pinned_streams::Union{Nothing, Vector{Tuple{UInt64, WeakRef}}}
+    last_used::UInt64
 end
 
 const _MPSKIT_GEMM_LOCK = ReentrantLock()
+const _MPSKIT_GEMM_LRU_TICK = Ref(UInt64(0))
+@inline _next_gemm_tick_locked!()::UInt64 = (_MPSKIT_GEMM_LRU_TICK[] += UInt64(1))
 const _MPSKIT_GEMM_CACHE = Dict{Any, _GemmPlan}()
-const _MPSKIT_GEMM_CACHE_CAP = 256
+const _MPSKIT_GEMM_CACHE_CAP = 4096
 const _MPSKIT_GEMM_PTR_SCRATCH = Dict{Tuple{UInt, UInt64}, _GemmPtrScratch}()
 const _MPSKIT_GEMM_PTR_CAP = 256
 const _MPSKIT_GEMM_SCALAR_REFS = Dict{Tuple{UInt, DataType, Any}, _GemmScalarEntry}()
@@ -246,7 +251,7 @@ function _ensure_gemm_scalars_seeded!(ctx::CUDA.CuContext, ::Type{T})::Nothing w
             k = (cid, T, vals[i])
             existing = get(_MPSKIT_GEMM_SCALAR_REFS, k, nothing)
             if existing === nothing || !CUDA.CUDACore.isvalid(existing.ctx)
-                _MPSKIT_GEMM_SCALAR_REFS[k] = _GemmScalarEntry(ctx, refs[i], false, nothing)
+                _MPSKIT_GEMM_SCALAR_REFS[k] = _GemmScalarEntry(ctx, refs[i], false, nothing, _next_gemm_tick_locked!())
             end
         end
         push!(_MPSKIT_GEMM_SCALAR_SEEDED, (cid, T))
@@ -266,6 +271,7 @@ function _gemm_scalar_ref(ctx::CUDA.CuContext, ::Type{T}, val::T) where {T <: _G
     hit = lock(_MPSKIT_GEMM_LOCK) do
         e = get(_MPSKIT_GEMM_SCALAR_REFS, key, nothing)
         if e !== nothing && CUDA.CUDACore.isvalid(e.ctx)
+            e.last_used = _next_gemm_tick_locked!()
             capturing && _pin_shared_entry_locked!(e, st, sid)
             return e.ref
         end
@@ -280,7 +286,11 @@ function _gemm_scalar_ref(ctx::CUDA.CuContext, ::Type{T}, val::T) where {T <: _G
     _ensure_gemm_scalars_seeded!(ctx, T)
     hit2 = lock(_MPSKIT_GEMM_LOCK) do
         e = get(_MPSKIT_GEMM_SCALAR_REFS, key, nothing)
-        (e !== nothing && CUDA.CUDACore.isvalid(e.ctx)) ? e.ref : nothing
+        if e !== nothing && CUDA.CUDACore.isvalid(e.ctx)
+            e.last_used = _next_gemm_tick_locked!()
+            return e.ref
+        end
+        return nothing
     end
     hit2 !== nothing && return hit2
     ref = _alloc_on_helper_stream(() -> CUDA.CuRef{T}(vnorm), ctx)
@@ -288,10 +298,11 @@ function _gemm_scalar_ref(ctx::CUDA.CuContext, ::Type{T}, val::T) where {T <: _G
         dgr = _prune_dead_gemm_caches_locked!()
         existing = get(_MPSKIT_GEMM_SCALAR_REFS, key, nothing)
         if existing !== nothing && CUDA.CUDACore.isvalid(existing.ctx)
+            existing.last_used = _next_gemm_tick_locked!()
             return (existing.ref, nothing, dgr)
         end
         ev = _trim_gemm_scalars_locked!(_MPSKIT_GEMM_SCALAR_CAP - 1)
-        _MPSKIT_GEMM_SCALAR_REFS[key] = _GemmScalarEntry(ctx, ref, false, nothing)
+        _MPSKIT_GEMM_SCALAR_REFS[key] = _GemmScalarEntry(ctx, ref, false, nothing, _next_gemm_tick_locked!())
         return (ref, ev, dgr)
     end
     _sync_and_free_gemm_victims!(; scalars = victims, graph_refs = dead_gr)
@@ -306,6 +317,7 @@ function _get_ptr_scratch(ctx::CUDA.CuContext, nl::Int)::_GemmPtrScratch
     hit = lock(_MPSKIT_GEMM_LOCK) do
         ps = get(_MPSKIT_GEMM_PTR_SCRATCH, key, nothing)
         if ps !== nothing && CUDA.CUDACore.isvalid(ps.ctx) && length(ps.ptrA) >= nl
+            ps.last_used = _next_gemm_tick_locked!()
             if capturing
                 ps.pinned_for_graph = true
                 ps.pinned_stream = WeakRef(st)
@@ -328,13 +340,16 @@ function _get_ptr_scratch(ctx::CUDA.CuContext, nl::Int)::_GemmPtrScratch
     pA, pB, pC = _alloc_on_helper_stream(
         () -> (CuVector{UInt64}(undef, cap), CuVector{UInt64}(undef, cap), CuVector{UInt64}(undef, cap)), ctx,
     )
-    fresh = _GemmPtrScratch(ctx, pA, pB, pC, false, nothing)
+    fresh = _GemmPtrScratch(ctx, pA, pB, pC, false, nothing, UInt64(0))
     res, replaced, evicted, discard, dead_gr = lock(_MPSKIT_GEMM_LOCK) do
         dgr = _prune_dead_gemm_caches_locked!()
         existing = get(_MPSKIT_GEMM_PTR_SCRATCH, key, nothing)
         rep = nothing
         if existing !== nothing && CUDA.CUDACore.isvalid(existing.ctx)
-            length(existing.ptrA) >= nl && return (existing, nothing, nothing, fresh, dgr)
+            if length(existing.ptrA) >= nl
+                existing.last_used = _next_gemm_tick_locked!()
+                return (existing, nothing, nothing, fresh, dgr)
+            end
             if _is_entry_pinned(existing)
                 _pin_graph_ref_locked!(
                     existing.ctx, sid, existing.pinned_stream, (existing.ptrA, existing.ptrB, existing.ptrC),
@@ -345,6 +360,7 @@ function _get_ptr_scratch(ctx::CUDA.CuContext, nl::Int)::_GemmPtrScratch
         end
         ev = haskey(_MPSKIT_GEMM_PTR_SCRATCH, key) ? nothing :
             _evict_unpinned_to_cap_locked!(_MPSKIT_GEMM_PTR_SCRATCH, _MPSKIT_GEMM_PTR_CAP - 1, _GemmPtrScratch)
+        fresh.last_used = _next_gemm_tick_locked!()
         _MPSKIT_GEMM_PTR_SCRATCH[key] = fresh
         return (fresh, rep, ev, nothing, dgr)
     end
@@ -364,9 +380,11 @@ function _cache_gemm_plan!(key, plan::_GemmPlan)::_GemmPlan
         dgr = _prune_dead_gemm_caches_locked!()
         existing = get(_MPSKIT_GEMM_CACHE, key, nothing)
         if existing !== nothing && CUDA.CUDACore.isvalid(existing.ctx)
+            existing.last_used = _next_gemm_tick_locked!()
             return (existing, nothing, plan, dgr)
         end
         ev = _evict_unpinned_to_cap_locked!(_MPSKIT_GEMM_CACHE, _MPSKIT_GEMM_CACHE_CAP - 1, _GemmPlan)
+        plan.last_used = _next_gemm_tick_locked!()
         _MPSKIT_GEMM_CACHE[key] = plan
         return (plan, ev, nothing, dgr)
     end

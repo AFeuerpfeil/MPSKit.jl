@@ -625,7 +625,7 @@ end
 
 @inline _worth_graph_capture(alg) = true
 @inline function _worth_graph_capture(alg::Union{KrylovKit.Lanczos, KrylovKit.Arnoldi})
-    return !(alg.maxiter == 1 && alg.krylovdim <= 6)
+    return !(alg.maxiter == 1 && alg.krylovdim <= 8)
 end
 
 @inline MPSKit._can_graph_capture_instance(::Any, ::TensorMap) = true

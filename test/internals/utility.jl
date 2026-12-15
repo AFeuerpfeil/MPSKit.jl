@@ -17,6 +17,7 @@ using MPSKit: PrecomputedDerivative, PrecomputedCDerivative, PrecomputedACDeriva
     apply_into_scratch, graph_captured_operator, release!, in_scratch
 using MatrixAlgebraKit: TruncatedAlgorithm, truncrank
 using TensorKit
+using BlockTensorKit: BlockTensorMap, SumSpace, nonzero_values
 using VectorInterface: One, Zero, scale!
 using Random
 
@@ -735,5 +736,64 @@ end
         ψ_f32 = FiniteMPS(randn, Float32, 4, physicalspace(H_f32, 1), ℂ^4)
         ψ_bug, _, _ = timestep(ψ_f32, H_f32, 0.0f0, 0.05f0, BUG())
         @test isfinite(real(expectation_value(ψ_bug, H_f32)))
+
+        # Float32 / ComplexF32 DMRG & DMRG2 with verbosity = 4 (loginit!/logiter!/logfinish!/logcancel!)
+        # and right-sweep project_complement_right! across Trivial, U1Irrep, SU2Irrep
+        function _heis_f32_ham(::Type{T}, ::Type{Trivial}, L::Int) where {T}
+            P = ℂ^2
+            h = zeros(T, 2, 2, 2, 2)
+            h[1, 1, 1, 1] = T(0.25); h[2, 2, 2, 2] = T(0.25)
+            h[1, 2, 1, 2] = T(-0.25); h[2, 1, 2, 1] = T(-0.25)
+            h[1, 2, 2, 1] = T(0.5); h[2, 1, 1, 2] = T(0.5)
+            ht = TensorMap(h, P ⊗ P ← P ⊗ P)
+            return FiniteMPOHamiltonian(fill(P, L), (i, i + 1) => ht for i in 1:(L - 1)), P
+        end
+        function _heis_f32_ham(::Type{T}, ::Type{U1Irrep}, L::Int) where {T}
+            P = U1Space(-1 // 2 => 1, 1 // 2 => 1)
+            h = zeros(T, P ⊗ P ← P ⊗ P)
+            block(h, U1Irrep(1)) .= T(0.25); block(h, U1Irrep(-1)) .= T(0.25)
+            b0 = block(h, U1Irrep(0))
+            b0[1, 1] = T(-0.25); b0[2, 2] = T(-0.25); b0[1, 2] = T(0.5); b0[2, 1] = T(0.5)
+            return FiniteMPOHamiltonian(fill(P, L), (i, i + 1) => h for i in 1:(L - 1)), P
+        end
+        function _heis_f32_ham(::Type{T}, ::Type{SU2Irrep}, L::Int) where {T}
+            P = Rep[SU₂](1 // 2 => 1)
+            h = zeros(T, P ⊗ P ← P ⊗ P)
+            block(h, SU2Irrep(0)) .= T(-0.75); block(h, SU2Irrep(1)) .= T(0.25)
+            return FiniteMPOHamiltonian(fill(P, L), (i, i + 1) => h for i in 1:(L - 1)), P
+        end
+        # Exact singlet ground-state energy of L=4 OBC spin-1/2 Heisenberg chain ∑ Sᵢ⋅Sᵢ₊₁
+        E_ref_heis4 = -(0.75 + sqrt(3.0) / 2)
+        for (T, sym, V_sym) in (
+                (Float32, Trivial, ℂ^4),
+                (ComplexF32, U1Irrep, U1Space(-1 => 1, -1 // 2 => 2, 0 => 2, 1 // 2 => 2, 1 => 1)),
+                (Float32, SU2Irrep, Rep[SU₂](0 => 2, 1 // 2 => 2, 1 => 1)),
+            )
+            H_sym, P_sym = _heis_f32_ham(T, sym, 4)
+            ψ0_s = FiniteMPS(randn, T, 4, P_sym, V_sym)
+            ψ_c, _, _ = find_groundstate(
+                copy(ψ0_s), H_sym,
+                DMRG2(; trunc = truncrank(8), tol = 1.0f-5, maxiter = 8, verbosity = 4),
+            )
+            @test isapprox(Float64(real(expectation_value(ψ_c, H_sym))), E_ref_heis4; atol = 5.0e-4)
+            # Non-converging 1-sweep path exercises logcancel! at verbosity = 4
+            _, _, info_nc = find_groundstate(
+                copy(ψ0_s), H_sym,
+                DMRG2(; trunc = truncrank(8), tol = 1.0f-9, maxiter = 1, verbosity = 4),
+            )
+            @test info_nc.numiter == 1
+        end
+        # 1-site DMRG verbosity = 4 on Float32
+        ψ_d1, _, _ = find_groundstate(copy(ψ_f32), H_f32, DMRG(; tol = 1.0f-4, maxiter = 2, verbosity = 4))
+        @test isfinite(real(expectation_value(ψ_d1, H_f32)))
+
+        # _tensor_norm2_f64 on AbstractBlockTensorMap (overflow-safe Float32 accumulation)
+        Vsum = SumSpace(ℂ^3, ℂ^2)
+        bt32 = BlockTensorMap(randn(rng, Float32, Vsum ← Vsum))
+        bt32_big = bt32 * 1.0f25
+        n2_big = MPSKit._tensor_norm2_f64(bt32_big)
+        n2_ref = sum(b -> Float64(norm(TensorMap(Float64.(b.data), space(b))))^2, nonzero_values(bt32)) * 1.0e50
+        @test isfinite(n2_big)
+        @test isapprox(n2_big, n2_ref; rtol = 1.0e-5)
     end
 end
