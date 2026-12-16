@@ -252,21 +252,32 @@ include("algorithms/linear_solve/flinear_solve.jl")
 include("utility/show.jl")
 
 @setup_workload begin
-    P_u1 = U1Space(-1 => 1, 1 => 1)
-    D_u1 = U1Space(-1 => 1, 0 => 2, 1 => 1)
-    h2_u1 = randn(ComplexF64, P_u1 ⊗ P_u1 ← P_u1 ⊗ P_u1)
-    h2_u1 = (h2_u1 + h2_u1') / 2
-    H_u1 = FiniteMPOHamiltonian(fill(P_u1, 4), (i, i + 1) => h2_u1 for i in 1:3)
-    ψ_u1 = FiniteMPS(randn, ComplexF64, 4, P_u1, D_u1)
-    envs_u1 = environments(ψ_u1, H_u1, ψ_u1; storage = MemoryStorage())
+    P_u1 = U1Space(0 => 1, 1 => 1)
+    D_u1 = U1Space(0 => 1, 1 => 2, 2 => 1)
+    R_u1 = U1Space(2 => 1)
+    pairs_nnn = ((1, 2), (2, 3), (3, 4), (1, 3), (2, 4), (1, 4))
+    h2_c = randn(ComplexF64, P_u1 ⊗ P_u1 ← P_u1 ⊗ P_u1)
+    h2_c = (h2_c + h2_c') / 2
+    H_c = FiniteMPOHamiltonian(fill(P_u1, 4), p => h2_c for p in pairs_nnn)
+    ψ_c = FiniteMPS(randn, ComplexF64, 4, P_u1, D_u1; right = R_u1)
     @compile_workload begin
         ψ_d2, envs_d2, _ = find_groundstate(
-            ψ_u1, H_u1, DMRG2(; trunc = truncrank(3), maxiter = 1, verbosity = 0), envs_u1
+            ψ_c, H_c, DMRG2(; trunc = truncrank(4), maxiter = 1, verbosity = 0)
         )
-        ϕ_u1 = LeftGaugedQP(rand, ψ_d2, ψ_d2; sector = U1Irrep(0))
-        E_u1 = effective_excitation_renormalization_energy(H_u1, ϕ_u1, envs_d2, envs_d2)
-        Heff_u1 = EffectiveExcitationHamiltonian(H_u1, envs_d2, envs_d2, E_u1; storage = MemoryStorage())
-        Heff_u1(ϕ_u1; scheduler = SerialScheduler())
+        ψ_d1, _, _ = find_groundstate(
+            ψ_d2, H_c, DMRG(; maxiter = 1, verbosity = 0), envs_d2
+        )
+        envs_mem = environments(ψ_d1, H_c, ψ_d1; storage = MemoryStorage())
+        ψ_mem, envs_mem, _ = find_groundstate(
+            ψ_d1, H_c, DMRG2(; trunc = truncrank(4), maxiter = 1, verbosity = 0), envs_mem
+        )
+        Defaults.set_scheduler!(DynamicScheduler())
+        for sec in (U1Irrep(0), U1Irrep(1))
+            ϕ_u1 = LeftGaugedQP(rand, ψ_mem, ψ_mem; sector = sec)
+            E_u1 = effective_excitation_renormalization_energy(H_c, ϕ_u1, envs_mem, envs_mem)
+            Heff_u1 = EffectiveExcitationHamiltonian(H_c, envs_mem, envs_mem, E_u1; storage = MemoryStorage())
+            Heff_u1(ϕ_u1)
+        end
     end
 end
 
