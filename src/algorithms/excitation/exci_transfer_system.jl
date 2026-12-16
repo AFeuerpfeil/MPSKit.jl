@@ -12,7 +12,11 @@ function _exci_transfer_step_left(cur, W::JordanMPOTensor, A, Ab, src_range, dst
             K = CartesianIndex(j, 1, 1, k)
             haskey(W, K) || continue
             O, c = _jordan_entry(W, K)
-            transfer_left!(dst, cur[j_idx], O, A, Ab, α * c, written ? One() : Zero(); backend, allocator)
+            if written
+                transfer_left!(dst, cur[j_idx], O, A, Ab, α * c, One(); backend, allocator)
+            else
+                transfer_left!(dst, cur[j_idx], O, A, Ab, α * c, Zero(); backend, allocator)
+            end
             written = true
         end
         written || zerovector!(dst)
@@ -34,7 +38,11 @@ function _exci_transfer_step_right(cur, W::JordanMPOTensor, A, Ab, src_range, ds
             K = CartesianIndex(k, 1, 1, j)
             haskey(W, K) || continue
             O, c = _jordan_entry(W, K)
-            transfer_right!(dst, cur[j_idx], O, A, Ab, α * c, written ? One() : Zero(); backend, allocator)
+            if written
+                transfer_right!(dst, cur[j_idx], O, A, Ab, α * c, One(); backend, allocator)
+            else
+                transfer_right!(dst, cur[j_idx], O, A, Ab, α * c, Zero(); backend, allocator)
+            end
             written = true
         end
         written || zerovector!(dst)
@@ -85,7 +93,11 @@ function left_excitation_transfer_system(
                 K = CartesianIndex(j, 1, 1, i)
                 haskey(W, K) || continue
                 O, c = _jordan_entry(W, K)
-                transfer_left!(start, cur[j_idx], O, AR[len], AL[len], phase * c, written ? One() : Zero(); backend, allocator)
+                if written
+                    transfer_left!(start, cur[j_idx], O, AR[len], AL[len], phase * c, One(); backend, allocator)
+                else
+                    transfer_left!(start, cur[j_idx], O, AR[len], AL[len], phase * c, Zero(); backend, allocator)
+                end
                 written = true
             end
             written || zerovector!(start)
@@ -161,7 +173,11 @@ function right_excitation_transfer_system(
                 K = CartesianIndex(i, 1, 1, j)
                 haskey(W, K) || continue
                 O, c = _jordan_entry(W, K)
-                transfer_right!(start, cur[j_idx], O, AL[1], AR[1], phase * c, written ? One() : Zero(); backend, allocator)
+                if written
+                    transfer_right!(start, cur[j_idx], O, AL[1], AR[1], phase * c, One(); backend, allocator)
+                else
+                    transfer_right!(start, cur[j_idx], O, AL[1], AR[1], phase * c, Zero(); backend, allocator)
+                end
                 written = true
             end
             written || zerovector!(start)

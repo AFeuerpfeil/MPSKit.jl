@@ -24,7 +24,9 @@ function transfer_left!(
     ) where {S}
     _check_braiding_spaces(Val(:left), x, O, A, Ab)
     backend_eff = backend isa DefaultBackend ? _with_cached_cutensor(backend, A) : backend
-    if BraidingStyle(sectortype(S)) isa Bosonic || !O.adjoint
+    if BraidingStyle(sectortype(S)) isa Bosonic
+        return @_tensor_inplace backend_eff allocator α β y[-1 -2; -3] := x[1 -2; 4] * A[4 3; -3] * conj(Ab[1 3; -1])
+    elseif !O.adjoint
         return @_plansor_inplace backend_eff allocator α β y[-1 -2; -3] := x[1 2; 4] * A[4 5; -3] * τ[2 3; 5 -2] * conj(Ab[1 3; -1])
     else
         return @_plansor_inplace backend_eff allocator α β y[-1 -2; -3] := x[1 2; 4] * A[4 5; -3] * τ'[2 3; 5 -2] * conj(Ab[1 3; -1])
@@ -39,7 +41,9 @@ function transfer_right!(
     ) where {S}
     _check_braiding_spaces(Val(:right), v, O, A, Ab)
     backend_eff = backend isa DefaultBackend ? _with_cached_cutensor(backend, A) : backend
-    if BraidingStyle(sectortype(S)) isa Bosonic || !O.adjoint
+    if BraidingStyle(sectortype(S)) isa Bosonic
+        return @_tensor_inplace backend_eff allocator α β y[-1 -2; -3] := A[-1 4; 1] * v[1 -2; 5] * conj(Ab[-3 4; 5])
+    elseif !O.adjoint
         return @_plansor_inplace backend_eff allocator α β y[-1 -2; -3] := A[-1 2; 1] * v[1 3; 5] * τ[-2 4; 2 3] * conj(Ab[-3 4; 5])
     else
         return @_plansor_inplace backend_eff allocator α β y[-1 -2; -3] := A[-1 2; 1] * v[1 3; 5] * τ'[-2 4; 2 3] * conj(Ab[-3 4; 5])
@@ -55,7 +59,9 @@ function transfer_left!(
     ) where {S}
     _check_braiding_spaces(Val(:left), v, O, A, Ab)
     backend_eff = backend isa DefaultBackend ? _with_cached_cutensor(backend, A) : backend
-    if BraidingStyle(sectortype(S)) isa Bosonic || !O.adjoint
+    if BraidingStyle(sectortype(S)) isa Bosonic
+        return @_tensor_inplace backend_eff allocator α β y[-1 -2; -3 -4] := v[4 -2; 1] * A[1 5; -3 -4] * conj(Ab[4 5; -1])
+    elseif !O.adjoint
         return @_plansor_inplace backend_eff allocator α β y[-1 -2; -3 -4] := v[4 2; 1] * A[1 3; -3 -4] * τ[2 5; 3 -2] * conj(Ab[4 5; -1])
     else
         return @_plansor_inplace backend_eff allocator α β y[-1 -2; -3 -4] := v[4 2; 1] * A[1 3; -3 -4] * τ'[2 5; 3 -2] * conj(Ab[4 5; -1])
@@ -70,7 +76,9 @@ function transfer_right!(
     ) where {S}
     _check_braiding_spaces(Val(:right), v, O, A, Ab)
     backend_eff = backend isa DefaultBackend ? _with_cached_cutensor(backend, A) : backend
-    if BraidingStyle(sectortype(S)) isa Bosonic || !O.adjoint
+    if BraidingStyle(sectortype(S)) isa Bosonic
+        return @_tensor_inplace backend_eff allocator α β y[-1 -2; -3 -4] := A[-1 2; -3 5] * v[5 -2; 1] * conj(Ab[-4 2; 1])
+    elseif !O.adjoint
         return @_plansor_inplace backend_eff allocator α β y[-1 -2; -3 -4] := A[-1 4; -3 5] * v[5 3; 1] * τ[-2 2; 4 3] * conj(Ab[-4 2; 1])
     else
         return @_plansor_inplace backend_eff allocator α β y[-1 -2; -3 -4] := A[-1 4; -3 5] * v[5 3; 1] * τ'[-2 2; 4 3] * conj(Ab[-4 2; 1])
@@ -86,7 +94,9 @@ function transfer_left!(
     ) where {S}
     _check_braiding_spaces(Val(:left), v, O, A, Ab)
     backend_eff = backend isa DefaultBackend ? _with_cached_cutensor(backend, A) : backend
-    if BraidingStyle(sectortype(S)) isa Bosonic || !O.adjoint
+    if BraidingStyle(sectortype(S)) isa Bosonic
+        return @_tensor_inplace backend_eff allocator α β y[-1 -2; -3 -4] := v[4 -2; -3 1] * A[1 5; -4] * conj(Ab[4 5; -1])
+    elseif !O.adjoint
         return @_plansor_inplace backend_eff allocator α β y[-1 -2; -3 -4] := v[4 2; -3 1] * A[1 3; -4] * τ[2 5; 3 -2] * conj(Ab[4 5; -1])
     else
         return @_plansor_inplace backend_eff allocator α β y[-1 -2; -3 -4] := v[4 2; -3 1] * A[1 3; -4] * τ'[2 5; 3 -2] * conj(Ab[4 5; -1])
@@ -101,7 +111,9 @@ function transfer_right!(
     ) where {S}
     _check_braiding_spaces(Val(:right), v, O, A, Ab)
     backend_eff = backend isa DefaultBackend ? _with_cached_cutensor(backend, A) : backend
-    if BraidingStyle(sectortype(S)) isa Bosonic || !O.adjoint
+    if BraidingStyle(sectortype(S)) isa Bosonic
+        return @_tensor_inplace backend_eff allocator α β y[-1 -2; -3 -4] := A[-1 2; 5] * v[5 -2; -3 1] * conj(Ab[-4 2; 1])
+    elseif !O.adjoint
         return @_plansor_inplace backend_eff allocator α β y[-1 -2; -3 -4] := A[-1 4; 5] * v[5 3; -3 1] * τ[-2 2; 4 3] * conj(Ab[-4 2; 1])
     else
         return @_plansor_inplace backend_eff allocator α β y[-1 -2; -3 -4] := A[-1 4; 5] * v[5 3; -3 1] * τ'[-2 2; 4 3] * conj(Ab[-4 2; 1])
@@ -217,16 +229,22 @@ function _jordan_transfer_general!(
     f! = dir === :left ? transfer_left! : transfer_right!
     for (I, o) in nonzero_pairs(O.tensors)
         s, k = dir === :left ? (I[1], I[4]) : (I[4], I[1])
-        β_k = @inbounds written[k] ? One() : β
-        f!(y[k], x[s], o, A, Ab, α, β_k; backend, allocator)
+        if @inbounds written[k]
+            f!(y[k], x[s], o, A, Ab, α, One(); backend, allocator)
+        else
+            f!(y[k], x[s], o, A, Ab, α, β; backend, allocator)
+        end
         @inbounds written[k] = true
     end
     for (K, c) in O.scalars
         iszero(c) && continue
         s, k = dir === :left ? (K[1], K[4]) : (K[4], K[1])
         o = similar_braidingtensor(O, eachspace(O)[K])
-        β_k = @inbounds written[k] ? One() : β
-        f!(y[k], x[s], o, A, Ab, α * c, β_k; backend, allocator)
+        if @inbounds written[k]
+            f!(y[k], x[s], o, A, Ab, α * c, One(); backend, allocator)
+        else
+            f!(y[k], x[s], o, A, Ab, α * c, β; backend, allocator)
+        end
         @inbounds written[k] = true
     end
     for k in 1:n_dst

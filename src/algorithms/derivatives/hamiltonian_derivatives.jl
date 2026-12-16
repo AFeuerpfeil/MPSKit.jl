@@ -315,33 +315,42 @@ end
 # -------
 # Terms that start before the window act on `xL`, the ket with the not-started left
 # environment applied, and terms that finish within it on `xR`, with the finished right one.
-function _apply_boundaries(GL_I, x::MPSTensor, GR_E, backend, allocator)
-    ismissing(GL_I) && ismissing(GR_E) && return x, x
-    xL = if ismissing(GL_I)
-        x
-    else
-        @plansor backend = backend allocator = allocator xL[-1 -2; -3] := GL_I[-1; 1] * x[1 -2; -3]
-    end
-    xR = if ismissing(GR_E)
-        x
-    else
-        @plansor backend = backend allocator = allocator xR[-1 -2; -3] := x[-1 -2; 1] * GR_E[-3; 1]
-    end
-    return xL, xR
+@noinline function _apply_left_boundary_bosonic(GL_I, x::MPSTensor, backend, allocator)
+    return @tensor backend = backend allocator = allocator xL[-1 -2; -3] := GL_I[-1; 1] * x[1 -2; -3]
 end
-function _apply_boundaries(GL_I, x::MPOTensor, GR_E, backend, allocator)
+@noinline function _apply_left_boundary_planar(GL_I, x::MPSTensor, backend, allocator)
+    return @plansor backend = backend allocator = allocator xL[-1 -2; -3] := GL_I[-1; 1] * x[1 -2; -3]
+end
+@noinline function _apply_right_boundary_bosonic(x::MPSTensor, GR_E, backend, allocator)
+    return @tensor backend = backend allocator = allocator xR[-1 -2; -3] := x[-1 -2; 1] * GR_E[-3; 1]
+end
+@noinline function _apply_right_boundary_planar(x::MPSTensor, GR_E, backend, allocator)
+    return @plansor backend = backend allocator = allocator xR[-1 -2; -3] := x[-1 -2; 1] * GR_E[-3; 1]
+end
+@noinline function _apply_left_boundary_bosonic(GL_I, x::MPOTensor, backend, allocator)
+    return @tensor backend = backend allocator = allocator xL[-1 -2; -3 -4] := GL_I[-1; 1] * x[1 -2; -3 -4]
+end
+@noinline function _apply_left_boundary_planar(GL_I, x::MPOTensor, backend, allocator)
+    return @plansor backend = backend allocator = allocator xL[-1 -2; -3 -4] := GL_I[-1; 1] * x[1 -2; -3 -4]
+end
+@noinline function _apply_right_boundary_bosonic(x::MPOTensor, GR_E, backend, allocator)
+    return @tensor backend = backend allocator = allocator xR[-1 -2; -3 -4] := x[-1 -2; 1 -4] * GR_E[-3; 1]
+end
+@noinline function _apply_right_boundary_planar(x::MPOTensor, GR_E, backend, allocator)
+    return @plansor backend = backend allocator = allocator xR[-1 -2; -3 -4] := x[-1 -2; 1 -4] * GR_E[-3; 1]
+end
+
+function _apply_boundaries(GL_I, x::Union{MPSTensor, MPOTensor}, GR_E, backend, allocator)
     ismissing(GL_I) && ismissing(GR_E) && return x, x
-    xL = if ismissing(GL_I)
-        x
+    if BraidingStyle(sectortype(x)) isa Bosonic
+        xL = ismissing(GL_I) ? x : _apply_left_boundary_bosonic(GL_I, x, backend, allocator)
+        xR = ismissing(GR_E) ? x : _apply_right_boundary_bosonic(x, GR_E, backend, allocator)
+        return xL, xR
     else
-        @plansor backend = backend allocator = allocator xL[-1 -2; -3 -4] := GL_I[-1; 1] * x[1 -2; -3 -4]
+        xL = ismissing(GL_I) ? x : _apply_left_boundary_planar(GL_I, x, backend, allocator)
+        xR = ismissing(GR_E) ? x : _apply_right_boundary_planar(x, GR_E, backend, allocator)
+        return xL, xR
     end
-    xR = if ismissing(GR_E)
-        x
-    else
-        @plansor backend = backend allocator = allocator xR[-1 -2; -3 -4] := x[-1 -2; 1 -4] * GR_E[-3; 1]
-    end
-    return xL, xR
 end
 # The output lives on the bra, whose virtual spaces are those of `xL` on the left and `xR` on the right.
 _zero_output(x, xL, xR) = xL === xR ? zerovector(x) : zerovector!(similar(x, codomain(xL) ← domain(xR)))
@@ -361,63 +370,234 @@ _boundary(G, t, i) = ismissing(G) ? TensorKit.id(storagetype(t), space(t, i)) : 
 (H::JordanMPO_AC_Hamiltonian)(x::MPSTensor) = _jordan_apply(H, x, nothing)
 apply_into_scratch(H::JordanMPO_AC_Hamiltonian, x::MPSTensor, out) = _jordan_apply(H, x, out)
 
+@noinline function _jordan_ac_D_bosonic!(y, xLR, D, backend, allocator)
+    @tensor backend = backend allocator = allocator y[-1 -2; -3] += xLR[-1 1; -3] * D[-2; 1]
+    return y
+end
+@noinline function _jordan_ac_E_bosonic!(y, xR, E, backend, allocator)
+    @tensor backend = backend allocator = allocator y[-1 -2; -3] += E[-1; 1] * xR[1 -2; -3]
+    return y
+end
+@noinline function _jordan_ac_I_bosonic!(y, xL, I, backend, allocator)
+    @tensor backend = backend allocator = allocator y[-1 -2; -3] += xL[-1 -2; 1] * I[1; -3]
+    return y
+end
+@noinline function _jordan_ac_C_perm!(y, xL, C_perm, backend, allocator)
+    @tensor backend = backend allocator = allocator y[-1 -2; -3] += xL[-1 2; 1] * C_perm[2 1; -2 -3]
+    return y
+end
+@noinline function _jordan_ac_C_bosonic!(y, xL, C, backend, allocator)
+    @tensor backend = backend allocator = allocator y[-1 -2; -3] += xL[-1 2; 1] * C[-2 -3; 2 1]
+    return y
+end
+@noinline function _jordan_ac_B_bosonic!(y, xR, B, backend, allocator)
+    @tensor backend = backend allocator = allocator y[-1 -2; -3] += B[-1 -2; 1 2] * xR[1 2; -3]
+    return y
+end
+
+@noinline function _jordan_ac_D_planar!(y, xLR, D, backend, allocator)
+    @plansor backend = backend allocator = allocator y[-1 -2; -3] += xLR[-1 1; -3] * D[-2; 1]
+    return y
+end
+@noinline function _jordan_ac_E_planar!(y, xR, E, backend, allocator)
+    @plansor backend = backend allocator = allocator y[-1 -2; -3] += E[-1; 1] * xR[1 -2; -3]
+    return y
+end
+@noinline function _jordan_ac_I_planar!(y, xL, I, backend, allocator)
+    @plansor backend = backend allocator = allocator y[-1 -2; -3] += xL[-1 -2; 1] * I[1; -3]
+    return y
+end
+@noinline function _jordan_ac_C_planar!(y, xL, C, backend, allocator)
+    @plansor backend = backend allocator = allocator y[-1 -2; -3] += xL[-1 2; 1] * C[-2 -3; 2 1]
+    return y
+end
+@noinline function _jordan_ac_B_planar!(y, xR, B, backend, allocator)
+    @plansor backend = backend allocator = allocator y[-1 -2; -3] += B[-1 -2; 1 2] * xR[1 2; -3]
+    return y
+end
+
 # `out` is either `nothing` (allocate the output on the heap) or the allocator to take it from;
 # the output is allocated before any of the contractions below take their scratch checkpoints
 function _jordan_apply(H::JordanMPO_AC_Hamiltonian, x::MPSTensor, out)
+    return BraidingStyle(sectortype(x)) isa Bosonic ?
+        _jordan_apply_bosonic(H, x, out) :
+        _jordan_apply_planar(H, x, out)
+end
+
+function _jordan_apply_bosonic(H::JordanMPO_AC_Hamiltonian, x::MPSTensor, out)
     backend, allocator = H.backend, H.allocator
-    xL, xR = _apply_boundaries(H.GL_I, x, H.GR_E, backend, allocator)
+    xL = ismissing(H.GL_I) ? x : _apply_left_boundary_bosonic(H.GL_I, x, backend, allocator)
+    xR = ismissing(H.GR_E) ? x : _apply_right_boundary_bosonic(x, H.GR_E, backend, allocator)
     y = ismissing(H.A) ? _zero_output(x, xL, xR, out) : _apply_bulk(H.A, x, out)
 
     if !ismissing(H.D)
-        xLR = last(_apply_boundaries(missing, xL, H.GR_E, backend, allocator))
-        @plansor backend = backend allocator = allocator y[-1 -2; -3] += xLR[-1 1; -3] * H.D[-2; 1]
+        xLR = ismissing(H.GR_E) ? xL : _apply_right_boundary_bosonic(xL, H.GR_E, backend, allocator)
+        _jordan_ac_D_bosonic!(y, xLR, H.D, backend, allocator)
     end
-    ismissing(H.E) || @plansor backend = backend allocator = allocator y[-1 -2; -3] += H.E[-1; 1] * xR[1 -2; -3]
-    ismissing(H.I) || @plansor backend = backend allocator = allocator y[-1 -2; -3] += xL[-1 -2; 1] * H.I[1; -3]
+    ismissing(H.E) || _jordan_ac_E_bosonic!(y, xR, H.E, backend, allocator)
+    ismissing(H.I) || _jordan_ac_I_bosonic!(y, xL, H.I, backend, allocator)
     if !ismissing(H._C_perm)
-        C_perm = H._C_perm
-        @tensor backend = backend allocator = allocator y[-1 -2; -3] += xL[-1 2; 1] * C_perm[2 1; -2 -3]
+        _jordan_ac_C_perm!(y, xL, H._C_perm, backend, allocator)
     elseif !ismissing(H.C)
-        @plansor backend = backend allocator = allocator y[-1 -2; -3] += xL[-1 2; 1] * H.C[-2 -3; 2 1]
+        _jordan_ac_C_bosonic!(y, xL, H.C, backend, allocator)
     end
-    ismissing(H.B) || @plansor backend = backend allocator = allocator y[-1 -2; -3] += H.B[-1 -2; 1 2] * xR[1 2; -3]
+    ismissing(H.B) || _jordan_ac_B_bosonic!(y, xR, H.B, backend, allocator)
+    return y
+end
 
+function _jordan_apply_planar(H::JordanMPO_AC_Hamiltonian, x::MPSTensor, out)
+    backend, allocator = H.backend, H.allocator
+    xL = ismissing(H.GL_I) ? x : _apply_left_boundary_planar(H.GL_I, x, backend, allocator)
+    xR = ismissing(H.GR_E) ? x : _apply_right_boundary_planar(x, H.GR_E, backend, allocator)
+    y = ismissing(H.A) ? _zero_output(x, xL, xR, out) : _apply_bulk(H.A, x, out)
+
+    if !ismissing(H.D)
+        xLR = ismissing(H.GR_E) ? xL : _apply_right_boundary_planar(xL, H.GR_E, backend, allocator)
+        _jordan_ac_D_planar!(y, xLR, H.D, backend, allocator)
+    end
+    ismissing(H.E) || _jordan_ac_E_planar!(y, xR, H.E, backend, allocator)
+    ismissing(H.I) || _jordan_ac_I_planar!(y, xL, H.I, backend, allocator)
+    ismissing(H.C) || _jordan_ac_C_planar!(y, xL, H.C, backend, allocator)
+    ismissing(H.B) || _jordan_ac_B_planar!(y, xR, H.B, backend, allocator)
     return y
 end
 
 (H::JordanMPO_AC2_Hamiltonian)(x::MPOTensor) = _jordan_apply(H, x, nothing)
 apply_into_scratch(H::JordanMPO_AC2_Hamiltonian, x::MPOTensor, out) = _jordan_apply(H, x, out)
 
-function _jordan_apply(H::JordanMPO_AC2_Hamiltonian, x::MPOTensor, out)
-    backend, allocator = H.backend, H.allocator
-    xL, xR = _apply_boundaries(H.GL_I, x, H.GR_E, backend, allocator)
-    y = ismissing(H.AA) ? _zero_output(x, xL, xR, out) : _apply_bulk(H.AA, x, out)
-    xLR = if ismissing(H.ID) && ismissing(H.CB) && ismissing(H.DE)
-        x
-    else
-        last(_apply_boundaries(missing, xL, H.GR_E, backend, allocator))
-    end
+@noinline function _jordan_ac2_II_bosonic!(y, xL, II, backend, allocator)
+    @tensor backend = backend allocator = allocator y[-1 -2; -3 -4] += xL[-1 -2; 1 -4] * II[-3; 1]
+    return y
+end
+@noinline function _jordan_ac2_IC_bosonic!(y, xL, IC, backend, allocator)
+    @tensor backend = backend allocator = allocator y[-1 -2; -3 -4] += xL[-1 -2; 1 2] * IC[-4 -3; 2 1]
+    return y
+end
+@noinline function _jordan_ac2_ID_bosonic!(y, xLR, ID, backend, allocator)
+    @tensor backend = backend allocator = allocator y[-1 -2; -3 -4] += xLR[-1 -2; -3 1] * ID[-4; 1]
+    return y
+end
+@noinline function _jordan_ac2_CB_bosonic!(y, xLR, CB, backend, allocator)
+    @tensor backend = backend allocator = allocator y[-1 -2; -3 -4] += xLR[-1 1; -3 2] * CB[-2 -4; 1 2]
+    return y
+end
+@noinline function _jordan_ac2_CA_perm!(y, xL, CA_perm, backend, allocator)
+    @tensor backend = backend allocator = allocator y[-1 -2; -3 -4] += xL[-1 1; 3 2] * CA_perm[1 3 2; -2 -3 -4]
+    return y
+end
+@noinline function _jordan_ac2_CA_bosonic!(y, xL, CA, backend, allocator)
+    @tensor backend = backend allocator = allocator y[-1 -2; -3 -4] += xL[-1 1; 3 2] * CA[-2 -4 -3; 1 2 3]
+    return y
+end
+@noinline function _jordan_ac2_AB_perm!(y, xR, AB_perm, backend, allocator)
+    @tensor backend = backend allocator = allocator y[-1 -2; -3 -4] += xR[1 2; -3 3] * AB_perm[1 2 3; -1 -2 -4]
+    return y
+end
+@noinline function _jordan_ac2_AB_bosonic!(y, xR, AB, backend, allocator)
+    @tensor backend = backend allocator = allocator y[-1 -2; -3 -4] += xR[1 2; -3 3] * AB[-1 -2 -4; 1 2 3]
+    return y
+end
+@noinline function _jordan_ac2_BE_bosonic!(y, xR, BE, backend, allocator)
+    @tensor backend = backend allocator = allocator y[-1 -2; -3 -4] += xR[1 2; -3 -4] * BE[-1 -2; 1 2]
+    return y
+end
+@noinline function _jordan_ac2_DE_bosonic!(y, xLR, DE, backend, allocator)
+    @tensor backend = backend allocator = allocator y[-1 -2; -3 -4] += xLR[-1 1; -3 -4] * DE[-2; 1]
+    return y
+end
+@noinline function _jordan_ac2_EE_bosonic!(y, xR, EE, backend, allocator)
+    @tensor backend = backend allocator = allocator y[-1 -2; -3 -4] += xR[1 -2; -3 -4] * EE[-1; 1]
+    return y
+end
 
-    ismissing(H.II) || @plansor backend = backend allocator = allocator y[-1 -2; -3 -4] += xL[-1 -2; 1 -4] * H.II[-3; 1]
-    ismissing(H.IC) || @plansor backend = backend allocator = allocator y[-1 -2; -3 -4] += xL[-1 -2; 1 2] * H.IC[-4 -3; 2 1]
-    ismissing(H.ID) || @plansor backend = backend allocator = allocator y[-1 -2; -3 -4] += xLR[-1 -2; -3 1] * H.ID[-4; 1]
-    ismissing(H.CB) || @plansor backend = backend allocator = allocator y[-1 -2; -3 -4] += xLR[-1 1; -3 2] * H.CB[-2 -4; 1 2]
+@noinline function _jordan_ac2_II_planar!(y, xL, II, backend, allocator)
+    @plansor backend = backend allocator = allocator y[-1 -2; -3 -4] += xL[-1 -2; 1 -4] * II[-3; 1]
+    return y
+end
+@noinline function _jordan_ac2_IC_planar!(y, xL, IC, backend, allocator)
+    @plansor backend = backend allocator = allocator y[-1 -2; -3 -4] += xL[-1 -2; 1 2] * IC[-4 -3; 2 1]
+    return y
+end
+@noinline function _jordan_ac2_ID_planar!(y, xLR, ID, backend, allocator)
+    @plansor backend = backend allocator = allocator y[-1 -2; -3 -4] += xLR[-1 -2; -3 1] * ID[-4; 1]
+    return y
+end
+@noinline function _jordan_ac2_CB_planar!(y, xLR, CB, backend, allocator)
+    @plansor backend = backend allocator = allocator y[-1 -2; -3 -4] += xLR[-1 1; -3 2] * CB[-2 -4; 1 2]
+    return y
+end
+@noinline function _jordan_ac2_CA_planar!(y, xL, CA, backend, allocator)
+    @plansor backend = backend allocator = allocator y[-1 -2; -3 -4] += xL[-1 1; 3 2] * CA[-2 -4 -3; 1 2 3]
+    return y
+end
+@noinline function _jordan_ac2_AB_planar!(y, xR, AB, backend, allocator)
+    @plansor backend = backend allocator = allocator y[-1 -2; -3 -4] += xR[1 2; -3 3] * AB[-1 -2 -4; 1 2 3]
+    return y
+end
+@noinline function _jordan_ac2_BE_planar!(y, xR, BE, backend, allocator)
+    @plansor backend = backend allocator = allocator y[-1 -2; -3 -4] += xR[1 2; -3 -4] * BE[-1 -2; 1 2]
+    return y
+end
+@noinline function _jordan_ac2_DE_planar!(y, xLR, DE, backend, allocator)
+    @plansor backend = backend allocator = allocator y[-1 -2; -3 -4] += xLR[-1 1; -3 -4] * DE[-2; 1]
+    return y
+end
+@noinline function _jordan_ac2_EE_planar!(y, xR, EE, backend, allocator)
+    @plansor backend = backend allocator = allocator y[-1 -2; -3 -4] += xR[1 -2; -3 -4] * EE[-1; 1]
+    return y
+end
+
+function _jordan_apply(H::JordanMPO_AC2_Hamiltonian, x::MPOTensor, out)
+    return BraidingStyle(sectortype(x)) isa Bosonic ?
+        _jordan_apply_bosonic(H, x, out) :
+        _jordan_apply_planar(H, x, out)
+end
+
+function _jordan_apply_bosonic(H::JordanMPO_AC2_Hamiltonian, x::MPOTensor, out)
+    backend, allocator = H.backend, H.allocator
+    xL = ismissing(H.GL_I) ? x : _apply_left_boundary_bosonic(H.GL_I, x, backend, allocator)
+    xR = ismissing(H.GR_E) ? x : _apply_right_boundary_bosonic(x, H.GR_E, backend, allocator)
+    y = ismissing(H.AA) ? _zero_output(x, xL, xR, out) : _apply_bulk(H.AA, x, out)
+    need_xLR = !ismissing(H.ID) || !ismissing(H.CB) || !ismissing(H.DE)
+    xLR = (!need_xLR || ismissing(H.GR_E)) ? xL : _apply_right_boundary_bosonic(xL, H.GR_E, backend, allocator)
+
+    ismissing(H.II) || _jordan_ac2_II_bosonic!(y, xL, H.II, backend, allocator)
+    ismissing(H.IC) || _jordan_ac2_IC_bosonic!(y, xL, H.IC, backend, allocator)
+    ismissing(H.ID) || _jordan_ac2_ID_bosonic!(y, xLR, H.ID, backend, allocator)
+    ismissing(H.CB) || _jordan_ac2_CB_bosonic!(y, xLR, H.CB, backend, allocator)
     if !ismissing(H._CA_perm)
-        CA_perm = H._CA_perm
-        @tensor backend = backend allocator = allocator y[-1 -2; -3 -4] += xL[-1 1; 3 2] * CA_perm[1 3 2; -2 -3 -4]
+        _jordan_ac2_CA_perm!(y, xL, H._CA_perm, backend, allocator)
     elseif !ismissing(H.CA)
-        @plansor backend = backend allocator = allocator y[-1 -2; -3 -4] += xL[-1 1; 3 2] * H.CA[-2 -4 -3; 1 2 3]
+        _jordan_ac2_CA_bosonic!(y, xL, H.CA, backend, allocator)
     end
     if !ismissing(H._AB_perm)
-        AB_perm = H._AB_perm
-        @tensor backend = backend allocator = allocator y[-1 -2; -3 -4] += xR[1 2; -3 3] * AB_perm[1 2 3; -1 -2 -4]
+        _jordan_ac2_AB_perm!(y, xR, H._AB_perm, backend, allocator)
     elseif !ismissing(H.AB)
-        @plansor backend = backend allocator = allocator y[-1 -2; -3 -4] += xR[1 2; -3 3] * H.AB[-1 -2 -4; 1 2 3]
+        _jordan_ac2_AB_bosonic!(y, xR, H.AB, backend, allocator)
     end
-    ismissing(H.BE) || @plansor backend = backend allocator = allocator y[-1 -2; -3 -4] += xR[1 2; -3 -4] * H.BE[-1 -2; 1 2]
-    ismissing(H.DE) || @plansor backend = backend allocator = allocator y[-1 -2; -3 -4] += xLR[-1 1; -3 -4] * H.DE[-2; 1]
-    ismissing(H.EE) || @plansor backend = backend allocator = allocator y[-1 -2; -3 -4] += xR[1 -2; -3 -4] * H.EE[-1; 1]
+    ismissing(H.BE) || _jordan_ac2_BE_bosonic!(y, xR, H.BE, backend, allocator)
+    ismissing(H.DE) || _jordan_ac2_DE_bosonic!(y, xLR, H.DE, backend, allocator)
+    ismissing(H.EE) || _jordan_ac2_EE_bosonic!(y, xR, H.EE, backend, allocator)
+    return y
+end
 
+function _jordan_apply_planar(H::JordanMPO_AC2_Hamiltonian, x::MPOTensor, out)
+    backend, allocator = H.backend, H.allocator
+    xL = ismissing(H.GL_I) ? x : _apply_left_boundary_planar(H.GL_I, x, backend, allocator)
+    xR = ismissing(H.GR_E) ? x : _apply_right_boundary_planar(x, H.GR_E, backend, allocator)
+    y = ismissing(H.AA) ? _zero_output(x, xL, xR, out) : _apply_bulk(H.AA, x, out)
+    need_xLR = !ismissing(H.ID) || !ismissing(H.CB) || !ismissing(H.DE)
+    xLR = (!need_xLR || ismissing(H.GR_E)) ? xL : _apply_right_boundary_planar(xL, H.GR_E, backend, allocator)
+
+    ismissing(H.II) || _jordan_ac2_II_planar!(y, xL, H.II, backend, allocator)
+    ismissing(H.IC) || _jordan_ac2_IC_planar!(y, xL, H.IC, backend, allocator)
+    ismissing(H.ID) || _jordan_ac2_ID_planar!(y, xLR, H.ID, backend, allocator)
+    ismissing(H.CB) || _jordan_ac2_CB_planar!(y, xLR, H.CB, backend, allocator)
+    ismissing(H.CA) || _jordan_ac2_CA_planar!(y, xL, H.CA, backend, allocator)
+    ismissing(H.AB) || _jordan_ac2_AB_planar!(y, xR, H.AB, backend, allocator)
+    ismissing(H.BE) || _jordan_ac2_BE_planar!(y, xR, H.BE, backend, allocator)
+    ismissing(H.DE) || _jordan_ac2_DE_planar!(y, xLR, H.DE, backend, allocator)
+    ismissing(H.EE) || _jordan_ac2_EE_planar!(y, xR, H.EE, backend, allocator)
     return y
 end
 
@@ -461,19 +641,33 @@ end
 function JordanPairData(W1::JordanMPOTensor, W2::JordanMPOTensor, ::Type{M}) where {M}
     # block accessors recompute a fresh `SparseBlockTensorMap` on every access
     A1, B2, C1, A2 = W1.A, W2.B, W1.C, W2.A
+    is_bosonic = BraidingStyle(sectortype(W1)) isa Bosonic
     CB = if nonzero_length(C1) > 0 && nonzero_length(B2) > 0
-        @plansor cb[-1 -2; -3 -4] := C1[-1; -3 1] * B2[1 -2; -4]
-        only(cb)
+        if is_bosonic
+            @tensor cb[-1 -2; -3 -4] := C1[-1; -3 1] * B2[1 -2; -4]
+            only(cb)
+        else
+            @plansor cb[-1 -2; -3 -4] := C1[-1; -3 1] * B2[1 -2; -4]
+            only(cb)
+        end
     else
         missing
     end
     AB = if nonzero_length(A1) > 0 && nonzero_length(B2) > 0
-        @plansor ab[-1 -2 -3; -4 -5] := A1[-1 -2; -4 1] * B2[1 -3; -5]
+        if is_bosonic
+            @tensor ab[-1 -2 -3; -4 -5] := A1[-1 -2; -4 1] * B2[1 -3; -5]
+        else
+            @plansor ab[-1 -2 -3; -4 -5] := A1[-1 -2; -4 1] * B2[1 -3; -5]
+        end
     else
         missing
     end
     CA = if nonzero_length(C1) > 0 && nonzero_length(A2) > 0
-        @plansor ca[-1 -2; -3 -4 -5] := C1[-1; -3 1] * A2[1 -2; -4 -5]
+        if is_bosonic
+            @tensor ca[-1 -2; -3 -4 -5] := C1[-1; -3 1] * A2[1 -2; -4 -5]
+        else
+            @plansor ca[-1 -2; -3 -4 -5] := C1[-1; -3 1] * A2[1 -2; -4 -5]
+        end
     else
         missing
     end
@@ -494,6 +688,10 @@ function _ending(GL, W, backend, allocator)
     WB = W.B
     nonzero_length(WB) > 0 || return missing
     GL2 = GL[2:(end - 1)]
+    if BraidingStyle(sectortype(GL)) isa Bosonic
+        @tensor backend = backend allocator = allocator b[-1 -2; -3 -4] := GL2[-1 1; -3] * WB[1 -2; -4]
+        return only(b)
+    end
     @plansor backend = backend allocator = allocator b[-1 -2; -3 -4] := GL2[-1 1; -3] * WB[1 -2; -4]
     return only(b)
 end
@@ -501,6 +699,10 @@ function _starting(GR, W, backend, allocator)
     WC = W.C
     nonzero_length(WC) > 0 || return missing
     GR2 = GR[2:(end - 1)]
+    if BraidingStyle(sectortype(GR)) isa Bosonic
+        @tensor backend = backend allocator = allocator c[-1 -2; -3 -4] := WC[-1; -3 1] * GR2[-4 1; -2]
+        return only(c)
+    end
     @plansor backend = backend allocator = allocator c[-1 -2; -3 -4] := WC[-1; -3 1] * GR2[-4 1; -2]
     return only(c)
 end
@@ -509,14 +711,17 @@ end
 # one environment, excluding the continuing `A`/`AA` term, with the default backend and
 # allocator. Each onsite, not-started, finished or operator-only term is assigned to one half,
 # and, if `fold`, folded into the largest term of that half that applies to the same boundaries.
-function jordan_hamiltonian_left(::Val{1}, GL, W::JordanMPOTensor, samestate::Bool, fold::Bool, backend, allocator)
-    O1, O2, _ = _jordan_types(GL)
-    GL_I = samestate ? missing : removeunit(GL[1], 2)
-    E = size(W, 1) > 1 ? removeunit(GL[end], 2) : missing
-    # without folding, or without `C` to fold it into, the onsite term stays in this half
-    D = fold && nonzero_length(W.C) > 0 ? missing : _onsite(W)
-    B = _ending(GL, W, backend, allocator)
-    if fold && !ismissing(B)
+function _fold_jordan_ac_left!(B, GL_I, D, E, backend, allocator)
+    if BraidingStyle(sectortype(B)) isa Bosonic
+        if !ismissing(D)
+            GL_I′ = _boundary(GL_I, B, 1)
+            @tensor backend = backend allocator = allocator B[-1 -2; -3 -4] += GL_I′[-1; -3] * D[-2; -4]
+        end
+        if !ismissing(E)
+            Id = id(storagetype(B), space(B, 2))
+            @tensor backend = backend allocator = allocator B[-1 -2; -3 -4] += E[-1; -3] * Id[-2; -4]
+        end
+    else
         if !ismissing(D)
             GL_I′ = _boundary(GL_I, B, 1)
             @plansor backend = backend allocator = allocator B[-1 -2; -3 -4] += GL_I′[-1; -3] * D[-2; -4]
@@ -525,6 +730,42 @@ function jordan_hamiltonian_left(::Val{1}, GL, W::JordanMPOTensor, samestate::Bo
             Id = id(storagetype(B), space(B, 2))
             @plansor backend = backend allocator = allocator B[-1 -2; -3 -4] += E[-1; -3] * Id[-2; -4]
         end
+    end
+    return B
+end
+
+function _fold_jordan_ac_right!(C, GR_E, D, I, backend, allocator)
+    if BraidingStyle(sectortype(C)) isa Bosonic
+        if !ismissing(D)
+            GR_E′ = _boundary(GR_E, C, 2)
+            @tensor backend = backend allocator = allocator C[-1 -2; -3 -4] += D[-1; -3] * GR_E′[-2; -4]
+        end
+        if !ismissing(I)
+            Id = id(storagetype(C), space(C, 1))
+            @tensor backend = backend allocator = allocator C[-1 -2; -3 -4] += Id[-1; -3] * I[-4; -2]
+        end
+    else
+        if !ismissing(D)
+            GR_E′ = _boundary(GR_E, C, 2)
+            @plansor backend = backend allocator = allocator C[-1 -2; -3 -4] += D[-1; -3] * GR_E′[-2; -4]
+        end
+        if !ismissing(I)
+            Id = id(storagetype(C), space(C, 1))
+            @plansor backend = backend allocator = allocator C[-1 -2; -3 -4] += Id[-1; -3] * I[-4; -2]
+        end
+    end
+    return C
+end
+
+function jordan_hamiltonian_left(::Val{1}, GL, W::JordanMPOTensor, samestate::Bool, fold::Bool, backend, allocator)
+    O1, O2, _ = _jordan_types(GL)
+    GL_I = samestate ? missing : removeunit(GL[1], 2)
+    E = size(W, 1) > 1 ? removeunit(GL[end], 2) : missing
+    # without folding, or without `C` to fold it into, the onsite term stays in this half
+    D = fold && nonzero_length(W.C) > 0 ? missing : _onsite(W)
+    B = _ending(GL, W, backend, allocator)
+    if fold && !ismissing(B)
+        _fold_jordan_ac_left!(B, GL_I, D, E, backend, allocator)
         D = E = missing
     end
     return JordanMPO_AC_Hamiltonian{O1, O2, Missing}(D, missing, E, missing, B, missing, GL_I, missing; prepermute = false)
@@ -535,21 +776,59 @@ function jordan_hamiltonian_right(::Val{1}, GR, W::JordanMPOTensor, samestate::B
     I = size(W, 4) > 1 ? removeunit(GR[1], 2) : missing
     C = _starting(GR, W, backend, allocator)
     if fold && !ismissing(C)
-        D = _onsite(W)
-        if !ismissing(D)
-            GR_E′ = _boundary(GR_E, C, 2)
-            @plansor backend = backend allocator = allocator C[-1 -2; -3 -4] += D[-1; -3] * GR_E′[-2; -4]
-        end
-        if !ismissing(I)
-            Id = id(storagetype(C), space(C, 1))
-            @plansor backend = backend allocator = allocator C[-1 -2; -3 -4] += Id[-1; -3] * I[-4; -2]
-        end
+        _fold_jordan_ac_right!(C, GR_E, _onsite(W), I, backend, allocator)
         I = missing
     end
     return JordanMPO_AC_Hamiltonian{O1, O2, Missing}(
         missing, I, missing, C, missing, missing, missing, GR_E;
         prepermute = fold, prepermute_backend = backend, prepermute_allocator = allocator,
     )
+end
+
+function _fold_jordan_ac2_left_ab!(AB, GL_I, CB, BE, DE, EE, backend, allocator)
+    GL_I′ = _boundary(GL_I, AB, 1)
+    Id = id(storagetype(AB), space(AB, 3))
+    if BraidingStyle(sectortype(AB)) isa Bosonic
+        ismissing(CB) || @tensor backend = backend allocator = allocator AB[-1 -2 -3; -4 -5 -6] += GL_I′[-1; -4] * CB[-2 -3; -5 -6]
+        ismissing(BE) || @tensor backend = backend allocator = allocator AB[-1 -2 -3; -4 -5 -6] += BE[-1 -2; -4 -5] * Id[-3; -6]
+        ismissing(DE) || @tensor backend = backend allocator = allocator AB[-1 -2 -3; -4 -5 -6] += GL_I′[-1; -4] * DE[-2; -5] * Id[-3; -6]
+        if !ismissing(EE)
+            Id2 = id(storagetype(AB), space(AB, 2) ⊗ space(AB, 3))
+            @tensor backend = backend allocator = allocator AB[-1 -2 -3; -4 -5 -6] += EE[-1; -4] * Id2[-2 -3; -5 -6]
+        end
+    else
+        ismissing(CB) || @plansor backend = backend allocator = allocator AB[-1 -2 -3; -4 -5 -6] += GL_I′[-1; -4] * CB[-2 -3; -5 -6]
+        ismissing(BE) || @plansor backend = backend allocator = allocator AB[-1 -2 -3; -4 -5 -6] += BE[-1 -2; -4 -5] * Id[-3; -6]
+        ismissing(DE) || @plansor backend = backend allocator = allocator AB[-1 -2 -3; -4 -5 -6] += GL_I′[-1; -4] * DE[-2; -5] * Id[-3; -6]
+        if !ismissing(EE)
+            Id2 = id(storagetype(AB), space(AB, 2) ⊗ space(AB, 3))
+            @plansor backend = backend allocator = allocator AB[-1 -2 -3; -4 -5 -6] += EE[-1; -4] * Id2[-2 -3; -5 -6]
+        end
+    end
+    return AB
+end
+
+function _fold_jordan_ac2_right_ca!(CA, GR_E, CB, IC, ID, II, backend, allocator)
+    GR_E′ = _boundary(GR_E, CA, 3)
+    Id = id(storagetype(CA), space(CA, 1))
+    if BraidingStyle(sectortype(CA)) isa Bosonic
+        ismissing(CB) || @tensor backend = backend allocator = allocator CA[-1 -2 -3; -4 -5 -6] += CB[-1 -2; -4 -5] * GR_E′[-3; -6]
+        ismissing(IC) || @tensor backend = backend allocator = allocator CA[-1 -2 -3; -4 -5 -6] += Id[-1; -4] * IC[-2 -3; -5 -6]
+        ismissing(ID) || @tensor backend = backend allocator = allocator CA[-1 -2 -3; -4 -5 -6] += Id[-1; -4] * ID[-2; -5] * GR_E′[-3; -6]
+        if !ismissing(II)
+            Id2 = id(storagetype(CA), space(CA, 1) ⊗ space(CA, 2))
+            @tensor backend = backend allocator = allocator CA[-1 -2 -3; -4 -5 -6] += Id2[-1 -2; -4 -5] * II[-3; -6]
+        end
+    else
+        ismissing(CB) || @plansor backend = backend allocator = allocator CA[-1 -2 -3; -4 -5 -6] += CB[-1 -2; -4 -5] * GR_E′[-3; -6]
+        ismissing(IC) || @plansor backend = backend allocator = allocator CA[-1 -2 -3; -4 -5 -6] += Id[-1; -4] * IC[-2 -3; -5 -6]
+        ismissing(ID) || @plansor backend = backend allocator = allocator CA[-1 -2 -3; -4 -5 -6] += Id[-1; -4] * ID[-2; -5] * GR_E′[-3; -6]
+        if !ismissing(II)
+            Id2 = id(storagetype(CA), space(CA, 1) ⊗ space(CA, 2))
+            @plansor backend = backend allocator = allocator CA[-1 -2 -3; -4 -5 -6] += Id2[-1 -2; -4 -5] * II[-3; -6]
+        end
+    end
+    return CA
 end
 
 function jordan_hamiltonian_left(::Val{2}, GL, pair::JordanPairData, samestate::Bool, fold::Bool, backend, allocator)
@@ -565,29 +844,19 @@ function jordan_hamiltonian_left(::Val{2}, GL, pair::JordanPairData, samestate::
         missing
     else
         GL2 = GL[2:(end - 1)]
-        @plansor backend = backend allocator = allocator ab[-1 -2 -3; -4 -5 -6] := GL2[-1 1; -4] * pair.AB[1 -2 -3; -5 -6]
-        only(ab)
+        if BraidingStyle(sectortype(GL)) isa Bosonic
+            @tensor backend = backend allocator = allocator ab[-1 -2 -3; -4 -5 -6] := GL2[-1 1; -4] * pair.AB[1 -2 -3; -5 -6]
+            only(ab)
+        else
+            @plansor backend = backend allocator = allocator ab[-1 -2 -3; -4 -5 -6] := GL2[-1 1; -4] * pair.AB[1 -2 -3; -5 -6]
+            only(ab)
+        end
     end
     if fold && !ismissing(AB)
-        GL_I′ = _boundary(GL_I, AB, 1)
-        Id = id(storagetype(AB), space(AB, 3))
-        ismissing(CB) || @plansor backend = backend allocator = allocator AB[-1 -2 -3; -4 -5 -6] += GL_I′[-1; -4] * CB[-2 -3; -5 -6]
-        ismissing(BE) || @plansor backend = backend allocator = allocator AB[-1 -2 -3; -4 -5 -6] += BE[-1 -2; -4 -5] * Id[-3; -6]
-        ismissing(DE) || @plansor backend = backend allocator = allocator AB[-1 -2 -3; -4 -5 -6] += GL_I′[-1; -4] * DE[-2; -5] * Id[-3; -6]
-        if !ismissing(EE)
-            Id2 = id(storagetype(AB), space(AB, 2) ⊗ space(AB, 3))
-            @plansor backend = backend allocator = allocator AB[-1 -2 -3; -4 -5 -6] += EE[-1; -4] * Id2[-2 -3; -5 -6]
-        end
+        _fold_jordan_ac2_left_ab!(AB, GL_I, CB, BE, DE, EE, backend, allocator)
         CB = BE = DE = EE = missing
     elseif fold && !ismissing(BE)
-        if !ismissing(DE)
-            GL_I′ = _boundary(GL_I, BE, 1)
-            @plansor backend = backend allocator = allocator BE[-1 -2; -3 -4] += GL_I′[-1; -3] * DE[-2; -4]
-        end
-        if !ismissing(EE)
-            Id = id(storagetype(BE), space(BE, 2))
-            @plansor backend = backend allocator = allocator BE[-1 -2; -3 -4] += EE[-1; -3] * Id[-2; -4]
-        end
+        _fold_jordan_ac_left!(BE, GL_I, DE, EE, backend, allocator)
         DE = EE = missing
     end
     return JordanMPO_AC2_Hamiltonian{O1, O2, O3, Missing}(
@@ -606,30 +875,19 @@ function jordan_hamiltonian_right(::Val{2}, GR, pair::JordanPairData, samestate:
         missing
     else
         GR2 = GR[2:(end - 1)]
-        @plansor backend = backend allocator = allocator ca[-1 -2 -3; -4 -5 -6] := pair.CA[-1 -2; -4 -5 1] * GR2[-6 1; -3]
-        only(ca)
+        if BraidingStyle(sectortype(GR)) isa Bosonic
+            @tensor backend = backend allocator = allocator ca[-1 -2 -3; -4 -5 -6] := pair.CA[-1 -2; -4 -5 1] * GR2[-6 1; -3]
+            only(ca)
+        else
+            @plansor backend = backend allocator = allocator ca[-1 -2 -3; -4 -5 -6] := pair.CA[-1 -2; -4 -5 1] * GR2[-6 1; -3]
+            only(ca)
+        end
     end
     if fold && !ismissing(CA)
-        GR_E′ = _boundary(GR_E, CA, 3)
-        Id = id(storagetype(CA), space(CA, 1))
-        CB = pair.CB
-        ismissing(CB) || @plansor backend = backend allocator = allocator CA[-1 -2 -3; -4 -5 -6] += CB[-1 -2; -4 -5] * GR_E′[-3; -6]
-        ismissing(IC) || @plansor backend = backend allocator = allocator CA[-1 -2 -3; -4 -5 -6] += Id[-1; -4] * IC[-2 -3; -5 -6]
-        ismissing(ID) || @plansor backend = backend allocator = allocator CA[-1 -2 -3; -4 -5 -6] += Id[-1; -4] * ID[-2; -5] * GR_E′[-3; -6]
-        if !ismissing(II)
-            Id2 = id(storagetype(CA), space(CA, 1) ⊗ space(CA, 2))
-            @plansor backend = backend allocator = allocator CA[-1 -2 -3; -4 -5 -6] += Id2[-1 -2; -4 -5] * II[-3; -6]
-        end
+        _fold_jordan_ac2_right_ca!(CA, GR_E, pair.CB, IC, ID, II, backend, allocator)
         IC = ID = II = missing
     elseif fold && !ismissing(IC)
-        if !ismissing(ID)
-            GR_E′ = _boundary(GR_E, IC, 2)
-            @plansor backend = backend allocator = allocator IC[-1 -2; -3 -4] += ID[-1; -3] * GR_E′[-2; -4]
-        end
-        if !ismissing(II)
-            Id = id(storagetype(IC), space(IC, 1))
-            @plansor backend = backend allocator = allocator IC[-1 -2; -3 -4] += Id[-1; -3] * II[-2; -4]
-        end
+        _fold_jordan_ac_right!(IC, GR_E, ID, ismissing(II) ? missing : removeunit(GR[1], 2), backend, allocator)
         ID = II = missing
     end
     return JordanMPO_AC2_Hamiltonian{O1, O2, O3, Missing}(

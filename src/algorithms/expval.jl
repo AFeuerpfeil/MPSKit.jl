@@ -129,7 +129,9 @@ function contract_mpo_expval(
             space(O, 3)' == space(AC, 2) && space(O, 4)' == space(GR, 2)
     ) || throw(SpaceMismatch("Incompatible spaces for braiding contract_mpo_expval: $(space(O))"))
     backend_eff = backend isa DefaultBackend ? _with_cached_cutensor(backend, AC) : backend
-    val = if BraidingStyle(sectortype(S)) isa Bosonic || !O.adjoint
+    val = if BraidingStyle(sectortype(S)) isa Bosonic
+        @tensor backend = backend_eff allocator = allocator GL[1 2; 3] * AC[3 4; 5] * GR[5 2; 6] * conj(ACbar[1 4; 6])
+    elseif !O.adjoint
         @plansor backend = backend_eff allocator = allocator GL[1 2; 3] * AC[3 7; 5] * τ[2 4; 7 8] * GR[5 8; 6] * conj(ACbar[1 4; 6])
     else
         @plansor backend = backend_eff allocator = allocator GL[1 2; 3] * AC[3 7; 5] * τ'[2 4; 7 8] * GR[5 8; 6] * conj(ACbar[1 4; 6])

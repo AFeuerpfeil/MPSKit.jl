@@ -401,31 +401,42 @@ function (H::EffectiveExcitationHamiltonian)(
     cached = cached_excitation_envs(scratch, ϕ)
     left = H.storage isa DiskStorage ?
         left_qp_slots(ϕ, H.operator, H.storage, cached_left_envs(scratch, ϕ)) : nothing
-    tforeach(1:2; scheduler = ϕ isa FiniteQP ? SerialScheduler() : scheduler) do half
-        halves[half] = if isone(half)
-            left_qp_sweep(
-                ϕ, H.operator, alg_environments; lenvs = H.lenvs, backend,
-                allocator = scratch.halves[1], left
-            )
-        else
-            right_qp_environments(
-                ϕ, H.operator, alg_environments; lenvs = H.lenvs, renvs = H.renvs, backend,
-                allocator = scratch.halves[2], envs = cached, storage = H.storage
-            )
+    cp_left = allocator_checkpoint!(scratch.halves[1])
+    cp_right = allocator_checkpoint!(scratch.halves[2])
+    return try
+        tforeach(1:2; scheduler = ϕ isa FiniteQP ? SerialScheduler() : scheduler) do half
+            halves[half] = if isone(half)
+                left_qp_sweep(
+                    ϕ, H.operator, alg_environments; lenvs = H.lenvs, backend,
+                    allocator = scratch.halves[1], left
+                )
+            else
+                try
+                    right_qp_environments(
+                        ϕ, H.operator, alg_environments; lenvs = H.lenvs, renvs = H.renvs, backend,
+                        allocator = scratch.halves[2], envs = cached, storage = H.storage
+                    )
+                finally
+                    allocator_reset!(scratch.halves[2], cp_right)
+                end
+            end
+            return nothing
         end
-        return nothing
-    end
-    GBL, step = halves[1]
-    qp_envs = halves[2]
-    cache_excitation_envs!(scratch, ϕ, qp_envs, left)
+        GBL, step = halves[1]
+        qp_envs = halves[2]
+        cache_excitation_envs!(scratch, ϕ, qp_envs, left)
 
-    ϕ′ = _excitation_sweep(
-        H.operator, ϕ, H.energy, GBL, step, qp_envs, scheduler;
-        backend, allocators = scratch.sites
-    )
-    # all sites are done with the left environments, so they can be moved
-    isnothing(left) || compact!(left.storage, tensor_slots(left.slots))
-    return ϕ′
+        ϕ′ = _excitation_sweep(
+            H.operator, ϕ, H.energy, GBL, step, qp_envs, scheduler;
+            backend, allocators = scratch.sites
+        )
+        # all sites are done with the left environments, so they can be moved
+        isnothing(left) || compact!(left.storage, tensor_slots(left.slots))
+        ϕ′
+    finally
+        allocator_reset!(scratch.halves[2], cp_right)
+        allocator_reset!(scratch.halves[1], cp_left)
+    end
 end
 
 # Apply the effective Hamiltonian from left to right, where `GBL` is the left quasiparticle
@@ -435,11 +446,17 @@ function _excitation_sweep(
         H, ϕ, E, GBL, step, envs, scheduler; backend, allocators
     )
     ϕ′ = similar(ϕ)
-    apply(site, GBL) = (
-        ϕ′[site] = _effective_excitation_local_apply(
-            site, ϕ, H, E[site], GBL, envs; backend, allocator = allocators[site]
-        )
-    )
+    function apply(site, GBL)
+        alloc = allocators[site]
+        cp = allocator_checkpoint!(alloc)
+        return try
+            ϕ′[site] = _effective_excitation_local_apply(
+                site, ϕ, H, E[site], GBL, envs; backend, allocator = alloc
+            )
+        finally
+            allocator_reset!(alloc, cp)
+        end
+    end
     # no more sites than there are threads are in flight, which also bounds how many
     # environments are held on to
     inflight = Base.Semaphore(Threads.nthreads())
@@ -478,12 +495,22 @@ function effective_excitation_hamiltonian(
     # This is the site that fans out, so it is the one that reads the scheduler and derives
     # the allocator from it, unless every site brings its own (persistent) allocator
     shared = isnothing(allocators) ? default_allocator(ϕ.left_gs, scheduler) : nothing
-    tforeach(1:length(ϕ); scheduler) do loc
-        allocator = isnothing(allocators) ? shared : allocators[loc]
-        ϕ′[loc] = _effective_excitation_local_apply(
-            loc, ϕ, H, E[loc], qp_envs.leftBenvs[loc], qp_envs; backend, allocator
-        )
-        return nothing
+    cp_shared = isnothing(shared) ? nothing : allocator_checkpoint!(shared)
+    try
+        tforeach(1:length(ϕ); scheduler) do loc
+            allocator = isnothing(allocators) ? shared : allocators[loc]
+            cp_loc = isnothing(allocators) ? nothing : allocator_checkpoint!(allocator)
+            try
+                ϕ′[loc] = _effective_excitation_local_apply(
+                    loc, ϕ, H, E[loc], qp_envs.leftBenvs[loc], qp_envs; backend, allocator
+                )
+            finally
+                isnothing(allocators) || allocator_reset!(allocator, cp_loc)
+            end
+            return nothing
+        end
+    finally
+        isnothing(shared) || allocator_reset!(shared, cp_shared)
     end
     return ϕ′
 end
@@ -514,20 +541,38 @@ function _effective_excitation_local_apply(
     # renormalize first -> allocates destination
     B′ = scale(B, -E)
 
-    # B in center
-    @plansor backend = backend allocator = allocator B′[-1 -2; -3 -4] += GL[-1 5; 4] * B[4 2; -3 1] * H[site][5 -2; 2 3] * GR[1 3; -4]
+    if BraidingStyle(sectortype(B)) isa Bosonic
+        # B in center
+        @tensor backend = backend allocator = allocator B′[-1 -2; -3 -4] += GL[-1 5; 4] * B[4 2; -3 1] * H[site][5 -2; 2 3] * GR[1 3; -4]
 
-    # B to the left
-    if site > 1 || ϕ isa InfiniteQP
-        AR = ϕ.right_gs.AR[site]
-        @plansor backend = backend allocator = allocator B′[-1 -2; -3 -4] += GBL[-1 4; -3 5] * AR[5 2; 1] * H[site][4 -2; 2 3] * GR[1 3; -4]
-    end
+        # B to the left
+        if site > 1 || ϕ isa InfiniteQP
+            AR = ϕ.right_gs.AR[site]
+            @tensor backend = backend allocator = allocator B′[-1 -2; -3 -4] += GBL[-1 4; -3 5] * AR[5 2; 1] * H[site][4 -2; 2 3] * GR[1 3; -4]
+        end
 
-    # B to the right
-    if site < length(ϕ.left_gs) || ϕ isa InfiniteQP
-        AL = ϕ.left_gs.AL[site]
-        GBR = envs.rightBenvs[site]
-        @plansor backend = backend allocator = allocator B′[-1 -2; -3 -4] += GL[-1 2; 1] * AL[1 3; 4] * H[site][2 -2; 3 5] * GBR[4 5; -3 -4]
+        # B to the right
+        if site < length(ϕ.left_gs) || ϕ isa InfiniteQP
+            AL = ϕ.left_gs.AL[site]
+            GBR = envs.rightBenvs[site]
+            @tensor backend = backend allocator = allocator B′[-1 -2; -3 -4] += GL[-1 2; 1] * AL[1 3; 4] * H[site][2 -2; 3 5] * GBR[4 5; -3 -4]
+        end
+    else
+        # B in center
+        @plansor backend = backend allocator = allocator B′[-1 -2; -3 -4] += GL[-1 5; 4] * B[4 2; -3 1] * H[site][5 -2; 2 3] * GR[1 3; -4]
+
+        # B to the left
+        if site > 1 || ϕ isa InfiniteQP
+            AR = ϕ.right_gs.AR[site]
+            @plansor backend = backend allocator = allocator B′[-1 -2; -3 -4] += GBL[-1 4; -3 5] * AR[5 2; 1] * H[site][4 -2; 2 3] * GR[1 3; -4]
+        end
+
+        # B to the right
+        if site < length(ϕ.left_gs) || ϕ isa InfiniteQP
+            AL = ϕ.left_gs.AL[site]
+            GBR = envs.rightBenvs[site]
+            @plansor backend = backend allocator = allocator B′[-1 -2; -3 -4] += GL[-1 2; 1] * AL[1 3; 4] * H[site][2 -2; 3 5] * GBR[4 5; -3 -4]
+        end
     end
 
     return B′
@@ -544,13 +589,23 @@ function _effective_excitation_local_apply(
     GL = leftenv(envs.leftenvs, site, ϕ.left_gs; backend, allocator)
     GR = rightenv(envs.rightenvs, site, ϕ.right_gs; backend, allocator)
 
-    @plansor backend = backend allocator = allocator T[-1 -2; -3 -4] := GL[-1 5; 4] * B[4 2; -3 1] * H[site][5 -2; 2 3] * GR[1 3; -4]
+    if BraidingStyle(sectortype(B)) isa Bosonic
+        @tensor backend = backend allocator = allocator T[-1 -2; -3 -4] := GL[-1 5; 4] * B[4 2; -3 1] * H[site][5 -2; 2 3] * GR[1 3; -4]
 
-    @plansor backend = backend allocator = allocator T[-1 -2; -3 -4] += GBL[-1 4; -3 5] *
-        right_gs.AR[site][5 2; 1] * H[site][4 -2; 2 3] * GR[1 3; -4]
+        @tensor backend = backend allocator = allocator T[-1 -2; -3 -4] += GBL[-1 4; -3 5] *
+            right_gs.AR[site][5 2; 1] * H[site][4 -2; 2 3] * GR[1 3; -4]
 
-    @plansor backend = backend allocator = allocator T[-1 -2; -3 -4] += GL[-1 2; 1] * left_gs.AL[site][1 3; 4] *
-        H[site][2 -2; 3 5] * envs.rightBenvs[site][4 5; -3 -4]
+        @tensor backend = backend allocator = allocator T[-1 -2; -3 -4] += GL[-1 2; 1] * left_gs.AL[site][1 3; 4] *
+            H[site][2 -2; 3 5] * envs.rightBenvs[site][4 5; -3 -4]
+    else
+        @plansor backend = backend allocator = allocator T[-1 -2; -3 -4] := GL[-1 5; 4] * B[4 2; -3 1] * H[site][5 -2; 2 3] * GR[1 3; -4]
+
+        @plansor backend = backend allocator = allocator T[-1 -2; -3 -4] += GBL[-1 4; -3 5] *
+            right_gs.AR[site][5 2; 1] * H[site][4 -2; 2 3] * GR[1 3; -4]
+
+        @plansor backend = backend allocator = allocator T[-1 -2; -3 -4] += GL[-1 2; 1] * left_gs.AL[site][1 3; 4] *
+            H[site][2 -2; 3 5] * envs.rightBenvs[site][4 5; -3 -4]
+    end
 
     return scale!(T, inv(E))
 end
@@ -558,7 +613,7 @@ end
 function effective_excitation_renormalization_energy(H, ϕ, lenvs, renvs)
     ψ_left = ϕ.left_gs
     ψ_right = ϕ.right_gs
-    E = Vector{scalartype(ϕ)}(undef, length(ϕ))
+    E = Vector{promote_type(scalartype(ϕ), scalartype(H))}(undef, length(ϕ))
     for i in eachindex(E)
         E[i] = contract_mpo_expval(
             ψ_left.AC[i], leftenv(lenvs, i, ψ_left), H[i], rightenv(lenvs, i, ψ_left)

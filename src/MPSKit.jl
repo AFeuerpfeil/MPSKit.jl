@@ -97,6 +97,7 @@ using Random
 using Base: @kwdef, @propagate_inbounds
 using LoggingExtras
 using OhMyThreads
+using PrecompileTools: @setup_workload, @compile_workload
 using TimerOutputs: TimerOutput, NoTimerOutput, @timeit, timeit, print_timer
 
 # Includes
@@ -249,6 +250,25 @@ include("algorithms/linear_solve/linear_solve.jl")
 include("algorithms/linear_solve/flinear_solve.jl")
 
 include("utility/show.jl")
+
+@setup_workload begin
+    P_u1 = U1Space(-1 => 1, 1 => 1)
+    D_u1 = U1Space(-1 => 1, 0 => 2, 1 => 1)
+    h2_u1 = randn(ComplexF64, P_u1 ⊗ P_u1 ← P_u1 ⊗ P_u1)
+    h2_u1 = (h2_u1 + h2_u1') / 2
+    H_u1 = FiniteMPOHamiltonian(fill(P_u1, 4), (i, i + 1) => h2_u1 for i in 1:3)
+    ψ_u1 = FiniteMPS(randn, ComplexF64, 4, P_u1, D_u1)
+    envs_u1 = environments(ψ_u1, H_u1, ψ_u1; storage = MemoryStorage())
+    @compile_workload begin
+        ψ_d2, envs_d2, _ = find_groundstate(
+            ψ_u1, H_u1, DMRG2(; trunc = truncrank(3), maxiter = 1, verbosity = 0), envs_u1
+        )
+        ϕ_u1 = LeftGaugedQP(rand, ψ_d2, ψ_d2; sector = U1Irrep(0))
+        E_u1 = effective_excitation_renormalization_energy(H_u1, ϕ_u1, envs_d2, envs_d2)
+        Heff_u1 = EffectiveExcitationHamiltonian(H_u1, envs_d2, envs_d2, E_u1; storage = MemoryStorage())
+        Heff_u1(ϕ_u1; scheduler = SerialScheduler())
+    end
+end
 
 function __init__()
     Defaults.set_scheduler!()
