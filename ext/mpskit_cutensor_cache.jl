@@ -6,6 +6,8 @@
 # so grouped GEMM (`U1Irrep` / `SU2Irrep`) works even without `cuTENSOR`.
 
 const _CUTENSOR_MAX_ALIGNMENT = UInt(256)
+# Minimum operand pointer alignment required by cuTENSOR 2.x descriptors (prevents error 716 on <16B views).
+const _CUTENSOR_MIN_ALIGNMENT = UInt32(16)
 const _OP_TAG_PERMUTE = UInt8(0x01)
 const _OP_TAG_BINARY = UInt8(0x02)
 const _OP_TAG_CONTRACT = UInt8(0x03)

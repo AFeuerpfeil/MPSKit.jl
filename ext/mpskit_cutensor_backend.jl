@@ -48,6 +48,136 @@ end
     return len == 0 || (X.offset >= 0 && X.offset + len <= length(P))
 end
 
+const _CuStageAllocator = Union{
+    TensorOperations.DefaultAllocator,
+    TensorOperations.CUDAAllocator,
+    TensorOperations.BufferAllocator{<:CuArray},
+}
+
+@inline _dense_strides(::Tuple{}) = ()
+@inline _dense_strides(sz::Tuple{Int}) = (1,)
+@inline _dense_strides(sz::NTuple{N, Int}) where {N} = (1, Base.front(cumprod(sz))...)
+
+@inline function _raw_device_flat_as(::Type{T}, a::CuArray{S}) where {T, S}
+    ptr = convert(CuPtr{T}, _raw_cu_ptr(a))
+    len = T === S ? length(a) : (length(a) * sizeof(S)) ÷ sizeof(T)
+    return CUDA.CuDeviceArray{T, 1, CUDA.CUDACore.AS.Global}(
+        reinterpret(Core.LLVMPtr{T, CUDA.CUDACore.AS.Global}, ptr),
+        (len,),
+        a.maxsize - a.offset,
+    )
+end
+
+@inline _strided_linear_offset(::Int, ::Tuple{}, ::Tuple{}, off::Int) = off + 1
+@inline _strided_linear_offset(k::Int, ::Tuple{Int}, st::Tuple{Int}, off::Int) = off + 1 + k * st[1]
+@inline function _strided_linear_offset(k::Int, sz::NTuple{N, Int}, st::NTuple{N, Int}, off::Int)::Int where {N}
+    coord = k % sz[1]
+    rem = k ÷ sz[1]
+    return coord * st[1] + _strided_linear_offset(rem, Base.tail(sz), Base.tail(st), off)
+end
+
+function _copy_strided_kernel!(
+        dense, strided, sz::NTuple{N, Int}, st::NTuple{N, Int}, off::Int, len::Int,
+        ::Val{TO_DENSE}, ::Val{DO_CONJ},
+    ) where {N, TO_DENSE, DO_CONJ}
+    idx = (Int(blockIdx().x) - 1) * Int(blockDim().x) + Int(threadIdx().x)
+    stride_x = Int(gridDim().x) * Int(blockDim().x)
+    while idx <= len
+        pidx = _strided_linear_offset(idx - 1, sz, st, off)
+        if TO_DENSE
+            @inbounds v = strided[pidx]
+            @inbounds dense[idx] = DO_CONJ ? conj(v) : v
+        else
+            @inbounds v = dense[idx]
+            @inbounds strided[pidx] = DO_CONJ ? conj(v) : v
+        end
+        idx += stride_x
+    end
+    return nothing
+end
+
+@inline function _launch_copy_strided!(
+        buf::CuVector{T}, sv, ::Val{TO_DENSE}, ::Val{DO_CONJ},
+    ) where {T, TO_DENSE, DO_CONJ}
+    len = length(sv)
+    len == 0 && return nothing
+    P = sv.parent
+    sz = size(sv)
+    st = strides(sv)
+    off = sv.offset
+    threads = min(256, len)
+    blocks = min(cld(len, threads), 65535)
+    GC.@preserve buf P begin
+        CUDA.@cuda threads = threads blocks = blocks _copy_strided_kernel!(
+            _raw_device_flat_as(T, buf),
+            _raw_device_flat_as(T, P),
+            sz, st, off, len,
+            Val(TO_DENSE), Val(DO_CONJ),
+        )
+    end
+    return nothing
+end
+
+@inline _alloc_cut_stage_vec(::Type{T}, len::Int, ::CuArray, allocator::_CuStageAllocator) where {T} =
+    (TensorOperations.tensoralloc(CuVector{T}, len, Val(true), allocator), true)
+@inline _alloc_cut_stage_vec(::Type{T}, len::Int, parent::CuArray, allocator) where {T} =
+    (CuVector{T, _memory_type(parent)}(undef, len), false)
+@inline _free_cut_stage_vec(buf::CuVector, from_to::Bool, allocator) =
+    (from_to ? TensorOperations.tensorfree!(buf, allocator) : CUDA.unsafe_free!(buf); nothing)
+
+@inline function _stage_in_view(sv, al::UInt32, allocator)
+    if al >= _CUTENSOR_MIN_ALIGNMENT || isempty(sv)
+        return sv, nothing, false, al
+    end
+    T = eltype(sv)
+    buf, from_to = _alloc_cut_stage_vec(T, length(sv), sv.parent, allocator)
+    try
+        tmp = TensorKit.StridedView(buf, size(sv), _dense_strides(size(sv)), 0, identity)
+        al_tmp = _cutensor_alignment(tmp)
+        al_tmp >= _CUTENSOR_MIN_ALIGNMENT || throw(
+            ErrorException("MPSKit: staged cuTENSOR input buffer misaligned (alignment=$al_tmp < 16)")
+        )
+        do_conj = T <: Complex && sv.op === conj
+        do_conj ? _launch_copy_strided!(buf, sv, Val(true), Val(true)) :
+            _launch_copy_strided!(buf, sv, Val(true), Val(false))
+        return tmp, buf, from_to, al_tmp
+    catch
+        _free_cut_stage_vec(buf, from_to, allocator)
+        rethrow()
+    end
+end
+
+@inline function _stage_out_view(svC, alC::UInt32, β::Number, allocator)
+    if alC >= _CUTENSOR_MIN_ALIGNMENT || isempty(svC)
+        return svC, nothing, false, alC
+    end
+    TC = eltype(svC)
+    buf, from_to = _alloc_cut_stage_vec(TC, length(svC), svC.parent, allocator)
+    try
+        tmp = TensorKit.StridedView(buf, size(svC), _dense_strides(size(svC)), 0, identity)
+        al_tmp = _cutensor_alignment(tmp)
+        al_tmp >= _CUTENSOR_MIN_ALIGNMENT || throw(
+            ErrorException("MPSKit: staged cuTENSOR destination buffer misaligned (alignment=$al_tmp < 16)")
+        )
+        if !iszero(β)
+            do_conj = TC <: Complex && svC.op === conj
+            do_conj ? _launch_copy_strided!(buf, svC, Val(true), Val(true)) :
+                _launch_copy_strided!(buf, svC, Val(true), Val(false))
+        end
+        return tmp, buf, from_to, al_tmp
+    catch
+        _free_cut_stage_vec(buf, from_to, allocator)
+        rethrow()
+    end
+end
+
+@inline function _writeback_out_view!(bufC::CuVector, svC)
+    do_conj = eltype(svC) <: Complex && svC.op === conj
+    do_conj ? _launch_copy_strided!(bufC, svC, Val(false), Val(true)) :
+        _launch_copy_strided!(bufC, svC, Val(false), Val(false))
+    return nothing
+end
+
 @inline _alloc_cu_temp(::Type{T}, sz::NTuple{N, Int}, ::Type{M}, allocator::TensorOperations.BufferAllocator{<:CuArray}) where {T, N, M} =
     (TensorOperations.tensoralloc(CuArray{T, N}, sz, Val(true), allocator), true)
 @inline _alloc_cu_temp(::Type{T}, sz::NTuple{N, Int}, ::Type{M}, allocator) where {T, N, M} =
@@ -108,6 +238,50 @@ function _cached_tensoradd_raw!(
     return _cached_tensoradd_same!(ext, svC, svA, pA, conjA, α, β, backend, allocator)
 end
 
+function _cached_tensoradd_aligned!(
+        ct::Module, is_perm::Bool, svC, svA, pA::TensorOperations.Index2Tuple, conjA::Bool,
+        α::Number, β::Number, alA::UInt32, alC::UInt32, backend::CachedCuTENSORBackend,
+    )
+    TA, TC = eltype(svA), eltype(svC)
+    tA, tC = _cut_dtype_tag(TA), _cut_dtype_tag(TC)
+    Ainds, Cinds = TensorOperations.add_labels(pA)
+    opA = _cutensor_op(ct, svA, conjA)
+    ctx_id, stream_id = _cut_ctx_stream(ct)
+    szA, szC, stA, stC = map(Int64, size(svA)), map(Int64, size(svC)), map(Int64, strides(svA)), map(Int64, strides(svC))
+    key = (ctx_id, stream_id, is_perm ? _OP_TAG_PERMUTE : _OP_TAG_BINARY, (tA, tC), (szA, szC), (stA, stC), (alA, alC), UInt32(opA), (map(Int8, Ainds), map(Int8, Cinds)))
+    plan = _get_or_create_plan!(backend.cache, key, ct) do
+        is_perm ? _build_permute_plan(ct, szA, stA, TA, Ainds, opA, alA, szC, stC, TC, Cinds, alC) :
+            _build_binary_plan(ct, szA, stA, TA, Ainds, opA, alA, szC, stC, TC, Cinds, alC)
+    end
+    is_perm ? ct.permute!(plan, _gemm_scalar(plan.scalar_type, α), svA, svC) :
+        ct.elementwise_binary_execute!(plan, _gemm_scalar(plan.scalar_type, α), svA, _gemm_scalar(plan.scalar_type, β), svC, svC)
+    return svC
+end
+
+@noinline function _cached_tensoradd_staged!(
+        ct::Module, is_perm::Bool, svC, svA, pA::TensorOperations.Index2Tuple, conjA::Bool,
+        α::Number, β::Number, alA::UInt32, alC::UInt32, backend::CachedCuTENSORBackend, allocator,
+    )
+    cp = TensorOperations.allocator_checkpoint!(allocator)
+    return try
+        svA′, bufA, from_toA, alA′ = _stage_in_view(svA, alA, allocator)
+        try
+            svC′, bufC, from_toC, alC′ = _stage_out_view(svC, alC, β, allocator)
+            try
+                _cached_tensoradd_aligned!(ct, is_perm, svC′, svA′, pA, conjA, α, β, alA′, alC′, backend)
+                bufC !== nothing && _writeback_out_view!(bufC, svC)
+            finally
+                bufC !== nothing && _free_cut_stage_vec(bufC, from_toC, allocator)
+            end
+        finally
+            bufA !== nothing && _free_cut_stage_vec(bufA, from_toA, allocator)
+        end
+        svC
+    finally
+        TensorOperations.allocator_reset!(allocator, cp)
+    end
+end
+
 function _cached_tensoradd_same!(
         ext::Module, svC, svA, pA::TensorOperations.Index2Tuple, conjA::Bool,
         α::Number, β::Number, backend::CachedCuTENSORBackend, allocator,
@@ -120,18 +294,11 @@ function _cached_tensoradd_same!(
         return TensorOperations.tensoradd!(svC, svA, pA, conjA, α, β, TensorOperations.cuTENSORBackend(), allocator)
     end
     svC, α, β, conjA = _normalize_conj_dest(svC, α, β, conjA)
-    Ainds, Cinds = TensorOperations.add_labels(pA)
-    opA, alA, alC = _cutensor_op(ct, svA, conjA), _cutensor_alignment(svA), _cutensor_alignment(svC)
-    ctx_id, stream_id = _cut_ctx_stream(ct)
-    szA, szC, stA, stC = map(Int64, size(svA)), map(Int64, size(svC)), map(Int64, strides(svA)), map(Int64, strides(svC))
-    key = (ctx_id, stream_id, is_perm ? _OP_TAG_PERMUTE : _OP_TAG_BINARY, (tA, tC), (szA, szC), (stA, stC), (alA, alC), UInt32(opA), (map(Int8, Ainds), map(Int8, Cinds)))
-    plan = _get_or_create_plan!(backend.cache, key, ct) do
-        is_perm ? _build_permute_plan(ct, szA, stA, TA, Ainds, opA, alA, szC, stC, TC, Cinds, alC) :
-            _build_binary_plan(ct, szA, stA, TA, Ainds, opA, alA, szC, stC, TC, Cinds, alC)
+    alA, alC = _cutensor_alignment(svA), _cutensor_alignment(svC)
+    if alA < _CUTENSOR_MIN_ALIGNMENT || alC < _CUTENSOR_MIN_ALIGNMENT
+        return _cached_tensoradd_staged!(ct, is_perm, svC, svA, pA, conjA, α, β, alA, alC, backend, allocator)
     end
-    is_perm ? ct.permute!(plan, _gemm_scalar(plan.scalar_type, α), svA, svC) :
-        ct.elementwise_binary_execute!(plan, _gemm_scalar(plan.scalar_type, α), svA, _gemm_scalar(plan.scalar_type, β), svC, svC)
-    return svC
+    return _cached_tensoradd_aligned!(ct, is_perm, svC, svA, pA, conjA, α, β, alA, alC, backend)
 end
 
 @noinline function _cached_tensorcontract_promote!(
@@ -164,6 +331,56 @@ function _cached_tensorcontract_raw!(
     return _cached_tensorcontract_same!(ext, svC, svA, pA, conjA, svB, pB, conjB, pAB, α, β, backend, allocator)
 end
 
+function _cached_tensorcontract_aligned!(
+        ct::Module, svC, svA, pA::TensorOperations.Index2Tuple, conjA::Bool,
+        svB, pB::TensorOperations.Index2Tuple, conjB::Bool, pAB::TensorOperations.Index2Tuple,
+        α::Number, β::Number, alA::UInt32, alB::UInt32, alC::UInt32, backend::CachedCuTENSORBackend,
+    )
+    TA, TB, TC = eltype(svA), eltype(svB), eltype(svC)
+    tA, tB, tC = _cut_dtype_tag(TA), _cut_dtype_tag(TB), _cut_dtype_tag(TC)
+    Ainds, Binds, Cinds = TensorOperations.contract_labels(pA, pB, pAB)
+    opA, opB = _cutensor_op(ct, svA, conjA), _cutensor_op(ct, svB, conjB)
+    ctx_id, stream_id = _cut_ctx_stream(ct)
+    szA, szB, szC = map(Int64, size(svA)), map(Int64, size(svB)), map(Int64, size(svC))
+    stA, stB, stC = map(Int64, strides(svA)), map(Int64, strides(svB)), map(Int64, strides(svC))
+    key = (ctx_id, stream_id, _OP_TAG_CONTRACT, (tA, tB, tC), (szA, szB, szC), (stA, stB, stC), (alA, alB, alC), (UInt32(opA), UInt32(opB)), (map(Int8, Ainds), map(Int8, Binds), map(Int8, Cinds)))
+    plan = _get_or_create_plan!(backend.cache, key, ct) do
+        _build_contract_plan(ct, szA, stA, TA, Ainds, opA, alA, szB, stB, TB, Binds, opB, alB, szC, stC, TC, Cinds, alC)
+    end
+    _cut_exec_contract!(ct, plan, α, svA, svB, β, svC)
+    return svC
+end
+
+@noinline function _cached_tensorcontract_staged!(
+        ct::Module, svC, svA, pA::TensorOperations.Index2Tuple, conjA::Bool,
+        svB, pB::TensorOperations.Index2Tuple, conjB::Bool, pAB::TensorOperations.Index2Tuple,
+        α::Number, β::Number, alA::UInt32, alB::UInt32, alC::UInt32, backend::CachedCuTENSORBackend, allocator,
+    )
+    cp = TensorOperations.allocator_checkpoint!(allocator)
+    return try
+        svA′, bufA, from_toA, alA′ = _stage_in_view(svA, alA, allocator)
+        try
+            svB′, bufB, from_toB, alB′ = _stage_in_view(svB, alB, allocator)
+            try
+                svC′, bufC, from_toC, alC′ = _stage_out_view(svC, alC, β, allocator)
+                try
+                    _cached_tensorcontract_aligned!(ct, svC′, svA′, pA, conjA, svB′, pB, conjB, pAB, α, β, alA′, alB′, alC′, backend)
+                    bufC !== nothing && _writeback_out_view!(bufC, svC)
+                finally
+                    bufC !== nothing && _free_cut_stage_vec(bufC, from_toC, allocator)
+                end
+            finally
+                bufB !== nothing && _free_cut_stage_vec(bufB, from_toB, allocator)
+            end
+        finally
+            bufA !== nothing && _free_cut_stage_vec(bufA, from_toA, allocator)
+        end
+        svC
+    finally
+        TensorOperations.allocator_reset!(allocator, cp)
+    end
+end
+
 function _cached_tensorcontract_same!(
         ext::Module, svC, svA, pA::TensorOperations.Index2Tuple, conjA::Bool,
         svB, pB::TensorOperations.Index2Tuple, conjB::Bool, pAB::TensorOperations.Index2Tuple,
@@ -175,18 +392,11 @@ function _cached_tensorcontract_same!(
         return TensorOperations.tensorcontract!(svC, svA, pA, conjA, svB, pB, conjB, pAB, α, β, TensorOperations.cuTENSORBackend(), allocator)
     end
     svC, α, β, conjA, conjB = _normalize_conj_dest(svC, α, β, conjA, conjB)
-    Ainds, Binds, Cinds = TensorOperations.contract_labels(pA, pB, pAB)
-    opA, opB = _cutensor_op(ct, svA, conjA), _cutensor_op(ct, svB, conjB)
     alA, alB, alC = _cutensor_alignment(svA), _cutensor_alignment(svB), _cutensor_alignment(svC)
-    ctx_id, stream_id = _cut_ctx_stream(ct)
-    szA, szB, szC = map(Int64, size(svA)), map(Int64, size(svB)), map(Int64, size(svC))
-    stA, stB, stC = map(Int64, strides(svA)), map(Int64, strides(svB)), map(Int64, strides(svC))
-    key = (ctx_id, stream_id, _OP_TAG_CONTRACT, (tA, tB, tC), (szA, szB, szC), (stA, stB, stC), (alA, alB, alC), (UInt32(opA), UInt32(opB)), (map(Int8, Ainds), map(Int8, Binds), map(Int8, Cinds)))
-    plan = _get_or_create_plan!(backend.cache, key, ct) do
-        _build_contract_plan(ct, szA, stA, TA, Ainds, opA, alA, szB, stB, TB, Binds, opB, alB, szC, stC, TC, Cinds, alC)
+    if alA < _CUTENSOR_MIN_ALIGNMENT || alB < _CUTENSOR_MIN_ALIGNMENT || alC < _CUTENSOR_MIN_ALIGNMENT
+        return _cached_tensorcontract_staged!(ct, svC, svA, pA, conjA, svB, pB, conjB, pAB, α, β, alA, alB, alC, backend, allocator)
     end
-    _cut_exec_contract!(ct, plan, α, svA, svB, β, svC)
-    return svC
+    return _cached_tensorcontract_aligned!(ct, svC, svA, pA, conjA, svB, pB, conjB, pAB, α, β, alA, alB, alC, backend)
 end
 
 @noinline function _cached_tensortrace_promote!(ext::Module, svC, svA, p, q, conjA::Bool, α::Number, β::Number, backend::CachedCuTENSORBackend, allocator)
@@ -210,6 +420,48 @@ function _cached_tensortrace_raw!(
     return _cached_tensortrace_same!(ext, svC, svA, p, q, conjA, α, β, backend, allocator)
 end
 
+function _cached_tensortrace_aligned!(
+        ct::Module, svC, svA, p::TensorOperations.Index2Tuple, q::TensorOperations.Index2Tuple,
+        conjA::Bool, α::Number, β::Number, alA::UInt32, alC::UInt32, backend::CachedCuTENSORBackend,
+    )
+    TA, TC = eltype(svA), eltype(svC)
+    tA, tC = _cut_dtype_tag(TA), _cut_dtype_tag(TC)
+    Ainds, Cinds = TensorOperations.trace_labels(p, q)
+    opA = _cutensor_op(ct, svA, conjA)
+    ctx_id, stream_id = _cut_ctx_stream(ct)
+    szA, szC, stA, stC = map(Int64, size(svA)), map(Int64, size(svC)), map(Int64, strides(svA)), map(Int64, strides(svC))
+    key = (ctx_id, stream_id, _OP_TAG_TRACE, (tA, tC), (szA, szC), (stA, stC), (alA, alC), UInt32(opA), (map(Int8, Ainds), map(Int8, Cinds), map(Int8, q[1]), map(Int8, q[2])))
+    plan = _get_or_create_plan!(backend.cache, key, ct) do
+        _build_trace_plan(ct, szA, stA, TA, Ainds, q, opA, alA, szC, stC, TC, Cinds, alC)
+    end
+    _cut_exec_reduce!(ct, plan, α, svA, β, svC)
+    return svC
+end
+
+@noinline function _cached_tensortrace_staged!(
+        ct::Module, svC, svA, p::TensorOperations.Index2Tuple, q::TensorOperations.Index2Tuple,
+        conjA::Bool, α::Number, β::Number, alA::UInt32, alC::UInt32, backend::CachedCuTENSORBackend, allocator,
+    )
+    cp = TensorOperations.allocator_checkpoint!(allocator)
+    return try
+        svA′, bufA, from_toA, alA′ = _stage_in_view(svA, alA, allocator)
+        try
+            svC′, bufC, from_toC, alC′ = _stage_out_view(svC, alC, β, allocator)
+            try
+                _cached_tensortrace_aligned!(ct, svC′, svA′, p, q, conjA, α, β, alA′, alC′, backend)
+                bufC !== nothing && _writeback_out_view!(bufC, svC)
+            finally
+                bufC !== nothing && _free_cut_stage_vec(bufC, from_toC, allocator)
+            end
+        finally
+            bufA !== nothing && _free_cut_stage_vec(bufA, from_toA, allocator)
+        end
+        svC
+    finally
+        TensorOperations.allocator_reset!(allocator, cp)
+    end
+end
+
 function _cached_tensortrace_same!(
         ext::Module, svC, svA, p::TensorOperations.Index2Tuple, q::TensorOperations.Index2Tuple,
         conjA::Bool, α::Number, β::Number, backend::CachedCuTENSORBackend, allocator,
@@ -220,16 +472,11 @@ function _cached_tensortrace_same!(
         return TensorOperations.tensortrace!(svC, svA, p, q, conjA, α, β, TensorOperations.cuTENSORBackend(), allocator)
     end
     svC, α, β, conjA = _normalize_conj_dest(svC, α, β, conjA)
-    Ainds, Cinds = TensorOperations.trace_labels(p, q)
-    opA, alA, alC = _cutensor_op(ct, svA, conjA), _cutensor_alignment(svA), _cutensor_alignment(svC)
-    ctx_id, stream_id = _cut_ctx_stream(ct)
-    szA, szC, stA, stC = map(Int64, size(svA)), map(Int64, size(svC)), map(Int64, strides(svA)), map(Int64, strides(svC))
-    key = (ctx_id, stream_id, _OP_TAG_TRACE, (tA, tC), (szA, szC), (stA, stC), (alA, alC), UInt32(opA), (map(Int8, Ainds), map(Int8, Cinds), map(Int8, q[1]), map(Int8, q[2])))
-    plan = _get_or_create_plan!(backend.cache, key, ct) do
-        _build_trace_plan(ct, szA, stA, TA, Ainds, q, opA, alA, szC, stC, TC, Cinds, alC)
+    alA, alC = _cutensor_alignment(svA), _cutensor_alignment(svC)
+    if alA < _CUTENSOR_MIN_ALIGNMENT || alC < _CUTENSOR_MIN_ALIGNMENT
+        return _cached_tensortrace_staged!(ct, svC, svA, p, q, conjA, α, β, alA, alC, backend, allocator)
     end
-    _cut_exec_reduce!(ct, plan, α, svA, β, svC)
-    return svC
+    return _cached_tensortrace_aligned!(ct, svC, svA, p, q, conjA, α, β, alA, alC, backend)
 end
 
 @inline function _tensoradd_cutensor!(

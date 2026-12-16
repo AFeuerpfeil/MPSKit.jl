@@ -708,4 +708,249 @@ end
         end
         ext.reclaim_gpu_caches!(; include_pinned = true)
     end
+
+    @testset "mul_front! U1Space d3==1/d1==1 plan support & parity" begin
+        bk = MPSKit.cached_cutensor_backend()
+        ctx = ext._cuda_ctx()
+        Va = U1Space(-2 => 1, -1 => 80, 0 => 12, 1 => 1)
+        Vb = U1Space(-2 => 1, -1 => 13, 0 => 10, 1 => 1)
+        P_f = U1Space(-1 => 2, 0 => 4, 1 => 2)
+        Vr = U1Space(-3 => 1, -2 => 1, -1 => 4, 0 => 1, 1 => 4, 2 => 1)
+        # Verify at least one subblock actually exercises d3 == 1 && d2 > 1 (where s3 < d1 * d2)
+        sbsC_chk = TensorKit.subblockstructure((Va ⊗ P_f) ← Vr)
+        @test any(v -> v[1][3] == 1 && v[1][2] > 1 && v[2][3] < v[1][1] * v[1][2], values(sbsC_chk))
+        @test any(v -> v[1][1] == 1 && v[1][3] == 1, values(sbsC_chk))
+
+        for T in (Float32, ComplexF32)
+            tol = 2.0e-4
+            α = T <: Complex ? T(1.15 - 0.35im) : T(1.15)
+            β = T <: Complex ? T(-0.45 + 0.25im) : T(-0.45)
+
+            hA = _gg_rand_tm(rng, T, Va ← Vb)
+            hB = _gg_rand_tm(rng, T, (Vb ⊗ P_f) ← Vr)
+            hC = _gg_rand_tm(rng, T, (Va ⊗ P_f) ← Vr)
+            dA, dB = _gg_to_gpu(hA), _gg_to_gpu(hB)
+
+            plan = ext._get_mul_front_plan(space(dA), space(dB), space(hC), false, T, ctx)
+            @test plan.supported
+
+            dCn = _gg_to_gpu(TensorMap(fill(T(NaN), dim((Va ⊗ P_f) ← Vr)), (Va ⊗ P_f) ← Vr))
+            MPSKit.mul_front!(dCn, dA, dB, α, zero(T), bk)
+            ref0 = MPSKit.mul_front!(copy(_gg_f64_tm(hC)), _gg_f64_tm(hA), _gg_f64_tm(hB), α, zero(T))
+            @test all(isfinite, Array(dCn.data))
+            @test norm(_gg_to_host(dCn) - ref0) <= tol * max(norm(ref0), 1.0)
+
+            dC = _gg_to_gpu(hC)
+            MPSKit.mul_front!(dC, dA, dB, α, β, bk)
+            ref = MPSKit.mul_front!(copy(_gg_f64_tm(hC)), _gg_f64_tm(hA), _gg_f64_tm(hB), α, β)
+            @test norm(_gg_to_host(dC) - ref) <= tol * max(norm(ref), 1.0)
+
+            hAt = _gg_rand_tm(rng, T, Vb ← Va)
+            dAt = _gg_to_gpu(hAt)
+            plan_t = ext._get_mul_front_plan(space(dAt), space(dB), space(hC), true, T, ctx)
+            @test plan_t.supported
+            @test !ext._get_mul_front_plan(space(dAt'), space(dB), space(hC), true, T, ctx).supported
+            dCt = _gg_to_gpu(hC)
+            ext._gpu_mul_front!(dCt, adjoint(dAt), dB, α, β)
+            reft = MPSKit.mul_front!(copy(_gg_f64_tm(hC)), adjoint(_gg_f64_tm(hAt)), _gg_f64_tm(hB), α, β)
+            @test norm(_gg_to_host(dCt) - reft) <= tol * max(norm(reft), 1.0)
+        end
+
+        # Unmatched sector triggering _push_zero_front! with d3 == 1 && d2 > 1
+        Va_miss = U1Space(-2 => 1, -1 => 80, 0 => 12, 1 => 1)
+        Vb_miss = U1Space(0 => 10)
+        hAm = _gg_rand_tm(rng, ComplexF32, Va_miss ← Vb_miss)
+        hBm = _gg_rand_tm(rng, ComplexF32, (Vb_miss ⊗ P_f) ← Vr)
+        hCm = _gg_rand_tm(rng, ComplexF32, (Va_miss ⊗ P_f) ← Vr)
+        dCm = _gg_to_gpu(hCm)
+        plan_m = ext._get_mul_front_plan(space(hAm), space(hBm), space(hCm), false, ComplexF32, ctx)
+        @test plan_m.supported
+        MPSKit.mul_front!(dCm, _gg_to_gpu(hAm), _gg_to_gpu(hBm), ComplexF32(0.8 + 0.2im), ComplexF32(0.5 - 0.1im), bk)
+        refm = MPSKit.mul_front!(copy(_gg_f64_tm(hCm)), _gg_f64_tm(hAm), _gg_f64_tm(hBm), ComplexF32(0.8 + 0.2im), ComplexF32(0.5 - 0.1im))
+        @test norm(_gg_to_host(dCm) - refm) <= 2.0e-4 * max(norm(refm), 1.0)
+    end
+
+    @testset "cuTENSOR alignment < 16 staging guard (contract / add / trace)" begin
+        if _GG_HAS_CUTENSOR
+            bk = MPSKit.cached_cutensor_backend()
+            buf_alloc = TensorOperations.CUDABufferAllocator(; memory = CUDA.DeviceMemory)
+            SV = TensorKit.StridedView
+
+            # 1. Exact 6x6 2D XY U1Irrep DMRG2 ComplexF32 reproducer (offA=1 -> pA%16=8 -> alA=8)
+            hbufA = randn(rng, ComplexF32, 30 * 13 + 8)
+            hbufB = randn(rng, ComplexF32, 20 + 13 * 4 + 4 * 56)
+            hbufC = randn(rng, ComplexF32, 40 + 30 * 4 + 4 * 124)
+            dbufA = CuArray(hbufA)
+            dbufB = CuArray(hbufB)
+            αc = ComplexF32(1.2 - 0.4im)
+            βc = ComplexF32(-0.5 + 0.3im)
+
+            for (βv, use_alloc) in ((ComplexF32(0), TensorOperations.DefaultAllocator()), (βc, buf_alloc))
+                dbufC = CuArray(copy(hbufC))
+                hbufC_ref = copy(hbufC)
+                svA_d = SV(dbufA, (30, 13), (1, 30), 1)
+                svB_d = SV(dbufB, (13, 4, 4), (1, 13, 56), 20)
+                svC_d = SV(dbufC, (30, 4, 4), (1, 30, 124), 40)
+                @test ext._cutensor_alignment(svA_d) == UInt32(8)
+
+                svA_h = SV(hbufA, (30, 13), (1, 30), 1)
+                svB_h = SV(hbufB, (13, 4, 4), (1, 13, 56), 20)
+                svC_h = SV(hbufC_ref, (30, 4, 4), (1, 30, 124), 40)
+
+                TensorOperations.tensorcontract!(svC_d, svA_d, ((1,), (2,)), false, svB_d, ((1,), (2, 3)), false, ((1,), (2, 3)), αc, βv, bk, use_alloc)
+                TensorOperations.tensorcontract!(svC_h, svA_h, ((1,), (2,)), false, svB_h, ((1,), (2, 3)), false, ((1,), (2, 3)), αc, βv)
+                @test norm(Array(svC_d) - Array(svC_h)) <= 1.0e-4 * max(norm(Array(svC_h)), 1.0)
+            end
+            empty!(buf_alloc)
+
+            # 2. Misaligned destination svC (pC%16=8, β=0 with NaN & β=1, conj(svC))
+            hbufC_mis = randn(rng, ComplexF32, 16 + 30 * 4 + 4 * 124)
+            touched_mis = Set(2 + i1 + 30 * i2 + 124 * i3 for i1 in 0:29, i2 in 0:3, i3 in 0:3)
+            pad_idx_mis = [i for i in eachindex(hbufC_mis) if !(i in touched_mis)]
+            for (βv, use_conj_dest, fill_nan) in (
+                    (ComplexF32(0), false, true),
+                    (ComplexF32(1), false, false),
+                    (βc, true, false),
+                )
+                dbufC_m = CuArray(fill_nan ? fill(ComplexF32(NaN32, NaN32), length(hbufC_mis)) : copy(hbufC_mis))
+                hbufC_m_ref = copy(hbufC_mis)
+                svA_d = SV(dbufA, (30, 13), (1, 30), 1)
+                svB_d = SV(dbufB, (13, 4, 4), (1, 13, 56), 20)
+                svC_d = SV(dbufC_m, (30, 4, 4), (1, 30, 124), 1)
+                svC_d_op = use_conj_dest ? conj(svC_d) : svC_d
+                @test ext._cutensor_alignment(svC_d) == UInt32(8)
+
+                svA_h = SV(hbufA, (30, 13), (1, 30), 1)
+                svB_h = SV(hbufB, (13, 4, 4), (1, 13, 56), 20)
+                svC_h = SV(hbufC_m_ref, (30, 4, 4), (1, 30, 124), 1)
+                svC_h_op = use_conj_dest ? conj(svC_h) : svC_h
+
+                TensorOperations.tensorcontract!(svC_d_op, svA_d, ((1,), (2,)), true, svB_d, ((1,), (2, 3)), false, ((1,), (2, 3)), αc, βv, bk, buf_alloc)
+                TensorOperations.tensorcontract!(svC_h_op, svA_h, ((1,), (2,)), true, svB_h, ((1,), (2, 3)), false, ((1,), (2, 3)), αc, βv)
+                @test all(isfinite, Array(svC_d))
+                @test norm(Array(svC_d) - Array(svC_h)) <= 1.0e-4 * max(norm(Array(svC_h)), 1.0)
+                !fill_nan && @test Array(dbufC_m)[pad_idx_mis] == hbufC_mis[pad_idx_mis]
+            end
+            empty!(buf_alloc)
+
+            # 3. Misaligned tensoradd! (ComplexF32 p%16=8, β=0 & β!=0, conj, and 0-D scalar)
+            h_add_src = randn(rng, ComplexF32, 16 + 5 * 7 * 3)
+            h_add_dst = randn(rng, ComplexF32, 16 + 7 * 5 * 3)
+            d_add_src = CuArray(h_add_src)
+            for (βv, cA) in ((ComplexF32(0), false), (βc, true))
+                d_add_dst = CuArray(copy(h_add_dst))
+                h_ref_dst = copy(h_add_dst)
+                sv_s_d = conj(SV(d_add_src, (5, 7, 3), (1, 5, 35), 1))
+                sv_d_d = SV(d_add_dst, (7, 3, 5), (1, 7, 21), 1)
+                sv_s_h = conj(SV(h_add_src, (5, 7, 3), (1, 5, 35), 1))
+                sv_d_h = SV(h_ref_dst, (7, 3, 5), (1, 7, 21), 1)
+                TensorOperations.tensoradd!(sv_d_d, sv_s_d, ((2, 3, 1), ()), cA, αc, βv, bk, buf_alloc)
+                TensorOperations.tensoradd!(sv_d_h, sv_s_h, ((2, 3, 1), ()), cA, αc, βv)
+                @test norm(Array(sv_d_d) - Array(sv_d_h)) <= 1.0e-4 * max(norm(Array(sv_d_h)), 1.0)
+            end
+            # 0-D scalar StridedView with off=1
+            d0_s, d0_d = CuArray(randn(rng, ComplexF32, 4)), CuArray(randn(rng, ComplexF32, 4))
+            h0_s, h0_d = Array(d0_s), Array(d0_d)
+            TensorOperations.tensoradd!(SV(d0_d, (), (), 1), SV(d0_s, (), (), 1), ((), ()), false, αc, βc, bk, buf_alloc)
+            TensorOperations.tensoradd!(SV(h0_d, (), (), 1), SV(h0_s, (), (), 1), ((), ()), false, αc, βc)
+            @test isapprox(Array(d0_d)[2], h0_d[2]; rtol = 1.0e-5, atol = 1.0e-5)
+            empty!(buf_alloc)
+
+            # 4. Misaligned tensortrace! (ComplexF32 pA%16=8, pC%16=8, β=0 & β=1)
+            h_tr_src = randn(rng, ComplexF32, 16 + 4 * 5 * 4 * 6)
+            h_tr_dst = randn(rng, ComplexF32, 16 + 6 * 5)
+            d_tr_src = CuArray(h_tr_src)
+            for βv in (ComplexF32(0), ComplexF32(1))
+                d_tr_dst = CuArray(copy(h_tr_dst))
+                h_ref_tr = copy(h_tr_dst)
+                sv_ts_d = SV(d_tr_src, (4, 5, 4, 6), (1, 4, 20, 80), 1)
+                sv_td_d = SV(d_tr_dst, (6, 5), (1, 6), 1)
+                sv_ts_h = SV(h_tr_src, (4, 5, 4, 6), (1, 4, 20, 80), 1)
+                sv_td_h = SV(h_ref_tr, (6, 5), (1, 6), 1)
+                TensorOperations.tensortrace!(sv_td_d, sv_ts_d, ((4, 2), ()), ((1,), (3,)), false, αc, βv, bk, buf_alloc)
+                TensorOperations.tensortrace!(sv_td_h, sv_ts_h, ((4, 2), ()), ((1,), (3,)), false, αc, βv)
+                @test norm(Array(sv_td_d) - Array(sv_td_h)) <= 1.0e-4 * max(norm(Array(sv_td_h)), 1.0)
+            end
+            empty!(buf_alloc)
+
+            # 5. Float32 off=1 (p%16 == 4 -> al == 4) for contract / add / trace
+            hfA = randn(rng, Float32, 16 + 12 * 9)
+            hfB = randn(rng, Float32, 16 + 9 * 7)
+            hfC = randn(rng, Float32, 16 + 12 * 7)
+            dfA, dfB, dfC = CuArray(hfA), CuArray(hfB), CuArray(copy(hfC))
+            svfA_d, svfB_d, svfC_d = SV(dfA, (12, 9), (1, 12), 1), SV(dfB, (9, 7), (1, 9), 1), SV(dfC, (12, 7), (1, 12), 1)
+            svfA_h, svfB_h, svfC_h = SV(hfA, (12, 9), (1, 12), 1), SV(hfB, (9, 7), (1, 9), 1), SV(hfC, (12, 7), (1, 12), 1)
+            @test ext._cutensor_alignment(svfA_d) == UInt32(4)
+            TensorOperations.tensorcontract!(svfC_d, svfA_d, ((1,), (2,)), false, svfB_d, ((1,), (2,)), false, ((1,), (2,)), 1.25f0, -0.5f0, bk, buf_alloc)
+            TensorOperations.tensorcontract!(svfC_h, svfA_h, ((1,), (2,)), false, svfB_h, ((1,), (2,)), false, ((1,), (2,)), 1.25f0, -0.5f0)
+            @test norm(Array(svfC_d) - Array(svfC_h)) <= 1.0e-4 * max(norm(Array(svfC_h)), 1.0)
+
+            df_add = CuArray(copy(hfC))
+            hf_add = copy(hfC)
+            TensorOperations.tensoradd!(SV(df_add, (7, 12), (1, 7), 1), SV(dfC, (12, 7), (1, 12), 1), ((2, 1), ()), false, 1.5f0, 0.25f0, bk, buf_alloc)
+            TensorOperations.tensoradd!(SV(hf_add, (7, 12), (1, 7), 1), SV(hfC, (12, 7), (1, 12), 1), ((2, 1), ()), false, 1.5f0, 0.25f0)
+            @test norm(Array(SV(df_add, (7, 12), (1, 7), 1)) - Array(SV(hf_add, (7, 12), (1, 7), 1))) <= 1.0e-4 * max(norm(hf_add), 1.0)
+
+            df_tr = CuArray(randn(rng, Float32, 32))
+            hf_tr = Array(df_tr)
+            TensorOperations.tensortrace!(SV(df_tr, (), (), 1), SV(dfA, (9, 9), (1, 9), 1), ((), ()), ((1,), (2,)), false, 1.0f0, 0.5f0, bk, buf_alloc)
+            TensorOperations.tensortrace!(SV(hf_tr, (), (), 1), SV(hfA, (9, 9), (1, 9), 1), ((), ()), ((1,), (2,)), false, 1.0f0, 0.5f0)
+            @test isapprox(Array(df_tr)[2], hf_tr[2]; rtol = 1.0e-4, atol = 1.0e-4)
+            empty!(buf_alloc)
+
+            # 6. CUDA stream capture safety with misaligned StridedViews + CUDABufferAllocator
+            cap_s = CUDA.CuStream(; flags = CUDA.STREAM_NON_BLOCKING)
+            dbufC_cap = CuArray(copy(hbufC))
+            hbufC_cap_ref = copy(hbufC)
+            svA_cap = SV(dbufA, (30, 13), (1, 30), 1)
+            svB_cap = SV(dbufB, (13, 4, 4), (1, 13, 56), 20)
+            svC_cap = SV(dbufC_cap, (30, 4, 4), (1, 30, 124), 40)
+            CUDA.stream!(cap_s) do
+                empty!(buf_alloc)
+                TensorOperations.tensorcontract!(svC_cap, svA_cap, ((1,), (2,)), false, svB_cap, ((1,), (2, 3)), false, ((1,), (2, 3)), αc, βc, bk, buf_alloc)
+            end
+            CUDA.synchronize(cap_s)
+            g_mis = ext._cuda_capture(cap_s, CUDA.STREAM_CAPTURE_MODE_RELAXED) do
+                empty!(buf_alloc)
+                TensorOperations.tensorcontract!(svC_cap, svA_cap, ((1,), (2,)), false, svB_cap, ((1,), (2, 3)), false, ((1,), (2, 3)), αc, βc, bk, buf_alloc)
+            end
+            @test !isnothing(g_mis)
+            @test !ext._graph_has_alloc_nodes(g_mis)
+            exec_mis = CUDA.instantiate(g_mis)
+            copyto!(dbufC_cap, hbufC)
+            CUDA.synchronize()
+            CUDA.launch(exec_mis, cap_s)
+            CUDA.synchronize(cap_s)
+            TensorOperations.tensorcontract!(SV(hbufC_cap_ref, (30, 4, 4), (1, 30, 124), 40), SV(hbufA, (30, 13), (1, 30), 1), ((1,), (2,)), false, SV(hbufB, (13, 4, 4), (1, 13, 56), 20), ((1,), (2, 3)), false, ((1,), (2, 3)), αc, βc)
+            @test norm(Array(svC_cap) - Array(SV(hbufC_cap_ref, (30, 4, 4), (1, 30, 124), 40))) <= 1.0e-4 * max(norm(hbufC_cap_ref), 1.0)
+            finalize(exec_mis)
+            finalize(g_mis)
+            ext._unpin_mpskit_graph_stream!(cap_s)
+            empty!(buf_alloc)
+            CUDA.unsafe_free!(buf_alloc.buffer)
+
+            # 7. Repeated misaligned ops reclaim CUDABufferAllocator.offset to checkpoint
+            alloc_64k = TensorOperations.CUDABufferAllocator(; sizehint = 64 * 1024, memory = CUDA.DeviceMemory)
+            cp_base = TensorOperations.allocator_checkpoint!(alloc_64k)
+            sv_add_s_64 = SV(d_add_src, (5, 7, 3), (1, 5, 35), 1)
+            sv_add_d_64 = SV(CuArray(copy(h_add_dst)), (7, 3, 5), (1, 7, 21), 1)
+            sv_tr_s_64 = SV(d_tr_src, (4, 5, 4, 6), (1, 4, 20, 80), 1)
+            sv_tr_d_64 = SV(CuArray(copy(h_tr_dst)), (6, 5), (1, 6), 1)
+            dbufC_64 = CuArray(copy(hbufC_mis))
+            svA_64 = SV(dbufA, (30, 13), (1, 30), 1)
+            svB_64 = SV(dbufB, (13, 4, 4), (1, 13, 56), 20)
+            svC_64 = SV(dbufC_64, (30, 4, 4), (1, 30, 124), 1)
+            for _ in 1:20
+                TensorOperations.tensorcontract!(svC_64, svA_64, ((1,), (2,)), false, svB_64, ((1,), (2, 3)), false, ((1,), (2, 3)), αc, βc, bk, alloc_64k)
+                @test alloc_64k.offset == cp_base
+                TensorOperations.tensoradd!(sv_add_d_64, sv_add_s_64, ((2, 3, 1), ()), false, αc, βc, bk, alloc_64k)
+                @test alloc_64k.offset == cp_base
+                TensorOperations.tensortrace!(sv_tr_d_64, sv_tr_s_64, ((4, 2), ()), ((1,), (3,)), false, αc, βc, bk, alloc_64k)
+                @test alloc_64k.offset == cp_base
+            end
+            @test alloc_64k.max_offset > 0 && length(alloc_64k.buffer) == 64 * 1024
+            empty!(alloc_64k)
+            CUDA.unsafe_free!(alloc_64k.buffer)
+        end
+    end
 end

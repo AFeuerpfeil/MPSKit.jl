@@ -230,9 +230,14 @@ function _get_mul_plan(WA, WB, WC, transA::Bool, transB::Bool, ::Type{T}, ctx::C
     return _cache_gemm_plan!(key, plan)
 end
 
+@inline function _is_gemm_front_2to1(sz::NTuple{3, Int}, str::NTuple{3, Int})::Bool
+    return (sz[1] == 1 || str[1] == 1) && (sz[2] == 1 || str[2] == sz[1]) &&
+        (sz[3] == 1 || str[3] >= sz[1] * sz[2])
+end
+
 @inline function _push_zero_front!(descs::Vector{GemmBlockDesc}, offC0::Int64, d1C::Int, d2::Int, d3::Int, s3C::Int)
-    if s3C == d1C * d2
-        push!(descs, GemmBlockDesc(0, 0, offC0, Int32(d1C), Int32(d2 * d3), Int32(0), Int32(1), Int32(1), Int32(d1C)))
+    if d3 == 1 || s3C == d1C * d2
+        push!(descs, GemmBlockDesc(0, 0, offC0, Int32(d1C), Int32(d2 * d3), Int32(0), Int32(1), Int32(1), Int32(max(1, d1C))))
     else
         for j in 0:(d2 - 1)
             push!(descs, GemmBlockDesc(0, 0, offC0 + Int64(j * d1C), Int32(d1C), Int32(d3), Int32(0), Int32(1), Int32(1), Int32(s3C)))
@@ -266,8 +271,8 @@ function _get_mul_front_plan(WA, WB, WC, transA::Bool, ::Type{T}, ctx::CUDA.CuCo
         (length(szC) == 3 && length(strC) == 3) || (supported = false; break)
         d1C, d2, d3 = szC[1], szC[2], szC[3]
         (d1C == 0 || d2 == 0 || d3 == 0) && continue
-        s1C, s2C, s3C = strC[1], strC[2], strC[3]
-        ((s1C == 1) && (d2 == 1 ? s3C >= d1C : (s2C == d1C && s3C >= d1C * d2))) || (supported = false; break)
+        s3C = strC[3]
+        _is_gemm_front_2to1(szC, strC) || (supported = false; break)
         u = first(f1.uncoupled)
         if !(haskey(bsA, u) && haskey(sbsB, (f1, f2)))
             _push_zero_front!(descs, Int64(offC0), d1C, d2, d3, s3C); continue
@@ -279,11 +284,12 @@ function _get_mul_front_plan(WA, WB, WC, transA::Bool, ::Type{T}, ctx::CUDA.CuCo
         end
         szB, strB, offB0 = sbsB[(f1, f2)]
         (length(szB) == 3 && length(strB) == 3) || (supported = false; break)
-        d1B, s1B, s2B, s3B = szB[1], strB[1], strB[2], strB[3]
-        ((s1B == 1) && (d2 == 1 ? s3B >= d1B : (s2B == d1B && s3B >= d1B * d2))) || (supported = false; break)
+        d1B, s3B = szB[1], strB[3]
+        _is_gemm_front_2to1(szB, strB) || (supported = false; break)
+        ((transA ? nAp : mAp) == d1C && d1B == kA && szB[2] == d2 && szB[3] == d3) || (supported = false; break)
         offA0, lda = Int64(first(rA) - 1), Int32(max(1, mAp))
-        if s3C == d1C * d2 && s3B == d1B * d2
-            push!(descs, GemmBlockDesc(offA0, Int64(offB0), Int64(offC0), Int32(d1C), Int32(d2 * d3), Int32(kA), lda, Int32(d1B), Int32(d1C)))
+        if d3 == 1 || (s3C == d1C * d2 && s3B == d1B * d2)
+            push!(descs, GemmBlockDesc(offA0, Int64(offB0), Int64(offC0), Int32(d1C), Int32(d2 * d3), Int32(kA), lda, Int32(max(1, d1B)), Int32(max(1, d1C))))
         else
             for j in 0:(d2 - 1)
                 push!(descs, GemmBlockDesc(offA0, Int64(offB0) + Int64(j * d1B), Int64(offC0) + Int64(j * d1C), Int32(d1C), Int32(d3), Int32(kA), lda, Int32(s3B), Int32(s3C)))
