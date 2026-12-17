@@ -9,10 +9,6 @@ using TensorOperations
 using VectorInterface
 using MPSKit
 
-const CuVecF32 = CuVector{Float32, CUDA.DeviceMemory}
-const CuVecCF32 = CuVector{ComplexF32, CUDA.DeviceMemory}
-const CuVecF64 = CuVector{Float64, CUDA.DeviceMemory}
-
 @testset "CUDA GPU QP Excitations, KrylovQPVec & Allocator Pool" begin
     CUDA.allowscalar(false)
     ext_cuda = Base.get_extension(MPSKit, :MPSKitCUDAExt)
@@ -153,9 +149,38 @@ const CuVecF64 = CuVector{Float64, CUDA.DeviceMemory}
         MPSKit.release!(Heff_gpu)
     end
 
-    @testset "reclaim_gpu_caches! drains _EXCI_ALLOC_POOL and _GRAPH_ALLOC_POOL" begin
+    @testset "Exception-safe pool release & standalone reclaim_gpu_caches!" begin
+        ext_cuda.reclaim_gpu_caches!()
+        @test isempty(ext_cuda._EXCI_ALLOC_POOL)
+        @test isempty(ext_cuda._GRAPH_ALLOC_POOL)
+
+        # Standalone minimal FiniteQP on GPU to populate `_EXCI_ALLOC_POOL` and test exception safety
+        P = ℂ^2
+        D = ℂ^4
+        h2 = randn(MersenneTwister(7), Float32, P ⊗ P ← P ⊗ P)
+        h2 = (h2 + h2') / 2
+        CuV = CuVector{Float32, CUDA.DeviceMemory}
+        H_gpu = adapt(CuV, FiniteMPOHamiltonian(fill(P, 4), (i, i + 1) => h2 for i in 1:3))
+        ψ_gpu = adapt(CuV, FiniteMPS(randn, Float32, 4, P, D))
+        envs_gpu = environments(ψ_gpu, H_gpu, ψ_gpu; storage = MPSKit.MemoryStorage())
+        ϕ_cpu = LeftGaugedQP(randn, adapt(Array, ψ_gpu), adapt(Array, ψ_gpu))
+        ϕ_gpu = LeftGaugedQP(ψ_gpu, ψ_gpu, adapt.(CuV, ϕ_cpu.VLs), adapt.(CuV, ϕ_cpu.Xs), ϕ_cpu.momentum)
+        E_gpu = MPSKit.effective_excitation_renormalization_energy(H_gpu, ϕ_gpu, envs_gpu, envs_gpu)
+        Heff_ok = MPSKit.EffectiveExcitationHamiltonian(H_gpu, envs_gpu, envs_gpu, E_gpu; storage = MPSKit.MemoryStorage())
+        _ = Heff_ok(ϕ_gpu; scheduler = MPSKit.DynamicScheduler())
+        MPSKit.release!(Heff_ok)
+
         ctx = ext_cuda._cuda_ctx()
         ctx_id = ext_cuda._gemm_ctx_id(ctx)
+        pool_key = (ctx_id, CUDA.DeviceMemory)
+        @test haskey(ext_cuda._EXCI_ALLOC_POOL, pool_key)
+        n_before = length(ext_cuda._EXCI_ALLOC_POOL[pool_key])
+
+        # Exception inside `leftenv` after `_acquire_excitation_allocators!` must still return the pooled pair
+        Heff_bad = MPSKit.EffectiveExcitationHamiltonian(H_gpu, nothing, nothing, E_gpu; storage = MPSKit.MemoryStorage())
+        @test_throws Exception Heff_bad(ϕ_gpu; scheduler = MPSKit.DynamicScheduler())
+        @test length(ext_cuda._EXCI_ALLOC_POOL[pool_key]) == n_before
+
         ga1, ga2 = ext_cuda._checkout_graph_allocators(ctx_id, CUDA.DeviceMemory)
         ext_cuda._checkin_graph_allocators!(ctx, ctx_id, CUDA.DeviceMemory, ga1, ga2)
         @test !isempty(ext_cuda._GRAPH_ALLOC_POOL)

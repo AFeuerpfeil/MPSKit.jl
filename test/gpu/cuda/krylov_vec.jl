@@ -343,25 +343,25 @@ const CuVecCF32 = CuVector{ComplexF32, CUDA.DeviceMemory}
         @test length(ext_cuda._GRAPH_ALLOC_POOL[key]) == 1
         @test length(ext_cuda._GRAPH_ALLOC_POOL) == 1
 
-        # Per-key cap (_GRAPH_ALLOC_POOL_MAX_PER_KEY == 4)
+        # Per-key cap (_ALLOC_PAIR_POOL_MAX_PER_KEY == 4)
         empty!(ext_cuda._GRAPH_ALLOC_POOL)
         gs = [MPSKit.graph_captured_operator(op, ac2) for _ in 1:6]
         for g in gs
             MPSKit.release!(g)
         end
-        @test length(ext_cuda._GRAPH_ALLOC_POOL[key]) == ext_cuda._GRAPH_ALLOC_POOL_MAX_PER_KEY
+        @test length(ext_cuda._GRAPH_ALLOC_POOL[key]) == ext_cuda._ALLOC_PAIR_POOL_MAX_PER_KEY
 
-        # Total pool cap (_GRAPH_ALLOC_POOL_MAX_TOTAL == 16)
+        # Total pool cap (_ALLOC_PAIR_POOL_MAX_TOTAL == 16)
         try
             empty!(ext_cuda._GRAPH_ALLOC_POOL)
             for dummy_ctx in UInt(1):UInt(4)
                 ext_cuda._GRAPH_ALLOC_POOL[(dummy_ctx, CUDA.DeviceMemory)] =
                     [(nothing, nothing) for _ in 1:4]
             end
-            @test sum(length, values(ext_cuda._GRAPH_ALLOC_POOL); init = 0) == ext_cuda._GRAPH_ALLOC_POOL_MAX_TOTAL
+            @test sum(length, values(ext_cuda._GRAPH_ALLOC_POOL); init = 0) == ext_cuda._ALLOC_PAIR_POOL_MAX_TOTAL
             g_cap = MPSKit.graph_captured_operator(op, ac2)
             MPSKit.release!(g_cap)
-            @test sum(length, values(ext_cuda._GRAPH_ALLOC_POOL); init = 0) <= ext_cuda._GRAPH_ALLOC_POOL_MAX_TOTAL
+            @test sum(length, values(ext_cuda._GRAPH_ALLOC_POOL); init = 0) <= ext_cuda._ALLOC_PAIR_POOL_MAX_TOTAL
             @test length(ext_cuda._GRAPH_ALLOC_POOL[key]) == 1
         finally
             empty!(ext_cuda._GRAPH_ALLOC_POOL)

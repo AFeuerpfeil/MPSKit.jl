@@ -174,15 +174,15 @@ verbosity_conv = 1
         y_dyn = Heff(ϕ; scheduler = MPSKit.DynamicScheduler())
         @test norm(y_ser - y_dyn) < 1.0e-12 * max(1.0, norm(y_ser))
 
-        # Verify zero Core.Box in compute_rightenvs!(..., InfiniteQP, InfiniteMPO, ...)
-        ci_list = Base.code_lowered(
+        # Verify zero Core.Box in the keyword body of compute_rightenvs!(..., InfiniteQP, InfiniteMPO, ...)
+        m_cr = only(methods(
             MPSKit.compute_rightenvs!,
             Tuple{MPSKit.AbstractRightQPEnvironments, MPSKit.InfiniteQP, InfiniteMPO, Any, Any},
-        )
-        @test !isempty(ci_list)
-        n_boxes = sum(ci_list) do ci
-            count(s -> occursin("Core.Box", string(s)), ci.code)
-        end
+        ))
+        body_fn = Base.bodyfunction(m_cr)
+        @test !isnothing(body_fn)
+        body_ast = Base.uncompressed_ast(only(methods(body_fn)))
+        n_boxes = count(s -> occursin("Core.Box", string(s)), body_ast.code)
         @test n_boxes == 0
     end
 end
