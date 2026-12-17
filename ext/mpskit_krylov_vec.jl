@@ -19,11 +19,14 @@ const _KRYLOV_WEIGHTS_CACHE = Dict{Tuple{UInt, Any}, _KrylovWeightsEntry}()
 const _KRYLOV_WEIGHTS_TICK = Ref(0)
 const _KRYLOV_WEIGHTS_LOCK = ReentrantLock()
 
-struct _KrylovReduceScratch
-    ctx::CUDA.CuContext
-    dev::CuVector{Float64, CUDA.DeviceMemory}
-    host_buf::_PinnedHostBuf{Float64}
-    host::Vector{Float64}
+mutable struct _KrylovReduceScratch
+    const ctx::CUDA.CuContext
+    const dev::CuVector{Float64, CUDA.DeviceMemory}
+    const host_buf::_PinnedHostBuf{Float64}
+    const host::Vector{Float64}
+    dev_meta::Union{Nothing, CuVector{UInt64, CUDA.DeviceMemory}}
+    host_meta_buf::Union{Nothing, _PinnedHostBuf{UInt64}}
+    host_meta::Union{Nothing, Vector{UInt64}}
 end
 
 const _KRYLOV_REDUCE_POOL = Dict{Tuple{UInt, UInt}, Vector{_KrylovReduceScratch}}()
@@ -131,9 +134,11 @@ function _free_reduce_scratch!(sc::_KrylovReduceScratch; sync::Bool = false)::No
         _sync_context!(sc.ctx) || return nothing
     end
     _free_pinned_buf!(sc.host_buf)
+    isnothing(sc.host_meta_buf) || _free_pinned_buf!(sc.host_meta_buf)
     if _cuda_ctx_isvalid(sc.ctx)
         _with_valid_ctx(sc.ctx) do
             _safe_unsafe_free!(sc.dev)
+            isnothing(sc.dev_meta) || _safe_unsafe_free!(sc.dev_meta)
         end
     end
     return nothing
@@ -147,7 +152,8 @@ function _checkout_reduce_scratch()
         if !isnothing(stack)
             while !isempty(stack)
                 cand = pop!(stack)
-                if _cuda_ctx_isvalid(cand.ctx) && !cand.host_buf.freed
+                if _cuda_ctx_isvalid(cand.ctx) && !cand.host_buf.freed &&
+                        (isnothing(cand.host_meta_buf) || !cand.host_meta_buf.freed)
                     picked = cand
                     break
                 end
@@ -160,7 +166,7 @@ function _checkout_reduce_scratch()
         ctx = _cuda_ctx()
         dev = CuVector{Float64, CUDA.DeviceMemory}(undef, _KRYLOV_REDUCE_BUF_LEN)
         host_buf = _alloc_pinned_buf(Float64, _KRYLOV_REDUCE_BUF_LEN)
-        sc = _KrylovReduceScratch(ctx, dev, host_buf, host_buf.data)
+        sc = _KrylovReduceScratch(ctx, dev, host_buf, host_buf.data, nothing, nothing, nothing)
     end
     return key, sc
 end
@@ -664,3 +670,695 @@ function MPSKit._tensor_norm2_f64(
         return Float64(LinearAlgebra.norm(t))^2
     return _gpu_tensor_norm2_f64(t, _krylov_weights_for(t))
 end
+
+# -----------------------------------------------------------------------------
+# Single-Launch Multi-Site Float64-Accumulated GPU Reduction & Krylov Wrapper for `QP`
+# -----------------------------------------------------------------------------
+# Eliminates `L * 2k` per-site `cuBLAS.dot` + D2H syncs inside `KrylovKit.LanczosIterator`
+# (and `eigsolve`) on `CuVector`-backed `LeftGaugedQP` / `RightGaugedQP`.
+
+const _CuKrylovQP{S, T1, T2 <: _CuKrylovTensorMap} = MPSKit.QP{S, T1, T2}
+const _QP_REDUCE_INIT_CAP = 384
+
+function _ensure_qp_meta!(sc::_KrylovReduceScratch, need::Int)
+    hm = sc.host_meta
+    dm = sc.dev_meta
+    if !isnothing(hm) && !isnothing(dm) && length(hm) >= need
+        return dm, hm
+    end
+    cap = max(_QP_REDUCE_INIT_CAP, nextpow(2, max(1, need)))
+    old_dev = sc.dev_meta
+    old_host = sc.host_meta_buf
+    new_dev = CuVector{UInt64, CUDA.DeviceMemory}(undef, cap)
+    new_host = _alloc_pinned_buf(UInt64, cap)
+    sc.dev_meta = new_dev
+    sc.host_meta_buf = new_host
+    sc.host_meta = new_host.data
+    isnothing(old_host) || _free_pinned_buf!(old_host)
+    isnothing(old_dev) || _safe_unsafe_free!(old_dev)
+    return new_dev, new_host.data
+end
+
+# Zero-alloc async GPU vector scale/axpby kernels eliminating cuBLAS `CuRefValue` allocs.
+function _gpu_vec_scale_kernel!(dst, src, α, n::Int)
+    idx = (Int(blockIdx().x) - 1) * Int(blockDim().x) + Int(threadIdx().x)
+    stride = Int(gridDim().x) * Int(blockDim().x)
+    @inbounds while idx <= n
+        dst[idx] = α * src[idx]
+        idx += stride
+    end
+    return nothing
+end
+
+function _gpu_vec_axpby_kernel!(dst, src, α, β, n::Int, ::Val{BetaMode}) where {BetaMode}
+    idx = (Int(blockIdx().x) - 1) * Int(blockDim().x) + Int(threadIdx().x)
+    stride = Int(gridDim().x) * Int(blockDim().x)
+    @inbounds while idx <= n
+        if BetaMode == 0
+            dst[idx] = α * src[idx]
+        elseif BetaMode == 1
+            dst[idx] = dst[idx] + α * src[idx]
+        else
+            dst[idx] = β * dst[idx] + α * src[idx]
+        end
+        idx += stride
+    end
+    return nothing
+end
+
+function _gpu_tensor_scale!(dst::_CuKrylovTensorMap, src::_CuKrylovTensorMap, α::Number)
+    TensorKit.space(dst) == TensorKit.space(src) ||
+        throw(TensorKit.SpaceMismatch("$(TensorKit.space(dst)) ≠ $(TensorKit.space(src))"))
+    T = TensorKit.scalartype(dst)
+    if !(T <: _GPUKrylovScalar && TensorKit.scalartype(src) <: _GPUKrylovScalar &&
+            promote_type(T, TensorKit.scalartype(src), typeof(α)) <: T)
+        return scale!(dst, src, α)
+    end
+    n = length(dst.data)
+    n == 0 && return dst
+    α_T = convert(T, α)
+    if iszero(α_T)
+        zerovector!(dst)
+        return dst
+    elseif isone(α_T)
+        dst === src || copyto!(dst.data, src.data)
+        return dst
+    end
+    threads = 256
+    blocks = min(cld(n, threads), 4096)
+    CUDA.@cuda threads = threads blocks = blocks _gpu_vec_scale_kernel!(dst.data, src.data, α_T, n)
+    return dst
+end
+
+function _gpu_tensor_axpby!(dst::_CuKrylovTensorMap, src::_CuKrylovTensorMap, α::Number, β::Number)
+    TensorKit.space(dst) == TensorKit.space(src) ||
+        throw(TensorKit.SpaceMismatch("$(TensorKit.space(dst)) ≠ $(TensorKit.space(src))"))
+    T = TensorKit.scalartype(dst)
+    if !(T <: _GPUKrylovScalar && TensorKit.scalartype(src) <: _GPUKrylovScalar &&
+            promote_type(T, TensorKit.scalartype(src), typeof(α), typeof(β)) <: T)
+        return add!(dst, src, α, β)
+    end
+    n = length(dst.data)
+    n == 0 && return dst
+    α_T = convert(T, α)
+    β_T = convert(T, β)
+    if iszero(α_T)
+        return _gpu_tensor_scale!(dst, dst, β_T)
+    end
+    threads = 256
+    blocks = min(cld(n, threads), 4096)
+    if iszero(β_T)
+        CUDA.@cuda threads = threads blocks = blocks _gpu_vec_axpby_kernel!(dst.data, src.data, α_T, β_T, n, Val(0))
+    elseif isone(β_T)
+        CUDA.@cuda threads = threads blocks = blocks _gpu_vec_axpby_kernel!(dst.data, src.data, α_T, β_T, n, Val(1))
+    else
+        CUDA.@cuda threads = threads blocks = blocks _gpu_vec_axpby_kernel!(dst.data, src.data, α_T, β_T, n, Val(2))
+    end
+    return dst
+end
+
+MPSKit._scale_tensor!(dst::_CuKrylovTensorMap, src::_CuKrylovTensorMap, α::Number) =
+    _gpu_tensor_scale!(dst, src, α)
+MPSKit._add_tensor!(dst::_CuKrylovTensorMap, src::_CuKrylovTensorMap, α::Number) =
+    _gpu_tensor_axpby!(dst, src, α, One())
+
+function VectorInterface.scale!(ϕ::_CuKrylovQP, α::Number)
+    for x in ϕ.Xs
+        _gpu_tensor_scale!(x, x, α)
+    end
+    return ϕ
+end
+function VectorInterface.scale!(ϕ₁::_CuKrylovQP, ϕ₂::_CuKrylovQP, α::Number)
+    for (x, y) in zip(ϕ₁.Xs, ϕ₂.Xs)
+        _gpu_tensor_scale!(x, y, α)
+    end
+    return ϕ₁
+end
+function VectorInterface.add!(ϕ₁::_CuKrylovQP, ϕ₂::_CuKrylovQP, α::Number, β::Number)
+    for (x, y) in zip(ϕ₁.Xs, ϕ₂.Xs)
+        _gpu_tensor_axpby!(x, y, α, β)
+    end
+    return ϕ₁
+end
+
+@inline function _load_global_elem(::Type{T}, addr::UInt64, loc::Int)::T where {T}
+    ptr = reinterpret(Core.LLVMPtr{T, CUDA.CUDACore.AS.Global}, addr)
+    arr = CUDA.CuDeviceArray{T, 1, CUDA.CUDACore.AS.Global}(ptr, (loc,), loc * sizeof(T))
+    return @inbounds arr[loc]
+end
+
+@inline function _find_qp_site(idx::Int64, meta::CUDA.CuDeviceVector{UInt64}, cum_off::Int, m::Int)::Int
+    lo = 1
+    hi = m
+    @inbounds while lo < hi
+        mid = (lo + hi) >>> 1
+        if idx <= reinterpret(Int64, meta[cum_off + mid])
+            hi = mid
+        else
+            lo = mid + 1
+        end
+    end
+    return lo
+end
+
+function _gpu_krylov_qp_norm2_kernel!(
+        partial::CUDA.CuDeviceVector{Float64},
+        meta::CUDA.CuDeviceVector{UInt64},
+        stride_L::Int,
+        m::Int,
+        total_n::Int64,
+        block_ends::Union{Nothing, CUDA.CuDeviceVector{Int64}},
+        block_weights::Union{Nothing, CUDA.CuDeviceVector{Float64}},
+        ::Type{T},
+        ::Val{TrackNZ},
+    ) where {T, TrackNZ}
+    tid = Int(threadIdx().x)
+    bdim = Int(blockDim().x)
+    idx = Int64((Int(blockIdx().x) - 1) * bdim + tid)
+    stride = Int64(Int(gridDim().x) * bdim)
+    cum_off = stride_L
+
+    acc = 0.0
+    nz = false
+    if idx <= total_n
+        s = _find_qp_site(idx, meta, cum_off, m)
+        @inbounds prev_end = s == 1 ? Int64(0) : reinterpret(Int64, meta[cum_off + s - 1])
+        @inbounds cur_end = reinterpret(Int64, meta[cum_off + s])
+        @inbounds cur_ptr = meta[s]
+        if block_ends === nothing || block_weights === nothing
+            @inbounds while idx <= total_n
+                while s < m && idx > cur_end
+                    s += 1
+                    prev_end = cur_end
+                    cur_end = reinterpret(Int64, meta[cum_off + s])
+                    cur_ptr = meta[s]
+                end
+                v = _load_global_elem(T, cur_ptr, Int(idx - prev_end))
+                acc += _f64_abs2(v)
+                if TrackNZ
+                    nz |= (v != zero(T))
+                end
+                idx += stride
+            end
+        else
+            nbw = length(block_ends)
+            @inbounds while idx <= total_n
+                while s < m && idx > cur_end
+                    s += 1
+                    prev_end = cur_end
+                    cur_end = reinterpret(Int64, meta[cum_off + s])
+                    cur_ptr = meta[s]
+                end
+                w = _lookup_block_weight(Int(idx), block_ends, block_weights, nbw)
+                v = _load_global_elem(T, cur_ptr, Int(idx - prev_end))
+                acc += w * _f64_abs2(v)
+                if TrackNZ
+                    nz |= (w != 0.0 && v != zero(T))
+                end
+                idx += stride
+            end
+        end
+    end
+
+    acc = _warp_sum_f64(acc)
+    nz_f = TrackNZ ? _warp_sum_f64(nz ? 1.0 : 0.0) : 0.0
+    shared = CUDA.CuStaticSharedArray(Float64, 64)
+    wid, lane = fldmod1(tid, 32)
+    if lane == 1
+        @inbounds shared[wid] = acc
+        if TrackNZ
+            @inbounds shared[32 + wid] = nz_f
+        end
+    end
+    CUDA.sync_threads()
+    if wid == 1
+        nwarps = fld1(bdim, 32)
+        acc = lane <= nwarps ? (@inbounds shared[lane]) : 0.0
+        acc = _warp_sum_f64(acc)
+        if TrackNZ
+            nz_f = lane <= nwarps ? (@inbounds shared[32 + lane]) : 0.0
+            nz_f = _warp_sum_f64(nz_f)
+        end
+        if lane == 1
+            b = Int(blockIdx().x)
+            if TrackNZ
+                @inbounds partial[2 * b - 1] = acc
+                @inbounds partial[2 * b] = nz_f
+            else
+                @inbounds partial[b] = acc
+            end
+        end
+    end
+    return nothing
+end
+
+function _gpu_krylov_qp_inner_kernel!(
+        partial::CUDA.CuDeviceVector{Float64},
+        meta::CUDA.CuDeviceVector{UInt64},
+        stride_L::Int,
+        m::Int,
+        total_n::Int64,
+        block_ends::Union{Nothing, CUDA.CuDeviceVector{Int64}},
+        block_weights::Union{Nothing, CUDA.CuDeviceVector{Float64}},
+        ::Type{Tx},
+        ::Type{Ty},
+        ::Val{IsComplex},
+    ) where {Tx, Ty, IsComplex}
+    tid = Int(threadIdx().x)
+    bdim = Int(blockDim().x)
+    idx = Int64((Int(blockIdx().x) - 1) * bdim + tid)
+    stride = Int64(Int(gridDim().x) * bdim)
+    cum_off = 2 * stride_L
+
+    acc_re = 0.0
+    acc_im = 0.0
+    if idx <= total_n
+        s = _find_qp_site(idx, meta, cum_off, m)
+        @inbounds prev_end = s == 1 ? Int64(0) : reinterpret(Int64, meta[cum_off + s - 1])
+        @inbounds cur_end = reinterpret(Int64, meta[cum_off + s])
+        @inbounds cur_px = meta[s]
+        @inbounds cur_py = meta[stride_L + s]
+        if block_ends === nothing || block_weights === nothing
+            @inbounds while idx <= total_n
+                while s < m && idx > cur_end
+                    s += 1
+                    prev_end = cur_end
+                    cur_end = reinterpret(Int64, meta[cum_off + s])
+                    cur_px = meta[s]
+                    cur_py = meta[stride_L + s]
+                end
+                loc = Int(idx - prev_end)
+                vx = _load_global_elem(Tx, cur_px, loc)
+                vy = _load_global_elem(Ty, cur_py, loc)
+                acc_re += _f64_dot_re(vx, vy)
+                if IsComplex
+                    acc_im += _f64_dot_im(vx, vy)
+                end
+                idx += stride
+            end
+        else
+            nbw = length(block_ends)
+            @inbounds while idx <= total_n
+                while s < m && idx > cur_end
+                    s += 1
+                    prev_end = cur_end
+                    cur_end = reinterpret(Int64, meta[cum_off + s])
+                    cur_px = meta[s]
+                    cur_py = meta[stride_L + s]
+                end
+                loc = Int(idx - prev_end)
+                vx = _load_global_elem(Tx, cur_px, loc)
+                vy = _load_global_elem(Ty, cur_py, loc)
+                w = _lookup_block_weight(Int(idx), block_ends, block_weights, nbw)
+                acc_re += w * _f64_dot_re(vx, vy)
+                if IsComplex
+                    acc_im += w * _f64_dot_im(vx, vy)
+                end
+                idx += stride
+            end
+        end
+    end
+
+    acc_re = _warp_sum_f64(acc_re)
+    if IsComplex
+        acc_im = _warp_sum_f64(acc_im)
+    end
+    shared = CUDA.CuStaticSharedArray(Float64, 64)
+    wid, lane = fldmod1(tid, 32)
+    if lane == 1
+        @inbounds shared[wid] = acc_re
+        if IsComplex
+            @inbounds shared[32 + wid] = acc_im
+        end
+    end
+    CUDA.sync_threads()
+    if wid == 1
+        nwarps = fld1(bdim, 32)
+        acc_re = lane <= nwarps ? (@inbounds shared[lane]) : 0.0
+        acc_re = _warp_sum_f64(acc_re)
+        if IsComplex
+            acc_im = lane <= nwarps ? (@inbounds shared[32 + lane]) : 0.0
+            acc_im = _warp_sum_f64(acc_im)
+        end
+        if lane == 1
+            b = Int(blockIdx().x)
+            if IsComplex
+                @inbounds partial[2 * b - 1] = acc_re
+                @inbounds partial[2 * b] = acc_im
+            else
+                @inbounds partial[b] = acc_re
+            end
+        end
+    end
+    return nothing
+end
+
+function _krylov_qp_weights_for(x::MPSKit.QP)
+    TensorKit.FusionStyle(TensorKit.sectortype(x)) isa TensorKit.UniqueFusion && return nothing
+    isempty(x.Xs) && return nothing
+    ctx_id = _cuda_ctx_id()
+    sps = [TensorKit.space(t) for t in x.Xs]
+    key = (ctx_id, (:qp, sps))
+    @lock _KRYLOV_WEIGHTS_LOCK begin
+        entry = get(_KRYLOV_WEIGHTS_CACHE, key, nothing)
+        if !isnothing(entry)
+            _KRYLOV_WEIGHTS_TICK[] += 1
+            entry.last_used = _KRYLOV_WEIGHTS_TICK[]
+            return entry.weights
+        end
+    end
+
+    ends_host = Int64[]
+    weights_host = Float64[]
+    site_off = Int64(0)
+    all_one = true
+    for t in x.Xs
+        n = Int64(length(t.data))
+        n == 0 && continue
+        raw_blocks = Tuple{Int64, Int64, Float64}[]
+        for (c, (_, r)) in pairs(TensorKit.blockstructure(TensorKit.space(t)))
+            isempty(r) && continue
+            dim_w = Float64(TensorKit.dim(c))
+            dim_w == 1.0 || (all_one = false)
+            push!(raw_blocks, (site_off + Int64(first(r)), site_off + Int64(last(r)), dim_w))
+        end
+        if length(raw_blocks) > 1 && !issorted(raw_blocks; by = first)
+            sort!(raw_blocks; by = first)
+        end
+        prev_end = site_off
+        for (r_first, r_last, dim_w) in raw_blocks
+            if r_first > prev_end + Int64(1)
+                push!(ends_host, r_first - Int64(1))
+                push!(weights_host, 0.0)
+                all_one = false
+            end
+            if !isempty(weights_host) && weights_host[end] == dim_w
+                ends_host[end] = r_last
+            else
+                push!(ends_host, r_last)
+                push!(weights_host, dim_w)
+            end
+            prev_end = r_last
+        end
+        if prev_end < site_off + n
+            push!(ends_host, site_off + n)
+            push!(weights_host, 0.0)
+            all_one = false
+        end
+        site_off += n
+    end
+
+    w = if all_one || isempty(ends_host)
+        nothing
+    elseif isdefined(CUDA, :is_capturing) && CUDA.is_capturing()
+        (
+            CuVector{Int64, CUDA.DeviceMemory}(ends_host),
+            CuVector{Float64, CUDA.DeviceMemory}(weights_host),
+        )
+    else
+        CUDA.stream!(CUDA.default_stream()) do
+            d_ends = CuVector{Int64, CUDA.DeviceMemory}(undef, length(ends_host))
+            d_weights = CuVector{Float64, CUDA.DeviceMemory}(undef, length(weights_host))
+            copyto!(d_ends, ends_host)
+            copyto!(d_weights, weights_host)
+            CUDA.synchronize(CUDA.default_stream())
+            (d_ends, d_weights)
+        end
+    end
+
+    return @lock _KRYLOV_WEIGHTS_LOCK begin
+        existing = get(_KRYLOV_WEIGHTS_CACHE, key, nothing)
+        if !isnothing(existing)
+            _KRYLOV_WEIGHTS_TICK[] += 1
+            existing.last_used = _KRYLOV_WEIGHTS_TICK[]
+            return existing.weights
+        end
+        if length(_KRYLOV_WEIGHTS_CACHE) >= _KRYLOV_WEIGHTS_MAX
+            oldest_key = nothing
+            oldest_tick = typemax(Int)
+            for (k, v) in _KRYLOV_WEIGHTS_CACHE
+                if v.last_used < oldest_tick
+                    oldest_tick = v.last_used
+                    oldest_key = k
+                end
+            end
+            isnothing(oldest_key) || pop!(_KRYLOV_WEIGHTS_CACHE, oldest_key)
+        end
+        _KRYLOV_WEIGHTS_TICK[] += 1
+        _KRYLOV_WEIGHTS_CACHE[key] = _KrylovWeightsEntry(w, _KRYLOV_WEIGHTS_TICK[])
+        w
+    end
+end
+
+@inline function _can_wrap_krylov_qp(x)
+    return x isa _CuKrylovQP &&
+        !isempty(x.Xs) &&
+        TensorKit.InnerProductStyle(TensorKit.spacetype(x)) === TensorKit.EuclideanInnerProduct() &&
+        VectorInterface.scalartype(x) <: _GPUKrylovScalar
+end
+
+function _gpu_qp_inner(
+        x::_CuKrylovQP, y::_CuKrylovQP, w::Union{Nothing, _KrylovBlockWeights}
+    )
+    L = length(x.Xs)
+    L == length(y.Xs) || throw(DimensionMismatch("QP length mismatch: $L ≠ $(length(y.Xs))"))
+    T_out = VectorInterface.promote_inner(x, y)
+    L == 0 && return zero(T_out)
+    Tx = VectorInterface.scalartype(x)
+    Ty = VectorInterface.scalartype(y)
+    is_complex = T_out <: Complex
+
+    key, sc = _checkout_reduce_scratch()
+    try
+        dm, hm = _ensure_qp_meta!(sc, 3 * L)
+        m = 0
+        total_n = Int64(0)
+        @inbounds for i in 1:L
+            xi = x.Xs[i]
+            yi = y.Xs[i]
+            TensorKit.space(xi) == TensorKit.space(yi) ||
+                throw(TensorKit.SpaceMismatch("$(TensorKit.space(xi)) ≠ $(TensorKit.space(yi))"))
+            ni = Int64(length(xi.data))
+            ni == 0 && continue
+            m += 1
+            total_n += ni
+            hm[m] = UInt64(_raw_cu_ptr(xi.data))
+            hm[L + m] = UInt64(_raw_cu_ptr(yi.data))
+            hm[2 * L + m] = reinterpret(UInt64, total_n)
+        end
+        total_n == 0 && return zero(T_out)
+
+        threads = 256
+        nblocks = clamp(cld(Int(total_n), threads * 4), 1, _KRYLOV_REDUCE_MAX_BLOCKS)
+        n_scalars = is_complex ? 2 * nblocks : nblocks
+        block_ends, block_weights = isnothing(w) ? (nothing, nothing) : w
+        GC.@preserve x y sc w begin
+            copyto!(dm, 1, hm, 1, 3 * L)
+            CUDA.@cuda threads = threads blocks = nblocks _gpu_krylov_qp_inner_kernel!(
+                sc.dev, dm, L, m, total_n,
+                block_ends, block_weights, Tx, Ty, Val(is_complex),
+            )
+            copyto!(sc.host, 1, sc.dev, 1, n_scalars)
+        end
+        hp = sc.host
+        if is_complex
+            s_re = 0.0
+            s_im = 0.0
+            @inbounds for b in 1:nblocks
+                s_re += hp[2 * b - 1]
+                s_im += hp[2 * b]
+            end
+            return convert(T_out, complex(s_re, s_im))
+        else
+            s_re = 0.0
+            @inbounds for b in 1:nblocks
+                s_re += hp[b]
+            end
+            return convert(T_out, s_re)
+        end
+    finally
+        _checkin_reduce_scratch!(key, sc)
+    end
+end
+
+function _gpu_qp_norm(x::_CuKrylovQP, w::Union{Nothing, _KrylovBlockWeights})
+    L = length(x.Xs)
+    T_out = real(float(VectorInterface.scalartype(x)))
+    L == 0 && return zero(T_out)
+    T = VectorInterface.scalartype(x)
+
+    key, sc = _checkout_reduce_scratch()
+    try
+        dm, hm = _ensure_qp_meta!(sc, 2 * L)
+        m = 0
+        total_n = Int64(0)
+        @inbounds for i in 1:L
+            xi = x.Xs[i]
+            ni = Int64(length(xi.data))
+            ni == 0 && continue
+            m += 1
+            total_n += ni
+            hm[m] = UInt64(_raw_cu_ptr(xi.data))
+            hm[L + m] = reinterpret(UInt64, total_n)
+        end
+        total_n == 0 && return zero(T_out)
+
+        threads = 256
+        nblocks = clamp(cld(Int(total_n), threads * 4), 1, _KRYLOV_REDUCE_MAX_BLOCKS)
+        block_ends, block_weights = isnothing(w) ? (nothing, nothing) : w
+        GC.@preserve x sc w begin
+            copyto!(dm, 1, hm, 1, 2 * L)
+            CUDA.@cuda threads = threads blocks = nblocks _gpu_krylov_qp_norm2_kernel!(
+                sc.dev, dm, L, m, total_n,
+                block_ends, block_weights, T, Val(T_out === Float64),
+            )
+            if T_out === Float64
+                copyto!(sc.host, 1, sc.dev, 1, 2 * nblocks)
+            else
+                copyto!(sc.host, 1, sc.dev, 1, nblocks)
+            end
+        end
+        hp = sc.host
+        if T_out === Float64
+            s = 0.0
+            has_nz = false
+            @inbounds for b in 1:nblocks
+                s += hp[2 * b - 1]
+                has_nz |= (hp[2 * b] != 0.0)
+            end
+            return !has_nz ? 0.0 :
+                ((isinf(s) || s < 1.0e-290) ? Float64(LinearAlgebra.norm(LinearAlgebra.norm.(x.Xs))) : sqrt(s))
+        else
+            s = 0.0
+            @inbounds for b in 1:nblocks
+                s += hp[b]
+            end
+            return convert(T_out, sqrt(s))
+        end
+    finally
+        _checkin_reduce_scratch!(key, sc)
+    end
+end
+
+# Direct specializations on MPSKit-owned `CuVector`-backed `QP` so direct
+# `KrylovKit.LanczosIterator(op, qp, orth)` calls (e.g. `MPSKitTaSK`) also use the
+# 1-launch Float64-accumulated GPU reduction with zero per-site D2H syncs.
+function VectorInterface.inner(x::_CuKrylovQP, y::_CuKrylovQP)
+    if _can_wrap_krylov_qp(x) && _can_wrap_krylov_qp(y)
+        return _gpu_qp_inner(x, y, _krylov_qp_weights_for(x))
+    end
+    return VectorInterface.inner(x.Xs, y.Xs)
+end
+function LinearAlgebra.dot(x::T, y::T) where {T <: _CuKrylovQP}
+    if _can_wrap_krylov_qp(x)
+        return _gpu_qp_inner(x, y, _krylov_qp_weights_for(x))
+    end
+    return sum(LinearAlgebra.dot.(x.Xs, y.Xs))
+end
+function LinearAlgebra.norm(x::_CuKrylovQP)
+    if _can_wrap_krylov_qp(x)
+        return _gpu_qp_norm(x, _krylov_qp_weights_for(x))
+    end
+    return LinearAlgebra.norm(LinearAlgebra.norm.(x.Xs))
+end
+
+struct GPUKrylovQPVec{Q <: MPSKit.QP, W <: Union{Nothing, _KrylovBlockWeights}}
+    qp::Q
+    weights::W
+end
+
+@inline (op::GPUKrylovOperator)(v::GPUKrylovQPVec) = GPUKrylovQPVec(op.op(v.qp), op.weights)
+@inline (op::GPUKrylovOperator)(v::GPUKrylovQPVec, t::Number) = GPUKrylovQPVec(op.op(v.qp, t), op.weights)
+@inline (op::GPUKrylovOperator)(v::GPUKrylovQPVec, flag::Val) = GPUKrylovQPVec(op.op(v.qp, flag), op.weights)
+
+TensorKit.storagetype(::Type{GPUKrylovQPVec{Q, W}}) where {Q, W} = TensorKit.storagetype(Q)
+VectorInterface.scalartype(::Type{GPUKrylovQPVec{Q, W}}) where {Q, W} = VectorInterface.scalartype(Q)
+
+Base.similar(v::GPUKrylovQPVec) = GPUKrylovQPVec(similar(v.qp), v.weights)
+Base.similar(v::GPUKrylovQPVec, ::Type{S}) where {S <: Number} = GPUKrylovQPVec(similar(v.qp, S), v.weights)
+Base.copy(v::GPUKrylovQPVec) = GPUKrylovQPVec(copy(v.qp), v.weights)
+function Base.copy!(dst::GPUKrylovQPVec, src::GPUKrylovQPVec)
+    copy!(dst.qp, src.qp)
+    return dst
+end
+function Base.deepcopy_internal(v::GPUKrylovQPVec, dict::IdDict)
+    return get!(dict, v) do
+        GPUKrylovQPVec(Base.deepcopy_internal(v.qp, dict), v.weights)
+    end
+end
+
+VectorInterface.zerovector(v::GPUKrylovQPVec) = GPUKrylovQPVec(zerovector(v.qp), v.weights)
+VectorInterface.zerovector(v::GPUKrylovQPVec, ::Type{S}) where {S <: Number} = GPUKrylovQPVec(zerovector(v.qp, S), v.weights)
+VectorInterface.zerovector!(v::GPUKrylovQPVec) = (zerovector!(v.qp); v)
+VectorInterface.zerovector!!(v::GPUKrylovQPVec) = (zerovector!(v.qp); v)
+
+VectorInterface.scale(v::GPUKrylovQPVec, α::Number) = GPUKrylovQPVec(scale(v.qp, α), v.weights)
+VectorInterface.scale!(v::GPUKrylovQPVec, α::Number) = (scale!(v.qp, α); v)
+VectorInterface.scale!(y::GPUKrylovQPVec, x::GPUKrylovQPVec, α::Number) = (scale!(y.qp, x.qp, α); y)
+function VectorInterface.scale!!(v::GPUKrylovQPVec, α::Number)
+    T = VectorInterface.promote_scale(v.qp, α)
+    q = T <: VectorInterface.scalartype(v.qp) ? scale!(v.qp, α) : scale(v.qp, α)
+    return q === v.qp ? v : GPUKrylovQPVec(q, v.weights)
+end
+function VectorInterface.scale!!(y::GPUKrylovQPVec, x::GPUKrylovQPVec, α::Number)
+    T = VectorInterface.promote_scale(x.qp, α)
+    q = T <: VectorInterface.scalartype(y.qp) ? scale!(y.qp, x.qp, α) : scale(x.qp, α)
+    return q === y.qp ? y : GPUKrylovQPVec(q, y.weights)
+end
+
+function VectorInterface.add(y::GPUKrylovQPVec, x::GPUKrylovQPVec, α::Number = One(), β::Number = One())
+    return GPUKrylovQPVec(add(y.qp, x.qp, α, β), y.weights)
+end
+function VectorInterface.add!(y::GPUKrylovQPVec, x::GPUKrylovQPVec, α::Number = One(), β::Number = One())
+    add!(y.qp, x.qp, α, β)
+    return y
+end
+function VectorInterface.add!!(y::GPUKrylovQPVec, x::GPUKrylovQPVec, α::Number = One(), β::Number = One())
+    T = VectorInterface.promote_add(y.qp, x.qp, α, β)
+    q = T <: VectorInterface.scalartype(y.qp) ? add!(y.qp, x.qp, α, β) : add(y.qp, x.qp, α, β)
+    return q === y.qp ? y : GPUKrylovQPVec(q, y.weights)
+end
+
+function VectorInterface.inner(x::GPUKrylovQPVec, y::GPUKrylovQPVec)
+    w = isnothing(x.weights) ? y.weights : x.weights
+    return _gpu_qp_inner(x.qp, y.qp, w)
+end
+LinearAlgebra.dot(x::GPUKrylovQPVec, y::GPUKrylovQPVec) = VectorInterface.inner(x, y)
+function LinearAlgebra.norm(x::GPUKrylovQPVec, p::Real = 2)
+    p == 2 && return _gpu_qp_norm(x.qp, x.weights)
+    return LinearAlgebra.norm(map(Base.Fix2(LinearAlgebra.norm, p), x.qp.Xs), p)
+end
+
+function MPSKit._wrap_krylov_problem(op, x₀::_CuKrylovQP)
+    _can_wrap_krylov_qp(x₀) || return (op, x₀)
+    w = _krylov_qp_weights_for(x₀)
+    return GPUKrylovOperator(op, w), GPUKrylovQPVec(x₀, w)
+end
+
+function MPSKit._wrap_krylov_problem(op, vecs::Tuple{_CuKrylovQP, Vararg{_CuKrylovQP}})
+    all(_can_wrap_krylov_qp, vecs) || return (op, vecs)
+    v₁ = first(vecs)
+    w₁ = _krylov_qp_weights_for(v₁)
+    wrapped = map(vecs) do v
+        w = (length(v.Xs) == length(v₁.Xs) && all(p -> TensorKit.space(p[1]) == TensorKit.space(p[2]), zip(v.Xs, v₁.Xs))) ?
+            w₁ : _krylov_qp_weights_for(v)
+        return GPUKrylovQPVec(v, w)
+    end
+    return GPUKrylovOperator(op, w₁), wrapped
+end
+
+function MPSKit._wrap_krylov_problem(op, b::KrylovKit.Block{<:_CuKrylovQP})
+    all(_can_wrap_krylov_qp, b.vec) || return (op, b)
+    v₁ = first(b.vec)
+    w₁ = _krylov_qp_weights_for(v₁)
+    wrapped = map(b.vec) do v
+        w = (length(v.Xs) == length(v₁.Xs) && all(p -> TensorKit.space(p[1]) == TensorKit.space(p[2]), zip(v.Xs, v₁.Xs))) ?
+            w₁ : _krylov_qp_weights_for(v)
+        return GPUKrylovQPVec(v, w)
+    end
+    return GPUKrylovOperator(op, w₁), KrylovKit.Block(wrapped)
+end
+
+MPSKit._unwrap_krylov_leaf(v::GPUKrylovQPVec) = v.qp
+MPSKit._map_krylov_result(::typeof(MPSKit._unwrap_krylov_leaf), x::AbstractVector{<:GPUKrylovQPVec{Q}}) where {Q} =
+    Q[v.qp for v in x]

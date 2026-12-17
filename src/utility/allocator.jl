@@ -39,3 +39,12 @@ if Defaults.buffering
     default_allocator(::Type{<:HostStorage}, ::Scheduler) = ManualAllocator()
 end
 default_allocator(::Type, ::Scheduler) = DefaultAllocator()
+
+# Device-storage execution traits and cleanup hooks (overridden in `MPSKitCUDAExt`).
+@inline _is_device_storage(::Type) = false
+@inline _excitation_scheduler(x, scheduler) =
+    _is_device_storage(storagetype(x)) ? SerialScheduler() : scheduler
+@inline _release_allocator!(alloc) = nothing
+@inline _free_temp_gpu_tensor!(x) = nothing
+@inline _scale_tensor!(dst, src, α) = scale!(dst, src, α)
+@inline _add_tensor!(dst, src, α) = add!(dst, src, α)

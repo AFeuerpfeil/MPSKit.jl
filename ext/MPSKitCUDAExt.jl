@@ -8,10 +8,13 @@ using CUDA.cuSOLVER
 using KrylovKit
 using TensorOperations
 using TensorKit
+using BlockTensorKit: BlockTensorMap
 using LinearAlgebra
 using VectorInterface
 
 const _MAK = MPSKit.MatrixAlgebraKit
+
+@inline MPSKit._is_device_storage(::Type{<:CuArray}) = true
 
 if MPSKit.Defaults.buffering
     function MPSKit.default_allocator(
@@ -19,6 +22,27 @@ if MPSKit.Defaults.buffering
         ) where {M}
         return TensorOperations.CUDABufferAllocator(; memory = M)
     end
+end
+
+function MPSKit._release_allocator!(alloc::TensorOperations.BufferAllocator{<:CuArray})
+    empty!(alloc)
+    if !isempty(alloc.buffer)
+        _safe_unsafe_free!(alloc.buffer)
+        alloc.buffer = similar(alloc.buffer, 0)
+    end
+    alloc.max_offset = 0
+    return nothing
+end
+
+function MPSKit._free_temp_gpu_tensor!(t::TensorMap{<:Any, <:Any, <:Any, <:Any, <:CuVector})
+    !isempty(t.data) && _safe_unsafe_free!(t.data)
+    return nothing
+end
+function MPSKit._free_temp_gpu_tensor!(t::BlockTensorMap{<:TensorMap{<:Any, <:Any, <:Any, <:Any, <:CuVector}})
+    for b in parent(t)
+        !isempty(b.data) && _safe_unsafe_free!(b.data)
+    end
+    return nothing
 end
 
 # CUDA Graph replay operator
@@ -87,16 +111,156 @@ function reclaim_gpu_caches!(; include_pinned::Bool = false)::Nothing
     _reclaim_svd_params!()
     _reclaim_svd_f64_scratch!()
     _reclaim_reduce_scratch!()
+    _reclaim_alloc_pair_pool!(_EXCI_ALLOC_POOL, _EXCI_ALLOC_LOCK)
     _reclaim_capture_events!()
     _reclaim_gemm_cache!(include_pinned)
     _reclaim_all_cutensor_caches!(include_pinned)
     return nothing
 end
 
-const _GRAPH_ALLOC_POOL_MAX_PER_KEY = 4
-const _GRAPH_ALLOC_POOL_MAX_TOTAL = 16
+const _ALLOC_PAIR_POOL_MAX_PER_KEY = 4
+const _ALLOC_PAIR_POOL_MAX_TOTAL = 16
+const _EXCI_ALLOC_POOL = Dict{Tuple{UInt, DataType}, Vector{Tuple{Any, Any}}}()
+const _EXCI_ALLOC_LOCK = ReentrantLock()
 const _GRAPH_ALLOC_POOL = Dict{Tuple{UInt, DataType}, Vector{Tuple{Any, Any}}}()
 const _GRAPH_ALLOC_LOCK = ReentrantLock()
+
+function _free_alloc_pair!(a1, a2)
+    isnothing(a1) || MPSKit._release_allocator!(a1)
+    isnothing(a2) || MPSKit._release_allocator!(a2)
+    return nothing
+end
+
+function _checkout_alloc_pair!(pool, lock, ctx_id::UInt, ::Type{M}) where {M}
+    key = (ctx_id, M)
+    pair = @lock lock begin
+        stack = get(pool, key, nothing)
+        if !isnothing(stack) && !isempty(stack)
+            p = pop!(stack)
+            isempty(stack) && delete!(pool, key)
+            p
+        else
+            nothing
+        end
+    end
+    if isnothing(pair)
+        return (
+            TensorOperations.CUDABufferAllocator(; memory = M),
+            TensorOperations.CUDABufferAllocator(; memory = M),
+        )
+    end
+    a1, a2 = pair
+    empty!(a1)
+    empty!(a2)
+    return a1, a2
+end
+
+function _checkin_alloc_pair!(
+        pool, lock, ctx::CUDA.CuContext, ctx_id::UInt, ::Type{M}, a1, a2
+    ) where {M}
+    if !_cuda_ctx_isvalid(ctx)
+        @lock lock begin
+            for k in collect(keys(pool))
+                k[1] == ctx_id && delete!(pool, k)
+            end
+        end
+        return nothing
+    end
+    if _cuda_ctx_id() != ctx_id
+        CUDA.context!(ctx) do
+            _free_alloc_pair!(a1, a2)
+        end
+        return nothing
+    end
+    isnothing(a1) || empty!(a1)
+    isnothing(a2) || empty!(a2)
+    evicted = Tuple{Any, Any}[]
+    stored = false
+    if !isnothing(a1) && !isnothing(a2)
+        key = (ctx_id, M)
+        stored = @lock lock begin
+            stack = get(pool, key, nothing)
+            if !isnothing(stack) && length(stack) >= _ALLOC_PAIR_POOL_MAX_PER_KEY
+                false
+            else
+                total = sum(length, values(pool); init = 0)
+                while total >= _ALLOC_PAIR_POOL_MAX_TOTAL
+                    victim_key = nothing
+                    for (k, st) in pool
+                        isempty(st) && continue
+                        if k != key
+                            victim_key = k
+                            break
+                        elseif isnothing(victim_key)
+                            victim_key = k
+                        end
+                    end
+                    isnothing(victim_key) && break
+                    vst = pool[victim_key]
+                    ev_pair = popfirst!(vst)
+                    isempty(vst) && delete!(pool, victim_key)
+                    total -= 1
+                    victim_key[1] == ctx_id && push!(evicted, ev_pair)
+                end
+                dst = get!(pool, key) do
+                    Tuple{Any, Any}[]
+                end
+                if length(dst) < _ALLOC_PAIR_POOL_MAX_PER_KEY
+                    push!(dst, (a1, a2))
+                    true
+                else
+                    false
+                end
+            end
+        end
+    end
+    for (ev1, ev2) in evicted
+        _free_alloc_pair!(ev1, ev2)
+    end
+    stored || _free_alloc_pair!(a1, a2)
+    return nothing
+end
+
+function _reclaim_alloc_pair_pool!(pool, lock)::Nothing
+    CUDA.functional() && _is_gemm_capturing() && return nothing
+    entries = @lock lock begin
+        out = Tuple{UInt, Any, Any}[]
+        for ((cid, _), stack) in pool
+            for (a1, a2) in stack
+                push!(out, (cid, a1, a2))
+            end
+        end
+        empty!(pool)
+        out
+    end
+    isempty(entries) && return nothing
+    cur_cid = CUDA.functional() ? _cuda_ctx_id() : UInt(0)
+    for (cid, a1, a2) in entries
+        cid == cur_cid && _free_alloc_pair!(a1, a2)
+    end
+    return nothing
+end
+
+if MPSKit.Defaults.buffering
+    function MPSKit._acquire_excitation_allocators!(
+            ::MPSKit.ExcitationScratch, ::MPSKit.QP, ::Type{<:CuArray{<:Any, 1, M}},
+            ::MPSKit.SerialScheduler
+        ) where {M}
+        ctx = _cuda_ctx()
+        ctx_id = _gemm_ctx_id(ctx)
+        a1, a2 = _checkout_alloc_pair!(_EXCI_ALLOC_POOL, _EXCI_ALLOC_LOCK, ctx_id, M)
+        return (a1, a2), (a2,), (ctx, ctx_id, M, a1, a2)
+    end
+end
+
+function MPSKit._release_excitation_allocators!(
+        ::MPSKit.ExcitationScratch,
+        token::Tuple{CUDA.CuContext, UInt, DataType, Any, Any},
+    )
+    ctx, ctx_id, M, a1, a2 = token
+    _checkin_alloc_pair!(_EXCI_ALLOC_POOL, _EXCI_ALLOC_LOCK, ctx, ctx_id, M, a1, a2)
+    return nothing
+end
 
 # Keep capture CuStreams alive in a per-context pool so CUDA.jl's pool_free finalizers
 # for CuRefValue / temporary GPU allocations made on cap_stream never target a destroyed stream.
@@ -168,105 +332,10 @@ function _checkin_capture_stream!(ctx::CUDA.CuContext, ctx_id::UInt, s::Union{No
     return nothing
 end
 
-function _free_graph_allocators!(ws_alloc, out_alloc)
-    for alloc in (ws_alloc, out_alloc)
-        if !isnothing(alloc)
-            empty!(alloc)
-            !isempty(alloc.buffer) && CUDA.unsafe_free!(alloc.buffer)
-        end
-    end
-    return nothing
-end
-
-function _checkout_graph_allocators(ctx_id::UInt, ::Type{M}) where {M}
-    key = (ctx_id, M)
-    pair = @lock _GRAPH_ALLOC_LOCK begin
-        stack = get(_GRAPH_ALLOC_POOL, key, nothing)
-        if !isnothing(stack) && !isempty(stack)
-            p = pop!(stack)
-            isempty(stack) && delete!(_GRAPH_ALLOC_POOL, key)
-            p
-        else
-            nothing
-        end
-    end
-    if isnothing(pair)
-        return (
-            TensorOperations.CUDABufferAllocator(; memory = M),
-            TensorOperations.CUDABufferAllocator(; memory = M),
-        )
-    end
-    ws_alloc, out_alloc = pair
-    empty!(ws_alloc)
-    empty!(out_alloc)
-    return ws_alloc, out_alloc
-end
-
-function _checkin_graph_allocators!(
-        ctx::CUDA.CuContext, ctx_id::UInt, ::Type{M}, ws_alloc, out_alloc
-    ) where {M}
-    if !_cuda_ctx_isvalid(ctx)
-        @lock _GRAPH_ALLOC_LOCK begin
-            for k in collect(keys(_GRAPH_ALLOC_POOL))
-                k[1] == ctx_id && delete!(_GRAPH_ALLOC_POOL, k)
-            end
-        end
-        return nothing
-    end
-    if _cuda_ctx_id() != ctx_id
-        CUDA.context!(ctx) do
-            _free_graph_allocators!(ws_alloc, out_alloc)
-        end
-        return nothing
-    end
-    !isnothing(ws_alloc) && empty!(ws_alloc)
-    !isnothing(out_alloc) && empty!(out_alloc)
-    evicted_same_ctx = Tuple{Any, Any}[]
-    stored = false
-    if !isnothing(ws_alloc) && !isnothing(out_alloc)
-        key = (ctx_id, M)
-        stored = @lock _GRAPH_ALLOC_LOCK begin
-            stack = get(_GRAPH_ALLOC_POOL, key, nothing)
-            if !isnothing(stack) && length(stack) >= _GRAPH_ALLOC_POOL_MAX_PER_KEY
-                false
-            else
-                total = sum(length, values(_GRAPH_ALLOC_POOL); init = 0)
-                while total >= _GRAPH_ALLOC_POOL_MAX_TOTAL
-                    victim_key = nothing
-                    for (k, st) in _GRAPH_ALLOC_POOL
-                        isempty(st) && continue
-                        if k != key
-                            victim_key = k
-                            break
-                        elseif isnothing(victim_key)
-                            victim_key = k
-                        end
-                    end
-                    isnothing(victim_key) && break
-                    vst = _GRAPH_ALLOC_POOL[victim_key]
-                    ev_pair = popfirst!(vst)
-                    isempty(vst) && delete!(_GRAPH_ALLOC_POOL, victim_key)
-                    total -= 1
-                    victim_key[1] == ctx_id && push!(evicted_same_ctx, ev_pair)
-                end
-                dst = get!(_GRAPH_ALLOC_POOL, key) do
-                    Tuple{Any, Any}[]
-                end
-                if length(dst) < _GRAPH_ALLOC_POOL_MAX_PER_KEY
-                    push!(dst, (ws_alloc, out_alloc))
-                    true
-                else
-                    false
-                end
-            end
-        end
-    end
-    for (ev_ws, ev_out) in evicted_same_ctx
-        _free_graph_allocators!(ev_ws, ev_out)
-    end
-    stored || _free_graph_allocators!(ws_alloc, out_alloc)
-    return nothing
-end
+_checkout_graph_allocators(ctx_id::UInt, ::Type{M}) where {M} =
+    _checkout_alloc_pair!(_GRAPH_ALLOC_POOL, _GRAPH_ALLOC_LOCK, ctx_id, M)
+_checkin_graph_allocators!(ctx::CUDA.CuContext, ctx_id::UInt, ::Type{M}, ws_alloc, out_alloc) where {M} =
+    _checkin_alloc_pair!(_GRAPH_ALLOC_POOL, _GRAPH_ALLOC_LOCK, ctx, ctx_id, M, ws_alloc, out_alloc)
 
 """
     GraphCapturedOperator(op, x_template; mode = CUDA.STREAM_CAPTURE_MODE_RELAXED)

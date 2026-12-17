@@ -157,7 +157,8 @@ function environments(
     envs = _qp_benvs(exci, H, lenvs, renvs, envs, storage)
 
     # concurrency depends on scheduler, but each half takes its own dedicated scratch allocator
-    tforeach(1:2; scheduler) do half
+    sched_eff = _excitation_scheduler(exci, scheduler)
+    tforeach(1:2; scheduler = sched_eff) do half
         allocator = _half_allocator(exci, allocators, half)
         if isone(half)
             compute_leftenvs!(envs, exci, H, above, solver; backend, allocator)
@@ -237,7 +238,7 @@ function _update_qp_right_slot!(
         storage::EnvironmentStorage, slots, dst_idx, GBR, GR, O, A_prop, B, Ab, α;
         backend, allocator
     )
-    if storage isa DiskStorage && GBR isa Union{TensorMap, BlockTensorMap}
+    if (storage isa DiskStorage || storage isa MemoryStorage) && GBR isa Union{TensorMap, BlockTensorMap}
         V = _transfer_right_space(space(GBR), O, A_prop, Ab)
         if !isnothing(V) && _transfer_right_space(space(GR), O, B, Ab) == V
             T_out = promote_type(
@@ -251,17 +252,30 @@ function _update_qp_right_slot!(
                 transfer_right!(y, GR, O, B, Ab, α, One(); backend, allocator)
                 return y
             end
-            TT = _transfer_tensortype(V, TensorKit.similarstoragetype(storagetype(GBR), T_out))
-            if space(y) != V && TT <: eltype(slots) && TensorKit.storagetype(TT) <: Vector && isbitstype(T_out)
-                y′ = allocate_tensor(storage, TT, V)
-                transfer_right!(y′, GBR, O, A_prop, Ab, α, Zero(); backend, allocator)
-                transfer_right!(y′, GR, O, B, Ab, α, One(); backend, allocator)
-                return (slots[dst_idx] = y′)
+            if storage isa DiskStorage
+                TT = _transfer_tensortype(V, TensorKit.similarstoragetype(storagetype(GBR), T_out))
+                if space(y) != V && TT <: eltype(slots) && TensorKit.storagetype(TT) <: Vector && isbitstype(T_out)
+                    y′ = allocate_tensor(storage, TT, V)
+                    transfer_right!(y′, GBR, O, A_prop, Ab, α, Zero(); backend, allocator)
+                    transfer_right!(y′, GR, O, B, Ab, α, One(); backend, allocator)
+                    return (slots[dst_idx] = y′)
+                end
             end
         end
     end
     GBR′ = _qp_transfer_right(GBR, GR, O, A_prop, B, Ab, α; backend, allocator)
     return setslot!(storage, slots, dst_idx, GBR′)
+end
+
+function _with_qp_site(f::F, exci::QP, pos::Int, backend, allocator) where {F}
+    cp_b = allocator_checkpoint!(allocator)
+    B = _qp_getindex(exci, pos, backend, allocator)
+    return try
+        f(B)
+    finally
+        allocator isa BufferAllocator && TensorOperations.tensorfree!(B, allocator)
+        allocator_reset!(allocator, cp_b)
+    end
 end
 
 function _add_to_slot!(storage::EnvironmentStorage, slots, idx, delta)
@@ -287,7 +301,9 @@ function _left_sweep(
 
     function step(GBL, pos)
         GL = leftenv(lenvs, pos, exci.left_gs; backend = backend_eff, allocator)
-        GBL′ = _qp_transfer_left(GBL, GL, H[pos], AR[pos], exci[pos], AL[pos], phase; backend = backend_eff, allocator)
+        GBL′ = _with_qp_site(exci, pos, backend_eff, allocator) do B
+            _qp_transfer_left(GBL, GL, H[pos], AR[pos], B, AL[pos], phase; backend = backend_eff, allocator)
+        end
         return regularize_GBL!(GBL′, exci, ids, pos)
     end
 
@@ -327,10 +343,12 @@ function compute_rightenvs!(
     zerovector!(rBs[end])
     for pos in length(exci):-1:1
         GR = rightenv(renvs, pos, exci.right_gs; backend = backend_eff, allocator)
-        GBR = _update_qp_right_slot!(
-            envs.storage, rBs, pos - 1, rBs[pos], GR, H[pos], AL[pos], exci[pos], AR[pos], phase;
-            backend = backend_eff, allocator
-        )
+        GBR = _with_qp_site(exci, pos, backend_eff, allocator) do B
+            _update_qp_right_slot!(
+                envs.storage, rBs, pos - 1, rBs[pos], GR, H[pos], AL[pos], B, AR[pos], phase;
+                backend = backend_eff, allocator
+            )
+        end
         regularize_GBR!(GBR, exci, ids, pos)
     end
 
@@ -394,7 +412,9 @@ function _left_sweep(
     backend_eff = backend isa DefaultBackend ? _with_cached_cutensor(backend, AL[1]) : backend
     function step(GBL, pos)
         GL = leftenv(lenvs, pos, exci.left_gs; backend = backend_eff, allocator)
-        return _qp_transfer_left(GBL, GL, H[pos], AR[pos], exci[pos], AL[pos], One(); backend = backend_eff, allocator)
+        return _with_qp_site(exci, pos, backend_eff, allocator) do B
+            _qp_transfer_left(GBL, GL, H[pos], AR[pos], B, AL[pos], One(); backend = backend_eff, allocator)
+        end
     end
     return zerovector!(GBL₀), step
 end
@@ -410,10 +430,12 @@ function compute_rightenvs!(
     zerovector!(rBs[end])
     for pos in length(exci):-1:2
         GR = rightenv(renvs, pos, exci.right_gs; backend = backend_eff, allocator)
-        _update_qp_right_slot!(
-            envs.storage, rBs, pos - 1, rBs[pos], GR, H[pos], AL[pos], exci[pos], AR[pos], One();
-            backend = backend_eff, allocator
-        )
+        _with_qp_site(exci, pos, backend_eff, allocator) do B
+            _update_qp_right_slot!(
+                envs.storage, rBs, pos - 1, rBs[pos], GR, H[pos], AL[pos], B, AR[pos], One();
+                backend = backend_eff, allocator
+            )
+        end
     end
 
     return envs
@@ -430,7 +452,8 @@ function environments(
     envs = _qp_benvs(exci, O, lenvs, renvs, envs, storage)
 
     # concurrency depends on scheduler, but each half takes its own dedicated scratch allocator
-    tforeach(1:2; scheduler) do half
+    sched_eff = _excitation_scheduler(exci, scheduler)
+    tforeach(1:2; scheduler = sched_eff) do half
         allocator = _half_allocator(exci, allocators, half)
         if isone(half)
             compute_leftenvs!(envs, exci, O, above, solver; backend, allocator)
@@ -463,7 +486,9 @@ function _left_sweep(
     function step(GBL, col)
         GL = leftenv(lenvs, col, left_gs; backend = backend_eff, allocator)
         α = regularization[col] * cis(-exci.momentum)
-        return _qp_transfer_left(GBL, GL, O[col], right_gs.AR[col], exci[col], left_gs.AL[col], α; backend = backend_eff, allocator)
+        return _with_qp_site(exci, col, backend_eff, allocator) do B
+            _qp_transfer_left(GBL, GL, O[col], right_gs.AR[col], B, left_gs.AL[col], α; backend = backend_eff, allocator)
+        end
     end
 
     # push through unitcell to obtain the inhomogeneity
@@ -510,10 +535,12 @@ function compute_rightenvs!(
     for col in reverse(1:length(exci))
         GR = rightenv(renvs, col, right_gs; backend = backend_eff, allocator)
         α = regularization[col] * cis(exci.momentum)
-        gbr = _update_qp_right_slot!(
-            envs.storage, GBR, col - 1, gbr, GR, O[col], left_gs.AL[col], exci[col], right_gs.AR[col], α;
-            backend = backend_eff, allocator
-        )
+        gbr = _with_qp_site(exci, col, backend_eff, allocator) do B
+            _update_qp_right_slot!(
+                envs.storage, GBR, col - 1, gbr, GR, O[col], left_gs.AL[col], B, right_gs.AR[col], α;
+                backend = backend_eff, allocator
+            )
+        end
     end
 
     # solve the fixed point equation

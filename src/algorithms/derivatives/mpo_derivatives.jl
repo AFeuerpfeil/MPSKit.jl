@@ -427,6 +427,7 @@ apply_into_scratch(H::PrecomputedAC2Derivative, x::MPOTensor, out) = _precompute
 @inline _block_mul(L, xR, backend) = L * xR
 @inline _block_mul!(LxR, L, xR, backend) = mul!(LxR, L, xR)
 @inline _block_mul!(C, A, B, α, β, backend) = mul!(C, A, B, _blasscalar(α), _blasscalar(β))
+@inline _block_mul!(C, A, B, α, β, backend, allocator) = _block_mul!(C, A, B, α, β, backend)
 
 @inline function _fused_x(
         H::PrecomputedDerivative{T, S, M, N₁, N₂, N₃, N₄}, x::TensorMap

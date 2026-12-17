@@ -59,9 +59,13 @@ function excitations(
     )
     E = effective_excitation_renormalization_energy(H, ϕ₀, lenvs, renvs)
     H_eff = EffectiveExcitationHamiltonian(H, lenvs, renvs, E; storage)
-    Es, ϕs, convhist = eigsolve(ϕ₀, num, :SR, alg.alg) do ϕ
-        return H_eff(ϕ, alg.alg_environments; alg.backend)
+    op_k, ϕ₀_k = _wrap_krylov_problem(ϕ -> H_eff(ϕ, alg.alg_environments; alg.backend), ϕ₀)
+    Es, ϕs_k, convhist = try
+        eigsolve(op_k, ϕ₀_k, num, :SR, alg.alg)
+    finally
+        release!(H_eff)
     end
+    ϕs = _unwrap_krylov_vec(ϕs_k)
     convhist.converged < num &&
         @warn "excitation failed to converge: normres = $(convhist.normres)"
 
@@ -135,7 +139,7 @@ function excitations(
         (complex(S), typeof(zerovector(ϕ₀, complex(S))))
     results = similar(momenta, Tuple{Vector{TE}, Vector{Tϕ}})
 
-    scheduler = parallel ? :greedy : :serial
+    scheduler = (parallel && !_is_device_storage(storagetype(lmps))) ? :greedy : :serial
     tmap!(results, momenta; scheduler) do momentum
         ϕ = with_momentum(ϕ₀, momentum)
         E, ϕs = excitations(H′, alg, ϕ, lenvs′, renvs′; num, kwargs...)
@@ -189,9 +193,13 @@ function excitations(
     )
     E = effective_excitation_renormalization_energy(H, ϕ₀, lenvs, renvs)
     H_eff = EffectiveExcitationHamiltonian(H, lenvs, renvs, E; storage)
-    Es, ϕs, convhist = eigsolve(ϕ₀, num, :SR, alg.alg) do ϕ
-        return H_eff(ϕ, alg.alg_environments; alg.backend)
+    op_k, ϕ₀_k = _wrap_krylov_problem(ϕ -> H_eff(ϕ, alg.alg_environments; alg.backend), ϕ₀)
+    Es, ϕs_k, convhist = try
+        eigsolve(op_k, ϕ₀_k, num, :SR, alg.alg)
+    finally
+        release!(H_eff)
     end
+    ϕs = _unwrap_krylov_vec(ϕs_k)
 
     convhist.converged < num &&
         @warn "excitation failed to converge: normres = $(convhist.normres)"
@@ -262,10 +270,13 @@ function excitations(
     )
     E = effective_excitation_renormalization_energy(H, ϕ₀, lenvs, renvs)
     H_eff = EffectiveExcitationHamiltonian(H, lenvs, renvs, E; storage)
-
-    Es, ϕs, convhist = eigsolve(ϕ₀, num, :LM, alg.alg) do ϕ
-        return H_eff(ϕ, alg.alg_environments)
+    op_k, ϕ₀_k = _wrap_krylov_problem(ϕ -> H_eff(ϕ, alg.alg_environments), ϕ₀)
+    Es, ϕs_k, convhist = try
+        eigsolve(op_k, ϕ₀_k, num, :LM, alg.alg)
+    finally
+        release!(H_eff)
     end
+    ϕs = _unwrap_krylov_vec(ϕs_k)
     convhist.converged < num &&
         @warn "excitation failed to converge: normres = $(convhist.normres)"
 
@@ -324,6 +335,34 @@ function excitation_scratch!(s::ExcitationScratch, ϕ::QP)
     return s
 end
 
+# Default (CPU): keep persistent per-H_eff allocators on `ExcitationScratch`.
+# Overridden in `MPSKitCUDAExt` to check out 2 pooled `CUDABufferAllocator`s and return them
+# cleanly on exit instead of retaining `2 + L` device buffers per `EffectiveExcitationHamiltonian`.
+function _acquire_excitation_allocators!(s::ExcitationScratch, ϕ::QP, ::Type, scheduler)
+    excitation_scratch!(s, ϕ)
+    return s.halves, s.sites, nothing
+end
+@inline _release_excitation_allocators!(::ExcitationScratch, ::Nothing) = nothing
+
+function release!(s::ExcitationScratch)
+    if !isnothing(s.halves)
+        for a in s.halves
+            _release_allocator!(a)
+        end
+        s.halves = nothing
+    end
+    if !isnothing(s.sites)
+        for a in s.sites
+            _release_allocator!(a)
+        end
+        s.sites = nothing
+    end
+    s.envs = nothing
+    s.left = nothing
+    s.key = nothing
+    return s
+end
+
 # the previous environments are only reused for an excitation of the same structure
 function cached_excitation_envs(s::ExcitationScratch, ϕ::QP)
     key = (ϕ.left_gs, ϕ.right_gs, auxiliaryspace(ϕ))
@@ -378,6 +417,7 @@ function EffectiveExcitationHamiltonian(
 end
 # to allow Multiline checks
 Base.length(H::EffectiveExcitationHamiltonian) = length(H.operator)
+release!(H::EffectiveExcitationHamiltonian) = (release!(H.scratch); H)
 
 
 
@@ -385,12 +425,17 @@ function (H::EffectiveExcitationHamiltonian)(
         ϕ::QP, alg_environments = DefaultAlgorithm();
         backend::AbstractBackend = DefaultBackend(), scheduler = Defaults.scheduler[]
     )
-    scratch = excitation_scratch!(H.scratch, ϕ)
+    sched_eff = _excitation_scheduler(ϕ, scheduler)
+    backend_eff = backend isa DefaultBackend ? _with_cached_cutensor(backend, ϕ.left_gs.AL[1]) : backend
+    scratch = H.scratch
+    halves_alloc, sites_alloc, alloc_token = _acquire_excitation_allocators!(
+        scratch, ϕ, storagetype(ϕ), sched_eff
+    )
     # a finite chain is swept serially, and fills the caches of the ground state environments
     # before the sites access them concurrently
     if ϕ isa FiniteQP
-        leftenv(H.lenvs, length(ϕ), ϕ.left_gs; backend)
-        rightenv(H.renvs, 1, ϕ.right_gs; backend)
+        leftenv(H.lenvs, length(ϕ), ϕ.left_gs; backend = backend_eff)
+        rightenv(H.renvs, 1, ϕ.right_gs; backend = backend_eff)
     end
 
     # Only the right quasiparticle environments are stored: the sites are visited from left to
@@ -401,23 +446,24 @@ function (H::EffectiveExcitationHamiltonian)(
     cached = cached_excitation_envs(scratch, ϕ)
     left = H.storage isa DiskStorage ?
         left_qp_slots(ϕ, H.operator, H.storage, cached_left_envs(scratch, ϕ)) : nothing
-    cp_left = allocator_checkpoint!(scratch.halves[1])
-    cp_right = allocator_checkpoint!(scratch.halves[2])
+    cp_left = allocator_checkpoint!(halves_alloc[1])
+    cp_right = allocator_checkpoint!(halves_alloc[2])
     return try
-        tforeach(1:2; scheduler = ϕ isa FiniteQP ? SerialScheduler() : scheduler) do half
+        tforeach(1:2; scheduler = ϕ isa FiniteQP ? SerialScheduler() : sched_eff) do half
             halves[half] = if isone(half)
                 left_qp_sweep(
-                    ϕ, H.operator, alg_environments; lenvs = H.lenvs, backend,
-                    allocator = scratch.halves[1], left
+                    ϕ, H.operator, alg_environments; lenvs = H.lenvs, backend = backend_eff,
+                    allocator = halves_alloc[1], left
                 )
             else
                 try
                     right_qp_environments(
-                        ϕ, H.operator, alg_environments; lenvs = H.lenvs, renvs = H.renvs, backend,
-                        allocator = scratch.halves[2], envs = cached, storage = H.storage
+                        ϕ, H.operator, alg_environments; lenvs = H.lenvs, renvs = H.renvs,
+                        backend = backend_eff, allocator = halves_alloc[2], envs = cached,
+                        storage = H.storage
                     )
                 finally
-                    allocator_reset!(scratch.halves[2], cp_right)
+                    allocator_reset!(halves_alloc[2], cp_right)
                 end
             end
             return nothing
@@ -427,15 +473,16 @@ function (H::EffectiveExcitationHamiltonian)(
         cache_excitation_envs!(scratch, ϕ, qp_envs, left)
 
         ϕ′ = _excitation_sweep(
-            H.operator, ϕ, H.energy, GBL, step, qp_envs, scheduler;
-            backend, allocators = scratch.sites
+            H.operator, ϕ, H.energy, GBL, step, qp_envs, sched_eff;
+            backend = backend_eff, allocators = sites_alloc, free_gbl = isnothing(left)
         )
         # all sites are done with the left environments, so they can be moved
         isnothing(left) || compact!(left.storage, tensor_slots(left.slots))
         ϕ′
     finally
-        allocator_reset!(scratch.halves[2], cp_right)
-        allocator_reset!(scratch.halves[1], cp_left)
+        allocator_reset!(halves_alloc[2], cp_right)
+        allocator_reset!(halves_alloc[1], cp_left)
+        _release_excitation_allocators!(scratch, alloc_token)
     end
 end
 
@@ -443,27 +490,41 @@ end
 # environment of the first site and `step` advances it. Only the sites that are being worked on
 # hold on to their `GBL`.
 function _excitation_sweep(
-        H, ϕ, E, GBL, step, envs, scheduler; backend, allocators
+        H, ϕ, E, GBL, step, envs, scheduler; backend, allocators, free_gbl::Bool = false
     )
     ϕ′ = similar(ϕ)
+    n_alloc = length(allocators)
     function apply(site, GBL)
-        alloc = allocators[site]
+        alloc = allocators[n_alloc == 1 ? 1 : site]
         cp = allocator_checkpoint!(alloc)
         return try
-            ϕ′[site] = _effective_excitation_local_apply(
-                site, ϕ, H, E[site], GBL, envs; backend, allocator = alloc
+            B′ = _effective_excitation_local_apply(
+                site, ϕ, H, E[site], GBL, envs;
+                backend, allocator = alloc, out_allocator = alloc
             )
+            _qp_setindex!(ϕ′, B′, site, backend, alloc)
+            alloc isa BufferAllocator && TensorOperations.tensorfree!(B′, alloc)
+            return nothing
         finally
             allocator_reset!(alloc, cp)
         end
     end
-    # no more sites than there are threads are in flight, which also bounds how many
-    # environments are held on to
-    inflight = Base.Semaphore(Threads.nthreads())
-    @sync for site in 1:length(ϕ)
-        if scheduler isa SerialScheduler
+    if scheduler isa SerialScheduler
+        for site in 1:length(ϕ)
             apply(site, GBL)
-        else
+            if site < length(ϕ)
+                GBL_old = GBL
+                GBL = step(GBL_old, site)
+                free_gbl && GBL !== GBL_old && _free_temp_gpu_tensor!(GBL_old)
+            elseif free_gbl
+                _free_temp_gpu_tensor!(GBL)
+            end
+        end
+    else
+        # no more sites than there are threads are in flight, which also bounds how many
+        # environments are held on to
+        inflight = Base.Semaphore(Threads.nthreads())
+        @sync for site in 1:length(ϕ)
             Base.acquire(inflight)
             let GBL = GBL
                 Threads.@spawn try
@@ -472,8 +533,8 @@ function _excitation_sweep(
                     Base.release(inflight)
                 end
             end
+            site < length(ϕ) && (GBL = step(GBL, site))
         end
-        site < length(ϕ) && (GBL = step(GBL, site))
     end
     return ϕ′
 end
@@ -491,19 +552,24 @@ function effective_excitation_hamiltonian(
         H, ϕ, qp_envs, E, scheduler = Defaults.scheduler[];
         backend::AbstractBackend = DefaultBackend(), allocators = nothing
     )
+    sched_eff = _excitation_scheduler(ϕ, scheduler)
+    backend_eff = backend isa DefaultBackend ? _with_cached_cutensor(backend, ϕ.left_gs.AL[1]) : backend
     ϕ′ = similar(ϕ)
     # This is the site that fans out, so it is the one that reads the scheduler and derives
     # the allocator from it, unless every site brings its own (persistent) allocator
-    shared = isnothing(allocators) ? default_allocator(ϕ.left_gs, scheduler) : nothing
+    shared = isnothing(allocators) ? default_allocator(ϕ.left_gs, sched_eff) : nothing
     cp_shared = isnothing(shared) ? nothing : allocator_checkpoint!(shared)
     try
-        tforeach(1:length(ϕ); scheduler) do loc
+        tforeach(1:length(ϕ); scheduler = sched_eff) do loc
             allocator = isnothing(allocators) ? shared : allocators[loc]
             cp_loc = isnothing(allocators) ? nothing : allocator_checkpoint!(allocator)
             try
-                ϕ′[loc] = _effective_excitation_local_apply(
-                    loc, ϕ, H, E[loc], qp_envs.leftBenvs[loc], qp_envs; backend, allocator
+                B′ = _effective_excitation_local_apply(
+                    loc, ϕ, H, E[loc], qp_envs.leftBenvs[loc], qp_envs;
+                    backend = backend_eff, allocator, out_allocator = allocator
                 )
+                _qp_setindex!(ϕ′, B′, loc, backend_eff, allocator)
+                allocator isa BufferAllocator && TensorOperations.tensorfree!(B′, allocator)
             finally
                 isnothing(allocators) || allocator_reset!(allocator, cp_loc)
             end
@@ -511,6 +577,7 @@ function effective_excitation_hamiltonian(
         end
     finally
         isnothing(shared) || allocator_reset!(shared, cp_shared)
+        isnothing(shared) || _release_allocator!(shared)
     end
     return ϕ′
 end
@@ -530,97 +597,504 @@ function effective_excitation_hamiltonian(H::MultilineMPO, ϕ::MultilineQP, envs
     )
 end
 
-function _effective_excitation_local_apply(
-        site, ϕ, H::MPOHamiltonian, E::Number, GBL, envs;
-        backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator()
+# Factorized Bosonic Jordan local application for `_effective_excitation_local_apply`:
+# fuses Term 1 (`GL * B`) + Term 2 (`GBL * AR`) per active source channel `s`, applies
+# `W.scalars` with zero contractions / zero `BraidingTensor` materialization and `W.tensors`
+# at O(χ² d²), and contracts multi-edge destination accumulators `acc[k]` with `GR[k]` once
+# per channel `k`; then handles Term 3 (`GL * AL * W * GBR`) identically.
+# All 7 binary contractions are `@noinline` direct `TO.tensorcontract!` calls (matching
+# `jordan_transfer.jl`) to avoid `@tensor` macro inference bloat on non-precompiled types.
+@noinline function _jqp_contract_GL_B!(T_s, GL_s, B, backend, allocator)
+    return TensorOperations.tensorcontract!(
+        T_s, GL_s, ((1, 2), (3,)), false, B, ((1,), (2, 3, 4)), false,
+        ((1, 2, 3), (4, 5)), One(), Zero(), backend, allocator
     )
-    B = ϕ[site]
-    GL = leftenv(envs.leftenvs, site, ϕ.left_gs; backend, allocator)
-    GR = rightenv(envs.rightenvs, site, ϕ.right_gs; backend, allocator)
+end
+@noinline function _jqp_contract_GBL_AR!(T_s, GBL_s, AR, backend, allocator)
+    return TensorOperations.tensorcontract!(
+        T_s, GBL_s, ((1, 2, 3), (4,)), false, AR, ((1,), (2, 3)), false,
+        ((1, 2, 4), (3, 5)), One(), One(), backend, allocator
+    )
+end
+@noinline function _jqp_contract_T_o!(dst, T_s, o, β, backend, allocator)
+    return TensorOperations.tensorcontract!(
+        dst, T_s, ((1, 4, 5), (2, 3)), false, o, ((1, 3), (2, 4)), false,
+        ((1, 5, 4), (2, 3)), One(), β, backend, allocator
+    )
+end
+@noinline function _jqp_contract_T_GR!(B′, src, GR_k, α, backend, allocator)
+    return TensorOperations.tensorcontract!(
+        B′, src, ((1, 3, 4), (5, 2)), false, GR_k, ((1, 2), (3,)), false,
+        ((1, 2), (3, 4)), α, One(), backend, allocator
+    )
+end
+@noinline function _jqp_contract_GL_AL!(U_s, GL_s, AL, backend, allocator)
+    return TensorOperations.tensorcontract!(
+        U_s, GL_s, ((1, 2), (3,)), false, AL, ((1,), (2, 3)), false,
+        ((1, 2, 3), (4,)), One(), Zero(), backend, allocator
+    )
+end
+@noinline function _jqp_contract_U_o!(dst, U_s, o, β, backend, allocator)
+    return TensorOperations.tensorcontract!(
+        dst, U_s, ((1, 4), (2, 3)), false, o, ((1, 3), (2, 4)), false,
+        ((1, 4, 3), (2,)), One(), β, backend, allocator
+    )
+end
+@noinline function _jqp_contract_U_GBR!(B′, src, GBR_k, α, backend, allocator)
+    return TensorOperations.tensorcontract!(
+        B′, src, ((1, 3), (4, 2)), false, GBR_k, ((1, 2), (3, 4)), false,
+        ((1, 2), (3, 4)), α, One(), backend, allocator
+    )
+end
 
-    # renormalize first -> allocates destination
-    B′ = scale(B, -E)
-
-    if BraidingStyle(sectortype(B)) isa Bosonic
-        # B in center
-        @tensor backend = backend allocator = allocator B′[-1 -2; -3 -4] += GL[-1 5; 4] * B[4 2; -3 1] * H[site][5 -2; 2 3] * GR[1 3; -4]
-
-        # B to the left
-        if site > 1 || ϕ isa InfiniteQP
-            AR = ϕ.right_gs.AR[site]
-            @tensor backend = backend allocator = allocator B′[-1 -2; -3 -4] += GBL[-1 4; -3 5] * AR[5 2; 1] * H[site][4 -2; 2 3] * GR[1 3; -4]
-        end
-
-        # B to the right
-        if site < length(ϕ.left_gs) || ϕ isa InfiniteQP
-            AL = ϕ.left_gs.AL[site]
-            GBR = envs.rightBenvs[site]
-            @tensor backend = backend allocator = allocator B′[-1 -2; -3 -4] += GL[-1 2; 1] * AL[1 3; 4] * H[site][2 -2; 3 5] * GBR[4 5; -3 -4]
+@noinline function _jordan_qp_edge_apply_left!(
+        B′, T_s, o, GR_k, k::Int, accs, acc_written, in_count, ::Type{TT_acc}, backend, allocator
+    ) where {TT_acc}
+    if @inbounds(in_count[k]) == 1
+        V_tmp = (space(T_s, 1) ⊗ space(GR_k, 2)' ⊗ space(B′, 2)) ← (domain(T_s)[1] ⊗ domain(T_s)[2])
+        tmp = TensorOperations.tensoralloc(TT_acc, V_tmp, Val(true), allocator)
+        try
+            _jqp_contract_T_o!(tmp, T_s, o, Zero(), backend, allocator)
+            _jqp_contract_T_GR!(B′, tmp, GR_k, One(), backend, allocator)
+        finally
+            TensorOperations.tensorfree!(tmp, allocator)
         end
     else
-        # B in center
-        @plansor backend = backend allocator = allocator B′[-1 -2; -3 -4] += GL[-1 5; 4] * B[4 2; -3 1] * H[site][5 -2; 2 3] * GR[1 3; -4]
+        acc = (@inbounds accs[k])::TT_acc
+        β = @inbounds(acc_written[k]) ? One() : Zero()
+        _jqp_contract_T_o!(acc, T_s, o, β, backend, allocator)
+        @inbounds acc_written[k] = true
+    end
+    return nothing
+end
 
-        # B to the left
-        if site > 1 || ϕ isa InfiniteQP
-            AR = ϕ.right_gs.AR[site]
-            @plansor backend = backend allocator = allocator B′[-1 -2; -3 -4] += GBL[-1 4; -3 5] * AR[5 2; 1] * H[site][4 -2; 2 3] * GR[1 3; -4]
+@noinline function _jordan_qp_scalar_apply_left!(
+        B′, T_s, c, GR_k, k::Int, accs, acc_written, in_count, ::Type{TT_acc}, backend, allocator
+    ) where {TT_acc}
+    if @inbounds(in_count[k]) == 1
+        _jqp_contract_T_GR!(B′, T_s, GR_k, c, backend, allocator)
+    else
+        acc = (@inbounds accs[k])::TT_acc
+        if @inbounds acc_written[k]
+            _add_tensor!(acc, T_s, c)
+        else
+            isone(c) ? copy!(acc, T_s) : _scale_tensor!(acc, T_s, c)
+            @inbounds acc_written[k] = true
         end
+    end
+    return nothing
+end
 
-        # B to the right
-        if site < length(ϕ.left_gs) || ϕ isa InfiniteQP
-            AL = ϕ.left_gs.AL[site]
-            GBR = envs.rightBenvs[site]
-            @plansor backend = backend allocator = allocator B′[-1 -2; -3 -4] += GL[-1 2; 1] * AL[1 3; 4] * H[site][2 -2; 3 5] * GBR[4 5; -3 -4]
+@noinline function _jordan_qp_edge_apply_right!(
+        B′, U_s, o, GBR_k, k::Int, accs, acc_written, in_count, ::Type{TT_acc}, backend, allocator
+    ) where {TT_acc}
+    if @inbounds(in_count[k]) == 1
+        V_tmp = (space(U_s, 1) ⊗ space(GBR_k, 2)' ⊗ space(B′, 2)) ← domain(U_s)[1]
+        tmp = TensorOperations.tensoralloc(TT_acc, V_tmp, Val(true), allocator)
+        try
+            _jqp_contract_U_o!(tmp, U_s, o, Zero(), backend, allocator)
+            _jqp_contract_U_GBR!(B′, tmp, GBR_k, One(), backend, allocator)
+        finally
+            TensorOperations.tensorfree!(tmp, allocator)
         end
+    else
+        acc = (@inbounds accs[k])::TT_acc
+        β = @inbounds(acc_written[k]) ? One() : Zero()
+        _jqp_contract_U_o!(acc, U_s, o, β, backend, allocator)
+        @inbounds acc_written[k] = true
+    end
+    return nothing
+end
+
+@noinline function _jordan_qp_scalar_apply_right!(
+        B′, U_s, c, GBR_k, k::Int, accs, acc_written, in_count, ::Type{TT_acc}, backend, allocator
+    ) where {TT_acc}
+    if @inbounds(in_count[k]) == 1
+        _jqp_contract_U_GBR!(B′, U_s, GBR_k, c, backend, allocator)
+    else
+        acc = (@inbounds accs[k])::TT_acc
+        if @inbounds acc_written[k]
+            _add_tensor!(acc, U_s, c)
+        else
+            isone(c) ? copy!(acc, U_s) : _scale_tensor!(acc, U_s, c)
+            @inbounds acc_written[k] = true
+        end
+    end
+    return nothing
+end
+
+function _jordan_qp_apply_edges_left!(
+        B′, T_s, s::Int, W::JordanMPOTensor, GR, scalar_edges::Vector{UInt64}, tensor_edges::Vector{UInt64},
+        accs, acc_written, in_count, ::Type{TT_acc}, backend, allocator
+    ) where {TT_acc}
+    m = @inbounds scalar_edges[s]
+    while m != 0
+        k = trailing_zeros(m) + 1
+        m &= m - UInt64(1)
+        _jordan_qp_scalar_apply_left!(
+            B′, T_s, W.scalars[CartesianIndex(s, 1, 1, k)], GR[k], k,
+            accs, acc_written, in_count, TT_acc, backend, allocator
+        )
+    end
+    m = @inbounds tensor_edges[s]
+    while m != 0
+        k = trailing_zeros(m) + 1
+        m &= m - UInt64(1)
+        _jordan_qp_edge_apply_left!(
+            B′, T_s, W.tensors[CartesianIndex(s, 1, 1, k)], GR[k], k,
+            accs, acc_written, in_count, TT_acc, backend, allocator
+        )
+    end
+    return nothing
+end
+function _jordan_qp_apply_edges_left!(
+        B′, T_s, s::Int, ::JordanMPOTensor, GR, scalar_edges::Vector{<:Vector}, tensor_edges::Vector{<:Vector},
+        accs, acc_written, in_count, ::Type{TT_acc}, backend, allocator
+    ) where {TT_acc}
+    for (k, c) in @inbounds scalar_edges[s]
+        _jordan_qp_scalar_apply_left!(B′, T_s, c, GR[k], k, accs, acc_written, in_count, TT_acc, backend, allocator)
+    end
+    for (k, o) in @inbounds tensor_edges[s]
+        _jordan_qp_edge_apply_left!(B′, T_s, o, GR[k], k, accs, acc_written, in_count, TT_acc, backend, allocator)
+    end
+    return nothing
+end
+
+function _jordan_qp_apply_edges_right!(
+        B′, U_s, s::Int, W::JordanMPOTensor, GBR, scalar_edges::Vector{UInt64}, tensor_edges::Vector{UInt64},
+        accs, acc_written, in_count, ::Type{TT_acc}, backend, allocator
+    ) where {TT_acc}
+    m = @inbounds scalar_edges[s]
+    while m != 0
+        k = trailing_zeros(m) + 1
+        m &= m - UInt64(1)
+        _jordan_qp_scalar_apply_right!(
+            B′, U_s, W.scalars[CartesianIndex(s, 1, 1, k)], GBR[k], k,
+            accs, acc_written, in_count, TT_acc, backend, allocator
+        )
+    end
+    m = @inbounds tensor_edges[s]
+    while m != 0
+        k = trailing_zeros(m) + 1
+        m &= m - UInt64(1)
+        _jordan_qp_edge_apply_right!(
+            B′, U_s, W.tensors[CartesianIndex(s, 1, 1, k)], GBR[k], k,
+            accs, acc_written, in_count, TT_acc, backend, allocator
+        )
+    end
+    return nothing
+end
+function _jordan_qp_apply_edges_right!(
+        B′, U_s, s::Int, ::JordanMPOTensor, GBR, scalar_edges::Vector{<:Vector}, tensor_edges::Vector{<:Vector},
+        accs, acc_written, in_count, ::Type{TT_acc}, backend, allocator
+    ) where {TT_acc}
+    for (k, c) in @inbounds scalar_edges[s]
+        _jordan_qp_scalar_apply_right!(B′, U_s, c, GBR[k], k, accs, acc_written, in_count, TT_acc, backend, allocator)
+    end
+    for (k, o) in @inbounds tensor_edges[s]
+        _jordan_qp_edge_apply_right!(B′, U_s, o, GBR[k], k, accs, acc_written, in_count, TT_acc, backend, allocator)
+    end
+    return nothing
+end
+
+@noinline function _jordan_qp_local_apply_left!(
+        B′::TensorMap{TB, S, 2, 2},
+        B::TensorMap{<:Any, S, 2, 2},
+        GL::BlockTensorMap{<:TensorMap, <:Any, S, 2, 1},
+        GR::BlockTensorMap{<:TensorMap, <:Any, S, 2, 1},
+        W::JordanMPOTensor{<:Any, S},
+        GBL::BlockTensorMap{<:TensorMap, <:Any, S, 2, 2},
+        AR::TensorMap{<:Any, S, 2, 1},
+        has_left::Bool,
+        in_count::Vector{Int}, tensor_edges, scalar_edges,
+        backend, allocator
+    ) where {TB, S}
+    n_src, n_dst = size(W, 1), size(W, 4)
+    T_left = promote_type(
+        TB, scalartype(GL), scalartype(B), scalartype(W), scalartype(GBL), scalartype(AR)
+    )
+    M_left = TensorKit.similarstoragetype(storagetype(B′), T_left)
+    TT_left = tensormaptype(S, 3, 2, M_left)
+
+    cp1 = allocator_checkpoint!(allocator)
+    accs_l = Vector{Union{Nothing, TT_left}}(nothing, n_dst)
+    written_l = falses(n_dst)
+    try
+        for k in 1:n_dst
+            if @inbounds(in_count[k]) >= 2
+                V_acc = (space(B′, 1) ⊗ space(GR[k], 2)' ⊗ space(B′, 2)) ← (domain(B)[1] ⊗ domain(B)[2])
+                @inbounds accs_l[k] = TensorOperations.tensoralloc(TT_left, V_acc, Val(true), allocator)
+            end
+        end
+        for s in 1:n_src
+            _has_active_edges(s, tensor_edges, scalar_edges) || continue
+            cp_s = allocator_checkpoint!(allocator)
+            GL_s = GL[s]
+            V_Ts = (space(GL_s, 1) ⊗ space(GL_s, 2) ⊗ space(B, 2)) ← (domain(B)[1] ⊗ domain(B)[2])
+            T_s = TensorOperations.tensoralloc(TT_left, V_Ts, Val(true), allocator)
+            try
+                _jqp_contract_GL_B!(T_s, GL_s, B, backend, allocator)
+                has_left && _jqp_contract_GBL_AR!(T_s, GBL[s], AR, backend, allocator)
+                _jordan_qp_apply_edges_left!(
+                    B′, T_s, s, W, GR, scalar_edges, tensor_edges,
+                    accs_l, written_l, in_count, TT_left, backend, allocator
+                )
+            finally
+                TensorOperations.tensorfree!(T_s, allocator)
+                allocator_reset!(allocator, cp_s)
+            end
+        end
+        for k in 1:n_dst
+            if @inbounds(in_count[k]) >= 2 && @inbounds(written_l[k])
+                acc = (@inbounds accs_l[k])::TT_left
+                cp_k = allocator_checkpoint!(allocator)
+                try
+                    _jqp_contract_T_GR!(B′, acc, GR[k], One(), backend, allocator)
+                finally
+                    allocator_reset!(allocator, cp_k)
+                end
+            end
+        end
+    finally
+        for k in 1:n_dst
+            acc = @inbounds accs_l[k]
+            acc === nothing || TensorOperations.tensorfree!(acc, allocator)
+        end
+        allocator_reset!(allocator, cp1)
+    end
+    return B′
+end
+
+@noinline function _jordan_qp_local_apply_right!(
+        B′::TensorMap{TB, S, 2, 2},
+        GL::BlockTensorMap{<:TensorMap, <:Any, S, 2, 1},
+        W::JordanMPOTensor{<:Any, S},
+        GBR::BlockTensorMap{<:TensorMap, <:Any, S, 2, 2},
+        AL::TensorMap{<:Any, S, 2, 1},
+        in_count::Vector{Int}, tensor_edges, scalar_edges,
+        backend, allocator
+    ) where {TB, S}
+    n_src, n_dst = size(W, 1), size(W, 4)
+    T_right = promote_type(TB, scalartype(GL), scalartype(AL), scalartype(W))
+    M_right = TensorKit.similarstoragetype(storagetype(B′), T_right)
+    TT_right = tensormaptype(S, 3, 1, M_right)
+
+    cp3 = allocator_checkpoint!(allocator)
+    accs_r = Vector{Union{Nothing, TT_right}}(nothing, n_dst)
+    written_r = falses(n_dst)
+    try
+        for k in 1:n_dst
+            if @inbounds(in_count[k]) >= 2
+                V_acc = (space(B′, 1) ⊗ space(GBR[k], 2)' ⊗ space(B′, 2)) ← domain(AL)[1]
+                @inbounds accs_r[k] = TensorOperations.tensoralloc(TT_right, V_acc, Val(true), allocator)
+            end
+        end
+        for s in 1:n_src
+            _has_active_edges(s, tensor_edges, scalar_edges) || continue
+            cp_s = allocator_checkpoint!(allocator)
+            GL_s = GL[s]
+            V_Us = (space(GL_s, 1) ⊗ space(GL_s, 2) ⊗ space(AL, 2)) ← domain(AL)[1]
+            U_s = TensorOperations.tensoralloc(TT_right, V_Us, Val(true), allocator)
+            try
+                _jqp_contract_GL_AL!(U_s, GL_s, AL, backend, allocator)
+                _jordan_qp_apply_edges_right!(
+                    B′, U_s, s, W, GBR, scalar_edges, tensor_edges,
+                    accs_r, written_r, in_count, TT_right, backend, allocator
+                )
+            finally
+                TensorOperations.tensorfree!(U_s, allocator)
+                allocator_reset!(allocator, cp_s)
+            end
+        end
+        for k in 1:n_dst
+            if @inbounds(in_count[k]) >= 2 && @inbounds(written_r[k])
+                acc = (@inbounds accs_r[k])::TT_right
+                cp_k = allocator_checkpoint!(allocator)
+                try
+                    _jqp_contract_U_GBR!(B′, acc, GBR[k], One(), backend, allocator)
+                finally
+                    allocator_reset!(allocator, cp_k)
+                end
+            end
+        end
+    finally
+        for k in 1:n_dst
+            acc = @inbounds accs_r[k]
+            acc === nothing || TensorOperations.tensorfree!(acc, allocator)
+        end
+        allocator_reset!(allocator, cp3)
+    end
+    return B′
+end
+
+function _jordan_qp_local_apply!(B′, B, GL, GR, W::JordanMPOTensor, GBL, AR, has_left::Bool, GBR, AL, has_right::Bool, backend, allocator)
+    if size(W, 4) <= 64
+        in_count, tensor_edges, scalar_edges = _jordan_edge_plan_mask(W, Val(:left))
+        _jordan_qp_local_apply_left!(B′, B, GL, GR, W, GBL, AR, has_left, in_count, tensor_edges, scalar_edges, backend, allocator)
+        has_right && _jordan_qp_local_apply_right!(B′, GL, W, GBR, AL, in_count, tensor_edges, scalar_edges, backend, allocator)
+    else
+        in_count, tensor_edges, scalar_edges = _jordan_edge_plan_adj(W, Val(:left))
+        _jordan_qp_local_apply_left!(B′, B, GL, GR, W, GBL, AR, has_left, in_count, tensor_edges, scalar_edges, backend, allocator)
+        has_right && _jordan_qp_local_apply_right!(B′, GL, W, GBR, AL, in_count, tensor_edges, scalar_edges, backend, allocator)
+    end
+    return B′
+end
+
+function _local_apply_hamiltonian_terms!(
+        ::Bosonic,
+        B′::TensorMap{<:Any, S, 2, 2},
+        B::TensorMap{<:Any, S, 2, 2},
+        GL::BlockTensorMap{<:TensorMap, <:Any, S, 2, 1},
+        GR::BlockTensorMap{<:TensorMap, <:Any, S, 2, 1},
+        W::JordanMPOTensor{<:Any, S},
+        GBL::BlockTensorMap{<:TensorMap, <:Any, S, 2, 2},
+        AR::TensorMap{<:Any, S, 2, 1},
+        has_left::Bool,
+        GBR::BlockTensorMap{<:TensorMap, <:Any, S, 2, 2},
+        AL::TensorMap{<:Any, S, 2, 1},
+        has_right::Bool,
+        backend, allocator
+    ) where {S}
+    return _jordan_qp_local_apply!(
+        B′, B, GL, GR, W, GBL, AR, has_left, GBR, AL, has_right, backend, allocator
+    )
+end
+
+@noinline function _local_apply_hamiltonian_terms!(
+        ::Bosonic, B′, B, GL, GR, W, GBL, AR, has_left::Bool, GBR, AL, has_right::Bool,
+        backend, allocator
+    )
+    @tensor backend = backend allocator = allocator B′[-1 -2; -3 -4] += GL[-1 5; 4] * B[4 2; -3 1] * W[5 -2; 2 3] * GR[1 3; -4]
+    if has_left
+        @tensor backend = backend allocator = allocator B′[-1 -2; -3 -4] += GBL[-1 4; -3 5] * AR[5 2; 1] * W[4 -2; 2 3] * GR[1 3; -4]
+    end
+    if has_right
+        @tensor backend = backend allocator = allocator B′[-1 -2; -3 -4] += GL[-1 2; 1] * AL[1 3; 4] * W[2 -2; 3 5] * GBR[4 5; -3 -4]
+    end
+    return B′
+end
+
+@noinline function _local_apply_hamiltonian_terms!(
+        ::BraidingStyle, B′, B, GL, GR, W, GBL, AR, has_left::Bool, GBR, AL, has_right::Bool,
+        backend, allocator
+    )
+    @plansor backend = backend allocator = allocator B′[-1 -2; -3 -4] += GL[-1 5; 4] * B[4 2; -3 1] * W[5 -2; 2 3] * GR[1 3; -4]
+    if has_left
+        @plansor backend = backend allocator = allocator B′[-1 -2; -3 -4] += GBL[-1 4; -3 5] * AR[5 2; 1] * W[4 -2; 2 3] * GR[1 3; -4]
+    end
+    if has_right
+        @plansor backend = backend allocator = allocator B′[-1 -2; -3 -4] += GL[-1 2; 1] * AL[1 3; 4] * W[2 -2; 3 5] * GBR[4 5; -3 -4]
+    end
+    return B′
+end
+
+function _effective_excitation_local_apply(
+        site, ϕ, H::MPOHamiltonian, E::Number, GBL, envs;
+        backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator(),
+        out_allocator = DefaultAllocator()
+    )
+    backend_eff = backend isa DefaultBackend ? _with_cached_cutensor(backend, ϕ.left_gs.AL[site]) : backend
+    GL = leftenv(envs.leftenvs, site, ϕ.left_gs; backend = backend_eff, allocator)
+    GR = rightenv(envs.rightenvs, site, ϕ.right_gs; backend = backend_eff, allocator)
+
+    # Allocate `B` in scratch when possible, then materialize destination `B′` in `out_allocator`.
+    B = _qp_getindex(ϕ, site, backend_eff, allocator)
+    B′ = try
+        T_out = VectorInterface.promote_scale(B, -E)
+        M_out = TensorKit.similarstoragetype(storagetype(B), T_out)
+        TT_out = tensormaptype(spacetype(B), numout(B), numin(B), M_out)
+        dst = out_allocator isa BufferAllocator ?
+            TensorOperations.tensoralloc(TT_out, space(B), Val(true), out_allocator) :
+            TT_out(undef, space(B))
+        _scale_tensor!(dst, B, -E)
+    catch
+        allocator isa BufferAllocator && TensorOperations.tensorfree!(B, allocator)
+        rethrow()
+    end
+
+    W = H[site]
+    has_left = site > 1 || ϕ isa InfiniteQP
+    has_right = site < length(ϕ.left_gs) || ϕ isa InfiniteQP
+    AR = ϕ.right_gs.AR[site]
+    AL = ϕ.left_gs.AL[site]
+    GBR = envs.rightBenvs[site]
+
+    try
+        _local_apply_hamiltonian_terms!(
+            BraidingStyle(sectortype(B)), B′, B, GL, GR, W, GBL, AR, has_left, GBR, AL, has_right,
+            backend_eff, allocator
+        )
+    finally
+        allocator isa BufferAllocator && TensorOperations.tensorfree!(B, allocator)
     end
 
     return B′
 end
 
+@noinline function _local_apply_mpo_terms(
+        ::Bosonic, B, GL, GR, W, GBL, AR, AL, GBR, backend, allocator
+    )
+    @tensor backend = backend allocator = allocator Tloc[-1 -2; -3 -4] := GL[-1 5; 4] * B[4 2; -3 1] * W[5 -2; 2 3] * GR[1 3; -4]
+    @tensor backend = backend allocator = allocator Tloc[-1 -2; -3 -4] += GBL[-1 4; -3 5] * AR[5 2; 1] * W[4 -2; 2 3] * GR[1 3; -4]
+    @tensor backend = backend allocator = allocator Tloc[-1 -2; -3 -4] += GL[-1 2; 1] * AL[1 3; 4] * W[2 -2; 3 5] * GBR[4 5; -3 -4]
+    return Tloc
+end
+
+@noinline function _local_apply_mpo_terms(
+        ::BraidingStyle, B, GL, GR, W, GBL, AR, AL, GBR, backend, allocator
+    )
+    @plansor backend = backend allocator = allocator Tloc[-1 -2; -3 -4] := GL[-1 5; 4] * B[4 2; -3 1] * W[5 -2; 2 3] * GR[1 3; -4]
+    @plansor backend = backend allocator = allocator Tloc[-1 -2; -3 -4] += GBL[-1 4; -3 5] * AR[5 2; 1] * W[4 -2; 2 3] * GR[1 3; -4]
+    @plansor backend = backend allocator = allocator Tloc[-1 -2; -3 -4] += GL[-1 2; 1] * AL[1 3; 4] * W[2 -2; 3 5] * GBR[4 5; -3 -4]
+    return Tloc
+end
+
 function _effective_excitation_local_apply(
         site, ϕ, H::MPO, E::Number, GBL, envs;
-        backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator()
+        backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator(),
+        out_allocator = DefaultAllocator()
     )
     left_gs = ϕ.left_gs
     right_gs = ϕ.right_gs
+    backend_eff = backend isa DefaultBackend ? _with_cached_cutensor(backend, left_gs.AL[site]) : backend
 
-    B = ϕ[site]
-    GL = leftenv(envs.leftenvs, site, ϕ.left_gs; backend, allocator)
-    GR = rightenv(envs.rightenvs, site, ϕ.right_gs; backend, allocator)
+    B = _qp_getindex(ϕ, site, backend_eff, allocator)
+    GL = leftenv(envs.leftenvs, site, ϕ.left_gs; backend = backend_eff, allocator)
+    GR = rightenv(envs.rightenvs, site, ϕ.right_gs; backend = backend_eff, allocator)
 
-    if BraidingStyle(sectortype(B)) isa Bosonic
-        @tensor backend = backend allocator = allocator T[-1 -2; -3 -4] := GL[-1 5; 4] * B[4 2; -3 1] * H[site][5 -2; 2 3] * GR[1 3; -4]
-
-        @tensor backend = backend allocator = allocator T[-1 -2; -3 -4] += GBL[-1 4; -3 5] *
-            right_gs.AR[site][5 2; 1] * H[site][4 -2; 2 3] * GR[1 3; -4]
-
-        @tensor backend = backend allocator = allocator T[-1 -2; -3 -4] += GL[-1 2; 1] * left_gs.AL[site][1 3; 4] *
-            H[site][2 -2; 3 5] * envs.rightBenvs[site][4 5; -3 -4]
-    else
-        @plansor backend = backend allocator = allocator T[-1 -2; -3 -4] := GL[-1 5; 4] * B[4 2; -3 1] * H[site][5 -2; 2 3] * GR[1 3; -4]
-
-        @plansor backend = backend allocator = allocator T[-1 -2; -3 -4] += GBL[-1 4; -3 5] *
-            right_gs.AR[site][5 2; 1] * H[site][4 -2; 2 3] * GR[1 3; -4]
-
-        @plansor backend = backend allocator = allocator T[-1 -2; -3 -4] += GL[-1 2; 1] * left_gs.AL[site][1 3; 4] *
-            H[site][2 -2; 3 5] * envs.rightBenvs[site][4 5; -3 -4]
+    T = try
+        _local_apply_mpo_terms(
+            BraidingStyle(sectortype(B)), B, GL, GR, H[site], GBL,
+            right_gs.AR[site], left_gs.AL[site], envs.rightBenvs[site],
+            backend_eff, allocator
+        )
+    finally
+        allocator isa BufferAllocator && TensorOperations.tensorfree!(B, allocator)
     end
 
+    if out_allocator isa BufferAllocator
+        dst = TensorOperations.tensoralloc(typeof(T), space(T), Val(true), out_allocator)
+        _scale_tensor!(dst, T, inv(E))
+        _free_temp_gpu_tensor!(T)
+        return dst
+    end
     return scale!(T, inv(E))
 end
 
 function effective_excitation_renormalization_energy(H, ϕ, lenvs, renvs)
     ψ_left = ϕ.left_gs
     ψ_right = ϕ.right_gs
+    backend_eff = _with_cached_cutensor(DefaultBackend(), ψ_left.AC[1])
     E = Vector{promote_type(scalartype(ϕ), scalartype(H))}(undef, length(ϕ))
     for i in eachindex(E)
         E[i] = contract_mpo_expval(
-            ψ_left.AC[i], leftenv(lenvs, i, ψ_left), H[i], rightenv(lenvs, i, ψ_left)
+            ψ_left.AC[i], leftenv(lenvs, i, ψ_left; backend = backend_eff), H[i],
+            rightenv(lenvs, i, ψ_left; backend = backend_eff); backend = backend_eff
         )
         if istopological(ϕ)
             E[i] += contract_mpo_expval(
-                ψ_right.AC[i], leftenv(renvs, i, ψ_right), H[i], rightenv(renvs, i, ψ_right)
+                ψ_right.AC[i], leftenv(renvs, i, ψ_right; backend = backend_eff), H[i],
+                rightenv(renvs, i, ψ_right; backend = backend_eff); backend = backend_eff
             )
             E[i] /= 2
         end

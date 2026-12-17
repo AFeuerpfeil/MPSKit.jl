@@ -394,11 +394,62 @@ _gpu_mul_front!(tC::_CuDenseTensor, tA::_CuGemmTensor, tB::_CuDenseTensor, α::N
 MPSKit.mul_front!(tC::_CuDenseTensor, tA::_CuGemmTensor, tB::_CuDenseTensor, α::Number, β::Number, backend::CachedCuTENSORBackend, allocator = TensorOperations.DefaultAllocator()) =
     _mul_front_or_fallback!(tC, tA, tB, α, β, backend, allocator)
 
-function MPSKit._block_mul!(tC::_CuGemmTensor, tA::_CuGemmTensor, tB::_CuGemmTensor, α, β, ::CachedCuTENSORBackend)
+function _promote_cu_gemm_operand(t::_CuGemmTensor, ::Type{T}, allocator) where {T <: _GEMM_SUPPORTED_T}
+    is_adj = t isa _CuAdjDenseTensor
+    p = is_adj ? parent(t) : t
+    data = p.data
+    len = length(data)
+    M = _memory_type(data)
+    dst_arr, from_buf = _alloc_cu_temp(T, (len,), M, allocator)
+    try
+        len > 0 && _launch_copy_convert!(dst_arr, data, len)
+        tp = TensorMap{T}(dst_arr, space(p))
+        return (is_adj ? adjoint(tp) : tp), dst_arr, from_buf
+    catch
+        _free_cu_temp(dst_arr, from_buf, allocator)
+        rethrow()
+    end
+end
+
+@noinline function _gpu_mul_promote!(
+        tC::_CuGemmTensor, tA::_CuGemmTensor, tB::_CuGemmTensor,
+        α, β, allocator,
+    )
     T = TensorKit.scalartype(tC)
-    if T <: _GEMM_SUPPORTED_T && TensorKit.scalartype(tA) === T && TensorKit.scalartype(tB) === T
+    cp = TensorOperations.allocator_checkpoint!(allocator)
+    return try
+        tA′, bufA, fromA = TensorKit.scalartype(tA) === T ? (tA, nothing, false) : _promote_cu_gemm_operand(tA, T, allocator)
+        try
+            tB′, bufB, fromB = TensorKit.scalartype(tB) === T ? (tB, nothing, false) : _promote_cu_gemm_operand(tB, T, allocator)
+            try
+                _gpu_mul!(tC, tA′, tB′, α, β)
+            finally
+                bufB !== nothing && _free_cu_temp(bufB, fromB, allocator)
+            end
+        finally
+            bufA !== nothing && _free_cu_temp(bufA, fromA, allocator)
+        end
+    finally
+        TensorOperations.allocator_reset!(allocator, cp)
+    end
+end
+
+function MPSKit._block_mul!(
+        tC::_CuGemmTensor, tA::_CuGemmTensor, tB::_CuGemmTensor,
+        α, β, ::CachedCuTENSORBackend, allocator = TensorOperations.DefaultAllocator(),
+    )
+    T = TensorKit.scalartype(tC)
+    if T <: _GEMM_SUPPORTED_T
+        TA, TB = TensorKit.scalartype(tA), TensorKit.scalartype(tB)
         dataC, dataA, dataB = _cu_data(tC), _cu_data(tA), _cu_data(tB)
-        !(_cu_buffers_overlap(dataC, dataA) || _cu_buffers_overlap(dataC, dataB)) && return _gpu_mul!(tC, tA, tB, α, β)
+        if !(_cu_buffers_overlap(dataC, dataA) || _cu_buffers_overlap(dataC, dataB))
+            if TA === T && TB === T
+                return _gpu_mul!(tC, tA, tB, α, β)
+            elseif TA <: _GEMM_SUPPORTED_T && TB <: _GEMM_SUPPORTED_T &&
+                    promote_type(TA, T) === T && promote_type(TB, T) === T
+                return _gpu_mul_promote!(tC, tA, tB, α, β, allocator)
+            end
+        end
     end
     return LinearAlgebra.mul!(tC, tA, tB, MPSKit._blasscalar(α), MPSKit._blasscalar(β))
 end

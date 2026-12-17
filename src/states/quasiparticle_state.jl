@@ -163,19 +163,88 @@ function Base.similar(v::RightGaugedQP, ::Type{T} = scalartype(v)) where {T <: N
     return RightGaugedQP(v.left_gs, v.right_gs, similar.(v.Xs, T), v.VRs, v.momentum)
 end
 
-Base.getindex(v::LeftGaugedQP, i::Int) = v.VLs[mod1(i, end)] * v.Xs[mod1(i, end)]
-function Base.getindex(v::RightGaugedQP, i::Int)
-    return @plansor t[-1 -2; -3 -4] := v.Xs[mod1(i, end)][-1; -3 1] * v.VRs[mod1(i, end)][1; -4 -2]
+function _qp_getindex(
+        v::LeftGaugedQP, i::Int,
+        backend::AbstractBackend = DefaultBackend(),
+        allocator = DefaultAllocator(),
+    )
+    idx = mod1(i, length(v.Xs))
+    VL = v.VLs[idx]
+    X = v.Xs[idx]
+    backend_eff = backend isa DefaultBackend ? _with_cached_cutensor(backend, X) : backend
+    if backend_eff isa DefaultBackend && !(allocator isa BufferAllocator)
+        return VL * X
+    end
+    V = TensorKit.compose(space(VL), space(X))
+    T = TensorOperations.promote_contract(scalartype(VL), scalartype(X))
+    M = TensorKit.promote_storagetype(T, VL, X)
+    TT = tensormaptype(spacetype(V), numout(V), numin(V), M)
+    B = allocator isa BufferAllocator ?
+        TensorOperations.tensoralloc(TT, V, Val(true), allocator) :
+        TT(undef, V)
+    return _block_mul!(B, VL, X, true, false, backend_eff, allocator)
+end
+function _qp_getindex(
+        v::RightGaugedQP, i::Int,
+        backend::AbstractBackend = DefaultBackend(),
+        allocator = DefaultAllocator(),
+    )
+    idx = mod1(i, length(v.Xs))
+    X = v.Xs[idx]
+    VR = v.VRs[idx]
+    backend_eff = backend isa DefaultBackend ? _with_cached_cutensor(backend, X) : backend
+    if BraidingStyle(sectortype(X)) isa Bosonic
+        return @tensor backend = backend_eff allocator = allocator t[-1 -2; -3 -4] := X[-1; -3 1] * VR[1; -4 -2]
+    end
+    return @plansor backend = backend_eff allocator = allocator t[-1 -2; -3 -4] := X[-1; -3 1] * VR[1; -4 -2]
 end
 
-function Base.setindex!(v::LeftGaugedQP, B, i::Int)
-    v.Xs[mod1(i, end)] = v.VLs[mod1(i, end)]' * B
+function _qp_setindex!(
+        v::LeftGaugedQP, B, i::Int,
+        backend::AbstractBackend = DefaultBackend(),
+        allocator = DefaultAllocator(),
+    )
+    idx = mod1(i, length(v.Xs))
+    VL = v.VLs[idx]
+    X = v.Xs[idx]
+    backend_eff = backend isa DefaultBackend ? _with_cached_cutensor(backend, X) : backend
+    if space(X) == TensorKit.compose(space(VL'), space(B)) &&
+            promote_type(scalartype(VL), scalartype(B)) <: scalartype(X)
+        _block_mul!(X, VL', B, true, false, backend_eff, allocator)
+        return v
+    end
+    if backend_eff isa DefaultBackend
+        v.Xs[idx] = VL' * B
+        return v
+    end
+    V = TensorKit.compose(space(VL'), space(B))
+    T = TensorOperations.promote_contract(scalartype(VL), scalartype(B))
+    M = TensorKit.promote_storagetype(T, VL, B)
+    Xnew = tensormaptype(spacetype(V), numout(V), numin(V), M)(undef, V)
+    v.Xs[idx] = _block_mul!(Xnew, VL', B, true, false, backend_eff, allocator)
     return v
 end
-function Base.setindex!(v::RightGaugedQP, B, i::Int)
-    @plansor v.Xs[mod1(i, end)][-1; -2 -3] := B[-1 1; -2 2] * conj(v.VRs[mod1(i, end)][-3; 2 1])
+function _qp_setindex!(
+        v::RightGaugedQP, B, i::Int,
+        backend::AbstractBackend = DefaultBackend(),
+        allocator = DefaultAllocator(),
+    )
+    idx = mod1(i, length(v.Xs))
+    VR = v.VRs[idx]
+    backend_eff = backend isa DefaultBackend ? _with_cached_cutensor(backend, v.Xs[idx]) : backend
+    if BraidingStyle(sectortype(B)) isa Bosonic
+        @tensor backend = backend_eff allocator = allocator v.Xs[idx][-1; -2 -3] = B[-1 1; -2 2] * conj(VR[-3; 2 1])
+    else
+        @plansor backend = backend_eff allocator = allocator v.Xs[idx][-1; -2 -3] = B[-1 1; -2 2] * conj(VR[-3; 2 1])
+    end
     return v
 end
+
+Base.getindex(v::LeftGaugedQP, i::Int) = _qp_getindex(v, i)
+Base.getindex(v::RightGaugedQP, i::Int) = _qp_getindex(v, i)
+
+Base.setindex!(v::LeftGaugedQP, B, i::Int) = _qp_setindex!(v, B, i)
+Base.setindex!(v::RightGaugedQP, B, i::Int) = _qp_setindex!(v, B, i)
 
 #conversion between gauges (partially implemented)
 function Base.convert(
@@ -515,7 +584,9 @@ function VectorInterface.zerovector(ϕ::QP, ::Type{S}) where {S <: Number}
 end
 
 function VectorInterface.zerovector!(ϕ::QP)
-    zerovector!.(ϕ.Xs)
+    for x in ϕ.Xs
+        zerovector!(x)
+    end
     return ϕ
 end
 
@@ -526,14 +597,18 @@ function VectorInterface.scale(ϕ::QP, α::Number)
 end
 
 function VectorInterface.scale!(ϕ::QP, α::Number)
-    scale!.(ϕ.Xs, α)
+    for x in ϕ.Xs
+        scale!(x, α)
+    end
     return ϕ
 end
 
 VectorInterface.scale!!(ϕ::QP, α::Number) = scale!(ϕ, α)
 
 function VectorInterface.scale!(ϕ₁::QP, ϕ₂::QP, α::Number)
-    scale!.(ϕ₁.Xs, ϕ₂.Xs, α)
+    for (x, y) in zip(ϕ₁.Xs, ϕ₂.Xs)
+        scale!(x, y, α)
+    end
     return ϕ₁
 end
 
@@ -548,7 +623,9 @@ function VectorInterface.add(ϕ₁::QP, ϕ₂::QP, α::Number, β::Number)
 end
 
 function VectorInterface.add!(ϕ₁::QP, ϕ₂::QP, α::Number, β::Number)
-    add!.(ϕ₁.Xs, ϕ₂.Xs, α, β)
+    for (x, y) in zip(ϕ₁.Xs, ϕ₂.Xs)
+        add!(x, y, α, β)
+    end
     return ϕ₁
 end
 
