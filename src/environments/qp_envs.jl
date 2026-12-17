@@ -535,11 +535,13 @@ function compute_rightenvs!(
     for col in reverse(1:length(exci))
         GR = rightenv(renvs, col, right_gs; backend = backend_eff, allocator)
         α = regularization[col] * cis(exci.momentum)
-        gbr = _with_qp_site(exci, col, backend_eff, allocator) do B
-            _update_qp_right_slot!(
-                envs.storage, GBR, col - 1, gbr, GR, O[col], left_gs.AL[col], B, right_gs.AR[col], α;
-                backend = backend_eff, allocator
-            )
+        gbr = let g = gbr
+            _with_qp_site(exci, col, backend_eff, allocator) do B
+                _update_qp_right_slot!(
+                    envs.storage, GBR, col - 1, g, GR, O[col], left_gs.AL[col], B, right_gs.AR[col], α;
+                    backend = backend_eff, allocator
+                )
+            end
         end
     end
 

@@ -32,19 +32,70 @@ end
 const _KRYLOV_REDUCE_POOL = Dict{Tuple{UInt, UInt}, Vector{_KrylovReduceScratch}}()
 const _KRYLOV_REDUCE_LOCK = ReentrantLock()
 
+function _krylov_weights_lookup(key)
+    return @lock _KRYLOV_WEIGHTS_LOCK begin
+        entry = get(_KRYLOV_WEIGHTS_CACHE, key, nothing)
+        if !isnothing(entry)
+            _KRYLOV_WEIGHTS_TICK[] += 1
+            entry.last_used = _KRYLOV_WEIGHTS_TICK[]
+            (true, entry.weights)
+        else
+            (false, nothing)
+        end
+    end
+end
+
+function _krylov_weights_upload(ends_host::Vector{Int64}, weights_host::Vector{Float64})::_KrylovBlockWeights
+    # Allocate and synchronize on default_stream() so short-lived capture streams cannot dangle.
+    if isdefined(CUDA, :is_capturing) && CUDA.is_capturing()
+        return (
+            CuVector{Int64, CUDA.DeviceMemory}(ends_host),
+            CuVector{Float64, CUDA.DeviceMemory}(weights_host),
+        )
+    end
+    return CUDA.stream!(CUDA.default_stream()) do
+        d_ends = CuVector{Int64, CUDA.DeviceMemory}(undef, length(ends_host))
+        d_weights = CuVector{Float64, CUDA.DeviceMemory}(undef, length(weights_host))
+        copyto!(d_ends, ends_host)
+        copyto!(d_weights, weights_host)
+        CUDA.synchronize(CUDA.default_stream())
+        (d_ends, d_weights)
+    end
+end
+
+function _krylov_weights_store!(key, w::Union{Nothing, _KrylovBlockWeights})
+    return @lock _KRYLOV_WEIGHTS_LOCK begin
+        existing = get(_KRYLOV_WEIGHTS_CACHE, key, nothing)
+        if !isnothing(existing)
+            _KRYLOV_WEIGHTS_TICK[] += 1
+            existing.last_used = _KRYLOV_WEIGHTS_TICK[]
+            return existing.weights
+        end
+        if length(_KRYLOV_WEIGHTS_CACHE) >= _KRYLOV_WEIGHTS_MAX
+            oldest_key = nothing
+            oldest_tick = typemax(Int)
+            for (k, v) in _KRYLOV_WEIGHTS_CACHE
+                if v.last_used < oldest_tick
+                    oldest_tick = v.last_used
+                    oldest_key = k
+                end
+            end
+            # Drop reference for GC finalization rather than unsafe_free! so active vectors stay valid.
+            isnothing(oldest_key) || pop!(_KRYLOV_WEIGHTS_CACHE, oldest_key)
+        end
+        _KRYLOV_WEIGHTS_TICK[] += 1
+        _KRYLOV_WEIGHTS_CACHE[key] = _KrylovWeightsEntry(w, _KRYLOV_WEIGHTS_TICK[])
+        w
+    end
+end
+
 function _krylov_weights_for(t::TensorMap)
     TensorKit.FusionStyle(TensorKit.sectortype(t)) isa TensorKit.UniqueFusion && return nothing
     ctx_id = _cuda_ctx_id()
     sp = TensorKit.space(t)
     key = (ctx_id, sp)
-    @lock _KRYLOV_WEIGHTS_LOCK begin
-        entry = get(_KRYLOV_WEIGHTS_CACHE, key, nothing)
-        if !isnothing(entry)
-            _KRYLOV_WEIGHTS_TICK[] += 1
-            entry.last_used = _KRYLOV_WEIGHTS_TICK[]
-            return entry.weights
-        end
-    end
+    hit, cached = _krylov_weights_lookup(key)
+    hit && return cached
 
     n = length(t.data)
     n == 0 && return nothing
@@ -53,9 +104,7 @@ function _krylov_weights_for(t::TensorMap)
         isempty(r) && continue
         push!(raw_blocks, (Int64(first(r)), Int64(last(r)), Float64(TensorKit.dim(c))))
     end
-    if isempty(raw_blocks)
-        return nothing
-    end
+    isempty(raw_blocks) && return nothing
     if length(raw_blocks) > 1 && !issorted(raw_blocks; by = first)
         sort!(raw_blocks; by = first)
     end
@@ -86,47 +135,9 @@ function _krylov_weights_for(t::TensorMap)
             push!(ends_host, Int64(n))
             push!(weights_host, 0.0)
         end
-        # Allocate and synchronize on default_stream() so short-lived capture streams cannot dangle.
-        if isdefined(CUDA, :is_capturing) && CUDA.is_capturing()
-            (
-                CuVector{Int64, CUDA.DeviceMemory}(ends_host),
-                CuVector{Float64, CUDA.DeviceMemory}(weights_host),
-            )
-        else
-            CUDA.stream!(CUDA.default_stream()) do
-                d_ends = CuVector{Int64, CUDA.DeviceMemory}(undef, length(ends_host))
-                d_weights = CuVector{Float64, CUDA.DeviceMemory}(undef, length(weights_host))
-                copyto!(d_ends, ends_host)
-                copyto!(d_weights, weights_host)
-                CUDA.synchronize(CUDA.default_stream())
-                (d_ends, d_weights)
-            end
-        end
+        _krylov_weights_upload(ends_host, weights_host)
     end
-
-    return @lock _KRYLOV_WEIGHTS_LOCK begin
-        existing = get(_KRYLOV_WEIGHTS_CACHE, key, nothing)
-        if !isnothing(existing)
-            _KRYLOV_WEIGHTS_TICK[] += 1
-            existing.last_used = _KRYLOV_WEIGHTS_TICK[]
-            return existing.weights
-        end
-        if length(_KRYLOV_WEIGHTS_CACHE) >= _KRYLOV_WEIGHTS_MAX
-            oldest_key = nothing
-            oldest_tick = typemax(Int)
-            for (k, v) in _KRYLOV_WEIGHTS_CACHE
-                if v.last_used < oldest_tick
-                    oldest_tick = v.last_used
-                    oldest_key = k
-                end
-            end
-            # Drop reference for GC finalization rather than unsafe_free! so active vectors stay valid.
-            isnothing(oldest_key) || pop!(_KRYLOV_WEIGHTS_CACHE, oldest_key)
-        end
-        _KRYLOV_WEIGHTS_TICK[] += 1
-        _KRYLOV_WEIGHTS_CACHE[key] = _KrylovWeightsEntry(w, _KRYLOV_WEIGHTS_TICK[])
-        w
-    end
+    return _krylov_weights_store!(key, w)
 end
 
 function _free_reduce_scratch!(sc::_KrylovReduceScratch; sync::Bool = false)::Nothing
@@ -296,6 +307,44 @@ end
     end
 end
 
+@inline function _block_reduce_write_f64!(
+        partial::CUDA.CuDeviceVector{Float64}, tid::Int, bdim::Int,
+        v1::Float64, v2::Float64, ::Val{TwoVals},
+    ) where {TwoVals}
+    v1 = _warp_sum_f64(v1)
+    if TwoVals
+        v2 = _warp_sum_f64(v2)
+    end
+    shared = CUDA.CuStaticSharedArray(Float64, 64)
+    wid, lane = fldmod1(tid, 32)
+    if lane == 1
+        @inbounds shared[wid] = v1
+        if TwoVals
+            @inbounds shared[32 + wid] = v2
+        end
+    end
+    CUDA.sync_threads()
+    if wid == 1
+        nwarps = fld1(bdim, 32)
+        v1 = lane <= nwarps ? (@inbounds shared[lane]) : 0.0
+        v1 = _warp_sum_f64(v1)
+        if TwoVals
+            v2 = lane <= nwarps ? (@inbounds shared[32 + lane]) : 0.0
+            v2 = _warp_sum_f64(v2)
+        end
+        if lane == 1
+            b = Int(blockIdx().x)
+            if TwoVals
+                @inbounds partial[2 * b - 1] = v1
+                @inbounds partial[2 * b] = v2
+            else
+                @inbounds partial[b] = v1
+            end
+        end
+    end
+    return nothing
+end
+
 function _gpu_krylov_norm2_kernel!(
         partial::CUDA.CuDeviceVector{Float64},
         x::CUDA.CuDeviceVector{T},
@@ -333,35 +382,7 @@ function _gpu_krylov_norm2_kernel!(
         end
     end
 
-    acc = _warp_sum_f64(acc)
-    nz_f = TrackNZ ? _warp_sum_f64(nz ? 1.0 : 0.0) : 0.0
-    shared = CUDA.CuStaticSharedArray(Float64, 64)
-    wid, lane = fldmod1(tid, 32)
-    if lane == 1
-        @inbounds shared[wid] = acc
-        if TrackNZ
-            @inbounds shared[32 + wid] = nz_f
-        end
-    end
-    CUDA.sync_threads()
-    if wid == 1
-        nwarps = fld1(bdim, 32)
-        acc = lane <= nwarps ? (@inbounds shared[lane]) : 0.0
-        acc = _warp_sum_f64(acc)
-        if TrackNZ
-            nz_f = lane <= nwarps ? (@inbounds shared[32 + lane]) : 0.0
-            nz_f = _warp_sum_f64(nz_f)
-        end
-        if lane == 1
-            b = Int(blockIdx().x)
-            if TrackNZ
-                @inbounds partial[2 * b - 1] = acc
-                @inbounds partial[2 * b] = nz_f
-            else
-                @inbounds partial[b] = acc
-            end
-        end
-    end
+    _block_reduce_write_f64!(partial, tid, bdim, acc, nz ? 1.0 : 0.0, Val(TrackNZ))
     return nothing
 end
 
@@ -405,38 +426,7 @@ function _gpu_krylov_inner_kernel!(
         end
     end
 
-    acc_re = _warp_sum_f64(acc_re)
-    if IsComplex
-        acc_im = _warp_sum_f64(acc_im)
-    end
-
-    shared = CUDA.CuStaticSharedArray(Float64, 64)
-    wid, lane = fldmod1(tid, 32)
-    if lane == 1
-        @inbounds shared[wid] = acc_re
-        if IsComplex
-            @inbounds shared[32 + wid] = acc_im
-        end
-    end
-    CUDA.sync_threads()
-    if wid == 1
-        nwarps = fld1(bdim, 32)
-        acc_re = lane <= nwarps ? (@inbounds shared[lane]) : 0.0
-        acc_re = _warp_sum_f64(acc_re)
-        if IsComplex
-            acc_im = lane <= nwarps ? (@inbounds shared[32 + lane]) : 0.0
-            acc_im = _warp_sum_f64(acc_im)
-        end
-        if lane == 1
-            b = Int(blockIdx().x)
-            if IsComplex
-                @inbounds partial[2 * b - 1] = acc_re
-                @inbounds partial[2 * b] = acc_im
-            else
-                @inbounds partial[b] = acc_re
-            end
-        end
-    end
+    _block_reduce_write_f64!(partial, tid, bdim, acc_re, acc_im, Val(IsComplex))
     return nothing
 end
 
@@ -578,15 +568,16 @@ function LinearAlgebra.norm(x::GPUKrylovVec, p::Real = 2)
                 s += sc.host[2 * b - 1]
                 has_nz |= (sc.host[2 * b] != 0.0)
             end
-            return !has_nz ? 0.0 :
+            val = !has_nz ? 0.0 :
                 ((isinf(s) || s < 1.0e-290) ? Float64(LinearAlgebra.norm(x.tensor, 2)) : sqrt(s))
+            return convert(T_out, val)::T_out
         else
             copyto!(sc.host, 1, sc.dev, 1, nblocks)
             s = 0.0
             @inbounds for b in 1:nblocks
                 s += sc.host[b]
             end
-            return convert(T_out, sqrt(s))
+            return convert(T_out, sqrt(s))::T_out
         end
     finally
         _checkin_reduce_scratch!(key, sc)
@@ -880,35 +871,7 @@ function _gpu_krylov_qp_norm2_kernel!(
         end
     end
 
-    acc = _warp_sum_f64(acc)
-    nz_f = TrackNZ ? _warp_sum_f64(nz ? 1.0 : 0.0) : 0.0
-    shared = CUDA.CuStaticSharedArray(Float64, 64)
-    wid, lane = fldmod1(tid, 32)
-    if lane == 1
-        @inbounds shared[wid] = acc
-        if TrackNZ
-            @inbounds shared[32 + wid] = nz_f
-        end
-    end
-    CUDA.sync_threads()
-    if wid == 1
-        nwarps = fld1(bdim, 32)
-        acc = lane <= nwarps ? (@inbounds shared[lane]) : 0.0
-        acc = _warp_sum_f64(acc)
-        if TrackNZ
-            nz_f = lane <= nwarps ? (@inbounds shared[32 + lane]) : 0.0
-            nz_f = _warp_sum_f64(nz_f)
-        end
-        if lane == 1
-            b = Int(blockIdx().x)
-            if TrackNZ
-                @inbounds partial[2 * b - 1] = acc
-                @inbounds partial[2 * b] = nz_f
-            else
-                @inbounds partial[b] = acc
-            end
-        end
-    end
+    _block_reduce_write_f64!(partial, tid, bdim, acc, nz ? 1.0 : 0.0, Val(TrackNZ))
     return nothing
 end
 
@@ -979,37 +942,7 @@ function _gpu_krylov_qp_inner_kernel!(
         end
     end
 
-    acc_re = _warp_sum_f64(acc_re)
-    if IsComplex
-        acc_im = _warp_sum_f64(acc_im)
-    end
-    shared = CUDA.CuStaticSharedArray(Float64, 64)
-    wid, lane = fldmod1(tid, 32)
-    if lane == 1
-        @inbounds shared[wid] = acc_re
-        if IsComplex
-            @inbounds shared[32 + wid] = acc_im
-        end
-    end
-    CUDA.sync_threads()
-    if wid == 1
-        nwarps = fld1(bdim, 32)
-        acc_re = lane <= nwarps ? (@inbounds shared[lane]) : 0.0
-        acc_re = _warp_sum_f64(acc_re)
-        if IsComplex
-            acc_im = lane <= nwarps ? (@inbounds shared[32 + lane]) : 0.0
-            acc_im = _warp_sum_f64(acc_im)
-        end
-        if lane == 1
-            b = Int(blockIdx().x)
-            if IsComplex
-                @inbounds partial[2 * b - 1] = acc_re
-                @inbounds partial[2 * b] = acc_im
-            else
-                @inbounds partial[b] = acc_re
-            end
-        end
-    end
+    _block_reduce_write_f64!(partial, tid, bdim, acc_re, acc_im, Val(IsComplex))
     return nothing
 end
 
@@ -1019,14 +952,8 @@ function _krylov_qp_weights_for(x::MPSKit.QP)
     ctx_id = _cuda_ctx_id()
     sps = [TensorKit.space(t) for t in x.Xs]
     key = (ctx_id, (:qp, sps))
-    @lock _KRYLOV_WEIGHTS_LOCK begin
-        entry = get(_KRYLOV_WEIGHTS_CACHE, key, nothing)
-        if !isnothing(entry)
-            _KRYLOV_WEIGHTS_TICK[] += 1
-            entry.last_used = _KRYLOV_WEIGHTS_TICK[]
-            return entry.weights
-        end
-    end
+    hit, cached = _krylov_weights_lookup(key)
+    hit && return cached
 
     ends_host = Int64[]
     weights_host = Float64[]
@@ -1068,46 +995,8 @@ function _krylov_qp_weights_for(x::MPSKit.QP)
         site_off += n
     end
 
-    w = if all_one || isempty(ends_host)
-        nothing
-    elseif isdefined(CUDA, :is_capturing) && CUDA.is_capturing()
-        (
-            CuVector{Int64, CUDA.DeviceMemory}(ends_host),
-            CuVector{Float64, CUDA.DeviceMemory}(weights_host),
-        )
-    else
-        CUDA.stream!(CUDA.default_stream()) do
-            d_ends = CuVector{Int64, CUDA.DeviceMemory}(undef, length(ends_host))
-            d_weights = CuVector{Float64, CUDA.DeviceMemory}(undef, length(weights_host))
-            copyto!(d_ends, ends_host)
-            copyto!(d_weights, weights_host)
-            CUDA.synchronize(CUDA.default_stream())
-            (d_ends, d_weights)
-        end
-    end
-
-    return @lock _KRYLOV_WEIGHTS_LOCK begin
-        existing = get(_KRYLOV_WEIGHTS_CACHE, key, nothing)
-        if !isnothing(existing)
-            _KRYLOV_WEIGHTS_TICK[] += 1
-            existing.last_used = _KRYLOV_WEIGHTS_TICK[]
-            return existing.weights
-        end
-        if length(_KRYLOV_WEIGHTS_CACHE) >= _KRYLOV_WEIGHTS_MAX
-            oldest_key = nothing
-            oldest_tick = typemax(Int)
-            for (k, v) in _KRYLOV_WEIGHTS_CACHE
-                if v.last_used < oldest_tick
-                    oldest_tick = v.last_used
-                    oldest_key = k
-                end
-            end
-            isnothing(oldest_key) || pop!(_KRYLOV_WEIGHTS_CACHE, oldest_key)
-        end
-        _KRYLOV_WEIGHTS_TICK[] += 1
-        _KRYLOV_WEIGHTS_CACHE[key] = _KrylovWeightsEntry(w, _KRYLOV_WEIGHTS_TICK[])
-        w
-    end
+    w = (all_one || isempty(ends_host)) ? nothing : _krylov_weights_upload(ends_host, weights_host)
+    return _krylov_weights_store!(key, w)
 end
 
 @inline function _can_wrap_krylov_qp(x)
@@ -1226,14 +1115,15 @@ function _gpu_qp_norm(x::_CuKrylovQP, w::Union{Nothing, _KrylovBlockWeights})
                 s += hp[2 * b - 1]
                 has_nz |= (hp[2 * b] != 0.0)
             end
-            return !has_nz ? 0.0 :
+            val = !has_nz ? 0.0 :
                 ((isinf(s) || s < 1.0e-290) ? Float64(LinearAlgebra.norm(LinearAlgebra.norm.(x.Xs))) : sqrt(s))
+            return convert(T_out, val)::T_out
         else
             s = 0.0
             @inbounds for b in 1:nblocks
                 s += hp[b]
             end
-            return convert(T_out, sqrt(s))
+            return convert(T_out, sqrt(s))::T_out
         end
     finally
         _checkin_reduce_scratch!(key, sc)
@@ -1250,16 +1140,17 @@ function VectorInterface.inner(x::_CuKrylovQP, y::_CuKrylovQP)
     return VectorInterface.inner(x.Xs, y.Xs)
 end
 function LinearAlgebra.dot(x::T, y::T) where {T <: _CuKrylovQP}
-    if _can_wrap_krylov_qp(x)
+    if _can_wrap_krylov_qp(x) && _can_wrap_krylov_qp(y)
         return _gpu_qp_inner(x, y, _krylov_qp_weights_for(x))
     end
     return sum(LinearAlgebra.dot.(x.Xs, y.Xs))
 end
 function LinearAlgebra.norm(x::_CuKrylovQP)
+    T_out = real(float(VectorInterface.scalartype(x)))
     if _can_wrap_krylov_qp(x)
-        return _gpu_qp_norm(x, _krylov_qp_weights_for(x))
+        return _gpu_qp_norm(x, _krylov_qp_weights_for(x))::T_out
     end
-    return LinearAlgebra.norm(LinearAlgebra.norm.(x.Xs))
+    return convert(T_out, LinearAlgebra.norm(LinearAlgebra.norm.(x.Xs)))::T_out
 end
 
 struct GPUKrylovQPVec{Q <: MPSKit.QP, W <: Union{Nothing, _KrylovBlockWeights}}
@@ -1325,8 +1216,20 @@ function VectorInterface.inner(x::GPUKrylovQPVec, y::GPUKrylovQPVec)
 end
 LinearAlgebra.dot(x::GPUKrylovQPVec, y::GPUKrylovQPVec) = VectorInterface.inner(x, y)
 function LinearAlgebra.norm(x::GPUKrylovQPVec, p::Real = 2)
-    p == 2 && return _gpu_qp_norm(x.qp, x.weights)
-    return LinearAlgebra.norm(map(Base.Fix2(LinearAlgebra.norm, p), x.qp.Xs), p)
+    T_out = real(float(VectorInterface.scalartype(x)))
+    p == 2 && return _gpu_qp_norm(x.qp, x.weights)::T_out
+    return convert(T_out, LinearAlgebra.norm(map(Base.Fix2(LinearAlgebra.norm, p), x.qp.Xs), p))::T_out
+end
+
+function _wrap_krylov_qp_collection(vecs)
+    v₁ = first(vecs)
+    w₁ = _krylov_qp_weights_for(v₁)
+    wrapped = map(vecs) do v
+        w = (length(v.Xs) == length(v₁.Xs) && all(p -> TensorKit.space(p[1]) == TensorKit.space(p[2]), zip(v.Xs, v₁.Xs))) ?
+            w₁ : _krylov_qp_weights_for(v)
+        return GPUKrylovQPVec(v, w)
+    end
+    return w₁, wrapped
 end
 
 function MPSKit._wrap_krylov_problem(op, x₀::_CuKrylovQP)
@@ -1337,25 +1240,13 @@ end
 
 function MPSKit._wrap_krylov_problem(op, vecs::Tuple{_CuKrylovQP, Vararg{_CuKrylovQP}})
     all(_can_wrap_krylov_qp, vecs) || return (op, vecs)
-    v₁ = first(vecs)
-    w₁ = _krylov_qp_weights_for(v₁)
-    wrapped = map(vecs) do v
-        w = (length(v.Xs) == length(v₁.Xs) && all(p -> TensorKit.space(p[1]) == TensorKit.space(p[2]), zip(v.Xs, v₁.Xs))) ?
-            w₁ : _krylov_qp_weights_for(v)
-        return GPUKrylovQPVec(v, w)
-    end
+    w₁, wrapped = _wrap_krylov_qp_collection(vecs)
     return GPUKrylovOperator(op, w₁), wrapped
 end
 
 function MPSKit._wrap_krylov_problem(op, b::KrylovKit.Block{<:_CuKrylovQP})
     all(_can_wrap_krylov_qp, b.vec) || return (op, b)
-    v₁ = first(b.vec)
-    w₁ = _krylov_qp_weights_for(v₁)
-    wrapped = map(b.vec) do v
-        w = (length(v.Xs) == length(v₁.Xs) && all(p -> TensorKit.space(p[1]) == TensorKit.space(p[2]), zip(v.Xs, v₁.Xs))) ?
-            w₁ : _krylov_qp_weights_for(v)
-        return GPUKrylovQPVec(v, w)
-    end
+    w₁, wrapped = _wrap_krylov_qp_collection(b.vec)
     return GPUKrylovOperator(op, w₁), KrylovKit.Block(wrapped)
 end
 

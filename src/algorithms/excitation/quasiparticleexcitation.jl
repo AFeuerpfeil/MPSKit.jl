@@ -431,57 +431,60 @@ function (H::EffectiveExcitationHamiltonian)(
     halves_alloc, sites_alloc, alloc_token = _acquire_excitation_allocators!(
         scratch, ϕ, storagetype(ϕ), sched_eff
     )
-    # a finite chain is swept serially, and fills the caches of the ground state environments
-    # before the sites access them concurrently
-    if ϕ isa FiniteQP
-        leftenv(H.lenvs, length(ϕ), ϕ.left_gs; backend = backend_eff)
-        rightenv(H.renvs, 1, ϕ.right_gs; backend = backend_eff)
-    end
-
-    # Only the right quasiparticle environments are stored: the sites are visited from left to
-    # right, so the left ones can be generated on the way.
-    # With `DiskStorage` the left environments are kept in a storage of their own, such that the
-    # two halves never compact the same buffer, and the sweep refreshes them in place.
-    halves = Vector{Any}(undef, 2)
-    cached = cached_excitation_envs(scratch, ϕ)
-    left = H.storage isa DiskStorage ?
-        left_qp_slots(ϕ, H.operator, H.storage, cached_left_envs(scratch, ϕ)) : nothing
-    cp_left = allocator_checkpoint!(halves_alloc[1])
-    cp_right = allocator_checkpoint!(halves_alloc[2])
     return try
-        tforeach(1:2; scheduler = ϕ isa FiniteQP ? SerialScheduler() : sched_eff) do half
-            halves[half] = if isone(half)
-                left_qp_sweep(
-                    ϕ, H.operator, alg_environments; lenvs = H.lenvs, backend = backend_eff,
-                    allocator = halves_alloc[1], left
-                )
-            else
-                try
-                    right_qp_environments(
-                        ϕ, H.operator, alg_environments; lenvs = H.lenvs, renvs = H.renvs,
-                        backend = backend_eff, allocator = halves_alloc[2], envs = cached,
-                        storage = H.storage
-                    )
-                finally
-                    allocator_reset!(halves_alloc[2], cp_right)
-                end
-            end
-            return nothing
+        # a finite chain is swept serially, and fills the caches of the ground state environments
+        # before the sites access them concurrently
+        if ϕ isa FiniteQP
+            leftenv(H.lenvs, length(ϕ), ϕ.left_gs; backend = backend_eff)
+            rightenv(H.renvs, 1, ϕ.right_gs; backend = backend_eff)
         end
-        GBL, step = halves[1]
-        qp_envs = halves[2]
-        cache_excitation_envs!(scratch, ϕ, qp_envs, left)
 
-        ϕ′ = _excitation_sweep(
-            H.operator, ϕ, H.energy, GBL, step, qp_envs, sched_eff;
-            backend = backend_eff, allocators = sites_alloc, free_gbl = isnothing(left)
-        )
-        # all sites are done with the left environments, so they can be moved
-        isnothing(left) || compact!(left.storage, tensor_slots(left.slots))
-        ϕ′
+        # Only the right quasiparticle environments are stored: the sites are visited from left to
+        # right, so the left ones can be generated on the way.
+        # With `DiskStorage` the left environments are kept in a storage of their own, such that the
+        # two halves never compact the same buffer, and the sweep refreshes them in place.
+        halves = Vector{Any}(undef, 2)
+        cached = cached_excitation_envs(scratch, ϕ)
+        left = H.storage isa DiskStorage ?
+            left_qp_slots(ϕ, H.operator, H.storage, cached_left_envs(scratch, ϕ)) : nothing
+        cp_left = allocator_checkpoint!(halves_alloc[1])
+        cp_right = allocator_checkpoint!(halves_alloc[2])
+        try
+            tforeach(1:2; scheduler = ϕ isa FiniteQP ? SerialScheduler() : sched_eff) do half
+                halves[half] = if isone(half)
+                    left_qp_sweep(
+                        ϕ, H.operator, alg_environments; lenvs = H.lenvs, backend = backend_eff,
+                        allocator = halves_alloc[1], left
+                    )
+                else
+                    try
+                        right_qp_environments(
+                            ϕ, H.operator, alg_environments; lenvs = H.lenvs, renvs = H.renvs,
+                            backend = backend_eff, allocator = halves_alloc[2], envs = cached,
+                            storage = H.storage
+                        )
+                    finally
+                        allocator_reset!(halves_alloc[2], cp_right)
+                    end
+                end
+                return nothing
+            end
+            GBL, step = halves[1]
+            qp_envs = halves[2]
+            cache_excitation_envs!(scratch, ϕ, qp_envs, left)
+
+            ϕ′ = _excitation_sweep(
+                H.operator, ϕ, H.energy, GBL, step, qp_envs, sched_eff;
+                backend = backend_eff, allocators = sites_alloc, free_gbl = isnothing(left)
+            )
+            # all sites are done with the left environments, so they can be moved
+            isnothing(left) || compact!(left.storage, tensor_slots(left.slots))
+            ϕ′
+        finally
+            allocator_reset!(halves_alloc[2], cp_right)
+            allocator_reset!(halves_alloc[1], cp_left)
+        end
     finally
-        allocator_reset!(halves_alloc[2], cp_right)
-        allocator_reset!(halves_alloc[1], cp_left)
         _release_excitation_allocators!(scratch, alloc_token)
     end
 end
@@ -495,6 +498,8 @@ function _excitation_sweep(
     ϕ′ = similar(ϕ)
     n_alloc = length(allocators)
     function apply(site, GBL)
+        # Serialized device-backed sweeps pass a 1-tuple `(a2,)` so every site reuses one
+        # pooled `CUDABufferAllocator` instead of retaining `L` per-site device buffers.
         alloc = allocators[n_alloc == 1 ? 1 : site]
         cp = allocator_checkpoint!(alloc)
         return try

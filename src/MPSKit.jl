@@ -271,12 +271,11 @@ include("utility/show.jl")
         ψ_mem, envs_mem, _ = find_groundstate(
             ψ_d1, H_c, DMRG2(; trunc = truncrank(4), maxiter = 1, verbosity = 0), envs_mem
         )
-        Defaults.set_scheduler!(DynamicScheduler())
         for sec in (U1Irrep(0), U1Irrep(1))
             ϕ_u1 = LeftGaugedQP(rand, ψ_mem, ψ_mem; sector = sec)
             E_u1 = effective_excitation_renormalization_energy(H_c, ϕ_u1, envs_mem, envs_mem)
             Heff_u1 = EffectiveExcitationHamiltonian(H_c, envs_mem, envs_mem, E_u1; storage = MemoryStorage())
-            Heff_u1(ϕ_u1)
+            Heff_u1(ϕ_u1; scheduler = DynamicScheduler())
         end
     end
 end

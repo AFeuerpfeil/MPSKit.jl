@@ -6,6 +6,7 @@ println("
 
 using .TestSetup
 using Test, TestExtras
+using Random
 using MPSKit
 using TensorKit
 using TensorKit: ℙ
@@ -117,5 +118,71 @@ verbosity_conv = 1
         end
 
         @test issorted(abs.(fin_en .- inf_en))
+    end
+
+    @testset "Bosonic JordanMPOTensor local apply parity & zero Core.Box" begin
+        L = 6
+        P = U1Space(0 => 1, 1 => 1)
+        D = U1Space(0 => 2, 1 => 4, 2 => 4, 3 => 2)
+        R = U1Space(3 => 1)
+        pairs_nnn = [(i, i + 1) for i in 1:(L - 1)] ∪ [(i, i + 2) for i in 1:(L - 2)]
+        rng = Random.MersenneTwister(321)
+        h2 = randn(rng, ComplexF64, P ⊗ P ← P ⊗ P)
+        h2 = (h2 + h2') / 2
+        H = FiniteMPOHamiltonian(fill(P, L), p => h2 for p in pairs_nnn)
+        ψ = FiniteMPS(randn, ComplexF64, L, P, D; right = R)
+        envs = environments(ψ, H, ψ; storage = MPSKit.MemoryStorage())
+        ϕ = LeftGaugedQP(randn, ψ, ψ; sector = U1Irrep(0))
+        E = MPSKit.effective_excitation_renormalization_energy(H, ϕ, envs, envs)
+
+        # Verify factorized `_jordan_qp_local_apply!` matches generic `@tensor` fallback at every site
+        alloc = MPSKit.default_allocator(ψ, MPSKit.SerialScheduler())
+        GBL, step = MPSKit.left_qp_sweep(ϕ, H, MPSKit.DefaultAlgorithm(); lenvs = envs, allocator = alloc)
+        qp_envs = MPSKit.right_qp_environments(ϕ, H, MPSKit.DefaultAlgorithm(); lenvs = envs, renvs = envs, allocator = alloc)
+        fallback_sig = Tuple{
+            TensorKit.Bosonic, Any, Any, Any, Any, Any, Any, Any, Bool, Any, Any, Bool, Any, Any,
+        }
+        gbl = GBL
+        for site in 1:L
+            B = ϕ[site]
+            GL = leftenv(qp_envs.leftenvs, site, ϕ.left_gs)
+            GR = rightenv(qp_envs.rightenvs, site, ϕ.right_gs)
+            W = H[site]
+            has_left = site > 1
+            has_right = site < L
+            AR = ϕ.right_gs.AR[site]
+            AL = ϕ.left_gs.AL[site]
+            GBR = qp_envs.rightBenvs[site]
+            B_jordan = MPSKit.scale(B, -E[site])
+            B_ref = MPSKit.scale(B, -E[site])
+            MPSKit._local_apply_hamiltonian_terms!(
+                TensorKit.Bosonic(), B_jordan, B, GL, GR, W, gbl, AR, has_left, GBR, AL, has_right,
+                MPSKit.DefaultBackend(), alloc
+            )
+            invoke(
+                MPSKit._local_apply_hamiltonian_terms!, fallback_sig,
+                TensorKit.Bosonic(), B_ref, B, GL, GR, W, gbl, AR, has_left, GBR, AL, has_right,
+                MPSKit.DefaultBackend(), alloc
+            )
+            @test B_jordan ≈ B_ref rtol = 1.0e-12 atol = 1.0e-12
+            site < L && (gbl = step(gbl, site))
+        end
+
+        # Verify SerialScheduler vs DynamicScheduler EffectiveExcitationHamiltonian parity
+        Heff = MPSKit.EffectiveExcitationHamiltonian(H, envs, envs, E; storage = MPSKit.MemoryStorage())
+        y_ser = Heff(ϕ; scheduler = MPSKit.SerialScheduler())
+        y_dyn = Heff(ϕ; scheduler = MPSKit.DynamicScheduler())
+        @test norm(y_ser - y_dyn) < 1.0e-12 * max(1.0, norm(y_ser))
+
+        # Verify zero Core.Box in compute_rightenvs!(..., InfiniteQP, InfiniteMPO, ...)
+        ci_list = Base.code_lowered(
+            MPSKit.compute_rightenvs!,
+            Tuple{MPSKit.AbstractRightQPEnvironments, MPSKit.InfiniteQP, InfiniteMPO, Any, Any},
+        )
+        @test !isempty(ci_list)
+        n_boxes = sum(ci_list) do ci
+            count(s -> occursin("Core.Box", string(s)), ci.code)
+        end
+        @test n_boxes == 0
     end
 end

@@ -112,6 +112,7 @@ function reclaim_gpu_caches!(; include_pinned::Bool = false)::Nothing
     _reclaim_svd_f64_scratch!()
     _reclaim_reduce_scratch!()
     _reclaim_alloc_pair_pool!(_EXCI_ALLOC_POOL, _EXCI_ALLOC_LOCK)
+    _reclaim_alloc_pair_pool!(_GRAPH_ALLOC_POOL, _GRAPH_ALLOC_LOCK)
     _reclaim_capture_events!()
     _reclaim_gemm_cache!(include_pinned)
     _reclaim_all_cutensor_caches!(include_pinned)
