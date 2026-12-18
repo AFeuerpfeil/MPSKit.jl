@@ -1009,3 +1009,166 @@ if MPSKit.REFCOUNTED_MMAP
         @test isnothing(e8.scratch.halves)
     end
 end
+
+@testset "HostEnvStorage (CPU)" begin
+    using MPSKit: HostEnvStorage, EnvironmentStorage, isoverflowed, owned_storage
+
+    # No collision with allocator's `MPSKit.HostStorage`
+    @test MPSKit.HostStorage !== HostEnvStorage
+    @test HostEnvStorage <: EnvironmentStorage
+
+    # Constructors, delegation, deepcopy, serialization, and show
+    s_mem = HostEnvStorage()
+    @test s_mem isa HostEnvStorage{MemoryStorage}
+    @test s_mem.backing isa MemoryStorage
+    @test HostEnvStorage(; disk = false) isa HostEnvStorage{MemoryStorage}
+    @test !isoverflowed(s_mem)
+    @test owned_storage(s_mem) isa HostEnvStorage{MemoryStorage}
+    @test occursin("HostEnvStorage(", sprint(show, s_mem))
+    @test deepcopy(s_mem) isa HostEnvStorage{MemoryStorage}
+    io_m = IOBuffer()
+    serialize(io_m, s_mem)
+    seekstart(io_m)
+    @test deserialize(io_m) isa HostEnvStorage{MemoryStorage}
+
+    disk_modes = MPSKit.REFCOUNTED_MMAP ? (false, true) : (false,)
+    if MPSKit.REFCOUNTED_MMAP
+        dir = mktempdir()
+        s_disk = HostEnvStorage(; disk = true, dir, sizehint = 1024, threshold = 0, fallback = true)
+        @test s_disk isa HostEnvStorage{DiskStorage}
+        @test s_disk.backing.dir == dir
+        @test s_disk.backing.fallback == true
+        @test !isoverflowed(s_disk)
+        s_owned = owned_storage(s_disk)
+        @test s_owned isa HostEnvStorage{DiskStorage}
+        @test s_owned.backing !== s_disk.backing
+        s_dc = deepcopy(s_disk)
+        @test s_dc isa HostEnvStorage{DiskStorage}
+        @test s_dc.backing !== s_disk.backing
+        io_d = IOBuffer()
+        serialize(io_d, s_disk)
+        seekstart(io_d)
+        s_ser = deserialize(io_d)
+        @test s_ser isa HostEnvStorage{DiskStorage}
+        @test s_ser.backing.dir == dir
+        @test occursin("HostEnvStorage(DiskStorage(", sprint(show, s_disk))
+    end
+
+    # `default_storage` remains opt-in (never returns `HostEnvStorage`)
+    L_def = 4
+    H_def = transverse_field_ising(; g = 1.5, L = L_def)
+    ψ_def = FiniteMPS(rand, ComplexF64, L_def, ℂ^2, ℂ^4)
+    @test !(MPSKit.default_storage(ψ_def, H_def, ψ_def) isa HostEnvStorage)
+
+    @testset "FiniteEnvironments, DMRG2, TDVP, TDVP2, compact! (disk = $disk)" for disk in disk_modes
+        L = 6
+        H = transverse_field_ising(; g = 1.5, L)
+        Random.seed!(4242)
+        ψ₀ = FiniteMPS(rand, ComplexF64, L, ℂ^2, ℂ^4)
+        st = HostEnvStorage(; disk)
+
+        # FiniteEnvironments: zero PreparedHalves, Vector-backed slots, @inferred leftenv/rightenv
+        envs_mem = environments(ψ₀, H, ψ₀; storage = MemoryStorage())
+        envs_host = environments(ψ₀, H, ψ₀; storage = st)
+        @test envs_host.storage isa HostEnvStorage
+        @test isnothing(envs_host.halves)
+        @test fieldtype(typeof(envs_host), :halves) === Nothing
+        @test all(t -> TensorKit.storagetype(t) <: Vector, envs_host.GLs)
+        @test all(t -> TensorKit.storagetype(t) <: Vector, envs_host.GRs)
+        for i in 1:L
+            gl = @inferred MPSKit.leftenv(envs_host, i, ψ₀)
+            gr = @inferred MPSKit.rightenv(envs_host, i, ψ₀)
+            @test gl ≈ MPSKit.leftenv(envs_mem, i, ψ₀)
+            @test gr ≈ MPSKit.rightenv(envs_mem, i, ψ₀)
+        end
+        @test occursin("GL[1]:", sprint(show, MIME"text/plain"(), envs_host))
+
+        compacted = compact_environments!(envs_host; force = true)
+        @test compacted == disk
+        if disk
+            @test all(t -> all(b -> inbuffer(b, envs_host.storage.backing.buffer), _blocks(t)), envs_host.GLs)
+            @test all(t -> all(b -> inbuffer(b, envs_host.storage.backing.buffer), _blocks(t)), envs_host.GRs)
+        end
+
+        # DMRG2 with bond growth
+        alg_dmrg2 = DMRG2(; maxiter = 4, verbosity = 0, tol = 1.0e-10, trunc = truncrank(16))
+        ψ_m, e_m, = find_groundstate(copy(ψ₀), H, alg_dmrg2, environments(ψ₀, H, ψ₀; storage = MemoryStorage()))
+        ψ_h, e_h, = find_groundstate(copy(ψ₀), H, alg_dmrg2, environments(ψ₀, H, ψ₀; storage = HostEnvStorage(; disk)))
+        @test e_h.storage isa HostEnvStorage
+        @test isnothing(e_h.halves)
+        @test expectation_value(ψ_h, H, e_h) ≈ expectation_value(ψ_m, H, e_m) atol = 1.0e-8
+        @test samestate(ψ_m, ψ_h; atol = 1.0e-6)
+        if disk
+            @test all(t -> all(b -> inbuffer(b, e_h.storage.backing.buffer), _blocks(t)), e_h.GLs)
+            @test all(t -> all(b -> inbuffer(b, e_h.storage.backing.buffer), _blocks(t)), e_h.GRs)
+        end
+
+        # TDVP & TDVP2 parity
+        for (tname, talg) in ("TDVP" => TDVP(), "TDVP2" => TDVP2(; trunc = truncrank(14)))
+            ψ_tm, e_tm = copy(ψ₀), environments(ψ₀, H, ψ₀; storage = MemoryStorage())
+            ψ_th, e_th = copy(ψ₀), environments(ψ₀, H, ψ₀; storage = HostEnvStorage(; disk))
+            for n in 0:2
+                ψ_tm, e_tm = timestep(ψ_tm, H, 0.05 * n, 0.05, talg, e_tm)
+                ψ_th, e_th = timestep(ψ_th, H, 0.05 * n, 0.05, talg, e_th)
+            end
+            @test e_th.storage isa HostEnvStorage
+            @test isnothing(e_th.halves)
+            @test samestate(ψ_tm, ψ_th; atol = 1.0e-8)
+            @test expectation_value(ψ_th, H, e_th) ≈ expectation_value(ψ_tm, H, e_tm) atol = 1.0e-8
+        end
+    end
+
+    @testset "EffectiveExcitationHamiltonian parity (disk = $disk)" for disk in disk_modes
+        Random.seed!(7777)
+        L = 6
+        H = transverse_field_ising(ComplexF64, Z2Irrep; g = 0.8, L)
+        V = Z2Space(0 => 4, 1 => 4)
+        ψ₀ = FiniteMPS(rand, ComplexF64, L, Z2Space(0 => 1, 1 => 1), V)
+        ψ, = find_groundstate(ψ₀, H, DMRG(; maxiter = 10, tol = 1.0e-10, verbosity = 0))
+        ϕ = MPSKit.LeftGaugedQP(rand, ψ, ψ; sector = Z2Irrep(1))
+
+        lenvs_mem = environments(ψ, H, ψ; storage = MemoryStorage())
+        lenvs_host = environments(ψ, H, ψ; storage = HostEnvStorage(; disk))
+        E₀ = MPSKit.effective_excitation_renormalization_energy(H, ϕ, lenvs_mem, lenvs_mem)
+        alg_env = QuasiparticleAnsatz().alg_environments
+
+        H_mem = MPSKit.EffectiveExcitationHamiltonian(H, lenvs_mem, lenvs_mem, E₀)
+        H_host = MPSKit.EffectiveExcitationHamiltonian(H, lenvs_host, lenvs_host, E₀)
+        @test H_host.storage isa HostEnvStorage
+
+        y_mem = H_mem(ϕ, alg_env)
+        y_host1 = H_host(ϕ, alg_env)
+        y_host2 = H_host(ϕ, alg_env)
+        @test norm(y_mem - y_host1) ≤ 1.0e-8 * norm(y_mem)
+        @test norm(y_host2 - y_host1) ≤ 1.0e-10 * norm(y_host1)
+        @test !isnothing(H_host.scratch.left)
+        @test H_host.scratch.left.storage isa HostEnvStorage
+        @test H_host.scratch.envs.storage isa HostEnvStorage
+        MPSKit.release!(H_host)
+        @test isnothing(H_host.scratch.envs)
+        @test isnothing(H_host.scratch.left)
+
+        # Full excitations eigensolver parity
+        E_mem, = excitations(H, QuasiparticleAnsatz(; tol = 1.0e-9), ϕ, lenvs_mem)
+        E_host, = excitations(H, QuasiparticleAnsatz(; tol = 1.0e-9), ϕ, lenvs_host)
+        @test E_host[1] ≈ E_mem[1] atol = 1.0e-6
+    end
+
+    @testset "InfiniteEnvironments parity & memory_environments preservation (disk = $disk)" for disk in disk_modes
+        H_inf = repeat(transverse_field_ising(; g = 3.0), 2)
+        ψ_inf = InfiniteMPS(fill(ℂ^2, 2), fill(ℂ^6, 2))
+        e_m = environments(ψ_inf, H_inf, ψ_inf; storage = MemoryStorage())
+        e_h = environments(ψ_inf, H_inf, ψ_inf; storage = HostEnvStorage(; disk))
+        @test e_h.storage isa HostEnvStorage
+        @test MPSKit.memory_environments(e_h) === e_h
+        @test expectation_value(ψ_inf, H_inf, e_h) ≈ expectation_value(ψ_inf, H_inf, e_m) atol = 1.0e-8
+        @test variance(ψ_inf, H_inf, e_h) ≈ variance(ψ_inf, H_inf, e_m) atol = 1.0e-7
+
+        O_inf = force_planar(classical_ising())
+        ψ_mpo = InfiniteMPS([ℙ^2], [ℙ^6])
+        em_o = environments(ψ_mpo, O_inf, ψ_mpo; storage = MemoryStorage())
+        eh_o = environments(ψ_mpo, O_inf, ψ_mpo; storage = HostEnvStorage(; disk))
+        @test eh_o.storage isa HostEnvStorage
+        @test leading_eigenvalue(ψ_mpo, O_inf, eh_o) ≈ leading_eigenvalue(ψ_mpo, O_inf, em_o) atol = 1.0e-8
+    end
+end

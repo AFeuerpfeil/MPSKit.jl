@@ -96,10 +96,10 @@ function _qp_benvs(exci, H, lenvs, renvs, envs, storage)
     if isnothing(envs)
         storage = owned_storage(storage)
         lBs = PeriodicVector(
-            [similar_instorage(storage, allocate_GBL(exci, H, exci, i)) for i in 1:length(exci)]
+            [allocate_GBL(storage, exci, H, exci, i) for i in 1:length(exci)]
         )
         rBs = PeriodicVector(
-            [similar_instorage(storage, allocate_GBR(exci, H, exci, i)) for i in 1:length(exci)]
+            [allocate_GBR(storage, exci, H, exci, i) for i in 1:length(exci)]
         )
         return InfiniteQPEnvironments(lBs, rBs, lenvs, renvs, storage)
     end
@@ -114,7 +114,7 @@ function right_qp_environments(
     if isnothing(envs)
         storage = owned_storage(storage)
         rBs = PeriodicVector(
-            [similar_instorage(storage, allocate_GBR(exci, H, exci, i)) for i in 1:length(exci)]
+            [allocate_GBR(storage, exci, H, exci, i) for i in 1:length(exci)]
         )
     else
         rBs, storage = envs.rightBenvs, envs.storage
@@ -235,6 +235,20 @@ function _qp_transfer_right(GBR, GR, O, A_prop, B, Ab, α; backend, allocator)
 end
 
 function _update_qp_right_slot!(
+        storage::HostEnvStorage, slots, dst_idx, GBR, GR, O, A_prop, B, Ab, α;
+        backend, allocator
+    )
+    if _is_device_storage(TensorKit.storagetype(GBR))
+        return _update_qp_right_dev_slot!(
+            storage, slots, dst_idx, GBR, GR, O, A_prop, B, Ab, α; backend, allocator
+        )
+    end
+    _invalidate_host_env_dev_slot!(slots, dst_idx)
+    return _update_qp_right_slot!(
+        storage.backing, slots, dst_idx, GBR, GR, O, A_prop, B, Ab, α; backend, allocator
+    )
+end
+function _update_qp_right_slot!(
         storage::EnvironmentStorage, slots, dst_idx, GBR, GR, O, A_prop, B, Ab, α;
         backend, allocator
     )
@@ -279,9 +293,10 @@ function _with_qp_site(f::F, exci::QP, pos::Int, backend, allocator) where {F}
 end
 
 function _add_to_slot!(storage::EnvironmentStorage, slots, idx, delta)
-    dst = slots[idx]
+    dst = getslot(storage, slots, idx, delta)
     if promote_type(scalartype(dst), scalartype(delta)) === scalartype(dst)
-        return add!(dst, delta)
+        add!(dst, delta)
+        return storage isa HostEnvStorage ? setslot!(storage, slots, idx, dst) : dst
     end
     return setslot!(storage, slots, idx, dst + delta)
 end
@@ -321,10 +336,10 @@ function compute_leftenvs!(
         backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator()
     )
     lBs = envs.leftBenvs
-    GBL, step = _left_sweep(exci, H, envs.leftenvs, alg, similar(lBs[1]); backend, allocator)
+    GBL, step = _left_sweep(exci, H, envs.leftenvs, alg, allocate_GBL(exci, H, exci, 1); backend, allocator)
     setslot!(envs.storage, lBs, 1, GBL)
     for pos in 1:(length(exci) - 1)
-        setslot!(envs.storage, lBs, pos + 1, step(lBs[pos], pos))
+        setslot!(envs.storage, lBs, pos + 1, step(getslot(envs.storage, lBs, pos, exci), pos))
     end
     return envs
 end
@@ -340,24 +355,27 @@ function compute_rightenvs!(
     phase = cis(exci.momentum)
 
     # push through unitcell to obtain the inhomogeneity
-    zerovector!(rBs[end])
+    _zero_slot!(envs.storage, rBs, lastindex(rBs), exci)
     for pos in length(exci):-1:1
         GR = rightenv(renvs, pos, exci.right_gs; backend = backend_eff, allocator)
         GBR = _with_qp_site(exci, pos, backend_eff, allocator) do B
             _update_qp_right_slot!(
-                envs.storage, rBs, pos - 1, rBs[pos], GR, H[pos], AL[pos], B, AR[pos], phase;
+                envs.storage, rBs, pos - 1, getslot(envs.storage, rBs, pos, exci), GR, H[pos], AL[pos], B, AR[pos], phase;
                 backend = backend_eff, allocator
             )
         end
-        regularize_GBR!(GBR, exci, ids, pos)
+        if istrivial(exci) && !isempty(ids)
+            regularize_GBR!(GBR, exci, ids, pos)
+            envs.storage isa HostEnvStorage && setslot!(envs.storage, rBs, pos - 1, GBR)
+        end
     end
 
     # solve the fixed point equation
-    GBR = right_excitation_transfer_system(rBs[end], H, exci; solver = alg, backend = backend_eff, allocator)
+    GBR = right_excitation_transfer_system(getslot(envs.storage, rBs, lastindex(rBs), exci), H, exci; solver = alg, backend = backend_eff, allocator)
     setslot!(envs.storage, rBs, lastindex(rBs), GBR)
 
     # push the solution through the unitcell
-    rB_cur = rBs[end]
+    rB_cur = getslot(envs.storage, rBs, lastindex(rBs), exci)
     for i in length(exci):-1:2
         V = _transfer_right_space(space(rB_cur), H[i], AL[i], AR[i])
         rB_next = if isnothing(V)
@@ -392,10 +410,10 @@ function environments(
     envs = _qp_benvs(exci, H, lenvs, renvs, envs, storage)
     lBs = envs.leftBenvs
 
-    GBL, step = _left_sweep(exci, H, lenvs, nothing, similar(lBs[1]); backend, allocator)
+    GBL, step = _left_sweep(exci, H, lenvs, nothing, allocate_GBL(exci, H, exci, 1); backend, allocator)
     setslot!(envs.storage, lBs, 1, GBL)
     for pos in 1:(length(exci) - 1)
-        setslot!(envs.storage, lBs, pos + 1, step(lBs[pos], pos))
+        setslot!(envs.storage, lBs, pos + 1, step(getslot(envs.storage, lBs, pos, exci), pos))
     end
 
     compute_rightenvs!(envs, exci, H, above, alg; backend, allocator)
@@ -427,12 +445,12 @@ function compute_rightenvs!(
     AL, AR = exci.left_gs.AL, exci.right_gs.AR
     backend_eff = backend isa DefaultBackend ? _with_cached_cutensor(backend, AL[1]) : backend
 
-    zerovector!(rBs[end])
+    _zero_slot!(envs.storage, rBs, lastindex(rBs), exci)
     for pos in length(exci):-1:2
         GR = rightenv(renvs, pos, exci.right_gs; backend = backend_eff, allocator)
         _with_qp_site(exci, pos, backend_eff, allocator) do B
             _update_qp_right_slot!(
-                envs.storage, rBs, pos - 1, rBs[pos], GR, H[pos], AL[pos], B, AR[pos], One();
+                envs.storage, rBs, pos - 1, getslot(envs.storage, rBs, pos, exci), GR, H[pos], AL[pos], B, AR[pos], One();
                 backend = backend_eff, allocator
             )
         end
@@ -531,7 +549,7 @@ function compute_rightenvs!(
     # push through unitcell to obtain the inhomogeneity
     # GBR[i] lives on the right MPO bond of site i. Applying site i from the
     # right therefore produces an object in GBR[i - 1].
-    gbr = zerovector!(GBR[end])
+    gbr = _zero_slot!(envs.storage, GBR, lastindex(GBR), exci)
     for col in reverse(1:length(exci))
         GR = rightenv(renvs, col, right_gs; backend = backend_eff, allocator)
         α = regularization[col] * cis(exci.momentum)
@@ -564,7 +582,7 @@ function compute_rightenvs!(
         @warn "GBR failed to converge: normres = $(convhist.normres)"
 
     # push the solution through the unitcell
-    right_cur = GBR[end]
+    right_cur = getslot(envs.storage, GBR, lastindex(GBR), exci)
     for col in reverse(2:length(exci))
         α = cis(exci.momentum) * regularization[col]
         V = _transfer_right_space(space(right_cur), O[col], left_gs.AL[col], right_gs.AR[col])

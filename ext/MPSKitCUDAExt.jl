@@ -8,7 +8,7 @@ using CUDA.cuSOLVER
 using KrylovKit
 using TensorOperations
 using TensorKit
-using BlockTensorKit: BlockTensorMap
+using BlockTensorKit: BlockTensorMap, SparseBlockTensorMap, nonzero_values, nonzero_pairs, undef_blocks
 using LinearAlgebra
 using VectorInterface
 
@@ -40,6 +40,12 @@ function MPSKit._free_temp_gpu_tensor!(t::TensorMap{<:Any, <:Any, <:Any, <:Any, 
 end
 function MPSKit._free_temp_gpu_tensor!(t::BlockTensorMap{<:TensorMap{<:Any, <:Any, <:Any, <:Any, <:CuVector}})
     for b in parent(t)
+        !isempty(b.data) && _safe_unsafe_free!(b.data)
+    end
+    return nothing
+end
+function MPSKit._free_temp_gpu_tensor!(t::SparseBlockTensorMap{<:TensorMap{<:Any, <:Any, <:Any, <:Any, <:CuVector}})
+    for b in nonzero_values(t)
         !isempty(b.data) && _safe_unsafe_free!(b.data)
     end
     return nothing
@@ -104,6 +110,7 @@ include("mpskit_krylov_vec.jl")
 include("mpskit_gpu_qr.jl")
 include("mpskit_gpu_svd_f64.jl")
 include("mpskit_gpu_svd.jl")
+include("mpskit_host_env_storage.jl")
 
 function reclaim_gpu_caches!(; include_pinned::Bool = false)::Nothing
     _reclaim_host_scratch!()
@@ -116,6 +123,7 @@ function reclaim_gpu_caches!(; include_pinned::Bool = false)::Nothing
     _reclaim_capture_events!()
     _reclaim_gemm_cache!(include_pinned)
     _reclaim_all_cutensor_caches!(include_pinned)
+    _reclaim_host_env_dev_caches!()
     return nothing
 end
 
@@ -636,6 +644,7 @@ function MPSKit.graph_captured_operator(
         mode = CUDA.STREAM_CAPTURE_MODE_RELAXED,
     )
     x_template.data isa CuArray || return op
+    _op_aliases_host_env_cache(op) && return op
     if op isa MPSKit.ScratchOutputOperator
         op′ = MPSKit.graph_captured_operator(op.op, x_template; mode)
         op′ === op.op && return op
@@ -698,13 +707,14 @@ end
     return !(alg.maxiter == 1 && alg.krylovdim <= 8)
 end
 
-@inline MPSKit._can_graph_capture_instance(::Any, ::TensorMap) = true
+@inline MPSKit._can_graph_capture_instance(op, ::TensorMap) = !_op_aliases_host_env_cache(op)
 @inline MPSKit._can_graph_capture_instance(op, x::TensorMap, alg) =
     _worth_graph_capture(alg) && MPSKit._can_graph_capture_instance(op, x)
 @inline MPSKit._can_graph_capture_instance(::MPSKit.JordanMPO_C_Hamiltonian, ::TensorMap) = false
 @inline MPSKit._can_graph_capture_instance(op::MPSKit.SingleTransferMatrix, x::TensorMap) =
-    !isnothing(MPSKit._transfer_space(op, space(x)))
+    !_op_aliases_host_env_cache(op) && !isnothing(MPSKit._transfer_space(op, space(x)))
 @inline function MPSKit._can_graph_capture_instance(op::MPSKit.ProductTransferMatrix, x::TensorMap)
+    _op_aliases_host_env_cache(op) && return false
     isempty(op.tms) && return false
     V = space(x)
     for k in reverse(eachindex(op.tms))
@@ -764,6 +774,7 @@ end
 function MPSKit._lazy_graph_captured_operator(
         op, x_template::TensorMap, ::Type{T_krylov}
     ) where {T_krylov}
+    _op_aliases_host_env_cache(op) && return op
     return LazyGraphCapturedOperator(op, x_template, T_krylov)
 end
 

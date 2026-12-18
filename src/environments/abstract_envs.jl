@@ -52,7 +52,7 @@ Base.unlock(envs::AbstractMPSEnvironments) = unlock(envs.lock);
 
 # Allocating tensors
 # ------------------
-function allocate_GL(bra::AbstractMPS, mpo::AbstractMPO, ket::AbstractMPS, i::Int)
+function allocate_GL(storage::EnvironmentStorage, bra::AbstractMPS, mpo::AbstractMPO, ket::AbstractMPS, i::Int)
     T = Base.promote_type(scalartype(bra), scalartype(mpo), scalartype(ket))
     M = TensorKit.promote_storagetype(T, eltype(mpo), eltype(bra), eltype(ket))
     S = TensorKit.check_spacetype(bra, mpo, ket)
@@ -63,10 +63,12 @@ function allocate_GL(bra::AbstractMPS, mpo::AbstractMPO, ket::AbstractMPS, i::In
     else
         TT = tensormaptype(S, numout(V), numin(V), M)
     end
-    return TT(undef, V)
+    return allocate_tensor(storage, TT, V)
 end
+allocate_GL(bra::AbstractMPS, mpo::AbstractMPO, ket::AbstractMPS, i::Int) =
+    allocate_GL(MemoryStorage(), bra, mpo, ket, i)
 
-function allocate_GR(bra::AbstractMPS, mpo::AbstractMPO, ket::AbstractMPS, i::Int)
+function allocate_GR(storage::EnvironmentStorage, bra::AbstractMPS, mpo::AbstractMPO, ket::AbstractMPS, i::Int)
     T = Base.promote_type(scalartype(bra), scalartype(mpo), scalartype(ket))
     M = TensorKit.promote_storagetype(T, eltype(mpo), eltype(bra), eltype(ket))
     S = TensorKit.check_spacetype(bra, mpo, ket)
@@ -77,10 +79,12 @@ function allocate_GR(bra::AbstractMPS, mpo::AbstractMPO, ket::AbstractMPS, i::In
     else
         TT = tensormaptype(S, numout(V), numin(V), M)
     end
-    return TT(undef, V)
+    return allocate_tensor(storage, TT, V)
 end
+allocate_GR(bra::AbstractMPS, mpo::AbstractMPO, ket::AbstractMPS, i::Int) =
+    allocate_GR(MemoryStorage(), bra, mpo, ket, i)
 
-function allocate_GBL(bra::QP, mpo::AbstractMPO, ket::QP, i::Int)
+function allocate_GBL(storage::EnvironmentStorage, bra::QP, mpo::AbstractMPO, ket::QP, i::Int)
     T = Base.promote_type(scalartype(bra), scalartype(mpo), scalartype(ket))
     M = TensorKit.promote_storagetype(T, eltype(mpo), eltype(bra), eltype(ket))
     S = TensorKit.check_spacetype(bra, mpo, ket)
@@ -91,10 +95,12 @@ function allocate_GBL(bra::QP, mpo::AbstractMPO, ket::QP, i::Int)
     else
         TT = tensormaptype(S, numout(V), numin(V), M)
     end
-    return TT(undef, V)
+    return allocate_tensor(storage, TT, V)
 end
+allocate_GBL(bra::QP, mpo::AbstractMPO, ket::QP, i::Int) =
+    allocate_GBL(MemoryStorage(), bra, mpo, ket, i)
 
-function allocate_GBR(bra::QP, mpo::AbstractMPO, ket::QP, i::Int)
+function allocate_GBR(storage::EnvironmentStorage, bra::QP, mpo::AbstractMPO, ket::QP, i::Int)
     T = Base.promote_type(scalartype(bra), scalartype(mpo), scalartype(ket))
     M = TensorKit.promote_storagetype(T, eltype(mpo), eltype(bra), eltype(ket))
     S = TensorKit.check_spacetype(bra, mpo, ket)
@@ -105,8 +111,10 @@ function allocate_GBR(bra::QP, mpo::AbstractMPO, ket::QP, i::Int)
     else
         TT = tensormaptype(S, numout(V), numin(V), M)
     end
-    return TT(undef, V)
+    return allocate_tensor(storage, TT, V)
 end
+allocate_GBR(bra::QP, mpo::AbstractMPO, ket::QP, i::Int) =
+    allocate_GBR(MemoryStorage(), bra, mpo, ket, i)
 
 # Environment algorithms
 # ----------------------

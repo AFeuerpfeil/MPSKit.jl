@@ -126,9 +126,11 @@ function variance end
 function variance(
         state::InfiniteMPS, H::InfiniteMPOHamiltonian, envs = environments(state, H, state; storage = MemoryStorage())
     )
+    st = environment_storage(envs)
     e_local = map(1:length(state)) do i
         return contract_mpo_expval(
-            state.AC[i], envs.GLs[i], H[i][:, :, :, end], envs.GRs[i][end]
+            state.AC[i], getslot(st, envs.GLs, i, state), H[i][:, :, :, end],
+            getslot(st, envs.GRs, i, state)[end]
         )
     end
     return real(expectation_value(state, (H - e_local)^2))

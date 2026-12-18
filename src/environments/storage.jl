@@ -154,7 +154,7 @@ end
 
 Supertype of the strategies for storing the tensors of an environments object.
 
-See also [`MemoryStorage`](@ref) and [`DiskStorage`](@ref).
+See also [`MemoryStorage`](@ref), [`DiskStorage`](@ref), and [`HostEnvStorage`](@ref).
 """
 abstract type EnvironmentStorage end
 
@@ -313,6 +313,144 @@ function Serialization.deserialize(s::AbstractSerializer, ::Type{DiskStorage})
     return storage
 end
 
+"""
+    HostEnvStorage(backing::EnvironmentStorage = MemoryStorage())
+    HostEnvStorage(; disk::Bool = false, dir = Defaults.envdir(), sizehint = 0, threshold = 0, fallback = true)
+
+Store environment tensors in host (`Vector`-backed) memory, optionally overflowing to a
+memory-mapped scratch file when `backing` is a [`DiskStorage`](@ref) (or `disk = true`), while
+staging only active sites onto the compute device on demand.
+
+When states and operators live on a GPU (e.g. `CuVector`), `HostEnvStorage` avoids holding all
+`O(N)` environment tensors in VRAM simultaneously: every slot in `GLs`, `GRs`, `leftBenvs`, and
+`rightBenvs` is stored on the host, while a fixed per-container 2-slot device cache stages active
+tensors onto the GPU and writes updates back to the host. On CPU (`Vector`-backed states),
+staging is a zero-copy pass-through into `backing`.
+
+Finite environments in `HostEnvStorage` do not cache the prepared halves of the effective
+Hamiltonians, matching [`DiskStorage`](@ref).
+
+See also [`MemoryStorage`](@ref) and [`DiskStorage`](@ref).
+"""
+struct HostEnvStorage{B <: EnvironmentStorage} <: EnvironmentStorage
+    backing::B
+end
+function HostEnvStorage(;
+        disk::Bool = false, dir::AbstractString = Defaults.envdir(),
+        sizehint::Integer = 0, threshold::Integer = 0, fallback::Bool = true
+    )
+    backing = disk ? DiskStorage(; dir, sizehint, threshold, fallback) : MemoryStorage()
+    return HostEnvStorage(backing)
+end
+
+function Base.show(io::IO, storage::HostEnvStorage)
+    return print(io, "HostEnvStorage(", storage.backing, ")")
+end
+
+isoverflowed(storage::HostEnvStorage) = isoverflowed(storage.backing)
+
+function Base.deepcopy_internal(storage::HostEnvStorage, dict::IdDict)
+    return get!(dict, storage) do
+        HostEnvStorage(Base.deepcopy_internal(storage.backing, dict))
+    end::typeof(storage)
+end
+
+function Serialization.serialize(s::AbstractSerializer, storage::HostEnvStorage)
+    Serialization.serialize_cycle_header(s, storage) && return nothing
+    Serialization.serialize(s, storage.backing)
+    return nothing
+end
+function Serialization.deserialize(s::AbstractSerializer, ::Type{HostEnvStorage{B}}) where {B}
+    backing = Serialization.deserialize(s)::B
+    storage = HostEnvStorage{B}(backing)
+    Serialization.deserialize_cycle(s, storage)
+    return storage
+end
+
+# Host/device tensor type mapping and slot indexing helpers for `HostEnvStorage`
+Base.@assume_effects :foldable function _host_tensortype(
+        ::Type{TensorMap{T, S, N₁, N₂, M}}
+    ) where {T, S, N₁, N₂, M}
+    return M <: Vector ? TensorMap{T, S, N₁, N₂, M} : TensorMap{T, S, N₁, N₂, Vector{T}}
+end
+Base.@assume_effects :foldable function _host_tensortype(
+        ::Type{BlockTensorMap{TT, E, S, N₁, N₂, N}}
+    ) where {TT, E, S, N₁, N₂, N}
+    HT = _host_tensortype(TT)
+    return HT === TT ? BlockTensorMap{TT, E, S, N₁, N₂, N} : BlockTensorMap{HT, E, S, N₁, N₂, N}
+end
+Base.@assume_effects :foldable function _host_tensortype(
+        ::Type{SparseBlockTensorMap{TT, E, S, N₁, N₂, N}}
+    ) where {TT, E, S, N₁, N₂, N}
+    HT = _host_tensortype(TT)
+    return HT === TT ? SparseBlockTensorMap{TT, E, S, N₁, N₂, N} :
+        SparseBlockTensorMap{HT, E, S, N₁, N₂, N}
+end
+Base.@assume_effects :foldable _host_tensortype(::Type{TT}) where {TT} = TT
+
+Base.@assume_effects :foldable function _like_tensortype(
+        ::Type{TensorMap{T, S, N₁, N₂, M}}, ::Type{A}
+    ) where {T, S, N₁, N₂, M, A}
+    M′ = TensorKit.similarstoragetype(A, T)
+    return M′ === M ? TensorMap{T, S, N₁, N₂, M} : TensorMap{T, S, N₁, N₂, M′}
+end
+Base.@assume_effects :foldable function _like_tensortype(
+        ::Type{BlockTensorMap{TT, E, S, N₁, N₂, N}}, ::Type{A}
+    ) where {TT, E, S, N₁, N₂, N, A}
+    DT = _like_tensortype(TT, A)
+    return DT === TT ? BlockTensorMap{TT, E, S, N₁, N₂, N} : BlockTensorMap{DT, E, S, N₁, N₂, N}
+end
+Base.@assume_effects :foldable function _like_tensortype(
+        ::Type{SparseBlockTensorMap{TT, E, S, N₁, N₂, N}}, ::Type{A}
+    ) where {TT, E, S, N₁, N₂, N, A}
+    DT = _like_tensortype(TT, A)
+    return DT === TT ? SparseBlockTensorMap{TT, E, S, N₁, N₂, N} :
+        SparseBlockTensorMap{DT, E, S, N₁, N₂, N}
+end
+Base.@assume_effects :foldable _like_tensortype(::Type{TT}, ::Type) where {TT} = TT
+
+@inline _canonical_slot_index(slots::PeriodicVector, i::Int) = mod1(i, length(slots))
+@inline _canonical_slot_index(slots::AbstractVector, i::Int) = Int(i)
+@inline _slot_container_key(slots::PeriodicVector) = parent(slots)
+@inline _slot_container_key(slots) = slots
+
+function _copy_tensor_data!(
+        dst::TensorMap{T, S, N₁, N₂}, src::TensorMap{T, S, N₁, N₂}
+    ) where {T, S, N₁, N₂}
+    isempty(src.data) || copyto!(dst.data, src.data)
+    return dst
+end
+function _copy_tensor_data!(
+        dst::BlockTensorMap{<:TensorMap{T}, T, S, N₁, N₂, N},
+        src::BlockTensorMap{<:TensorMap{T}, T, S, N₁, N₂, N},
+    ) where {T, S, N₁, N₂, N}
+    dp, sp = parent(dst), parent(src)
+    @inbounds for i in eachindex(dp, sp)
+        _copy_tensor_data!(dp[i], sp[i])
+    end
+    return dst
+end
+
+function _to_host_tensor(backing::EnvironmentStorage, src::TensorMap)
+    HT = _host_tensortype(typeof(src))
+    dst = allocate_tensor(backing, HT, space(src))
+    return _copy_tensor_data!(dst, src)
+end
+function _to_host_tensor(backing::EnvironmentStorage, src::BlockTensorMap)
+    HT = _host_tensortype(typeof(src))
+    dst = allocate_tensor(backing, HT, space(src))
+    return _copy_tensor_data!(dst, src)
+end
+function _to_host_tensor(backing::EnvironmentStorage, src::SparseBlockTensorMap)
+    HT = _host_tensortype(typeof(src))
+    dst = allocate_tensor(backing, HT, space(src))
+    for (I, b) in nonzero_pairs(src)
+        dst[I] = _to_host_tensor(backing, b)
+    end
+    return dst
+end
+_to_host_tensor(backing::EnvironmentStorage, src) = materialize(backing, src)
+
 # Allocation
 # ----------
 # tensors that can be carved out of a memory-mapped buffer
@@ -385,6 +523,8 @@ function allocate_tensor(
     check_diskstorage(eltype(TT))
     return TT(undef_blocks, V)
 end
+allocate_tensor(storage::HostEnvStorage, ::Type{TT}, V) where {TT} =
+    allocate_tensor(storage.backing, _host_tensortype(TT), V)
 
 """
     materialize(storage::EnvironmentStorage, t::AbstractTensorMap) -> t′
@@ -400,6 +540,10 @@ function materialize(storage::DiskStorage, t::SparseBlockTensorMap)
         t′[I] = materialize(storage, b)
     end
     return t′
+end
+function materialize(storage::HostEnvStorage, t::AbstractTensorMap)
+    TensorKit.storagetype(t) <: Vector && return materialize(storage.backing, t)
+    return _to_host_tensor(storage.backing, t)
 end
 
 # Compaction
@@ -475,7 +619,35 @@ Returns whether a compaction took place. For [`MemoryStorage`](@ref) this is a n
     the new buffer. They remain valid, but keep their old buffer, and thus its disk space, alive
     for as long as they are referenced.
 """
+# Device staging cache hooks for `HostEnvStorage` (overridden in `MPSKitCUDAExt`).
+@inline _clear_host_env_dev_caches!(slots) = nothing
+@inline _invalidate_host_env_dev_slot!(slots, i) = nothing
+
+function _get_dev_slot(::HostEnvStorage, slots, i, ::Type{DT}) where {DT}
+    throw(ArgumentError("HostEnvStorage device staging is not implemented for $DT"))
+end
+function _set_dev_slot!(::HostEnvStorage, slots, i, x)
+    throw(ArgumentError("HostEnvStorage device staging is not implemented for $(typeof(x))"))
+end
+function _update_dev_slot!(::HostEnvStorage, slots, i, T, x)
+    throw(ArgumentError("HostEnvStorage device staging is not implemented for $(typeof(x))"))
+end
+function _zero_dev_slot!(::HostEnvStorage, slots, idx, ::Type{DT}) where {DT}
+    throw(ArgumentError("HostEnvStorage device staging is not implemented for $DT"))
+end
+function _update_qp_right_dev_slot!(
+        ::HostEnvStorage, slots, dst_idx, GBR, GR, O, A_prop, B, Ab, α;
+        backend, allocator
+    )
+    throw(ArgumentError("HostEnvStorage device staging is not implemented for $(typeof(GBR))"))
+end
+
 compact!(::MemoryStorage, slots; kwargs...) = false
+function compact!(storage::HostEnvStorage, slots; kwargs...)
+    slots_vec = collect(slots)
+    _clear_host_env_dev_caches!(slots_vec)
+    return compact!(storage.backing, slots_vec; kwargs...)
+end
 
 function compact!(storage::DiskStorage, slots; force::Bool = false)
     return lock(storage) do
@@ -612,6 +784,7 @@ grassmann_storage(ψ, args...) =
 # The storage of a new environments object, given the `storage` that was requested. A buffer is
 # compacted based on the tensors of a single owner, so each environments object gets its own.
 owned_storage(storage::MemoryStorage) = storage
+owned_storage(storage::HostEnvStorage) = HostEnvStorage(owned_storage(storage.backing))
 function owned_storage(storage::DiskStorage)
     storage.failed && return DiskStorage(
         BufferAllocator{MmapStorage}(), storage.dir, nothing, 0,
@@ -637,13 +810,45 @@ end
 # `t`, moved into `storage`
 instorage(::MemoryStorage, t) = t
 instorage(storage::DiskStorage, t) = materialize(storage, t)
+function instorage(storage::HostEnvStorage, t)
+    TensorKit.storagetype(t) <: Vector && return instorage(storage.backing, t)
+    return _to_host_tensor(storage.backing, t)
+end
 
 # an uninitialized tensor like `t`, in `storage`
 similar_instorage(::MemoryStorage, t) = similar(t)
 similar_instorage(storage::DiskStorage, t) = allocate_tensor(storage, typeof(t), space(t))
+similar_instorage(storage::HostEnvStorage, t) =
+    allocate_tensor(storage.backing, _host_tensortype(typeof(t)), space(t))
+
+# Read `slots[i]`, staging onto the device matching `like` when `storage` is a `HostEnvStorage`.
+# For `MemoryStorage` and `DiskStorage`, this const-folds to `@inbounds slots[i]`.
+@inline getslot(::EnvironmentStorage, slots, i, like = nothing) = @inbounds slots[i]
+@inline getslot(::HostEnvStorage, slots, i) = @inbounds slots[i]
+@inline getslot(::HostEnvStorage, slots, i, ::Nothing) = @inbounds slots[i]
+@inline function getslot(storage::HostEnvStorage, slots, i, like)
+    A = TensorKit.storagetype(like)
+    _is_device_storage(A) || return @inbounds slots[i]
+    DT = _like_tensortype(eltype(slots), A)
+    return _get_dev_slot(storage, slots, i, DT)
+end
+
+# Zero `slots[idx]` in place, keeping host and any staged device cache synchronized.
+@inline _zero_slot!(::EnvironmentStorage, slots, idx, like = nothing) =
+    zerovector!(@inbounds slots[idx])
+function _zero_slot!(storage::HostEnvStorage, slots, idx, like = nothing)
+    zerovector!(@inbounds slots[idx])
+    if !isnothing(like) && _is_device_storage(TensorKit.storagetype(like))
+        DT = _like_tensortype(eltype(slots), TensorKit.storagetype(like))
+        return _zero_dev_slot!(storage, slots, idx, DT)
+    end
+    _invalidate_host_env_dev_slot!(slots, idx)
+    return @inbounds slots[idx]
+end
 
 # Set `slots[i]` to `x`. For `DiskStorage` the data is copied into the tensor that is already
-# there, such that anyone who holds on to that tensor sees it change.
+# there, such that anyone who holds on to that tensor sees it change. For `HostEnvStorage` on GPU
+# this writes through to host `slots[i]` and updates the staged device cache.
 setslot!(::MemoryStorage, slots, i, x) = (slots[i] = x)
 function setslot!(storage::DiskStorage, slots, i, x)
     x′ = convert(eltype(slots), x)
@@ -655,6 +860,13 @@ function setslot!(storage::DiskStorage, slots, i, x)
         slots[i] = materialize(storage, x′)
     end
     return slots[i]
+end
+function setslot!(storage::HostEnvStorage, slots, i, x)
+    if _is_device_storage(TensorKit.storagetype(x))
+        return _set_dev_slot!(storage, slots, i, x)
+    end
+    _invalidate_host_env_dev_slot!(slots, i)
+    return setslot!(storage.backing, slots, i, x)
 end
 
 # whether `T(x)` can be computed directly into `y`, which has to be a different tensor than `x`
@@ -690,6 +902,13 @@ function update_slot!(storage::DiskStorage, slots, i, T, x)
         end
     end
     return setslot!(storage, slots, i, T(x))
+end
+function update_slot!(storage::HostEnvStorage, slots, i, T, x)
+    if _is_device_storage(TensorKit.storagetype(x))
+        return _update_dev_slot!(storage, slots, i, T, x)
+    end
+    _invalidate_host_env_dev_slot!(slots, i)
+    return update_slot!(storage.backing, slots, i, T, x)
 end
 
 """

@@ -67,6 +67,7 @@ environment_halves(operator, G, N) = nothing
 environment_halves(::EnvironmentStorage, operator, ::Type{G}, N) where {G} =
     environment_halves(operator, G, N)
 environment_halves(::DiskStorage, operator, ::Type{G}, N) where {G} = nothing
+environment_halves(::HostEnvStorage, operator, ::Type{G}, N) where {G} = nothing
 
 function initialize_environments(
         below::AbstractFiniteMPS, operator, above, leftstart, rightstart;
@@ -115,8 +116,8 @@ function environments(
         below::WindowMPS, operator::Union{InfiniteMPOHamiltonian, InfiniteMPO}, above;
         lenvs = environments(below.left_gs, operator, below.left_gs; storage = MemoryStorage()),
         renvs = environments(below.right_gs, operator, below.right_gs; storage = MemoryStorage()),
-        leftstart = copy(lenvs.GLs[1]),
-        rightstart = copy(renvs.GRs[end]),
+        leftstart = copy(getslot(environment_storage(lenvs), lenvs.GLs, 1, below)),
+        rightstart = copy(getslot(environment_storage(renvs), renvs.GRs, lastindex(renvs.GRs), below)),
         storage::EnvironmentStorage = default_storage(below, operator, above)
     )
     return initialize_environments(below, operator, above, leftstart, rightstart; storage)
@@ -127,8 +128,12 @@ function environments(
         # kwargs: when explicit boundaries are passed (e.g. the squared environments in
         # `squaredenvs`), we must not trigger the infinite fixed-point solve, which need not
         # converge for e.g. `conj(H) * H`.
-        leftstart = copy(environments(below.left_gs, O.left_ham, below.left_gs; storage = MemoryStorage()).GLs[1]),
-        rightstart = copy(environments(below.right_gs, O.right_ham, below.right_gs; storage = MemoryStorage()).GRs[end]),
+        leftstart = let e = environments(below.left_gs, O.left_ham, below.left_gs; storage = MemoryStorage())
+            copy(getslot(environment_storage(e), e.GLs, 1, below))
+        end,
+        rightstart = let e = environments(below.right_gs, O.right_ham, below.right_gs; storage = MemoryStorage())
+            copy(getslot(environment_storage(e), e.GRs, lastindex(e.GRs), below))
+        end,
         storage::EnvironmentStorage = default_storage(below, O, above)
     )
     return initialize_environments(below, O.finite_ham, above, leftstart, rightstart; storage)
@@ -265,13 +270,13 @@ function rightenv(
         for j in a:-1:(ind + 1)
             above = isnothing(ca.above) ? state.AR[j] : ca.above.AR[j]
             T = TransferMatrix(above, ca.operator[j], state.AR[j]; backend, allocator = allocator_eff)
-            update_slot!(ca.storage, ca.GRs, j, T, ca.GRs[j + 1])
+            update_slot!(ca.storage, ca.GRs, j, T, getslot(ca.storage, ca.GRs, j + 1, state))
             invalidate_righthalves!(ca.halves, j - 1) # `GRs[j]` is `rightenv(ca, j - 1)`
             ca.rdependencies[j] = state.AR[j]
         end
     end
 
-    return ca.GRs[ind + 1]
+    return getslot(ca.storage, ca.GRs, ind + 1, state)
 end
 
 """
@@ -296,13 +301,13 @@ function leftenv(
         for j in a:(ind - 1)
             above = isnothing(ca.above) ? state.AL[j] : ca.above.AL[j]
             T = TransferMatrix(above, ca.operator[j], state.AL[j]; backend, allocator = allocator_eff)
-            update_slot!(ca.storage, ca.GLs, j + 1, flip(T), ca.GLs[j])
+            update_slot!(ca.storage, ca.GLs, j + 1, flip(T), getslot(ca.storage, ca.GLs, j, state))
             invalidate_lefthalves!(ca.halves, j + 1)
             ca.ldependencies[j] = state.AL[j]
         end
     end
 
-    return ca.GLs[ind]
+    return getslot(ca.storage, ca.GLs, ind, state)
 end
 
 """

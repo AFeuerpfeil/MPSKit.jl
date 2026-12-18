@@ -357,6 +357,12 @@ function release!(s::ExcitationScratch)
         end
         s.sites = nothing
     end
+    if !isnothing(s.envs) && environment_storage(s.envs) isa HostEnvStorage
+        compact_environments!(s.envs)
+    end
+    if !isnothing(s.left) && s.left.storage isa HostEnvStorage
+        compact!(s.left.storage, tensor_slots(s.left.slots))
+    end
     s.envs = nothing
     s.left = nothing
     s.key = nothing
@@ -381,11 +387,11 @@ cached_left_envs(s::ExcitationScratch, ϕ::QP) =
     isnothing(cached_excitation_envs(s, ϕ)) ? nothing : s.left
 
 # the sites of the left quasiparticle environments, in a storage of their own
-function left_qp_slots(exci::QP, H, storage::DiskStorage, cached)
+function left_qp_slots(exci::QP, H, storage::Union{DiskStorage, HostEnvStorage}, cached)
     isnothing(cached) || return cached
     storage = owned_storage(storage)
     slots = PeriodicVector(
-        [similar_instorage(storage, allocate_GBL(exci, H, exci, i)) for i in 1:length(exci)]
+        [allocate_GBL(storage, exci, H, exci, i) for i in 1:length(exci)]
     )
     return (; slots, storage)
 end
@@ -445,7 +451,7 @@ function (H::EffectiveExcitationHamiltonian)(
         # two halves never compact the same buffer, and the sweep refreshes them in place.
         halves = Vector{Any}(undef, 2)
         cached = cached_excitation_envs(scratch, ϕ)
-        left = H.storage isa DiskStorage ?
+        left = H.storage isa Union{DiskStorage, HostEnvStorage} ?
             left_qp_slots(ϕ, H.operator, H.storage, cached_left_envs(scratch, ϕ)) : nothing
         cp_left = allocator_checkpoint!(halves_alloc[1])
         cp_right = allocator_checkpoint!(halves_alloc[2])
@@ -570,7 +576,8 @@ function effective_excitation_hamiltonian(
             cp_loc = isnothing(allocators) ? nothing : allocator_checkpoint!(allocator)
             try
                 B′ = _effective_excitation_local_apply(
-                    loc, ϕ, H, E[loc], qp_envs.leftBenvs[loc], qp_envs;
+                    loc, ϕ, H, E[loc],
+                    getslot(environment_storage(qp_envs), qp_envs.leftBenvs, loc, ϕ), qp_envs;
                     backend = backend_eff, allocator, out_allocator = allocator
                 )
                 _qp_setindex!(ϕ′, B′, loc, backend_eff, allocator)
@@ -1022,7 +1029,7 @@ function _effective_excitation_local_apply(
     has_right = site < length(ϕ.left_gs) || ϕ isa InfiniteQP
     AR = ϕ.right_gs.AR[site]
     AL = ϕ.left_gs.AL[site]
-    GBR = envs.rightBenvs[site]
+    GBR = getslot(environment_storage(envs), envs.rightBenvs, site, ϕ)
 
     try
         _local_apply_hamiltonian_terms!(
@@ -1070,7 +1077,8 @@ function _effective_excitation_local_apply(
     T = try
         _local_apply_mpo_terms(
             BraidingStyle(sectortype(B)), B, GL, GR, H[site], GBL,
-            right_gs.AR[site], left_gs.AL[site], envs.rightBenvs[site],
+            right_gs.AR[site], left_gs.AL[site],
+            getslot(environment_storage(envs), envs.rightBenvs, site, ϕ),
             backend_eff, allocator
         )
     finally

@@ -441,9 +441,11 @@ function expectation_value(
     )
     T = TensorOperations.promote_contract(scalartype(ψ), scalartype(H))
     s = zero(T)
+    st = environment_storage(envs)
     for site in 1:length(ψ)
         s += contract_mpo_expval(
-            ψ.AC[site], envs.GLs[site], H[site][:, 1, 1, end], envs.GRs[site][end]
+            ψ.AC[site], getslot(st, envs.GLs, site, ψ), H[site][:, 1, 1, end],
+            getslot(st, envs.GRs, site, ψ)[end]
         )::T
     end
     return s
@@ -456,7 +458,10 @@ function expectation_value(
         envs::AbstractMPSEnvironments = environments(ψ, first(mpo_pair), ψ; storage = MemoryStorage())
     )
     O_mpo, (site, O) = mpo_pair
-    return contract_mpo_expval(ψ.AC[site], envs.GLs[site], O, envs.GRs[site]) /
+    st = environment_storage(envs)
+    return contract_mpo_expval(
+        ψ.AC[site], getslot(st, envs.GLs, site, ψ), O, getslot(st, envs.GRs, site, ψ)
+    ) /
         expectation_value(ψ, O_mpo, envs)
 end
 
@@ -526,8 +531,9 @@ function leading_eigenvalue(
     )
     #TODO: a true overlap needs the top and bottom fixed points with mixed environments
     return prod(product(1:length(ψ), 1:width(ψ))) do (i, j)
-        GL = envs[i].GLs[j]
-        GR = envs[i].GRs[j]
+        st = environment_storage(envs[i])
+        GL = getslot(st, envs[i].GLs, j, ψ.AC[i, j])
+        GR = getslot(st, envs[i].GRs, j, ψ.AC[i, j])
         return contract_mpo_expval(ψ.AC[i, j], GL, O[i, j], GR, ψ.AC[i + 1, j])
     end
 end
