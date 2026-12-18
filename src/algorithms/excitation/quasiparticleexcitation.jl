@@ -451,7 +451,7 @@ function (H::EffectiveExcitationHamiltonian)(
         # two halves never compact the same buffer, and the sweep refreshes them in place.
         halves = Vector{Any}(undef, 2)
         cached = cached_excitation_envs(scratch, ϕ)
-        left = H.storage isa Union{DiskStorage, HostEnvStorage} ?
+        left = H.storage isa DiskStorage ?
             left_qp_slots(ϕ, H.operator, H.storage, cached_left_envs(scratch, ϕ)) : nothing
         cp_left = allocator_checkpoint!(halves_alloc[1])
         cp_right = allocator_checkpoint!(halves_alloc[2])

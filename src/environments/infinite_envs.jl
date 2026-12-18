@@ -137,8 +137,9 @@ function recalculate!(
         _with_cached_cutensor(backend, below.AL[1]) : backend
     tree_point = timer_treepoint(timeroutput)
     # concurrency depends on scheduler, but each half takes its own dedicated scratch allocator
+    sched_eff = _env_scheduler(envs, below, scheduler)
     allocators = half_allocators!(envs.scratch, below)
-    tforeach(1:2; scheduler) do half
+    tforeach(1:2; scheduler = sched_eff) do half
         allocator = allocators[half]
         sub_timeroutput = subtimer(timeroutput)
         if isone(half)

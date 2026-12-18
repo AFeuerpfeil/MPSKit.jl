@@ -99,7 +99,8 @@ end
 # steps together with the scheduler that selected it
 function TimeStepState(
         ψ, H, envs, t, dt; imaginary_evolution, normalize, timeroutput = NoTimerOutput(),
-        scheduler = _step_scheduler(ψ), allocator = default_allocator(ψ, scheduler)
+        scheduler = _env_scheduler(envs, ψ, _step_scheduler(ψ)),
+        allocator = default_allocator(ψ, scheduler)
     )
     truncation_errors = _truncation_errors(ψ)
     return TimeStepState(
@@ -138,8 +139,9 @@ function timestep!(
     # `InfiniteMPS` is always normalized to norm-1-per-site by the gauge/reconstruction below
     # (a structural gauge requirement, not information erasure), so the flag has no effect here.
     # the scheduler is read here rather than below, so that the allocator it selects is inferable
+    sched_eff = _env_scheduler(envs, ψ, Defaults.scheduler[])
     return _timestep_infinite!(
-        ψ, H, t, dt, alg, envs, Defaults.scheduler[]; leftorthflag, imaginary_evolution
+        ψ, H, t, dt, alg, envs, sched_eff; leftorthflag, imaginary_evolution
     )
 end
 

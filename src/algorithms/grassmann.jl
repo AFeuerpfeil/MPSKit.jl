@@ -12,7 +12,8 @@ module GrassmannMPS
 
 using ..MPSKit
 using ..MPSKit: AbstractMPSEnvironments, InfiniteEnvironments, MultilineEnvironments, site_type, width,
-    AC_projection, recalculate!, compact_environments!, NoTimerOutput, @timeit, default_allocator
+    AC_projection, recalculate!, compact_environments!, NoTimerOutput, @timeit, default_allocator,
+    _env_scheduler
 using TensorOperations: AbstractBackend, DefaultBackend
 using TensorKit
 using OhMyThreads
@@ -183,14 +184,15 @@ function fg(
         scheduler::Scheduler = MPSKit.Defaults.scheduler[],
         scratch = nothing,
     ) where {O <: InfiniteMPOHamiltonian}
-    @timeit timeroutput "envs (parallel)" recalculate!(envs, state, operator, state; timeroutput, backend)
+    sched_eff = _env_scheduler(envs, state, scheduler)
+    @timeit timeroutput "envs (parallel)" recalculate!(envs, state, operator, state; timeroutput, backend, scheduler = sched_eff)
     f = @timeit timeroutput "expval" expectation_value(state, operator, envs)
     isapprox(imag(f), 0; atol = eps(abs(f))^(3 / 4)) || @warn "MPO might not be Hermitian: $f"
 
     A = Core.Compiler.return_type(Grassmann.project, Tuple{eltype(state), eltype(state)})
     gs = Vector{A}(undef, length(state))
-    shared = default_allocator(state, scheduler)
-    @timeit timeroutput "gradient" tforeach(1:length(state); scheduler) do i
+    shared = default_allocator(state, sched_eff)
+    @timeit timeroutput "gradient" tforeach(1:length(state); scheduler = sched_eff) do i
         allocator = isnothing(scratch) ? shared : scratch[i]
         AC′ = AC_projection(i, state, operator, state, envs; backend, allocator)
         g = Grassmann.project(AC′, state.AL[i])
@@ -207,14 +209,15 @@ function fg(
         scheduler::Scheduler = MPSKit.Defaults.scheduler[],
         scratch = nothing,
     ) where {O <: InfiniteMPO}
-    @timeit timeroutput "envs (parallel)" recalculate!(envs, state, operator, state; timeroutput, backend)
+    sched_eff = _env_scheduler(envs, state, scheduler)
+    @timeit timeroutput "envs (parallel)" recalculate!(envs, state, operator, state; timeroutput, backend, scheduler = sched_eff)
     f = @timeit timeroutput "expval" leading_eigenvalue(state, operator, envs)
     isapprox(imag(f), 0; atol = eps(abs(f))^(3 / 4)) || @warn "MPO might not be Hermitian: $f"
 
     A = Core.Compiler.return_type(Grassmann.project, Tuple{eltype(state), eltype(state)})
     gs = Vector{A}(undef, length(state))
-    shared = default_allocator(state, scheduler)
-    @timeit timeroutput "gradient" tforeach(eachindex(state); scheduler) do i
+    shared = default_allocator(state, sched_eff)
+    @timeit timeroutput "gradient" tforeach(eachindex(state); scheduler = sched_eff) do i
         allocator = isnothing(scratch) ? shared : scratch[i]
         AC′ = AC_projection(i, state, operator, state, envs; backend, allocator)
         g = rmul!(Grassmann.project(AC′, state.AL[i]), -inv(f))
@@ -232,14 +235,15 @@ function fg(
         scratch = nothing,
     )
     @assert size(state, 1) == 1 "not implemented"
-    @timeit timeroutput "envs (parallel)" recalculate!(envs, state, operator, state; timeroutput, backend)
+    sched_eff = _env_scheduler(envs, state, scheduler)
+    @timeit timeroutput "envs (parallel)" recalculate!(envs, state, operator, state; timeroutput, backend, scheduler = sched_eff)
     f = @timeit timeroutput "expval" leading_eigenvalue(state, operator, envs)
     isapprox(imag(f), 0; atol = eps(abs(f))^(3 / 4)) || @warn "MPO might not be Hermitian: $f"
 
     A = Core.Compiler.return_type(Grassmann.project, Tuple{site_type(state), site_type(state)})
     gs = Matrix{A}(undef, length(state), width(state))
-    shared = default_allocator(state, scheduler)
-    @timeit timeroutput "gradient" tforeach(CartesianIndices(gs); scheduler) do i
+    shared = default_allocator(state, sched_eff)
+    @timeit timeroutput "gradient" tforeach(CartesianIndices(gs); scheduler = sched_eff) do i
         allocator = isnothing(scratch) ? shared : scratch[LinearIndices(gs)[i]]
         AC′ = AC_projection(i, state, operator, state, envs; backend, allocator)
         g = rmul!(Grassmann.project(AC′, state.AL[i]), -inv(f))

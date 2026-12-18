@@ -139,7 +139,7 @@ function _dominant_eigsolve(operator, mps, alg::VUMPS, envs; which)
     iter = 0
 
     mps = copy(mps)
-    scratch = vumps_scratch(alg, mps)
+    scratch = vumps_scratch(alg, mps, _env_scheduler(envs, mps, Defaults.scheduler[]))
     ϵ = calc_galerkin(mps, operator, mps, envs; alg.backend, allocator = scratch.serial)
     alg_environments = adapt_solver(alg.alg_environments; iter, g_global = ϵ)
     recalculate!(
@@ -147,7 +147,7 @@ function _dominant_eigsolve(operator, mps, alg::VUMPS, envs; which)
         timeroutput, alg.backend
     )
 
-    state = VUMPSState(mps, operator, envs, iter, ϵ, which, timeroutput, scratch)
+    state = VUMPSState(mps, operator, envs, iter, Float64(ϵ), which, timeroutput, scratch)
     it = IterativeSolver(alg, state)
 
     result = with_verbosity(; alg.verbosity) do
@@ -196,7 +196,7 @@ function Base.iterate(it::IterativeSolver{<:VUMPS}, state::VUMPSState)
 
     # update state
     it.state = VUMPSState(
-        mps, state.operator, envs, state.iter + 1, ϵ, state.which, timeroutput, state.scratch
+        mps, state.operator, envs, state.iter + 1, Float64(ϵ), state.which, timeroutput, state.scratch
     )
 
     return (mps, envs, ϵ), it.state
@@ -238,7 +238,8 @@ function localupdate_step!(
     tree_point = timer_treepoint(state.timeroutput)
     pairs = state.scratch.pairs
     sites = collect(sites)
-    tforeach(eachindex(sites); scheduler) do k
+    sched_eff = _env_scheduler(state.envs, mps, scheduler)
+    tforeach(eachindex(sites); scheduler = sched_eff) do k
         site = sites[k]
         sub_timeroutput = subtimer(state.timeroutput)
         pair = take!(pairs) # waits if all pairs are in use, see `vumps_scratch`
@@ -248,7 +249,8 @@ function localupdate_step!(
                 alg_orth, state.which, alg_eigsolve,
                 timeroutput = sub_timeroutput, it.backend,
                 allocator = pair[1], c_allocator = pair[2],
-                it.parallel, scheduler,
+                parallel = it.parallel && !(sched_eff isa SerialScheduler),
+                scheduler = sched_eff,
             )
         finally
             put!(pairs, pair)

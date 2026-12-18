@@ -374,10 +374,22 @@ Base.@assume_effects :foldable function _host_tensortype(
     return M <: Vector ? TensorMap{T, S, N₁, N₂, M} : TensorMap{T, S, N₁, N₂, Vector{T}}
 end
 Base.@assume_effects :foldable function _host_tensortype(
+        ::Type{BlockTensorMap{TT}}
+    ) where {TT}
+    HT = _host_tensortype(TT)
+    return HT === TT ? BlockTensorMap{TT} : BlockTensorMap{HT}
+end
+Base.@assume_effects :foldable function _host_tensortype(
         ::Type{BlockTensorMap{TT, E, S, N₁, N₂, N}}
     ) where {TT, E, S, N₁, N₂, N}
     HT = _host_tensortype(TT)
     return HT === TT ? BlockTensorMap{TT, E, S, N₁, N₂, N} : BlockTensorMap{HT, E, S, N₁, N₂, N}
+end
+Base.@assume_effects :foldable function _host_tensortype(
+        ::Type{SparseBlockTensorMap{TT}}
+    ) where {TT}
+    HT = _host_tensortype(TT)
+    return HT === TT ? SparseBlockTensorMap{TT} : SparseBlockTensorMap{HT}
 end
 Base.@assume_effects :foldable function _host_tensortype(
         ::Type{SparseBlockTensorMap{TT, E, S, N₁, N₂, N}}
@@ -395,10 +407,22 @@ Base.@assume_effects :foldable function _like_tensortype(
     return M′ === M ? TensorMap{T, S, N₁, N₂, M} : TensorMap{T, S, N₁, N₂, M′}
 end
 Base.@assume_effects :foldable function _like_tensortype(
+        ::Type{BlockTensorMap{TT}}, ::Type{A}
+    ) where {TT, A}
+    DT = _like_tensortype(TT, A)
+    return DT === TT ? BlockTensorMap{TT} : BlockTensorMap{DT}
+end
+Base.@assume_effects :foldable function _like_tensortype(
         ::Type{BlockTensorMap{TT, E, S, N₁, N₂, N}}, ::Type{A}
     ) where {TT, E, S, N₁, N₂, N, A}
     DT = _like_tensortype(TT, A)
     return DT === TT ? BlockTensorMap{TT, E, S, N₁, N₂, N} : BlockTensorMap{DT, E, S, N₁, N₂, N}
+end
+Base.@assume_effects :foldable function _like_tensortype(
+        ::Type{SparseBlockTensorMap{TT}}, ::Type{A}
+    ) where {TT, A}
+    DT = _like_tensortype(TT, A)
+    return DT === TT ? SparseBlockTensorMap{TT} : SparseBlockTensorMap{DT}
 end
 Base.@assume_effects :foldable function _like_tensortype(
         ::Type{SparseBlockTensorMap{TT, E, S, N₁, N₂, N}}, ::Type{A}
@@ -619,9 +643,27 @@ Returns whether a compaction took place. For [`MemoryStorage`](@ref) this is a n
     the new buffer. They remain valid, but keep their old buffer, and thus its disk space, alive
     for as long as they are referenced.
 """
-# Device staging cache hooks for `HostEnvStorage` (overridden in `MPSKitCUDAExt`).
-@inline _clear_host_env_dev_caches!(slots) = nothing
-@inline _invalidate_host_env_dev_slot!(slots, i) = nothing
+# Device staging cache hooks for `HostEnvStorage` (delegated via `Base.get_extension` to avoid
+# method overwrites in `MPSKitCUDAExt`, matching `reclaim_gpu_caches!`).
+function _clear_host_env_dev_caches!(slots)::Nothing
+    ext = Base.get_extension(@__MODULE__, :MPSKitCUDAExt)
+    isnothing(ext) || ext._clear_host_env_dev_caches_ext!(slots)
+    return nothing
+end
+function _invalidate_host_env_dev_slot!(slots, i)::Nothing
+    ext = Base.get_extension(@__MODULE__, :MPSKitCUDAExt)
+    isnothing(ext) || ext._invalidate_host_env_dev_slot_ext!(slots, i)
+    return nothing
+end
+
+# Serialize multi-site sweeps on device-backed states using `HostEnvStorage` so the fixed
+# 2-slot per-container GPU staging cache never thrashes or races across concurrent threads.
+@inline function _env_scheduler(envs, state, scheduler)
+    return (
+        environment_storage(envs) isa HostEnvStorage &&
+            _is_device_storage(TensorKit.storagetype(state))
+    ) ? SerialScheduler() : scheduler
+end
 
 function _get_dev_slot(::HostEnvStorage, slots, i, ::Type{DT}) where {DT}
     throw(ArgumentError("HostEnvStorage device staging is not implemented for $DT"))

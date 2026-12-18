@@ -11,25 +11,48 @@ mutable struct _DevSlotCache{DT}
     const ctx::CUDA.CuContext
     const ctx_id::UInt
     const owner_ref::WeakRef
+    const lock::ReentrantLock
     key1::Int
     val1::Union{Nothing, DT}
     key2::Int
     val2::Union{Nothing, DT}
     mru::UInt8
+    last_task::Union{Nothing, Task}
+    multi_task::Bool
 end
 
 const _HOST_ENV_CACHE_LOCK = ReentrantLock()
 # Keyed by `(ctx_id::UInt, objectid(owner_vector)::UInt, DT::DataType)` -> `_DevSlotCache{DT}`
 const _HOST_ENV_DEV_CACHES = Dict{Tuple{UInt, UInt, DataType}, Any}()
 
+@inline function _note_task_locked!(cache::_DevSlotCache)::Bool
+    cur = current_task()
+    prev = cache.last_task
+    if prev === cur
+        return cache.multi_task
+    elseif isnothing(prev) || istaskdone(prev)
+        cache.last_task = cur
+        return cache.multi_task
+    else
+        cache.multi_task = true
+        cache.last_task = cur
+        return true
+    end
+end
+
 function _clear_dev_slot_cache!(c::_DevSlotCache)::Nothing
-    v1 = c.val1
-    v2 = c.val2
-    c.key1 = 0
-    c.val1 = nothing
-    c.key2 = 0
-    c.val2 = nothing
-    c.mru = 0x00
+    v1, v2 = @lock c.lock begin
+        a = c.val1
+        b = c.val2
+        c.key1 = 0
+        c.val1 = nothing
+        c.key2 = 0
+        c.val2 = nothing
+        c.mru = 0x00
+        c.last_task = nothing
+        c.multi_task = false
+        (a, b)
+    end
     (isnothing(v1) && isnothing(v2)) && return nothing
     _cuda_ctx_isvalid(c.ctx) || return nothing
     _with_valid_ctx(c.ctx) do
@@ -49,23 +72,25 @@ function _get_dev_cache(slots, ::Type{DT})::_DevSlotCache{DT} where {DT}
     stale = nothing
     cache = @lock _HOST_ENV_CACHE_LOCK begin
         existing = get(_HOST_ENV_DEV_CACHES, ckey, nothing)
-        if !isnothing(existing) && existing.owner_ref.value === owner
+        if !isnothing(existing) && existing.owner_ref.value === owner &&
+                existing.ctx == ctx && _cuda_ctx_isvalid(existing.ctx)
             existing
         else
             if !isnothing(existing)
                 stale = Any[existing]
                 delete!(_HOST_ENV_DEV_CACHES, ckey)
             end
-            if length(_HOST_ENV_DEV_CACHES) >= 16
-                for (k, c) in collect(_HOST_ENV_DEV_CACHES)
-                    if isnothing(c.owner_ref.value) || !_cuda_ctx_isvalid(c.ctx)
-                        delete!(_HOST_ENV_DEV_CACHES, k)
-                        stale === nothing && (stale = Any[])
-                        push!(stale, c)
-                    end
+            for (k, c) in collect(_HOST_ENV_DEV_CACHES)
+                if isnothing(c.owner_ref.value) || !_cuda_ctx_isvalid(c.ctx)
+                    delete!(_HOST_ENV_DEV_CACHES, k)
+                    stale === nothing && (stale = Any[])
+                    push!(stale, c)
                 end
             end
-            c_new = _DevSlotCache{DT}(ctx, ctx_id, WeakRef(owner), 0, nothing, 0, nothing, 0x00)
+            c_new = _DevSlotCache{DT}(
+                ctx, ctx_id, WeakRef(owner), ReentrantLock(),
+                0, nothing, 0, nothing, 0x00, nothing, false,
+            )
             _HOST_ENV_DEV_CACHES[ckey] = c_new
             c_new
         end
@@ -124,77 +149,70 @@ function _write_through_host!(backing::MPSKit.EnvironmentStorage, slots, i, x_de
     return nothing
 end
 
-function _put_dev_slot!(cache::_DevSlotCache{DT}, k::Int, dev_val::DT)::DT where {DT}
+# Caller must hold `cache.lock`. Returns `(dev_val, to_free)` where `to_free` should be freed
+# outside `cache.lock` (always `nothing` when `multi_task` is active).
+function _put_dev_slot_locked!(cache::_DevSlotCache{DT}, k::Int, dev_val::DT) where {DT}
+    multi = _note_task_locked!(cache)
+    old = nothing
     if cache.key1 == k
         old = cache.val1
         cache.val1 = dev_val
         cache.mru = 0x01
-        if !isnothing(old) && old !== dev_val
-            MPSKit._free_temp_gpu_tensor!(old)
-        end
-        return dev_val
     elseif cache.key2 == k
         old = cache.val2
         cache.val2 = dev_val
         cache.mru = 0x02
-        if !isnothing(old) && old !== dev_val
-            MPSKit._free_temp_gpu_tensor!(old)
-        end
-        return dev_val
     elseif cache.key1 == 0 || isnothing(cache.val1)
         cache.key1 = k
         cache.val1 = dev_val
         cache.mru = 0x01
-        return dev_val
     elseif cache.key2 == 0 || isnothing(cache.val2)
         cache.key2 = k
         cache.val2 = dev_val
         cache.mru = 0x02
-        return dev_val
     elseif cache.mru == 0x01
         old = cache.val2
         cache.key2 = k
         cache.val2 = dev_val
         cache.mru = 0x02
-        if !isnothing(old) && old !== dev_val
-            MPSKit._free_temp_gpu_tensor!(old)
-        end
-        return dev_val
     else
         old = cache.val1
         cache.key1 = k
         cache.val1 = dev_val
         cache.mru = 0x01
-        if !isnothing(old) && old !== dev_val
-            MPSKit._free_temp_gpu_tensor!(old)
-        end
-        return dev_val
     end
+    to_free = (!multi && !isnothing(old) && old !== dev_val) ? old : nothing
+    return dev_val, to_free
 end
 
-# Acquire a detached GPU destination tensor of type `DT` and space `V` for slot `k` without
-# aliasing or evicting `src`. Caller must either commit it via `_put_dev_slot!` or free it on error.
-function _acquire_dev_dst!(cache::_DevSlotCache{DT}, k::Int, V, src)::DT where {DT}
+# Caller must hold `cache.lock`. Acquire a detached GPU destination tensor of type `DT` and
+# space `V` for slot `k` without aliasing or evicting `src`. Returns `(dst::DT, to_free)`.
+function _acquire_dev_dst_locked!(cache::_DevSlotCache{DT}, k::Int, V, src) where {DT}
+    multi = _note_task_locked!(cache)
     if cache.key1 == k
         v = cache.val1
         if !isnothing(v) && v !== src
             cache.key1 = 0
             cache.val1 = nothing
-            _can_reuse_dev_space(v, V) && return v
-            MPSKit._free_temp_gpu_tensor!(v)
+            if !multi
+                _can_reuse_dev_space(v, V) && return v, nothing
+                return _alloc_dev_tensor(DT, V), v
+            end
         end
-        return _alloc_dev_tensor(DT, V)
+        return _alloc_dev_tensor(DT, V), nothing
     elseif cache.key2 == k
         v = cache.val2
         if !isnothing(v) && v !== src
             cache.key2 = 0
             cache.val2 = nothing
-            _can_reuse_dev_space(v, V) && return v
-            MPSKit._free_temp_gpu_tensor!(v)
+            if !multi
+                _can_reuse_dev_space(v, V) && return v, nothing
+                return _alloc_dev_tensor(DT, V), v
+            end
         end
-        return _alloc_dev_tensor(DT, V)
+        return _alloc_dev_tensor(DT, V), nothing
     elseif cache.key1 == 0 || isnothing(cache.val1) || cache.key2 == 0 || isnothing(cache.val2)
-        return _alloc_dev_tensor(DT, V)
+        return _alloc_dev_tensor(DT, V), nothing
     else
         ev = (cache.val1 === src) ? 0x02 : ((cache.val2 === src) ? 0x01 : (cache.mru == 0x01 ? 0x02 : 0x01))
         if ev == 0x01
@@ -206,11 +224,11 @@ function _acquire_dev_dst!(cache::_DevSlotCache{DT}, k::Int, V, src)::DT where {
             cache.key2 = 0
             cache.val2 = nothing
         end
-        if !isnothing(old) && old !== src
-            _can_reuse_dev_space(old, V) && return old
-            MPSKit._free_temp_gpu_tensor!(old)
+        if !multi && !isnothing(old) && old !== src
+            _can_reuse_dev_space(old, V) && return old, nothing
+            return _alloc_dev_tensor(DT, V), old
         end
-        return _alloc_dev_tensor(DT, V)
+        return _alloc_dev_tensor(DT, V), nothing
     end
 end
 
@@ -219,61 +237,70 @@ function MPSKit._get_dev_slot(
     )::DT where {DT <: _CuEnvTensor}
     cache = _get_dev_cache(slots, DT)
     k = MPSKit._canonical_slot_index(slots, i)
-    if cache.key1 == k && !isnothing(cache.val1)
-        cache.mru = 0x01
-        return cache.val1::DT
-    elseif cache.key2 == k && !isnothing(cache.val2)
-        cache.mru = 0x02
-        return cache.val2::DT
-    end
-    ht = @inbounds slots[i]
-    if cache.key1 == 0 || isnothing(cache.val1)
-        v = _to_device_like_tensor(DT, ht)
-        cache.key1 = k
-        cache.val1 = v
-        cache.mru = 0x01
-        return v
-    elseif cache.key2 == 0 || isnothing(cache.val2)
-        v = _to_device_like_tensor(DT, ht)
-        cache.key2 = k
-        cache.val2 = v
-        cache.mru = 0x02
-        return v
-    elseif cache.mru == 0x01
-        old = cache.val2::DT
-        if _can_reuse_dev_tensor(old, ht)
-            cache.key2 = 0
-            MPSKit._copy_tensor_data!(old, ht)
-            cache.key2 = k
-            cache.mru = 0x02
-            return old
-        end
-        cache.key2 = 0
-        cache.val2 = nothing
-        MPSKit._free_temp_gpu_tensor!(old)
-        v = _to_device_like_tensor(DT, ht)
-        cache.key2 = k
-        cache.val2 = v
-        cache.mru = 0x02
-        return v
-    else
-        old = cache.val1::DT
-        if _can_reuse_dev_tensor(old, ht)
-            cache.key1 = 0
-            MPSKit._copy_tensor_data!(old, ht)
-            cache.key1 = k
+    to_free = nothing
+    res = @lock cache.lock begin
+        multi = _note_task_locked!(cache)
+        if cache.key1 == k && !isnothing(cache.val1)
             cache.mru = 0x01
-            return old
+            cache.val1::DT
+        elseif cache.key2 == k && !isnothing(cache.val2)
+            cache.mru = 0x02
+            cache.val2::DT
+        else
+            ht = @inbounds slots[i]
+            if cache.key1 == 0 || isnothing(cache.val1)
+                v = _to_device_like_tensor(DT, ht)
+                cache.key1 = k
+                cache.val1 = v
+                cache.mru = 0x01
+                v
+            elseif cache.key2 == 0 || isnothing(cache.val2)
+                v = _to_device_like_tensor(DT, ht)
+                cache.key2 = k
+                cache.val2 = v
+                cache.mru = 0x02
+                v
+            elseif cache.mru == 0x01
+                old = cache.val2::DT
+                if !multi && _can_reuse_dev_tensor(old, ht)
+                    cache.key2 = 0
+                    MPSKit._copy_tensor_data!(old, ht)
+                    cache.key2 = k
+                    cache.mru = 0x02
+                    old
+                else
+                    cache.key2 = 0
+                    cache.val2 = nothing
+                    multi || (to_free = old)
+                    v = _to_device_like_tensor(DT, ht)
+                    cache.key2 = k
+                    cache.val2 = v
+                    cache.mru = 0x02
+                    v
+                end
+            else
+                old = cache.val1::DT
+                if !multi && _can_reuse_dev_tensor(old, ht)
+                    cache.key1 = 0
+                    MPSKit._copy_tensor_data!(old, ht)
+                    cache.key1 = k
+                    cache.mru = 0x01
+                    old
+                else
+                    cache.key1 = 0
+                    cache.val1 = nothing
+                    multi || (to_free = old)
+                    v = _to_device_like_tensor(DT, ht)
+                    cache.key1 = k
+                    cache.val1 = v
+                    cache.mru = 0x01
+                    v
+                end
+            end
         end
-        cache.key1 = 0
-        cache.val1 = nothing
-        MPSKit._free_temp_gpu_tensor!(old)
-        v = _to_device_like_tensor(DT, ht)
-        cache.key1 = k
-        cache.val1 = v
-        cache.mru = 0x01
-        return v
     end
+    isnothing(to_free) || MPSKit._free_temp_gpu_tensor!(to_free)
+    return res::DT
 end
 
 function MPSKit._set_dev_slot!(
@@ -283,11 +310,46 @@ function MPSKit._set_dev_slot!(
     x_dev = (x isa DT ? x : convert(DT, x))::DT
     cache = _get_dev_cache(slots, DT)
     k = MPSKit._canonical_slot_index(slots, i)
-    if (cache.val1 === x_dev && cache.key1 != k) || (cache.val2 === x_dev && cache.key2 != k)
-        x_dev = copy(x_dev)::DT
+    to_free1 = nothing
+    to_free2 = nothing
+    res = @lock cache.lock begin
+        _note_task_locked!(cache)
+        if cache.key1 == k && cache.val1 === x_dev
+            _write_through_host!(storage.backing, slots, i, x_dev)
+            cache.mru = 0x01
+            x_dev
+        elseif cache.key2 == k && cache.val2 === x_dev
+            _write_through_host!(storage.backing, slots, i, x_dev)
+            cache.mru = 0x02
+            x_dev
+        else
+            # External caller-owned tensor: never store `x_dev` directly in `_DevSlotCache` so
+            # future evictions/reuses cannot mutate or free the caller's GPU buffer.
+            _write_through_host!(storage.backing, slots, i, x_dev)
+            dst = if DT <: _CuEnvSparseBlockTensorMap
+                copy(x_dev)::DT
+            else
+                d, tf1 = _acquire_dev_dst_locked!(cache, k, space(x_dev), nothing)
+                to_free1 = tf1
+                try
+                    MPSKit._copy_tensor_data!(d, x_dev)
+                catch
+                    MPSKit._free_temp_gpu_tensor!(d)
+                    rethrow()
+                end
+                d
+            end
+            committed, tf2 = _put_dev_slot_locked!(cache, k, dst)
+            to_free2 = tf2
+            committed
+        end
     end
-    _write_through_host!(storage.backing, slots, i, x_dev)
-    return _put_dev_slot!(cache, k, x_dev)
+    isnothing(to_free1) || MPSKit._free_temp_gpu_tensor!(to_free1)
+    isnothing(to_free2) || MPSKit._free_temp_gpu_tensor!(to_free2)
+    if x_dev !== x && x_dev !== res
+        MPSKit._free_temp_gpu_tensor!(x_dev)
+    end
+    return res::DT
 end
 
 function MPSKit._update_dev_slot!(
@@ -299,22 +361,30 @@ function MPSKit._update_dev_slot!(
         if !isnothing(W)
             Ty = MPSKit._transfer_scalartype(x, T.middle, T.above, T.below)
             TT = MPSKit._transfer_tensortype(W, TensorKit.similarstoragetype(TensorKit.storagetype(x), Ty))
-            if TT === DT
+            if DT <: TT
                 cache = _get_dev_cache(slots, DT)
                 k = MPSKit._canonical_slot_index(slots, i)
-                y = _acquire_dev_dst!(cache, k, W, x)
+                y, tf1 = @lock cache.lock _acquire_dev_dst_locked!(cache, k, W, x)
+                isnothing(tf1) || MPSKit._free_temp_gpu_tensor!(tf1)
                 try
                     MPSKit._apply_inplace!(y, T, x)
                 catch
                     MPSKit._free_temp_gpu_tensor!(y)
                     rethrow()
                 end
-                _write_through_host!(storage.backing, slots, i, y)
-                return _put_dev_slot!(cache, k, y)
+                res, tf2 = @lock cache.lock begin
+                    _write_through_host!(storage.backing, slots, i, y)
+                    _put_dev_slot_locked!(cache, k, y)
+                end
+                isnothing(tf2) || MPSKit._free_temp_gpu_tensor!(tf2)
+                return res::DT
             end
         end
     end
-    return MPSKit._set_dev_slot!(storage, slots, i, T(x))
+    tmp = T(x)
+    res = MPSKit._set_dev_slot!(storage, slots, i, tmp)
+    tmp !== res && MPSKit._free_temp_gpu_tensor!(tmp)
+    return res
 end
 
 function MPSKit._update_qp_right_dev_slot!(
@@ -331,10 +401,11 @@ function MPSKit._update_qp_right_dev_slot!(
                 typeof(α),
             )
             TT = MPSKit._transfer_tensortype(V, TensorKit.similarstoragetype(TensorKit.storagetype(GBR), T_out))
-            if TT === DT
+            if DT <: TT
                 cache = _get_dev_cache(slots, DT)
                 k = MPSKit._canonical_slot_index(slots, dst_idx)
-                y = _acquire_dev_dst!(cache, k, V, GBR)
+                y, tf1 = @lock cache.lock _acquire_dev_dst_locked!(cache, k, V, GBR)
+                isnothing(tf1) || MPSKit._free_temp_gpu_tensor!(tf1)
                 try
                     MPSKit.transfer_right!(y, GBR, O, A_prop, Ab, α, Zero(); backend, allocator)
                     MPSKit.transfer_right!(y, GR, O, B, Ab, α, One(); backend, allocator)
@@ -342,13 +413,19 @@ function MPSKit._update_qp_right_dev_slot!(
                     MPSKit._free_temp_gpu_tensor!(y)
                     rethrow()
                 end
-                _write_through_host!(storage.backing, slots, dst_idx, y)
-                return _put_dev_slot!(cache, k, y)
+                res, tf2 = @lock cache.lock begin
+                    _write_through_host!(storage.backing, slots, dst_idx, y)
+                    _put_dev_slot_locked!(cache, k, y)
+                end
+                isnothing(tf2) || MPSKit._free_temp_gpu_tensor!(tf2)
+                return res::DT
             end
         end
     end
     GBR′ = MPSKit._qp_transfer_right(GBR, GR, O, A_prop, B, Ab, α; backend, allocator)
-    return MPSKit._set_dev_slot!(storage, slots, dst_idx, GBR′)
+    res = MPSKit._set_dev_slot!(storage, slots, dst_idx, GBR′)
+    GBR′ !== res && MPSKit._free_temp_gpu_tensor!(GBR′)
+    return res
 end
 
 function MPSKit._zero_dev_slot!(
@@ -357,32 +434,40 @@ function MPSKit._zero_dev_slot!(
     cache = _get_dev_cache(slots, DT)
     k = MPSKit._canonical_slot_index(slots, idx)
     ht = @inbounds slots[idx]
-    if cache.key1 == k && !isnothing(cache.val1)
-        v = cache.val1::DT
-        if _can_reuse_dev_tensor(v, ht)
+    to_free1 = nothing
+    to_free2 = nothing
+    res = @lock cache.lock begin
+        multi = _note_task_locked!(cache)
+        if !multi && cache.key1 == k && !isnothing(cache.val1) && _can_reuse_dev_tensor(cache.val1::DT, ht)
+            v = cache.val1::DT
             zerovector!(v)
             cache.mru = 0x01
-            return v
-        end
-    elseif cache.key2 == k && !isnothing(cache.val2)
-        v = cache.val2::DT
-        if _can_reuse_dev_tensor(v, ht)
+            v
+        elseif !multi && cache.key2 == k && !isnothing(cache.val2) && _can_reuse_dev_tensor(cache.val2::DT, ht)
+            v = cache.val2::DT
             zerovector!(v)
             cache.mru = 0x02
-            return v
+            v
+        else
+            v, tf1 = _acquire_dev_dst_locked!(cache, k, space(ht), nothing)
+            to_free1 = tf1
+            try
+                zerovector!(v)
+            catch
+                MPSKit._free_temp_gpu_tensor!(v)
+                rethrow()
+            end
+            committed, tf2 = _put_dev_slot_locked!(cache, k, v)
+            to_free2 = tf2
+            committed
         end
     end
-    v = _acquire_dev_dst!(cache, k, space(ht), nothing)
-    try
-        zerovector!(v)
-    catch
-        MPSKit._free_temp_gpu_tensor!(v)
-        rethrow()
-    end
-    return _put_dev_slot!(cache, k, v)
+    isnothing(to_free1) || MPSKit._free_temp_gpu_tensor!(to_free1)
+    isnothing(to_free2) || MPSKit._free_temp_gpu_tensor!(to_free2)
+    return res::DT
 end
 
-function MPSKit._clear_host_env_dev_caches!(slots)::Nothing
+function _clear_host_env_dev_caches_ext!(slots)::Nothing
     isempty(_HOST_ENV_DEV_CACHES) && return nothing
     ids = Set{UInt}()
     for (c, _) in slots
@@ -404,7 +489,7 @@ function MPSKit._clear_host_env_dev_caches!(slots)::Nothing
     return nothing
 end
 
-@inline function MPSKit._invalidate_host_env_dev_slot!(slots, i)::Nothing
+@inline function _invalidate_host_env_dev_slot_ext!(slots, i)::Nothing
     isempty(_HOST_ENV_DEV_CACHES) && return nothing
     return _invalidate_host_env_dev_slot_slow!(slots, i)
 end
@@ -413,28 +498,37 @@ end
     owner = MPSKit._slot_container_key(slots)
     oid = objectid(owner)
     k = MPSKit._canonical_slot_index(slots, i)
-    to_free = nothing
+    matches = nothing
     @lock _HOST_ENV_CACHE_LOCK begin
         for (ckey, c) in _HOST_ENV_DEV_CACHES
             ckey[2] == oid || continue
             c.owner_ref.value === owner || continue
+            matches === nothing && (matches = Any[])
+            push!(matches, c)
+        end
+    end
+    isnothing(matches) && return nothing
+    to_free = nothing
+    for c in matches
+        v = @lock c.lock begin
+            multi = _note_task_locked!(c)
             if c.key1 == k
-                v = c.val1
+                old = c.val1
                 c.key1 = 0
                 c.val1 = nothing
-                if !isnothing(v)
-                    to_free === nothing && (to_free = Tuple{CUDA.CuContext, Any}[])
-                    push!(to_free, (c.ctx, v))
-                end
+                multi ? nothing : old
             elseif c.key2 == k
-                v = c.val2
+                old = c.val2
                 c.key2 = 0
                 c.val2 = nothing
-                if !isnothing(v)
-                    to_free === nothing && (to_free = Tuple{CUDA.CuContext, Any}[])
-                    push!(to_free, (c.ctx, v))
-                end
+                multi ? nothing : old
+            else
+                nothing
             end
+        end
+        if !isnothing(v)
+            to_free === nothing && (to_free = Tuple{CUDA.CuContext, Any}[])
+            push!(to_free, (c.ctx, v))
         end
     end
     if !isnothing(to_free)
@@ -452,6 +546,12 @@ function _reclaim_host_env_dev_caches!()::Nothing
         out = collect(values(_HOST_ENV_DEV_CACHES))
         empty!(_HOST_ENV_DEV_CACHES)
         out
+    end
+    isempty(evicted) && return nothing
+    ctxs = CUDA.CuContext[]
+    _collect_valid_ctxs!(ctxs, evicted)
+    for ctx in ctxs
+        _sync_context!(ctx)
     end
     for c in evicted
         _clear_dev_slot_cache!(c)
@@ -482,12 +582,12 @@ end
 _collect_dev_ptrs!(ptrs::Set{UInt}, _) = ptrs
 
 function _active_host_env_dev_ptrs()::Set{UInt}
+    caches = @lock _HOST_ENV_CACHE_LOCK collect(values(_HOST_ENV_DEV_CACHES))
     ptrs = Set{UInt}()
-    @lock _HOST_ENV_CACHE_LOCK begin
-        for c in values(_HOST_ENV_DEV_CACHES)
-            isnothing(c.val1) || _collect_dev_ptrs!(ptrs, c.val1)
-            isnothing(c.val2) || _collect_dev_ptrs!(ptrs, c.val2)
-        end
+    for c in caches
+        v1, v2 = @lock c.lock (c.val1, c.val2)
+        isnothing(v1) || _collect_dev_ptrs!(ptrs, v1)
+        isnothing(v2) || _collect_dev_ptrs!(ptrs, v2)
     end
     return ptrs
 end
@@ -512,6 +612,8 @@ end
 _tensor_in_ptrs(::Set{UInt}, _) = false
 
 _op_in_ptrs(ptrs::Set{UInt}, op::MPSKit.MPODerivativeOperator) =
+    _tensor_in_ptrs(ptrs, op.leftenv) || _tensor_in_ptrs(ptrs, op.rightenv)
+_op_in_ptrs(ptrs::Set{UInt}, op::MPSKit.ProjectionDerivativeOperator) =
     _tensor_in_ptrs(ptrs, op.leftenv) || _tensor_in_ptrs(ptrs, op.rightenv)
 _op_in_ptrs(ptrs::Set{UInt}, op::MPSKit.PrecomputedDerivative) =
     _tensor_in_ptrs(ptrs, op.leftenv) || _tensor_in_ptrs(ptrs, op.rightenv) ||

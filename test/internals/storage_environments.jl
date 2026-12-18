@@ -1010,12 +1010,22 @@ if MPSKit.REFCOUNTED_MMAP
     end
 end
 
+struct _HostEnvMockDevVec{T} <: DenseVector{T} end
+
 @testset "HostEnvStorage (CPU)" begin
     using MPSKit: HostEnvStorage, EnvironmentStorage, isoverflowed, owned_storage
 
     # No collision with allocator's `MPSKit.HostStorage`
     @test MPSKit.HostStorage !== HostEnvStorage
     @test HostEnvStorage <: EnvironmentStorage
+
+    # UnionAll `BlockTensorMap{TT}` / `SparseBlockTensorMap{TT}` type mapping (Fix 2)
+    BT_u = BlockTensorKit.blocktensormaptype(ComplexSpace, 2, 1, _HostEnvMockDevVec{Float32})
+    SBT_u = BlockTensorKit.sparseblocktensormaptype(ComplexSpace, 2, 1, _HostEnvMockDevVec{Float32})
+    @test MPSKit._host_tensortype(BT_u) === BlockTensorKit.blocktensormaptype(ComplexSpace, 2, 1, Vector{Float32})
+    @test MPSKit._host_tensortype(SBT_u) === BlockTensorKit.sparseblocktensormaptype(ComplexSpace, 2, 1, Vector{Float32})
+    @test MPSKit._like_tensortype(BlockTensorKit.blocktensormaptype(ComplexSpace, 2, 1, Vector{Float32}), Vector{Float64}) ===
+        BlockTensorKit.blocktensormaptype(ComplexSpace, 2, 1, Vector{Float32})
 
     # Constructors, delegation, deepcopy, serialization, and show
     s_mem = HostEnvStorage()
@@ -1141,8 +1151,9 @@ end
         y_host2 = H_host(ϕ, alg_env)
         @test norm(y_mem - y_host1) ≤ 1.0e-8 * norm(y_mem)
         @test norm(y_host2 - y_host1) ≤ 1.0e-10 * norm(y_host1)
-        @test !isnothing(H_host.scratch.left)
-        @test H_host.scratch.left.storage isa HostEnvStorage
+        # HostEnvStorage streams GBL in O(1) (`left === nothing`, `free_gbl = true`) without
+        # allocating L-site `left_qp_slots`, while keeping `rightBenvs` in HostEnvStorage.
+        @test isnothing(H_host.scratch.left)
         @test H_host.scratch.envs.storage isa HostEnvStorage
         MPSKit.release!(H_host)
         @test isnothing(H_host.scratch.envs)

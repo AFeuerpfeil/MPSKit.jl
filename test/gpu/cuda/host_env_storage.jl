@@ -93,8 +93,21 @@ end
             op_raw = MPSKit.AC_hamiltonian(1, ψg, Og, ψg, envs_host; prepare = false)
             @test !MPSKit._can_graph_capture_instance(op_raw, ψg.AC[1])
             @test MPSKit.graph_captured_operator(op_raw, ψg.AC[1]) === op_raw
-            op_c = MPSKit.C_hamiltonian(2, ψg, Og, ψg, envs_host)
+            op_c = MPSKit.C_hamiltonian(2, ψg, Og, ψg, envs_host; prepare = false)
+            @test !MPSKit._can_graph_capture_instance(op_c, ψg.C[2])
             @test MPSKit.graph_captured_operator(op_c, ψg.C[2]) === op_c
+
+            # ProjectionDerivativeOperator bypasses CUDA Graph capture (Fix 5; run on ComplexSpace
+            # to avoid redundant 4-leg U1Space TransferMatrix compilation while still covering disk=false/true)
+            if label == "FiniteMPO"
+                P_op = MPSKit.ProjectionOperator(ψg)
+                envs_proj = environments(ψg, P_op; storage = HostEnvStorage(; disk))
+                op_proj = MPSKit.AC_hamiltonian(2, ψg, P_op, ψg, envs_proj; prepare = false)
+                @test op_proj isa MPSKit.ProjectionDerivativeOperator
+                @test !MPSKit._can_graph_capture_instance(op_proj, ψg.AC[2])
+                @test MPSKit.graph_captured_operator(op_proj, ψg.AC[2]) === op_proj
+                compact_environments!(envs_proj; force = true)
+            end
 
             # compact! clears staged GPU caches (and moves host slots to mmap for disk=true)
             compacted = compact_environments!(envs_host; force = true)
@@ -201,9 +214,10 @@ end
         y_host2 = Heff_host(ϕ_gpu; scheduler = MPSKit.DynamicScheduler())
         CUDA.synchronize()
 
-        @test !isnothing(Heff_host.scratch.left)
-        @test Heff_host.scratch.left.storage isa HostEnvStorage
-        @test all(t -> TensorKit.storagetype(t) <: Vector, Heff_host.scratch.left.slots)
+        # HostEnvStorage streams GBL in O(1) (`left === nothing`, `free_gbl = true`) while keeping
+        # `rightBenvs` in host `Vector` storage.
+        @test isnothing(Heff_host.scratch.left)
+        @test Heff_host.scratch.envs.storage isa HostEnvStorage
         @test all(t -> TensorKit.storagetype(t) <: Vector, Heff_host.scratch.envs.rightBenvs)
 
         max_err = maximum(1:L) do i
@@ -282,5 +296,168 @@ end
         ψ_res, e_res, = find_groundstate(copy(ψ_gpu), H_gpu, alg, environments(ψ_gpu, H_gpu, ψ_gpu; storage = HostEnvStorage()))
         @test isfinite(real(expectation_value(ψ_res, H_gpu, e_res)))
         MPSKit.reclaim_gpu_caches!()
+    end
+
+    @testset "InfiniteMPS + InfiniteMPOHamiltonian HostEnvStorage & serialized sweeps (Fix 2 & Fix 3)" begin
+        rng = MersenneTwister(555)
+        P = ℂ^2
+        D = ℂ^4
+        h2 = randn(rng, Float32, P ⊗ P ← P ⊗ P)
+        h2 = (h2 + h2') / 2.0f0
+        H_inf_cpu = InfiniteMPOHamiltonian([P, P], (1, 2) => h2, (2, 3) => h2)
+        ψ_inf_cpu = InfiniteMPS(randn, Float32, [P, P], [D, D]; tol = 1.0f-5)
+        H_inf_gpu = adapt(CuVecF32, H_inf_cpu)
+        ψ_inf_gpu = adapt(CuVecF32, ψ_inf_cpu)
+
+        # Verify UnionAll BlockTensorMap{TT} maps to host Vector storage
+        BT_gpu = BlockTensorKit.blocktensormaptype(ComplexSpace, 2, 1, CuVecF32)
+        @test MPSKit._host_tensortype(BT_gpu) === BlockTensorKit.blocktensormaptype(ComplexSpace, 2, 1, Vector{Float32})
+        @test MPSKit._like_tensortype(MPSKit._host_tensortype(BT_gpu), CuVecF32) === BT_gpu
+
+        env_kw = (; tol = 1.0f-4, maxiter = 15)
+        em = environments(ψ_inf_gpu, H_inf_gpu, ψ_inf_gpu; storage = MemoryStorage(), env_kw...)
+        E_ref = real(sum(expectation_value(ψ_inf_gpu, H_inf_gpu, em)))
+
+        for disk in disk_modes
+            eh = environments(ψ_inf_gpu, H_inf_gpu, ψ_inf_gpu; storage = HostEnvStorage(; disk), env_kw...)
+            @test eh.storage isa HostEnvStorage
+            @test all(t -> TensorKit.storagetype(t) <: Vector, eh.GLs)
+            @test all(t -> TensorKit.storagetype(t) <: Vector, eh.GRs)
+            gl1 = @inferred MPSKit.leftenv(eh, 1, ψ_inf_gpu)
+            gr1 = @inferred MPSKit.rightenv(eh, 1, ψ_inf_gpu)
+            @test TensorKit.storagetype(gl1) <: CuVecF32
+            @test TensorKit.storagetype(gr1) <: CuVecF32
+            E_h = real(sum(expectation_value(ψ_inf_gpu, H_inf_gpu, eh)))
+            @test isapprox(E_h, E_ref; rtol = 1.0f-3, atol = 1.0f-3)
+
+            # _env_scheduler serializes multi-site GPU sweeps under HostEnvStorage
+            @test MPSKit._env_scheduler(eh, ψ_inf_gpu, MPSKit.DynamicScheduler()) isa MPSKit.SerialScheduler
+            f_m, g_m = MPSKit.GrassmannMPS.fg(ψ_inf_gpu, H_inf_gpu, em; scheduler = MPSKit.DynamicScheduler())
+            f_h, g_h = MPSKit.GrassmannMPS.fg(ψ_inf_gpu, H_inf_gpu, eh; scheduler = MPSKit.DynamicScheduler())
+            @test isapprox(f_h, f_m; rtol = 1.0f-2, atol = 1.0f-2)
+            @test maximum(i -> norm(g_h[i] - g_m[i]), 1:2) ≤ 5.0f-2 * max(1.0f0, maximum(norm, g_m))
+
+            alg_v = VUMPS(;
+                maxiter = 1, verbosity = 0, tol = 1.0f-3,
+                alg_environments = MPSKit.Defaults.alg_environments(; env_kw...),
+                alg_gauge = MPSKit.Defaults.alg_gauge(; tol = 1.0f-4, maxiter = 20),
+            )
+            ψ_v, e_v, = find_groundstate(
+                copy(ψ_inf_gpu), H_inf_gpu, alg_v,
+                environments(ψ_inf_gpu, H_inf_gpu, ψ_inf_gpu; storage = HostEnvStorage(; disk), env_kw...),
+            )
+            @test e_v.storage isa HostEnvStorage
+            @test all(t -> TensorKit.storagetype(t) <: Vector, e_v.GLs)
+
+            # Infinite TDVP with HostEnvStorage on ComplexF32
+            h2c = TensorMap(ComplexF32.(h2.data), space(h2))
+            H_ic = adapt(CuVecCF32, InfiniteMPOHamiltonian([P, P], (1, 2) => h2c, (2, 3) => h2c))
+            ψ_ic = adapt(CuVecCF32, InfiniteMPS(randn, ComplexF32, [P, P], [D, D]; tol = 1.0f-5))
+            e_ic = environments(ψ_ic, H_ic, ψ_ic; storage = HostEnvStorage(; disk), env_kw...)
+            ψ_ic2, e_ic2 = timestep(copy(ψ_ic), H_ic, 0.0f0, 0.02f0, TDVP(; tolgauge = 1.0e-4, gaugemaxiter = 20), e_ic)
+            @test e_ic2.storage isa HostEnvStorage
+            @test all(t -> TensorKit.storagetype(t) <: Vector, e_ic2.GLs)
+            @test isfinite(real(sum(expectation_value(ψ_ic2, H_ic, e_ic2))))
+            compact_environments!(eh; force = true)
+            compact_environments!(e_v; force = true)
+            compact_environments!(e_ic2; force = true)
+        end
+        MPSKit.reclaim_gpu_caches!()
+    end
+
+    @testset "External caller GPU tensor intact across setslot! evictions (Fix 4)" begin
+        L = 8
+        rng = MersenneTwister(404)
+        O_gpu = adapt(CuVecF32, _make_random_mpo_cpu(rng, L, ℂ^2, ℂ^3, Float32))
+        ψ_gpu = adapt(CuVecF32, FiniteMPS(randn, Float32, L, ℂ^2, ℂ^6))
+        envs = environments(ψ_gpu, O_gpu, ψ_gpu; storage = HostEnvStorage())
+        for i in 1:L
+            MPSKit.leftenv(envs, i, ψ_gpu)
+        end
+
+        # Caller-owned external GPU tensor at interior site 3 (same space as sites 4, 5, 6)
+        x_ext = scale!(copy(MPSKit.leftenv(envs, 3, ψ_gpu)), 3.5f0)
+        x_ref = Array(x_ext.data)
+        ret = MPSKit.setslot!(envs.storage, envs.GLs, 3, x_ext)
+        @test ret !== x_ext
+
+        # Trigger same-space evictions (sites 4, 5, 6) -> must NOT overwrite `x_ext` in place
+        for s in (4, 5, 6)
+            MPSKit.leftenv(envs, s, ψ_gpu)
+        end
+        CUDA.synchronize()
+        @test Array(x_ext.data) == x_ref
+
+        # Trigger different-space eviction (site 1 boundary space) + compact! + reclaim -> must NOT free `x_ext`
+        MPSKit.leftenv(envs, 1, ψ_gpu)
+        compact_environments!(envs; force = true)
+        MPSKit.reclaim_gpu_caches!()
+        CUDA.synchronize()
+        @test Array(x_ext.data) == x_ref
+
+        # Re-reading site 3 from host matches `x_ref`
+        @test Array(MPSKit.leftenv(envs, 3, ψ_gpu).data) == x_ref
+        MPSKit.reclaim_gpu_caches!()
+    end
+
+    @testset "Multi-threaded concurrent leftenv stress test (Fix 3)" begin
+        L = 12
+        rng = MersenneTwister(3030)
+        H_gpu = adapt(CuVecF32, _make_nnn_ham_cpu(rng, L, ℂ^2, Float32))
+        ψ_gpu = adapt(CuVecF32, FiniteMPS(randn, Float32, L, ℂ^2, ℂ^6))
+        envs_mem = environments(ψ_gpu, H_gpu, ψ_gpu; storage = MemoryStorage())
+        envs_host = environments(ψ_gpu, H_gpu, ψ_gpu; storage = HostEnvStorage())
+        # Pre-populate all sites so concurrent threads stress `_DevSlotCache` hits & evictions
+        ref_norms = [norm(MPSKit.leftenv(envs_mem, i, ψ_gpu)) for i in 1:L]
+        for i in 1:L
+            MPSKit.leftenv(envs_host, i, ψ_gpu)
+        end
+        CUDA.synchronize()
+
+        nworkers = max(4, Threads.nthreads())
+        ok = fill(false, nworkers)
+        Threads.@threads for tid in 1:nworkers
+            good = true
+            for round in 1:4
+                for idx in 1:L
+                    site = mod1(idx + tid + round, L)
+                    gl = MPSKit.leftenv(envs_host, site, ψ_gpu)
+                    nval = norm(gl)
+                    if !isapprox(nval, ref_norms[site]; rtol = 1.0f-3, atol = 1.0f-4)
+                        good = false
+                    end
+                end
+            end
+            ok[tid] = good
+        end
+        @test all(ok)
+        compact_environments!(envs_host; force = true)
+        MPSKit.reclaim_gpu_caches!()
+    end
+
+    @testset "Unconditional dead-WeakRef cache pruning (< 16 entries, Fix 6)" begin
+        MPSKit.reclaim_gpu_caches!()
+        @test isempty(ext_cuda._HOST_ENV_DEV_CACHES)
+
+        rng = MersenneTwister(606)
+        O_gpu = adapt(CuVecF32, _make_random_mpo_cpu(rng, 4, ℂ^2, ℂ^2, Float32))
+        ψ_gpu = adapt(CuVecF32, FiniteMPS(randn, Float32, 4, ℂ^2, ℂ^4))
+
+        @noinline function _populate_and_drop!(ψg, Og)
+            e = environments(ψg, Og, ψg; storage = HostEnvStorage())
+            MPSKit.leftenv(e, 2, ψg)
+            return nothing
+        end
+
+        _populate_and_drop!(ψ_gpu, O_gpu)
+        @test length(ext_cuda._HOST_ENV_DEV_CACHES) == 1
+        GC.gc(true); GC.gc(true)
+
+        # Creating 1 new HostEnvStorage env (< 16 total) immediately prunes the dead WeakRef entry
+        e_live = environments(ψ_gpu, O_gpu, ψ_gpu; storage = HostEnvStorage())
+        MPSKit.leftenv(e_live, 2, ψ_gpu)
+        @test length(ext_cuda._HOST_ENV_DEV_CACHES) == 1
+        compact_environments!(e_live; force = true)
+        @test isempty(ext_cuda._HOST_ENV_DEV_CACHES)
     end
 end

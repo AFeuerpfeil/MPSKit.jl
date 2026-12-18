@@ -639,6 +639,10 @@ end
 
 MPSKit._is_graph_captured(::GraphCapturedOperator) = true
 
+@noinline function _build_graph_captured_operator(op, x_template, mode)
+    return GraphCapturedOperator(Base.inferencebarrier(op), Base.inferencebarrier(x_template); mode)
+end
+
 function MPSKit.graph_captured_operator(
         op, x_template::TensorMap;
         mode = CUDA.STREAM_CAPTURE_MODE_RELAXED,
@@ -654,7 +658,7 @@ function MPSKit.graph_captured_operator(
     # outside `apply_into_scratch`; keep `CachedCuTENSORBackend` instead of graph-capturing it.
     (op isa MPSKit.MultipliedOperator || op isa Base.Fix2{<:MPSKit.MultipliedOperator}) && return op
     op isa GraphCapturedOperator && return op
-    return GraphCapturedOperator(op, x_template; mode)
+    return _build_graph_captured_operator(op, x_template, mode)
 end
 
 # Lazy type-stable CUDA Graph capture operator (zero Core.Box, scalar-promotion-safe)
@@ -674,8 +678,10 @@ end
 @inline _supports_capture_type(::Type{<:MPSKit.PrecomputedACDerivative}, ::Type{X}) where {X} = X <: MPSKit.MPSTensor
 @inline _supports_capture_type(::Type{<:MPSKit.PrecomputedAC2Derivative}, ::Type{X}) where {X} = X <: MPSKit.MPOTensor
 @inline _supports_capture_type(::Type{<:MPSKit.JordanMPO_C_Hamiltonian}, ::Type{X}) where {X} = X <: MPSKit.MPSBondTensor
-@inline _supports_capture_type(::Type{<:MPSKit.JordanMPO_AC_Hamiltonian}, ::Type{X}) where {X} = X <: MPSKit.MPSTensor
-@inline _supports_capture_type(::Type{<:MPSKit.JordanMPO_AC2_Hamiltonian}, ::Type{X}) where {X} = X <: MPSKit.MPOTensor
+@inline _supports_capture_type(::Type{<:MPSKit.JordanMPO_AC_Hamiltonian{<:Any, <:Any, O3}}, ::Type{X}) where {O3, X} =
+    !(O3 <: MPSKit.MPODerivativeOperator) && X <: MPSKit.MPSTensor
+@inline _supports_capture_type(::Type{<:MPSKit.JordanMPO_AC2_Hamiltonian{<:Any, <:Any, <:Any, O4}}, ::Type{X}) where {O4, X} =
+    !(O4 <: MPSKit.MPODerivativeOperator) && X <: MPSKit.MPOTensor
 @inline _supports_capture_type(::Type{<:MPSKit.SingleTransferMatrix}, ::Type{X}) where {X} = X <: TensorMap
 @inline _supports_capture_type(::Type{<:MPSKit.ProductTransferMatrix}, ::Type{X}) where {X} = X <: TensorMap
 @inline _supports_capture_type(::Type{Base.Fix2{F, T}}, ::Type{X}) where {F <: MPSKit.DerivativeOperator, T <: Number, X} =
@@ -712,9 +718,8 @@ end
     _worth_graph_capture(alg) && MPSKit._can_graph_capture_instance(op, x)
 @inline MPSKit._can_graph_capture_instance(::MPSKit.JordanMPO_C_Hamiltonian, ::TensorMap) = false
 @inline MPSKit._can_graph_capture_instance(op::MPSKit.SingleTransferMatrix, x::TensorMap) =
-    !_op_aliases_host_env_cache(op) && !isnothing(MPSKit._transfer_space(op, space(x)))
+    !isnothing(MPSKit._transfer_space(op, space(x)))
 @inline function MPSKit._can_graph_capture_instance(op::MPSKit.ProductTransferMatrix, x::TensorMap)
-    _op_aliases_host_env_cache(op) && return false
     isempty(op.tms) && return false
     V = space(x)
     for k in reverse(eachindex(op.tms))
