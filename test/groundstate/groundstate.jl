@@ -599,3 +599,41 @@ end
         @test ψ isa InfiniteMPS
     end
 end
+
+@testset "Zero-norm Galerkin and NaN-tol DMRG2 guard" begin
+    @testset "DynamicTol and AdaptiveKrylov NaN fallback" begin
+        dt_solver = MPSKit.adapt_solver(
+            MPSKit.DynamicTol(MPSKit.KrylovKit.Lanczos());
+            iter = 1, g_global = NaN, eps_trunc = NaN, tol_floor = 1.0e-10,
+        )
+        @test isfinite(dt_solver.tol)
+        ak_solver = MPSKit.adapt_solver(
+            MPSKit.AdaptiveKrylov();
+            decay_rate = NaN, g_local = NaN, g_global = NaN, eps_trunc = NaN, tol_floor = 1.0e-10,
+        )
+        @test isfinite(ak_solver.tol)
+        ak_zero = MPSKit.adapt_solver(
+            MPSKit.AdaptiveKrylov();
+            decay_rate = 0.0, g_local = 0.0, g_global = 0.0, eps_trunc = 0.0, tol_floor = 1.0e-10,
+        )
+        @test isfinite(ak_zero.tol)
+    end
+
+    @testset "DMRG2 on χ=1 state with zero local H*ac2" begin
+        # Two disjoint XY bonds across sites (1,3) and (2,4) with zero on-site field:
+        # on a χ=1 Néel product state, Heff*ac2 vanishes at site (1,2) so normalize! must not yield NaN.
+        P = ℂ^2
+        X = ComplexF64[0 1; 1 0]
+        Y = ComplexF64[0 -im; im 0]
+        h2 = TensorMap(0.5 * (kron(X, X) + kron(Y, Y)), P ⊗ P ← P ⊗ P)
+        H = FiniteMPOHamiltonian(fill(P, 4), [(1, 3) => h2, (2, 4) => h2])
+        V1 = oneunit(P)
+        u = TensorMap(reshape(ComplexF64[1; 0], 1, 2, 1), V1 ⊗ P ← V1)
+        d = TensorMap(reshape(ComplexF64[0; 1], 1, 2, 1), V1 ⊗ P ← V1)
+        ψ₀ = FiniteMPS([u, d, u, d])
+        envs0 = environments(ψ₀, H, ψ₀)
+        @test MPSKit.calc_galerkin(1, ψ₀, H, ψ₀, envs0) == 0.0
+        ψ, envs, _ = find_groundstate(ψ₀, H, DMRG2(; tol = 1.0e-6, maxiter = 2, verbosity = 0, trunc = truncrank(4)))
+        @test isfinite(real(expectation_value(ψ, H, envs)))
+    end
+end

@@ -104,10 +104,8 @@ function adapt_solver(
     )
     tol_min = max(alg.tol_min, Float64(tol_floor))
     tol_max = max(alg.tol_max, tol_min)
-    tol = clamp(
-        max(alg.truncation_factor * eps_trunc, alg.tol_factor * g_global / sqrt(max(iter, 1))),
-        tol_min, tol_max
-    )
+    raw = max(alg.truncation_factor * eps_trunc, alg.tol_factor * g_global / sqrt(max(iter, 1)))
+    tol = isfinite(raw) ? clamp(raw, tol_min, tol_max) : tol_max
     return _updatetol(alg.alg, tol)
 end
 
@@ -235,13 +233,12 @@ function adapt_solver(
     tol_max = max(alg.tol_max, tol_min)
     # 1. target tolerance: inexact inner solve depending on outer convergence,
     #    never below the truncation error we already incur.
-    tol = clamp(
-        max(alg.truncation_factor * eps_trunc, alg.tol_factor * g_global), tol_min, tol_max
-    )
+    raw = max(alg.truncation_factor * eps_trunc, alg.tol_factor * g_global)
+    tol = isfinite(raw) ? clamp(raw, tol_min, tol_max) : tol_max
 
-    # the measured decay rate must be a genuine contraction in (0, 1); a non-positive or ≥ 1
+    # the measured decay rate must be a genuine contraction in (0, 1); a non-positive, NaN, or ≥ 1
     # rate signals an uninitialized or hard/stalling bond → fall back to the largest budget.
-    ρ = clamp(decay_rate, 0.0, 1.0)
+    ρ = isfinite(decay_rate) ? clamp(decay_rate, 0.0, 1.0) : 0.0
     if !(0 < ρ < 1)
         krylovdim = iszero(ρ) ? alg.krylovdim_min : alg.krylovdim_max
         maxiter = iszero(ρ) ? alg.iter_min : alg.iter_max
@@ -250,8 +247,9 @@ function adapt_solver(
 
     # 2. predicted matvecs from the *measured* decay and local convergence
     #    estimate through Lanczos bounds: going from g_local to tol in factors of ρ
-    R = max(g_local, tol_min) / tol
-    nmatvecs = round(Int, log(R) / log(inv(ρ)))
+    gl = isfinite(g_local) ? g_local : tol_max
+    R = max(gl, tol_min) / tol
+    nmatvecs = (isfinite(R) && R > 0) ? round(Int, log(R) / log(inv(ρ))) : alg.krylovdim_min
 
     # 3. krylovdim and maxiter from matvec budget:
     #    prioritize krylovdim and compensate with maxiter
