@@ -226,22 +226,35 @@ function _svd_tier1_hybrid!(t::TensorMap{T, S, N₁, N₂, <:CuVector{T}}, secto
     return _svd_tier1_hybrid_work!(t, sectors, descs, total_elems, V_full, trunc_strat, T)
 end
 
+function _cpu_exact_svd_block_f64(A_c::StridedCuMatrix{T}) where {T}
+    Tr = real(T)
+    h_A = Matrix{T}(A_c)
+    if Tr === Float32
+        U64, S64, Vh64 = _cpu_exact_svd_block(Matrix{_promote_f64_type(T)}(h_A))
+        return (:cpu, Matrix{T}(U64), Vector{Tr}(S64), Matrix{T}(Vh64))
+    end
+    U, S, Vh = _cpu_exact_svd_block(h_A)
+    return (:cpu, U, S, Vh)
+end
+
 function _exact_fallback_block!(
         A_c::StridedCuMatrix{T}, d::_BlockDesc, cpu_thresh::Int, promote_f64::Bool = true,
         sc::Union{Nothing, _SvdF64Scratch} = nothing,
     ) where {T}
     Tr = real(T)
     if d.len <= cpu_thresh
-        h_A = Matrix{T}(A_c)
-        if promote_f64 && Tr === Float32
-            U64, S64, Vh64 = _cpu_exact_svd_block(Matrix{_promote_f64_type(T)}(h_A))
-            return (:cpu, Matrix{T}(U64), Vector{Tr}(S64), Matrix{T}(Vh64))
-        end
-        U, S, Vh = _cpu_exact_svd_block(h_A)
+        promote_f64 && return _cpu_exact_svd_block_f64(A_c)
+        U, S, Vh = _cpu_exact_svd_block(Matrix{T}(A_c))
         return (:cpu, U, S, Vh)
     elseif promote_f64
-        U_d, S_h, Vh_d = _svd_gesvdp_f64!(A_c, sc)
-        return (:gpu, U_d, S_h, Vh_d)
+        try
+            U_d, S_h, Vh_d = _svd_gesvdp_f64!(A_c, sc)
+            return (:gpu, U_d, S_h, Vh_d)
+        catch e
+            (e isa cuSOLVER.CUSOLVERError || e isa LinearAlgebra.LAPACKException) || rethrow()
+            @warn "Tier-3 GPU SVD failed after fallbacks; computing block on CPU in Float64 LAPACK" size = (d.m, d.n) dtype = T error = sprint(showerror, e) maxlog = 8
+            return _cpu_exact_svd_block_f64(A_c)
+        end
     else
         U = CuMatrix{T}(undef, d.m, d.minmn); S = CUDA.CuVector{Tr}(undef, d.minmn); Vh = CuMatrix{T}(undef, d.minmn, d.n)
         A_tmp = copy(A_c)

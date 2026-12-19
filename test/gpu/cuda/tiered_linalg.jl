@@ -449,6 +449,112 @@ if CUDA.functional()
             b_gt = ext_svd._bucket_tier2_gram_f64(collect(1:3), mixed_gt256)
             @test length(b_gt) == 2 && sort(b_gt[1]) == [1, 2] && b_gt[2] == [3]
 
+            # Tier-3 fallback helpers: full-buffer Xgesvdp, QR-based Xgesvd (m >= n & m < n),
+            # retry orchestrator (synthetic CUSOLVERError + non-finite guard), and min(m,n) > 1024
+            sc_fb = ext_svd._checkout_svd_f64_scratch(CUDA.CUDACore.DeviceMemory)
+            try
+                for (m, n) in ((160, 128), (128, 160)), T in (Float32, ComplexF32, Float64, ComplexF64)
+                    tol = real(T) === Float64 ? 1.0e-11 : 1.0e-5
+                    T64 = T <: Complex ? ComplexF64 : Float64
+                    p = min(m, n)
+                    for kind in (:decay_1e8, :decay_1e12, :rank1)
+                        A = _make_spec_mat(rng, T, m, n, kind)
+                        A_d = CuMatrix{T}(A)
+                        U_d = CuMatrix{T}(undef, m, p)
+                        Vh_d = CuMatrix{T}(undef, p, n)
+                        try
+                            _, Sref, _ = svd!(Matrix{T64}(A))
+                            S_full = ext_svd._svd_gesvdp_f64_fullbuf!(A_d, U_d, Vh_d, sc_fb)
+                            Uh, Vhh = Array(U_d), Array(Vh_d)
+                            @test norm(Uh' * Uh - I) <= tol
+                            @test norm(Vhh * Vhh' - I) <= tol
+                            @test norm(Uh * Diagonal(S_full) * Vhh - Matrix{T64}(A)) <= tol * max(norm(A), 1.0)
+                            @test isapprox(Float64.(S_full), Sref; rtol = tol, atol = tol)
+
+                            S_qr = ext_svd._svd_gesvd_f64!(A_d, U_d, Vh_d, sc_fb)
+                            Uh, Vhh = Array(U_d), Array(Vh_d)
+                            @test norm(Uh' * Uh - I) <= tol
+                            @test norm(Vhh * Vhh' - I) <= tol
+                            @test norm(Uh * Diagonal(S_qr) * Vhh - Matrix{T64}(A)) <= tol * max(norm(A), 1.0)
+                            @test isapprox(Float64.(S_qr), Sref; rtol = tol, atol = tol)
+                        finally
+                            CUDA.unsafe_free!(Vh_d); CUDA.unsafe_free!(U_d); CUDA.unsafe_free!(A_d)
+                        end
+                    end
+                end
+                # Exercise _svd_tier3_gpu_retry! with synthetic CUSOLVER_STATUS_EXECUTION_FAILED
+                A_syn = _make_spec_mat(rng, Float32, 160, 128, :decay_1e12)
+                syn_err = CUDA.cuSOLVER.CUSOLVERError(CUDA.cuSOLVER.CUSOLVER_STATUS_EXECUTION_FAILED)
+                A_syn_d = CuMatrix{Float32}(A_syn)
+                U_syn_d = CuMatrix{Float32}(undef, 160, 128)
+                Vh_syn_d = CuMatrix{Float32}(undef, 128, 128)
+                try
+                    S_syn = ext_svd._svd_tier3_gpu_retry!(A_syn_d, U_syn_d, Vh_syn_d, sc_fb, syn_err)
+                    @test norm(Array(U_syn_d) * Diagonal(S_syn) * Array(Vh_syn_d) - Float64.(A_syn)) <= 1.0e-5 * max(norm(A_syn), 1.0)
+                finally
+                    CUDA.unsafe_free!(Vh_syn_d); CUDA.unsafe_free!(U_syn_d); CUDA.unsafe_free!(A_syn_d)
+                end
+
+                # Non-finite input (real and complex imaginary part) must fail fast with ArgumentError
+                A_nan = copy(A_syn); A_nan[3, 5] = NaN32
+                A_nan_d = CuMatrix{Float32}(A_nan)
+                U_nan_d = CuMatrix{Float32}(undef, 160, 128)
+                Vh_nan_d = CuMatrix{Float32}(undef, 128, 128)
+                try
+                    @test_throws ArgumentError ext_svd._svd_tier3_gpu_retry!(A_nan_d, U_nan_d, Vh_nan_d, sc_fb, syn_err)
+                finally
+                    CUDA.unsafe_free!(Vh_nan_d); CUDA.unsafe_free!(U_nan_d); CUDA.unsafe_free!(A_nan_d)
+                end
+                A_cnan = zeros(ComplexF64, 16, 16); A_cnan[2, 3] = ComplexF64(1.0, NaN)
+                A_cnan_d = CuMatrix{ComplexF64}(A_cnan)
+                U_cnan_d = CuMatrix{ComplexF64}(undef, 16, 16)
+                Vh_cnan_d = CuMatrix{ComplexF64}(undef, 16, 16)
+                try
+                    @test_throws ArgumentError ext_svd._svd_tier3_gpu_retry!(A_cnan_d, U_cnan_d, Vh_cnan_d, sc_fb, syn_err)
+                finally
+                    CUDA.unsafe_free!(Vh_cnan_d); CUDA.unsafe_free!(U_cnan_d); CUDA.unsafe_free!(A_cnan_d)
+                end
+
+                # Large Tier-3 block min(m,n) > 1024 (tall, wide) through svd_trunc! & fallbacks
+                for (m, n) in ((1280, 1100), (1100, 1280))
+                    A_big = _make_spec_mat(rng, Float32, m, n, :decay_1e12)
+                    W_big = ComplexSpace(m) ← ComplexSpace(n)
+                    d_big = TensorMap(CuVector{Float32}(vec(A_big)), W_big)
+                    Ub, Sb, Vhb, _ = svd_trunc!(copy(d_big); alg = alg_t3, trunc = truncrank(128))
+                    @test norm(_to_host_tm(Ub)' * _to_host_tm(Ub) - id(domain(Ub))) <= 1.0e-5
+                    @test norm(_to_host_tm(Vhb) * _to_host_tm(Vhb)' - id(codomain(Vhb))) <= 1.0e-5
+                    p_big = min(m, n)
+                    A_big_d = CuMatrix{Float32}(A_big)
+                    U_big_d = CuMatrix{Float32}(undef, m, p_big)
+                    Vh_big_d = CuMatrix{Float32}(undef, p_big, n)
+                    try
+                        S_big_f = ext_svd._svd_gesvdp_f64_fullbuf!(A_big_d, U_big_d, Vh_big_d, sc_fb)
+                        Uf, Vhf = Array(U_big_d), Array(Vh_big_d)
+                        @test norm(Uf' * Uf - I) <= 1.0e-5
+                        @test norm(Vhf * Vhf' - I) <= 1.0e-5
+                        S_big_q = ext_svd._svd_gesvd_f64!(A_big_d, U_big_d, Vh_big_d, sc_fb)
+                        Uq, Vhq = Array(U_big_d), Array(Vh_big_d)
+                        @test norm(Uq' * Uq - I) <= 1.0e-5
+                        @test norm(Vhq * Vhq' - I) <= 1.0e-5
+                        @test isapprox(Float64.(S_big_f), Float64.(S_big_q); rtol = 1.0e-5, atol = 1.0e-5)
+                    finally
+                        CUDA.unsafe_free!(Vh_big_d); CUDA.unsafe_free!(U_big_d); CUDA.unsafe_free!(A_big_d)
+                    end
+                end
+
+                # Direct test of CPU Float64 LAPACK fallback helper
+                A_cpu_d = CuMatrix{Float32}(A_syn)
+                try
+                    kind_c, Uc, Sc, Vhc = ext_svd._cpu_exact_svd_block_f64(A_cpu_d)
+                    @test kind_c === :cpu
+                    @test norm(Uc * Diagonal(Sc) * Vhc - Float64.(A_syn)) <= 1.0e-5 * max(norm(A_syn), 1.0)
+                finally
+                    CUDA.unsafe_free!(A_cpu_d)
+                end
+            finally
+                ext_svd._checkin_svd_f64_scratch!(sc_fb)
+            end
+
             # promote_f64 = false Jacobi fallback
             W_jac = ComplexSpace(160) ← ComplexSpace(128)
             A_jac = randn(rng, Float32, 160, 128)

@@ -441,33 +441,43 @@ function _xsyevd_single!(A::StridedCuMatrix{T}, W::StridedCuVector{Tr}, info::St
     return nothing
 end
 
-function _svd_gesvdp_f64!(
-        A_d::StridedCuMatrix{T}, sc::Union{Nothing, _SvdF64Scratch} = nothing
-    ) where {T <: LinearAlgebra.BlasFloat}
-    m, n = size(A_d); p = min(m, n); Tr = real(T)
-    p == 0 && return (CuMatrix{T}(undef, m, 0), Tr[], CuMatrix{T}(undef, 0, n))
-    T64 = _promote_f64_type(T)
-    own_sc = false
-    if sc === nothing
-        sc = _checkout_svd_f64_scratch(_memory_type(A_d))
-        own_sc = true
+const _SVD_GESVDP_FULLBUF_MAX_BYTES = 1 << 30
+
+@inline function _read_svd_info_h(info_d::AbstractVector{Cint}, sc::_SvdF64Scratch)::Cint
+    sc.h_qr_info.freed && (sc.h_qr_info = _alloc_pinned_buf(Cint, 1))
+    h_info = sc.h_qr_info.data
+    copyto!(h_info, 1, info_d, 1, 1)
+    return h_info[1]
+end
+
+function _copy_s64_to_host!(::Type{Tr}, S64_d::AbstractVector{Float64}, p::Int, sc::_SvdF64Scratch)::Vector{Tr} where {Tr}
+    hp = _ensure_svd_f64_pack!(sc, p * sizeof(Float64))
+    S_h = Vector{Tr}(undef, p)
+    GC.@preserve hp begin
+        h_s64 = unsafe_wrap(Array, convert(Ptr{Float64}, pointer(hp.data)), p)
+        copyto!(h_s64, 1, S64_d, 1, p)
+        @inbounds for j in 1:p
+            S_h[j] = convert(Tr, h_s64[j])
+        end
     end
+    return S_h
+end
+
+function _svd_gesvdp_f64_econ!(
+        A_d::StridedCuMatrix{T}, U_d::CuMatrix{T}, Vh_d::CuMatrix{T}, sc::_SvdF64Scratch,
+    )::Vector{real(T)} where {T <: LinearAlgebra.BlasFloat}
+    m, n = size(A_d); p = min(m, n); Tr = real(T); T64 = _promote_f64_type(T)
     need_bytes = _aligned_svd_bytes(m * n * sizeof(T64)) +
         (T === T64 ? 0 : _aligned_svd_bytes(m * p * sizeof(T64))) +
         _aligned_svd_bytes(p * sizeof(Float64)) +
         _aligned_svd_bytes(n * p * sizeof(T64)) +
         _aligned_svd_bytes(sizeof(Cint))
-    U_d = nothing
-    Vh_d = nothing
     A64_d = nothing
     U64_d = nothing
     S64_d = nothing
     V64_d = nothing
     info_d = nothing
-    ok = false
     try
-        U_d = CuMatrix{T}(undef, m, p)
-        Vh_d = CuMatrix{T}(undef, p, n)
         _ensure_svd_alloc_bytes!(sc.temp_alloc, need_bytes)
         A64_d = TensorOperations.tensoralloc(CuMatrix{T64}, (m, n), Val(true), sc.temp_alloc)
         U64_d = (T === T64) ? U_d : TensorOperations.tensoralloc(CuMatrix{T64}, (m, p), Val(true), sc.temp_alloc)
@@ -485,23 +495,11 @@ function _svd_gesvdp_f64!(
                 T64, A64_d, Int64(m), Float64, S64_d, T64, U64_d, Int64(m), T64, V64_d, Int64(n), T64,
                 bg, sizeof(bg), bc, sizeof(bc), info_d, h_err)
         end
-        sc.h_qr_info.freed && (sc.h_qr_info = _alloc_pinned_buf(Cint, 1))
-        h_info = sc.h_qr_info.data
-        copyto!(h_info, 1, info_d, 1, 1)
-        info_h = h_info[1]
+        info_h = _read_svd_info_h(info_d, sc)
         info_h == 0 || throw(LinearAlgebra.LAPACKException(info_h))
         T !== T64 && @cuda threads = 256 blocks = cld(m * p, 256) _cast_mat_kernel!(U_d, U64_d, Int32(m), Int32(p))
         @cuda threads = 256 blocks = cld(p * n, 256) _cast_adjoint_kernel!(Vh_d, V64_d, Int32(p), Int32(n))
-        hp = _ensure_svd_f64_pack!(sc, p * sizeof(Float64))
-        S_h = Vector{Tr}(undef, p)
-        GC.@preserve hp begin
-            h_s64 = unsafe_wrap(Array, convert(Ptr{Float64}, pointer(hp.data)), p)
-            copyto!(h_s64, 1, S64_d, 1, p)
-            @inbounds for j in 1:p
-                S_h[j] = convert(Tr, h_s64[j])
-            end
-        end
-        ok = true; return (U_d, S_h, Vh_d)
+        return _copy_s64_to_host!(Tr, S64_d, p, sc)
     finally
         info_d !== nothing && TensorOperations.tensorfree!(info_d, sc.temp_alloc)
         V64_d !== nothing && TensorOperations.tensorfree!(V64_d, sc.temp_alloc)
@@ -509,6 +507,157 @@ function _svd_gesvdp_f64!(
         (U64_d !== nothing && U64_d !== U_d) && TensorOperations.tensorfree!(U64_d, sc.temp_alloc)
         A64_d !== nothing && TensorOperations.tensorfree!(A64_d, sc.temp_alloc)
         empty!(sc.temp_alloc)
+    end
+end
+
+# Retry `cusolverDnXgesvdp` with full (m, m)/(n, n) factor buffers and fresh parameters
+# (matching MatrixAlgebraKitCUDAExt/yacusolver.jl) to avoid cuSOLVER econ=1 buffer quirks.
+function _svd_gesvdp_f64_fullbuf!(
+        A_d::StridedCuMatrix{T}, U_d::CuMatrix{T}, Vh_d::CuMatrix{T}, sc::_SvdF64Scratch,
+    )::Vector{real(T)} where {T <: LinearAlgebra.BlasFloat}
+    m, n = size(A_d); p = min(m, n); Tr = real(T); T64 = _promote_f64_type(T)
+    A64_d = nothing
+    U_full = nothing
+    V_full = nothing
+    S64_d = nothing
+    info_d = nothing
+    try
+        A64_d = CuMatrix{T64}(undef, m, n)
+        U_full = CuMatrix{T64}(undef, m, m)
+        V_full = CuMatrix{T64}(undef, n, n)
+        S64_d = CUDA.CuVector{Float64}(undef, p)
+        info_d = CUDA.CuVector{Cint}(undef, 1)
+        T === T64 ? copyto!(A64_d, A_d) :
+            @cuda threads = 256 blocks = cld(m * n, 256) _cast_mat_kernel!(A64_d, A_d, Int32(m), Int32(n))
+        dh, params = cuSOLVER.dense_handle(), cuSOLVER.CuSolverParameters()
+        og, oc, h_err = Ref{Csize_t}(0), Ref{Csize_t}(0), Ref{Cdouble}(0)
+        cuSOLVER.cusolverDnXgesvdp_bufferSize(dh, params, 'V', Cint(1), Int64(m), Int64(n),
+            T64, A64_d, Int64(m), Float64, S64_d, T64, U_full, Int64(m), T64, V_full, Int64(n), T64, og, oc)
+        cuSOLVER.with_workspaces(dh.workspace_gpu, dh.workspace_cpu, og[], oc[]) do bg, bc
+            cuSOLVER.cusolverDnXgesvdp(dh, params, 'V', Cint(1), Int64(m), Int64(n),
+                T64, A64_d, Int64(m), Float64, S64_d, T64, U_full, Int64(m), T64, V_full, Int64(n), T64,
+                bg, sizeof(bg), bc, sizeof(bc), info_d, h_err)
+        end
+        info_h = _read_svd_info_h(info_d, sc)
+        info_h == 0 || throw(LinearAlgebra.LAPACKException(info_h))
+        @cuda threads = 256 blocks = cld(m * p, 256) _cast_mat_kernel!(U_d, U_full, Int32(m), Int32(p))
+        @cuda threads = 256 blocks = cld(p * n, 256) _cast_adjoint_kernel!(Vh_d, V_full, Int32(p), Int32(n))
+        return _copy_s64_to_host!(Tr, S64_d, p, sc)
+    finally
+        info_d !== nothing && CUDA.unsafe_free!(info_d)
+        S64_d !== nothing && CUDA.unsafe_free!(S64_d)
+        V_full !== nothing && CUDA.unsafe_free!(V_full)
+        U_full !== nothing && CUDA.unsafe_free!(U_full)
+        A64_d !== nothing && CUDA.unsafe_free!(A64_d)
+    end
+end
+
+# QR-based `cusolverDnXgesvd` fallback in Float64/ComplexF64 (handles m < n via adjoint).
+function _svd_gesvd_f64!(
+        A_d::StridedCuMatrix{T}, U_d::CuMatrix{T}, Vh_d::CuMatrix{T}, sc::_SvdF64Scratch,
+    )::Vector{real(T)} where {T <: LinearAlgebra.BlasFloat}
+    m, n = size(A_d); p = min(m, n); Tr = real(T); T64 = _promote_f64_type(T)
+    transposed = m < n
+    mw, nw = transposed ? (n, m) : (m, n)
+    A_work = nothing
+    U_work = nothing
+    Vt_work = nothing
+    S64_d = nothing
+    info_d = nothing
+    try
+        A_work = CuMatrix{T64}(undef, mw, nw)
+        U_work = CuMatrix{T64}(undef, mw, p)
+        Vt_work = CuMatrix{T64}(undef, p, nw)
+        S64_d = CUDA.CuVector{Float64}(undef, p)
+        info_d = CUDA.CuVector{Cint}(undef, 1)
+        if transposed
+            @cuda threads = 256 blocks = cld(mw * nw, 256) _cast_adjoint_kernel!(A_work, A_d, Int32(mw), Int32(nw))
+        elseif T === T64
+            copyto!(A_work, A_d)
+        else
+            @cuda threads = 256 blocks = cld(m * n, 256) _cast_mat_kernel!(A_work, A_d, Int32(m), Int32(n))
+        end
+        dh, params = cuSOLVER.dense_handle(), cuSOLVER.CuSolverParameters()
+        og, oc = Ref{Csize_t}(0), Ref{Csize_t}(0)
+        cuSOLVER.cusolverDnXgesvd_bufferSize(dh, params, Int8('S'), Int8('S'), Int64(mw), Int64(nw),
+            T64, A_work, Int64(mw), Float64, S64_d, T64, U_work, Int64(mw), T64, Vt_work, Int64(p), T64, og, oc)
+        cuSOLVER.with_workspaces(dh.workspace_gpu, dh.workspace_cpu, og[], oc[]) do bg, bc
+            cuSOLVER.cusolverDnXgesvd(dh, params, Int8('S'), Int8('S'), Int64(mw), Int64(nw),
+                T64, A_work, Int64(mw), Float64, S64_d, T64, U_work, Int64(mw), T64, Vt_work, Int64(p), T64,
+                bg, sizeof(bg), bc, sizeof(bc), info_d)
+        end
+        info_h = _read_svd_info_h(info_d, sc)
+        info_h == 0 || throw(LinearAlgebra.LAPACKException(info_h))
+        if transposed
+            @cuda threads = 256 blocks = cld(m * p, 256) _cast_adjoint_kernel!(U_d, Vt_work, Int32(m), Int32(p))
+            @cuda threads = 256 blocks = cld(p * n, 256) _cast_adjoint_kernel!(Vh_d, U_work, Int32(p), Int32(n))
+        else
+            @cuda threads = 256 blocks = cld(m * p, 256) _cast_mat_kernel!(U_d, U_work, Int32(m), Int32(p))
+            @cuda threads = 256 blocks = cld(p * n, 256) _cast_mat_kernel!(Vh_d, Vt_work, Int32(p), Int32(n))
+        end
+        return _copy_s64_to_host!(Tr, S64_d, p, sc)
+    finally
+        info_d !== nothing && CUDA.unsafe_free!(info_d)
+        S64_d !== nothing && CUDA.unsafe_free!(S64_d)
+        Vt_work !== nothing && CUDA.unsafe_free!(Vt_work)
+        U_work !== nothing && CUDA.unsafe_free!(U_work)
+        A_work !== nothing && CUDA.unsafe_free!(A_work)
+    end
+end
+
+function _svd_tier3_gpu_retry!(
+        A_d::StridedCuMatrix{T}, U_d::CuMatrix{T}, Vh_d::CuMatrix{T}, sc::_SvdF64Scratch, err,
+    )::Vector{real(T)} where {T <: LinearAlgebra.BlasFloat}
+    m, n = size(A_d); T64 = _promote_f64_type(T)
+    CUDA.synchronize()
+    MPSKit._release_allocator!(sc.temp_alloc)
+    if !all(isfinite, A_d)
+        throw(ArgumentError("Tier-3 GPU SVD input contains non-finite values ($m × $n, $T): $(sprint(showerror, err))"))
+    end
+    full_bytes = (Int64(m) * Int64(m) + Int64(n) * Int64(n) + Int64(m) * Int64(n)) * Int64(sizeof(T64))
+    invalid_arg = err isa LinearAlgebra.LAPACKException && err.info < 0
+    if !invalid_arg && full_bytes <= _SVD_GESVDP_FULLBUF_MAX_BYTES
+        @warn "Tier-3 cusolverDnXgesvdp (econ) failed; retrying with full (m,m)/(n,n) factor buffers" size = (m, n) dtype = T error = sprint(showerror, err) maxlog = 8
+        try
+            return _svd_gesvdp_f64_fullbuf!(A_d, U_d, Vh_d, sc)
+        catch e_full
+            (e_full isa cuSOLVER.CUSOLVERError || e_full isa LinearAlgebra.LAPACKException || e_full isa CUDA.OutOfGPUMemoryError) || rethrow()
+            @warn "Tier-3 cusolverDnXgesvdp (full buffers) failed; falling back to cusolverDnXgesvd" size = (m, n) dtype = T error = sprint(showerror, e_full) maxlog = 8
+        end
+    end
+    try
+        return _svd_gesvd_f64!(A_d, U_d, Vh_d, sc)
+    catch e_svd
+        (e_svd isa cuSOLVER.CUSOLVERError || e_svd isa LinearAlgebra.LAPACKException || e_svd isa CUDA.OutOfGPUMemoryError) || rethrow()
+        @warn "Tier-3 cusolverDnXgesvd fallback failed; propagating for CPU Float64 LAPACK fallback" size = (m, n) dtype = T error = sprint(showerror, e_svd) maxlog = 8
+        rethrow(err)
+    end
+end
+
+function _svd_gesvdp_f64!(
+        A_d::StridedCuMatrix{T}, sc::Union{Nothing, _SvdF64Scratch} = nothing
+    ) where {T <: LinearAlgebra.BlasFloat}
+    m, n = size(A_d); p = min(m, n); Tr = real(T)
+    p == 0 && return (CuMatrix{T}(undef, m, 0), Tr[], CuMatrix{T}(undef, 0, n))
+    own_sc = false
+    if sc === nothing
+        sc = _checkout_svd_f64_scratch(_memory_type(A_d))
+        own_sc = true
+    end
+    U_d = nothing
+    Vh_d = nothing
+    ok = false
+    try
+        U_d = CuMatrix{T}(undef, m, p)
+        Vh_d = CuMatrix{T}(undef, p, n)
+        S_h = try
+            _svd_gesvdp_f64_econ!(A_d, U_d, Vh_d, sc)
+        catch e
+            (e isa cuSOLVER.CUSOLVERError || e isa LinearAlgebra.LAPACKException) || rethrow()
+            _svd_tier3_gpu_retry!(A_d, U_d, Vh_d, sc, e)
+        end
+        ok = true; return (U_d, S_h, Vh_d)
+    finally
         own_sc && _checkin_svd_f64_scratch!(sc)
         if !ok
             Vh_d !== nothing && CUDA.unsafe_free!(Vh_d)
