@@ -112,7 +112,7 @@ include("mpskit_gpu_svd_f64.jl")
 include("mpskit_gpu_svd.jl")
 include("mpskit_host_env_storage.jl")
 
-function reclaim_gpu_caches!(; include_pinned::Bool = false)::Nothing
+function _reclaim_idle_gpu_caches!(; include_pinned::Bool = false, include_shared_caches::Bool = true)::Nothing
     _reclaim_host_scratch!()
     _reclaim_qr_scratch!()
     _reclaim_svd_params!()
@@ -120,9 +120,16 @@ function reclaim_gpu_caches!(; include_pinned::Bool = false)::Nothing
     _reclaim_reduce_scratch!()
     _reclaim_alloc_pair_pool!(_EXCI_ALLOC_POOL, _EXCI_ALLOC_LOCK)
     _reclaim_alloc_pair_pool!(_GRAPH_ALLOC_POOL, _GRAPH_ALLOC_LOCK)
+    if include_shared_caches
+        _reclaim_gemm_cache!(include_pinned)
+        _reclaim_all_cutensor_caches!(include_pinned)
+    end
+    return nothing
+end
+
+function reclaim_gpu_caches!(; include_pinned::Bool = false)::Nothing
+    _reclaim_idle_gpu_caches!(; include_pinned)
     _reclaim_capture_events!()
-    _reclaim_gemm_cache!(include_pinned)
-    _reclaim_all_cutensor_caches!(include_pinned)
     _reclaim_host_env_dev_caches!()
     return nothing
 end

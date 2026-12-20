@@ -460,4 +460,79 @@ end
         compact_environments!(e_live; force = true)
         @test isempty(ext_cuda._HOST_ENV_DEV_CACHES)
     end
+
+    @testset "Idle-only reclaim preserves active HostEnvStorage slots & OOM helper" begin
+        MPSKit.reclaim_gpu_caches!()
+        L = 6
+        P = U1Space(0 => 1, 1 => 1)
+        D = U1Space(0 => 1, 1 => 3, 2 => 3, 3 => 1)
+        R = U1Space(3 => 1)
+        rng = MersenneTwister(909)
+        H_gpu = adapt(CuVecF32, _make_nnn_ham_cpu(rng, L, P, Float32))
+        ψ_gpu = adapt(CuVecF32, FiniteMPS(randn, Float32, L, P, D; right = R))
+        envs_mem = environments(ψ_gpu, H_gpu, ψ_gpu; storage = MemoryStorage())
+        envs_host = environments(ψ_gpu, H_gpu, ψ_gpu; storage = HostEnvStorage())
+
+        gl_ref = MPSKit.leftenv(envs_mem, 3, ψ_gpu)
+        gl_live = @inferred MPSKit.leftenv(envs_host, 3, ψ_gpu)
+        ctx = CUDA.context()
+        cid = ext_cuda._gemm_ctx_id(ctx)
+        a1, a2 = ext_cuda._checkout_alloc_pair!(ext_cuda._EXCI_ALLOC_POOL, ext_cuda._EXCI_ALLOC_LOCK, cid, CUDA.DeviceMemory)
+        ext_cuda._checkin_alloc_pair!(ext_cuda._EXCI_ALLOC_POOL, ext_cuda._EXCI_ALLOC_LOCK, ctx, cid, CUDA.DeviceMemory, a1, a2)
+        @test !isempty(ext_cuda._EXCI_ALLOC_POOL)
+        @test !isempty(ext_cuda._HOST_ENV_DEV_CACHES)
+
+        ext_cuda._reclaim_for_gpu_oom!(; include_shared_caches = false)
+        @test isempty(ext_cuda._EXCI_ALLOC_POOL)
+        @test !isempty(ext_cuda._HOST_ENV_DEV_CACHES)
+        @test norm(gl_live - gl_ref) ≤ 1.0f-3 * max(1.0f0, norm(gl_ref))
+
+        # Test full OOM reclaim (including shared caches) also preserves active HostEnvStorage slots
+        a1, a2 = ext_cuda._checkout_alloc_pair!(ext_cuda._EXCI_ALLOC_POOL, ext_cuda._EXCI_ALLOC_LOCK, cid, CUDA.DeviceMemory)
+        ext_cuda._checkin_alloc_pair!(ext_cuda._EXCI_ALLOC_POOL, ext_cuda._EXCI_ALLOC_LOCK, ctx, cid, CUDA.DeviceMemory, a1, a2)
+        ext_cuda._reclaim_for_gpu_oom!(; include_shared_caches = true)
+        @test isempty(ext_cuda._EXCI_ALLOC_POOL)
+        @test !isempty(ext_cuda._HOST_ENV_DEV_CACHES)
+        @test norm(gl_live - gl_ref) ≤ 1.0f-3 * max(1.0f0, norm(gl_ref))
+
+        # Force eviction across varying bond spaces (sites 1..L) and verify unlocked commit matches MemoryStorage
+        for i in 1:L
+            gi = @inferred MPSKit.leftenv(envs_host, i, ψ_gpu)
+            gr = MPSKit.leftenv(envs_mem, i, ψ_gpu)
+            @test norm(gi - gr) ≤ 1.0f-3 * max(1.0f0, norm(gr))
+        end
+
+        # Verify `_to_device_like_tensor` matches raw copy and `_alloc_dev_tensor_oom` allocates matching space
+        DT = typeof(gl_live)
+        ht = envs_host.GLs[3]
+        t_raw = ext_cuda._to_device_like_tensor_raw(DT, ht)
+        t_wrap = ext_cuda._to_device_like_tensor(DT, ht)
+        @test norm(t_wrap - t_raw) == 0.0f0
+        t_alloc = ext_cuda._alloc_dev_tensor_oom(DT, space(ht))
+        @test space(t_alloc) == space(ht)
+        MPSKit._free_temp_gpu_tensor!(t_alloc)
+        MPSKit._free_temp_gpu_tensor!(t_raw)
+        MPSKit._free_temp_gpu_tensor!(t_wrap)
+
+        # Verify `_set_dev_slot!` and `_zero_dev_slot!` via unlocked `_acquire_dev_dst!`
+        gl_set = MPSKit._set_dev_slot!(envs_host.storage, envs_host.GLs, 3, gl_ref)
+        @test norm(gl_set - gl_ref) ≤ 1.0f-3 * max(1.0f0, norm(gl_ref))
+        z_slot = MPSKit._zero_dev_slot!(envs_host.storage, envs_host.GLs, 4, DT)
+        @test norm(z_slot) == 0.0f0
+
+        # Verify `_is_oom_recoverable` respects OutOfGPUMemoryError and rejects unrelated errors
+        @test !ext_cuda._is_oom_recoverable(ErrorException("boom"))
+        @test ext_cuda._is_oom_recoverable(CUDA.OutOfGPUMemoryError(1))
+
+        # Verify cache epoch bumps on invalidation / clear
+        cache_gl = ext_cuda._get_dev_cache(envs_host.GLs, DT)
+        ep0 = cache_gl.epoch
+        ext_cuda._invalidate_host_env_dev_slot_slow!(envs_host.GLs, 3)
+        @test cache_gl.epoch > ep0
+        ep1 = cache_gl.epoch
+        compact_environments!(envs_host; force = true)
+        @test cache_gl.cleared && cache_gl.epoch > ep1
+        MPSKit.reclaim_gpu_caches!()
+        @test isempty(ext_cuda._HOST_ENV_DEV_CACHES)
+    end
 end
