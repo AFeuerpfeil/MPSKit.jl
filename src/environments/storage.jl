@@ -40,7 +40,7 @@ function (r::ReleaseMmap)(_)
 end
 
 """
-    MmapStorage(undef, n::Integer; dir = Defaults.envdir())
+    MmapStorage(undef, n::Integer; dir = Defaults.envdir(), preallocate::Bool = false)
 
 Byte vector of length `n` that is backed by a memory-mapped scratch file in `dir`, rather than by
 Julia's heap. This serves as the storage type of a `TensorOperations.BufferAllocator`, such that
@@ -51,6 +51,11 @@ The file is removed immediately after mapping it: the mapping remains valid, and
 reclaimed once the mapping is released. Mappings are reference counted: a mapping is only released
 once neither the `MmapStorage` nor any of the arrays carved out of it are alive, such that these
 arrays can safely outlive the storage.
+
+When `preallocate = true`, disk blocks are reserved eagerly via `posix_fallocate` on Linux (falling
+back to `truncate` plus an available-space check on filesystems that do not support it), raising a
+catchable `SystemError` if the filesystem is out of space rather than failing later with `SIGBUS`
+when writing through the mapping.
 
 !!! note
     This requires Julia 1.11 or later on a Unix system, and throws an `ArgumentError` elsewhere.
@@ -63,7 +68,73 @@ struct MmapStorage <: DenseVector{UInt8}
     handle::Union{Nothing, MmapHandle} # `nothing` for empty storage, which has no mapping
 end
 
-function MmapStorage(::UndefInitializer, n::Integer; dir::AbstractString = Defaults.envdir())
+function _disk_available_bytes(dir::AbstractString)::UInt64
+    p = abspath(String(dir))
+    while !ispath(p)
+        parent = dirname(p)
+        parent == p && break
+        p = parent
+    end
+    return try
+        UInt64(Base.Filesystem.diskstat(p).available)
+    catch
+        typemax(UInt64)
+    end
+end
+
+# whether `err` signals a full file system (`Base.IOError` codes are negated `errno`s)
+_is_enospc(err::SystemError) = err.errnum == Libc.ENOSPC
+_is_enospc(err::Base.IOError) = err.code == -Libc.ENOSPC
+_is_enospc(_) = false
+
+@static if Sys.islinux()
+    # `posix_fallocate` returns the error code rather than setting `errno`, and is retried when
+    # interrupted by a signal (e.g. from the profiler). `off_t` is only 64 bits wide on 64-bit
+    # systems, so 32-bit systems call the large-file variant.
+    function _posix_fallocate(fd::RawFD, n::Int)::Cint
+        while true
+            rc = @static if Sys.WORD_SIZE == 64
+                ccall(:posix_fallocate, Cint, (RawFD, Int64, Int64), fd, Int64(0), Int64(n))
+            else
+                ccall(:posix_fallocate64, Cint, (RawFD, Int64, Int64), fd, Int64(0), Int64(n))
+            end
+            rc == Libc.EINTR || return rc
+        end
+    end
+end
+
+function _reserve_scratch_file!(io::IOStream, n::Int, dir::AbstractString, preallocate::Bool)
+    if preallocate && n > 0
+        @static if Sys.islinux()
+            rc = _posix_fallocate(_rawfd(fd(io)), n)
+            if rc == 0
+                return nothing
+                # glibc emulates `posix_fallocate` with `pwrite` where the file system does not
+                # support `fallocate` (`EOPNOTSUPP`), so this mainly catches `ENOSYS`/`EINVAL`,
+                # or other C libraries
+            elseif rc == Libc.EOPNOTSUPP || rc == Libc.ENOSYS || rc == Libc.EINVAL
+                _disk_available_bytes(dir) < UInt64(n) &&
+                    throw(SystemError("posix_fallocate", Libc.ENOSPC))
+                truncate(io, n)
+                return nothing
+            else
+                throw(SystemError("posix_fallocate", rc))
+            end
+        else
+            _disk_available_bytes(dir) < UInt64(n) &&
+                throw(SystemError("mmap preallocate", Libc.ENOSPC))
+            truncate(io, n)
+            return nothing
+        end
+    end
+    truncate(io, n)
+    return nothing
+end
+
+function MmapStorage(
+        ::UndefInitializer, n::Integer;
+        dir::AbstractString = Defaults.envdir(), preallocate::Bool = false
+    )
     REFCOUNTED_MMAP || throw(
         ArgumentError("memory-mapped storage requires Julia 1.11 or later on a Unix system")
     )
@@ -73,7 +144,7 @@ function MmapStorage(::UndefInitializer, n::Integer; dir::AbstractString = Defau
         isdir(dir) || mkpath(dir)
         path, io = mktemp(dir; cleanup = false) # removed right below
         ptr = try
-            truncate(io, n)
+            _reserve_scratch_file!(io, Int(n), dir, preallocate)
             p = ccall(
                 :jl_mmap, Ptr{Cvoid}, (Ptr{Cvoid}, Csize_t, Cint, Cint, RawFD, Int64),
                 C_NULL, n, Mmap.PROT_READ | Mmap.PROT_WRITE, Mmap.MAP_SHARED, _rawfd(fd(io)), 0
@@ -224,7 +295,9 @@ tensors into a single new buffer that is just large enough to hold them, and rel
 
 !!! warning
     The scratch files are sparse, so disk space is only claimed when data is written. If the file
-    system runs full at that point, the process is killed by a `SIGBUS`.
+    system runs full at that point, the process is killed by a `SIGBUS`. Only the buffer that
+    [`compact!`](@ref MPSKit.compact!) moves the live tensors into has its disk space reserved up
+    front; the initial buffer, `similar`, and the buffers that `reserve!` grows into stay sparse.
 
 !!! warning
     Allocations and compactions are serialized by a lock, but tensors must not be in use while
@@ -269,10 +342,20 @@ function warn_scratch_failure(dir, err)
     return nothing
 end
 
-function mmap_allocator(dir::String, sizehint::Integer)
+function warn_compact_skipped(dir, required::Integer, available::Integer, err = nothing)
+    if isnothing(err)
+        @warn "skipping environment compaction in $(repr(dir)): need $(Base.format_bytes(required)) but only $(Base.format_bytes(available)) available; keeping existing tensors intact" _id = (:mpskit_compact_enospc, String(dir)) maxlog = 1
+    else
+        @warn "skipping environment compaction in $(repr(dir)): could not create a new scratch file ($(Base.format_bytes(required)) needed); keeping existing tensors intact" exception = err _id = (:mpskit_compact_failed, String(dir)) maxlog = 1
+    end
+    return nothing
+end
+
+function mmap_allocator(dir::String, sizehint::Integer; preallocate::Bool = false)
     buffer = BufferAllocator{MmapStorage}() # empty, does not create a mapping
     # replace the storage even if empty, such that it grows within `dir`
-    buffer.buffer = MmapStorage(undef, iszero(sizehint) ? 0 : TensorOperations._buffersz(sizehint); dir)
+    sz = iszero(sizehint) ? 0 : TensorOperations._buffersz(sizehint)
+    buffer.buffer = MmapStorage(undef, sz; dir, preallocate)
     return buffer
 end
 
@@ -638,6 +721,13 @@ to compact unconditionally.
 
 Returns whether a compaction took place. For [`MemoryStorage`](@ref) this is a no-op.
 
+The disk space of the new buffer is reserved up front, after releasing the retired buffer. If the
+file system does not have enough space, or the new buffer cannot be created with `fallback = true`
+(see [`DiskStorage`](@ref)), the compaction is skipped with a warning and `false` is returned,
+leaving all tensors where they are. Only when there is no buffer yet to keep the tensors in does
+`fallback = true` keep them on the heap instead. With `fallback = false`, errors other than a full
+file system are rethrown, as is a full file system when there is no buffer yet.
+
 !!! note
     Tensors that were obtained from `storage` but are not included in `slots` are not moved to
     the new buffer. They remain valid, but keep their old buffer, and thus its disk space, alive
@@ -691,10 +781,87 @@ function compact!(storage::HostEnvStorage, slots; kwargs...)
     return compact!(storage.backing, slots_vec; kwargs...)
 end
 
+# Relocate a single compactable block `b` into `newbuffer`, deduplicating shared data vectors
+# while preserving distinct spaces for tensors that alias the same underlying `Vector`.
+function _relocate_block!(
+        moved::IdDict{Any, Any}, newbuffer::BufferAllocator{MmapStorage},
+        b::HostTensorMap{T}
+    ) where {T}
+    existing = get(moved, b.data, nothing)
+    if existing !== nothing
+        b′ = existing::HostTensorMap{T}
+        if space(b′) == space(b)
+            return b′, 0
+        end
+        TT = tensormaptype(spacetype(b), numout(b), numin(b), typeof(b′.data))
+        return TT(b′.data, space(b)), 0
+    end
+    b′ = TensorOperations.tensoralloc(typeof(b), space(b), Val(true), newbuffer)
+    copy!(b′, b)
+    moved[b.data] = b′
+    moved[b′.data] = b′
+    return b′, data_bytes(b′)
+end
+
+# the free disk space that `compact!` wants beyond the new buffer before collecting garbage
+_compact_headroom(required::Int) = max(64 * 1024 * 1024, required ÷ 10)
+
+# A previously retired buffer, handed out of `storage.lock` by `compact!` to be released
+mutable struct RetiredRelease
+    retired::Union{Nothing, BufferAllocator{MmapStorage}}
+    const required::Int
+end
+
+# Drop the retired buffer and collect garbage, such that `ReleaseMmap` unmaps it, and its unlinked
+# scratch file gives back its blocks. This must not run under `storage.lock`: a held
+# `ReentrantLock` disables finalizers, which would defer the `munmap` until the lock is released.
+@noinline function release_scratch_space!(r::RetiredRelease, dir::String)
+    r.retired = nothing
+    GC.gc(false)
+    if _disk_available_bytes(dir) < UInt64(r.required) + UInt64(_compact_headroom(r.required))
+        GC.gc(true)
+    end
+    return nothing
+end
+
+# Skip a compaction whose new buffer cannot be created, keeping the tensors where they are, when
+# the disk is full or `fallback` is set; without a buffer to keep them in, `fallback` keeps them on
+# the heap. Returns `nothing` when the caller has to (re)throw `err`.
+function compact_skipped!(storage::DiskStorage, err, required, available, inside, live)
+    if length(storage.buffer) > 0
+        if _is_enospc(err)
+            warn_compact_skipped(storage.dir, required, available)
+        elseif storage.fallback
+            warn_compact_skipped(storage.dir, required, available, err)
+        else
+            return nothing
+        end
+        storage.live_bytes = inside
+        return false
+    elseif storage.fallback
+        warn_scratch_failure(storage.dir, err)
+        storage.failed = true
+        storage.live_bytes = live
+        return false
+    end
+    return nothing
+end
+
 function compact!(storage::DiskStorage, slots; force::Bool = false)
+    slots = collect(slots) # traversed several times
+    # The retired buffer is released, and garbage is collected, outside of the lock, at most once.
+    # The decision is then taken anew, as other tasks may have changed `storage` in the meantime.
+    r = compact_step!(storage, slots, force, true)
+    r isa Bool && return r
+    release_scratch_space!(r, storage.dir)
+    return compact_step!(storage, slots, force, false)::Bool
+end
+
+# One locked attempt at compacting `storage`: returns whether a compaction took place, or, if
+# `may_unlock`, a `RetiredRelease` when space has to be released outside of the lock first.
+function compact_step!(storage::DiskStorage, slots, force::Bool, may_unlock::Bool)
     return lock(storage) do
         buffer = storage.buffer
-        slots = collect(slots) # traversed twice
 
         # the live tensors, and how much of the buffer they take up
         live = 0
@@ -733,42 +900,67 @@ function compact!(storage::DiskStorage, slots; force::Bool = false)
             return false
         end
 
-        # move all live tensors to a new buffer
+        # Release the previously retired mapping BEFORE allocating `newbuffer`, such that its
+        # unlinked scratch file gives back its blocks first. This happens outside of the lock (see
+        # `release_scratch_space!`), as does collecting garbage when the disk is running full.
+        required = iszero(live) ? 0 : Int(TensorOperations._buffersz(live))
+        avail = typemax(UInt64)
+        if required > 0
+            avail = _disk_available_bytes(storage.dir)
+            short = avail < UInt64(required) + UInt64(_compact_headroom(required))
+            if may_unlock && (!isnothing(storage.retired) || short)
+                r = RetiredRelease(storage.retired, required)
+                storage.retired = nothing
+                return r
+            end
+        end
+        # only still set if another task compacted while the lock was released, or if `live == 0`
+        storage.retired = nothing
+        if avail < UInt64(required)
+            err = SystemError("mmap preallocate", Libc.ENOSPC)
+            res = compact_skipped!(storage, err, required, avail, inside, live)
+            isnothing(res) && throw(err)
+            return res
+        end
+
+        # move all live tensors to a new buffer, preallocating blocks so ENOSPC raises a catchable
+        # SystemError here rather than SIGBUS mid-copy
         newbuffer = try
-            mmap_allocator(storage.dir, live)
+            mmap_allocator(storage.dir, live; preallocate = true)
         catch err
-            (storage.fallback && err isa Union{SystemError, Base.IOError}) || rethrow()
-            warn_scratch_failure(storage.dir, err)
-            storage.failed = true
-            return false
+            err isa Union{SystemError, Base.IOError} || rethrow()
+            res = compact_skipped!(
+                storage, err, required, _disk_available_bytes(storage.dir), inside, live
+            )
+            isnothing(res) && rethrow()
+            return res
         end
         # data => relocated block, also for the new data, as block tensors may occur repeatedly
         moved = IdDict{Any, Any}()
         nbytes = 0
-        function relocate(b)
-            b′ = get!(moved, b.data) do
-                b′ = TensorOperations.tensoralloc(typeof(b), space(b), Val(true), newbuffer)
-                copy!(b′, b)
-                moved[b′.data] = b′
-                nbytes += data_bytes(b′)
-                return b′
-            end
-            space(b′) == space(b) && return b′
-            # tensors that share their data, but not their space
-            TT = tensormaptype(spacetype(b), numout(b), numin(b), typeof(b′.data))
-            return TT(b′.data, space(b))
-        end
         for (container, key) in slots
             t = container[key]
             if t isa TensorMap
-                iscompactable(t) && (container[key] = relocate(t))
+                if iscompactable(t)
+                    t′, added = _relocate_block!(moved, newbuffer, t)
+                    container[key] = t′
+                    nbytes += added
+                end
             elseif t isa JordanMPOTensor
                 for (I, b) in nonzero_pairs(t.tensors)
-                    iscompactable(b) && (t.tensors[I] = relocate(b))
+                    if iscompactable(b)
+                        b′, added = _relocate_block!(moved, newbuffer, b)
+                        t.tensors[I] = b′
+                        nbytes += added
+                    end
                 end
             elseif t isa AbstractBlockTensorMap
                 for (I, b) in nonzero_pairs(t)
-                    iscompactable(b) && (t[I] = relocate(b))
+                    if iscompactable(b)
+                        b′, added = _relocate_block!(moved, newbuffer, b)
+                        t[I] = b′
+                        nbytes += added
+                    end
                 end
             end
         end

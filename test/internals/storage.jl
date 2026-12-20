@@ -51,6 +51,30 @@ end
     return handle, alive, valid
 end
 
+# a storage whose retired buffer is the mapping `h1`, which nothing else refers to
+@noinline function storage_with_retired_buffer(dir, TT, space, nbytes)
+    s = DiskStorage(; dir, sizehint = nbytes + 64)
+    xs = [randn!(allocate_tensor(s, TT, space))]
+    h1 = s.buffer.buffer.handle
+    compact!(s, tensor_slots(xs); force = true)
+    @assert s.retired.buffer.handle === h1 && !any(t -> inbuffer(t, s.retired), xs)
+    return s, xs, h1
+end
+
+# Run `f()` while the free disk space of a scratch directory is reported as `available(dir)`, by
+# temporarily adding a more specific method for `String` directories, which is removed afterwards.
+const DISK_AVAILABLE = Ref{Any}(nothing)
+function with_disk_available(f, available)
+    DISK_AVAILABLE[] = available
+    Core.eval(MPSKit, :(_disk_available_bytes(dir::String) = UInt64($DISK_AVAILABLE[](dir))))
+    try
+        return Base.invokelatest(f)
+    finally
+        Base.delete_method(which(MPSKit._disk_available_bytes, (String,)))
+        DISK_AVAILABLE[] = nothing
+    end
+end
+
 const V_U1 = U1Space(0 => 3, 1 => 2, -1 => 2)
 const V_F = Vect[FermionParity ⊠ U1Irrep ⊠ SU2Irrep](
     (0, 0, 0) => 2, (1, 1, 1 // 2) => 1, (1, -1, 1 // 2) => 1, (0, 2, 0) => 1
@@ -90,6 +114,41 @@ else
         s0 = MmapStorage(undef, 0; dir)
         @test isempty(s0)
         @test similar(s0, 16) isa MmapStorage
+
+        # eager disk-block reservation via `preallocate = true`
+        sp = MmapStorage(undef, 4096; dir, preallocate = true)
+        @test sp isa MmapStorage && length(sp) == 4096 && isempty(readdir(dir))
+        sp[1] = 0x2a
+        sp[end] = 0x7f
+        @test sp[1] == 0x2a && sp[end] == 0x7f
+        @test isempty(MmapStorage(undef, 0; dir, preallocate = true))
+        # Only on file systems that reject a file this large up front (`EFBIG`/`ENOSPC`): others,
+        # such as XFS, or `posix_fallocate` emulated through `pwrite`, could fill up the disk.
+        fstype = try
+            readchomp(`stat -f -c %T $dir`)
+        catch
+            ""
+        end
+        if Sys.islinux() && fstype in ("ext2/ext3", "tmpfs")
+            @test_throws SystemError MmapStorage(undef, typemax(Int64) ÷ 2; dir, preallocate = true)
+            @test isempty(readdir(dir)) # failed preallocation still cleans up scratch file
+        end
+
+        # `preallocate = true` reserves the disk blocks, while the default file stays sparse
+        if Sys.islinux() && fstype in ("ext2/ext3", "tmpfs")
+            n = 1 << 20
+            path, io = mktemp(dir)
+            MPSKit._reserve_scratch_file!(io, n, dir, true)
+            path0, io0 = mktemp(dir)
+            MPSKit._reserve_scratch_file!(io0, n, dir, false)
+            @test filesize(path) == n && filesize(path0) == n
+            @test stat(path).blocks * 512 ≥ n
+            @test stat(path0).blocks * 512 < n
+            close(io)
+            close(io0)
+            rm(path)
+            rm(path0)
+        end
 
         # the default directory comes from the environment
         withenv("MPSKIT_ENV_DIR" => dir) do
@@ -370,6 +429,106 @@ else
             @test W.scalars == scalars_before
             @test all(k -> !haskey(W.tensors, k), keys(scalars_before))
             @test all(b -> inbuffer(b, s.buffer), MPSKit.nonzero_values(W.tensors))
+        end
+
+        @testset "retired buffer released outside the lock before newbuffer allocation" begin
+            s, xs, h1 = storage_with_retired_buffer(dir, TT, space, nbytes)
+            @test (@atomic h1.refs) > 0
+            # (references to the retired mapping, whether `s` is locked) whenever the free disk
+            # space is queried; 64 MiB is enough for the new buffer, but less than the headroom,
+            # such that a full garbage collection is requested
+            seen = Tuple{Int, Bool}[]
+            ok = with_disk_available(
+                _ -> (push!(seen, ((@atomic h1.refs), islocked(s.lock))); UInt64(64 << 20))
+            ) do
+                compact!(s, tensor_slots(xs); force = true)
+            end
+            @test ok
+            @test first(seen)[1] > 0 && first(seen)[2] # still mapped when compaction starts
+            @test any(((_, locked),) -> !locked, seen) # garbage collected outside of the lock
+            # the last query precedes the allocation of the new buffer: the retired mapping must be
+            # released by then, which it is not when collecting garbage under the lock, as a held
+            # `ReentrantLock` defers finalizers
+            @test seen[end] == (0, true)
+            @test iszero(@atomic h1.refs)
+            @test all(t -> inbuffer(t, s.buffer), xs)
+        end
+
+        @testset "compact! skips or throws when the disk is full" begin
+            fdir = mktempdir() # of its own, as the warnings are only logged once per directory
+            # with a buffer to keep the tensors in, the compaction is skipped
+            s, xs, _ = storage_with_retired_buffer(fdir, TT, space, nbytes)
+            refs = copy.(xs)
+            old_buf = s.buffer
+            res = with_disk_available(_ -> UInt64(0)) do
+                @test_logs (:warn, r"need .* but only") compact!(s, tensor_slots(xs); force = true)
+            end
+            @test res === false
+            @test isnothing(s.retired) && s.buffer === old_buf && !s.failed
+            @test xs == refs && all(t -> inbuffer(t, old_buf), xs)
+
+            # without one, `fallback = false` throws, and `fallback = true` stays on the heap
+            for fallback in (false, true)
+                s = DiskStorage(; dir = fdir, threshold = typemax(Int), fallback)
+                ys = [randn!(allocate_tensor(s, TT, space))]
+                @test length(s.buffer) == 0
+                if fallback
+                    res = with_disk_available(_ -> UInt64(0)) do
+                        @test_logs (:warn, r"could not create a scratch file") compact!(
+                            s, tensor_slots(ys); force = true
+                        )
+                    end
+                    @test res === false && s.failed
+                else
+                    err = with_disk_available(_ -> UInt64(0)) do
+                        try
+                            compact!(s, tensor_slots(ys); force = true)
+                        catch e
+                            e
+                        end
+                    end
+                    @test err isa SystemError && err.errnum == Libc.ENOSPC
+                    @test !s.failed
+                end
+            end
+        end
+
+        @testset "unusable scratch directory: fallback = $fallback" for fallback in (true, false)
+            bad_dir = mktempdir()
+            s = DiskStorage(; dir = bad_dir, sizehint = 2 * nbytes + 64, fallback)
+            xs = [randn!(allocate_tensor(s, TT, space)) for _ in 1:2]
+            @test compact!(s, tensor_slots(xs); force = true)
+            @test !isnothing(s.retired)
+            refs = copy.(xs)
+            old_buf = s.buffer
+            # replace the directory by a regular file, such that no scratch file can be created in it
+            rm(bad_dir; recursive = true, force = true)
+            write(bad_dir, "blocker")
+            try
+                if fallback
+                    # not a full disk: skipped with a warning of its own
+                    res = @test_logs (:warn, r"could not create a new scratch file") begin
+                        compact!(s, tensor_slots(xs); force = true)
+                    end
+                    @test res === false
+                else
+                    # errors other than a full disk are rethrown
+                    err = try
+                        compact!(s, tensor_slots(xs); force = true)
+                    catch e
+                        e
+                    end
+                    @test err isa Union{SystemError, Base.IOError}
+                    @test !MPSKit._is_enospc(err)
+                end
+                @test isnothing(s.retired) # released before the allocation was attempted
+                @test s.buffer === old_buf
+                @test !s.failed
+                @test xs == refs
+                @test all(t -> inbuffer(t, old_buf), xs)
+            finally
+                rm(bad_dir; force = true)
+            end
         end
     end
 

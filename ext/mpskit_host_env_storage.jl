@@ -42,7 +42,9 @@ const _HOST_ENV_DEV_CACHES = Dict{Tuple{UInt, UInt, DataType}, Any}()
     end
 end
 
-function _clear_dev_slot_cache!(c::_DevSlotCache)::Nothing
+# Unlink the tensors of `c`, and free them unless `free = false`, which leaves them to the garbage
+# collector (for contexts that could not be synchronized).
+function _clear_dev_slot_cache!(c::_DevSlotCache; free::Bool = true)::Nothing
     v1, v2 = @lock c.lock begin
         a = c.val1
         b = c.val2
@@ -57,7 +59,7 @@ function _clear_dev_slot_cache!(c::_DevSlotCache)::Nothing
         c.cleared = true
         (a, b)
     end
-    (isnothing(v1) && isnothing(v2)) && return nothing
+    (free && !(isnothing(v1) && isnothing(v2))) || return nothing
     _cuda_ctx_isvalid(c.ctx) || return nothing
     _with_valid_ctx(c.ctx) do
         isnothing(v1) || MPSKit._free_temp_gpu_tensor!(v1)
@@ -626,6 +628,7 @@ function MPSKit._zero_dev_slot!(
 end
 
 function _clear_host_env_dev_caches_ext!(slots)::Nothing
+    CUDA.functional() && _is_gemm_capturing() && return nothing
     isempty(_HOST_ENV_DEV_CACHES) && return nothing
     ids = Set{UInt}()
     for (c, _) in slots
@@ -641,8 +644,18 @@ function _clear_host_env_dev_caches_ext!(slots)::Nothing
             end
         end
     end
+    isempty(evicted) && return nothing
+    ctxs = CUDA.CuContext[]
+    _collect_valid_ctxs!(ctxs, evicted)
+    synced = CUDA.CuContext[]
+    for ctx in ctxs
+        _sync_context!(ctx) && push!(synced, ctx)
+    end
+    # Only free the device tensors of contexts that synced, such that no pending kernel still uses
+    # them; caches on contexts that did not sync are only unlinked, and their tensors left to the
+    # garbage collector.
     for c in evicted
-        _clear_dev_slot_cache!(c)
+        _clear_dev_slot_cache!(c; free = any(==(c.ctx), synced))
     end
     return nothing
 end
