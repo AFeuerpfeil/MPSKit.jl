@@ -8,6 +8,8 @@ const _CuEnvBlockTensorMap = BlockTensorMap{<:_CuEnvTensorMap}
 const _CuEnvSparseBlockTensorMap = SparseBlockTensorMap{<:_CuEnvTensorMap}
 const _CuEnvTensor = Union{_CuEnvTensorMap, _CuEnvBlockTensorMap, _CuEnvSparseBlockTensorMap}
 
+# Maximum byte size for EACH individual pinned staging buffer (`pf_pinned` and `sync_pinned`
+# separately; up to ~2× per cache). Configurable via ENV["MPSKIT_HOST_ENV_MAX_PINNED_BYTES"].
 const _HOST_ENV_MAX_PINNED_BYTES_DEFAULT = 64 * 1024 * 1024
 # Internal test override: when >= 0, overrides ENV["MPSKIT_HOST_ENV_MAX_PINNED_BYTES"] and default.
 const _HOST_ENV_MAX_PINNED_BYTES_OVERRIDE = Ref{Int}(-1)
@@ -23,8 +25,12 @@ function _host_env_max_pinned_bytes()::Int
     return _HOST_ENV_MAX_PINNED_BYTES_DEFAULT
 end
 
-@inline _is_host_env_capturing()::Bool =
-    _is_gemm_capturing() || CUDA.CUDACore.is_capturing(CUDA.stream())
+@inline function _is_host_env_capturing()::Bool
+    st = CUDA.stream()
+    CUDA.CUDACore.is_capturing(st) && return true
+    ds = CUDA.default_stream()
+    return st != ds && CUDA.CUDACore.is_capturing(ds)
+end
 
 @inline _is_host_env_alloc_err(err)::Bool =
     err isa CUDA.CuError || err isa CUDA.OutOfGPUMemoryError || err isa OutOfMemoryError
@@ -156,15 +162,16 @@ function _unpack_host_bytes!(dst::BlockTensorMap, pinned::Vector{UInt8}, off::In
 end
 
 function _dma_h2d_bytes!(
-        dst::TensorMap{T}, pinned::Vector{UInt8}, off::Int, st::CUDA.CuStream, async::Bool
+        dst::TensorMap{T}, pinned::_PinnedHostBuf{UInt8}, off::Int, st::CUDA.CuStream, async::Bool
     )::Int where {T}
     dd = dst.data
     nb = length(dd) * sizeof(T)
     nb == 0 && return off
-    GC.@preserve dd pinned begin
+    pdata = pinned.data
+    GC.@preserve pinned pdata dd begin
         unsafe_copyto!(
             convert(CuPtr{UInt8}, pointer(dd)),
-            pointer(pinned, off),
+            pointer(pdata, off),
             nb;
             stream = st,
             async,
@@ -173,7 +180,7 @@ function _dma_h2d_bytes!(
     return off + nb
 end
 function _dma_h2d_bytes!(
-        dst::BlockTensorMap, pinned::Vector{UInt8}, off::Int, st::CUDA.CuStream, async::Bool
+        dst::BlockTensorMap, pinned::_PinnedHostBuf{UInt8}, off::Int, st::CUDA.CuStream, async::Bool
     )::Int
     dp = parent(dst)
     @inbounds for i in eachindex(dp)
@@ -184,14 +191,15 @@ function _dma_h2d_bytes!(
 end
 
 function _dma_d2h_bytes!(
-        pinned::Vector{UInt8}, off::Int, src::TensorMap{T}, st::CUDA.CuStream, async::Bool
+        pinned::_PinnedHostBuf{UInt8}, off::Int, src::TensorMap{T}, st::CUDA.CuStream, async::Bool
     )::Int where {T}
     sd = src.data
     nb = length(sd) * sizeof(T)
     nb == 0 && return off
-    GC.@preserve sd pinned begin
+    pdata = pinned.data
+    GC.@preserve pinned pdata sd begin
         unsafe_copyto!(
-            pointer(pinned, off),
+            pointer(pdata, off),
             convert(CuPtr{UInt8}, pointer(sd)),
             nb;
             stream = st,
@@ -201,7 +209,7 @@ function _dma_d2h_bytes!(
     return off + nb
 end
 function _dma_d2h_bytes!(
-        pinned::Vector{UInt8}, off::Int, src::BlockTensorMap, st::CUDA.CuStream, async::Bool
+        pinned::_PinnedHostBuf{UInt8}, off::Int, src::BlockTensorMap, st::CUDA.CuStream, async::Bool
     )::Int
     sp = parent(src)
     @inbounds for i in eachindex(sp)
@@ -303,9 +311,11 @@ function _sync_pf_events_locked!(
         ev = cache.pf_event
         if !isnothing(ev)
             if _cuda_ctx_isvalid(ev.ctx) && _cuda_ctx_isvalid(cache.ctx) && !_is_host_env_capturing()
-                _with_valid_ctx(cache.ctx) do
+                res = _with_valid_ctx(cache.ctx) do
                     CUDA.CUDACore.isdone(ev) || CUDA.synchronize(ev)
+                    return true
                 end
+                res === true || (ok = false)
             else
                 ok = false
             end
@@ -319,9 +329,11 @@ function _sync_pf_events_locked!(
         uev = cache.pf_use_event
         if !isnothing(uev)
             if _cuda_ctx_isvalid(uev.ctx) && _cuda_ctx_isvalid(cache.ctx) && !_is_host_env_capturing()
-                _with_valid_ctx(cache.ctx) do
+                res = _with_valid_ctx(cache.ctx) do
                     CUDA.CUDACore.isdone(uev) || CUDA.synchronize(uev)
+                    return true
                 end
+                res === true || (ok = false)
             else
                 ok = false
             end
@@ -463,7 +475,7 @@ function _copy_host_to_dev_sync_locked!(cache::_DevSlotCache, dst, src)
             if !isnothing(sp)
                 try
                     _pack_host_bytes!(sp.data, 1, src)
-                    _dma_h2d_bytes!(dst, sp.data, 1, CUDA.stream(), false)
+                    _dma_h2d_bytes!(dst, sp, 1, CUDA.stream(), false)
                     return dst
                 catch err
                     err isa InterruptException && rethrow()
@@ -493,7 +505,7 @@ function _copy_dev_to_host_sync_locked!(cache::_DevSlotCache, dst_host, src_dev)
             end
             if !isnothing(sp)
                 try
-                    _dma_d2h_bytes!(sp.data, 1, src_dev, CUDA.stream(), false)
+                    _dma_d2h_bytes!(sp, 1, src_dev, CUDA.stream(), false)
                     _unpack_host_bytes!(dst_host, sp.data, 1)
                     return dst_host
                 catch err
@@ -590,10 +602,12 @@ function _maybe_prefetch_next!(
                             target_pinned = isnothing(cand_pinned) ? cache.pf_pinned::_PinnedHostBuf{UInt8} : cand_pinned
                             old_val = isnothing(cand_val) ? nothing : cache.pf_val
                             old_pinned = isnothing(cand_pinned) ? nothing : cache.pf_pinned
-                            if !isnothing(old_val)
+                            free_v = (!isnothing(old_val) && old_val !== target_val) ? old_val : nothing
+                            free_p = (!isnothing(old_pinned) && old_pinned !== target_pinned) ? old_pinned : nothing
+                            if !isnothing(cand_val)
                                 cache.pf_val = target_val
                             end
-                            if !isnothing(old_pinned)
+                            if !isnothing(cand_pinned)
                                 cache.pf_pinned = target_pinned
                             end
                             try
@@ -603,22 +617,32 @@ function _maybe_prefetch_next!(
                                     CUDA.wait(cache.pf_use_event, copy_stream)
                                     cache.pf_need_use_wait = false
                                 end
-                                _dma_h2d_bytes!(target_val, target_pinned.data, 1, copy_stream, true)
+                                _dma_h2d_bytes!(target_val, target_pinned, 1, copy_stream, true)
                                 CUDA.record(ev, copy_stream)
                                 cache.pf_key = next_k
                                 cache.pf_busy = true
                                 cache.pf_pinned_busy = true
                                 cache.pf_launches += 1
                                 cache.epoch += UInt64(1)
-                                (old_val, old_pinned)
+                                (free_v, free_p)
                             catch err
                                 err isa InterruptException && rethrow()
                                 _is_host_env_alloc_err(err) || rethrow()
-                                _sync_host_env_copy_stream!(cache.ctx)
+                                synced_cs = _sync_host_env_copy_stream!(cache.ctx)
                                 cache.pf_key = 0
-                                cache.pf_busy = false
-                                cache.pf_pinned_busy = false
-                                (old_val, old_pinned)
+                                if synced_cs
+                                    cache.pf_busy = false
+                                    cache.pf_pinned_busy = false
+                                    (free_v, free_p)
+                                else
+                                    # Copy stream could not be synced; unlink buffers and let GC reclaim.
+                                    cache.pf_val = nothing
+                                    cache.pf_pinned = nothing
+                                    cache.pf_busy = false
+                                    cache.pf_pinned_busy = false
+                                    cache.pf_need_use_wait = false
+                                    (nothing, nothing)
+                                end
                             end
                         end
                     end
@@ -1140,7 +1164,7 @@ function MPSKit._set_dev_slot!(
                 (nothing, pf_old)
             end
         end
-        isnothing(pf_free) || MPSKit._free_temp_gpu_tensor!(pf_free)
+        (!isnothing(pf_free) && pf_free !== x_dev) && MPSKit._free_temp_gpu_tensor!(pf_free)
         res = if !isnothing(hit)
             hit::DT
         else
@@ -1170,8 +1194,9 @@ function MPSKit._set_dev_slot!(
                 c, tf = _put_dev_slot_locked!(cache, k, dst)
                 (c, tf, pfo)
             end
-            isnothing(to_free2) || MPSKit._free_temp_gpu_tensor!(to_free2)
-            isnothing(pf_free2) || MPSKit._free_temp_gpu_tensor!(pf_free2)
+            (!isnothing(to_free2) && to_free2 !== x_dev) && MPSKit._free_temp_gpu_tensor!(to_free2)
+            (!isnothing(pf_free2) && pf_free2 !== x_dev && pf_free2 !== to_free2) &&
+                MPSKit._free_temp_gpu_tensor!(pf_free2)
             committed
         end
         return res::DT

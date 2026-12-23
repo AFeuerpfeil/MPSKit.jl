@@ -616,7 +616,22 @@ end
         @test cache_gl2.pf_key == 0
         @test norm(MPSKit.leftenv(envs_host, 6, ψ_gpu)) == 0.0f0
 
-        # 4c. Hazard invalidation: _invalidate_host_env_dev_slot_slow! cancels pending prefetch
+        # 4c. Hazard invalidation: update_slot! cancels pending prefetch for k+1 and writes through via sync_pinned
+        MPSKit.leftenv(envs_host, 1, ψ_gpu)
+        MPSKit.leftenv(envs_host, 2, ψ_gpu)
+        @test cache_gl2.pf_key == 3
+        gl2_cur = MPSKit.leftenv(envs_host, 2, ψ_gpu)
+        T_upd = MPSKit.TransferMatrix(ψ_gpu.AL[2], O_gpu[2], ψ_gpu.AL[2])
+        gl3_upd = MPSKit.update_slot!(envs_host.storage, envs_host.GLs, 3, flip(T_upd), gl2_cur)
+        gl3_upd_ref = Array(gl3_upd.data)
+        @test cache_gl2.pf_key == 0
+        @test !isnothing(cache_gl2.sync_pinned)
+        @test Array(MPSKit.leftenv(envs_host, 3, ψ_gpu).data) == gl3_upd_ref
+        # Restore slot 3 to x_new so subsequent reads stay consistent
+        MPSKit.setslot!(envs_host.storage, envs_host.GLs, 3, x_new)
+        @test Array(MPSKit.leftenv(envs_host, 3, ψ_gpu).data) == x_new_ref
+
+        # 4d. Hazard invalidation: _invalidate_host_env_dev_slot_slow! cancels pending prefetch
         MPSKit.leftenv(envs_host, 1, ψ_gpu)
         MPSKit.leftenv(envs_host, 2, ψ_gpu)
         @test cache_gl2.pf_key == 3
@@ -653,21 +668,32 @@ end
         @test cache_mt.pf_launches == 0
         @test cache_mt.pf_hits == 0
 
-        # 7. compact! and reclaim_gpu_caches! drain copy stream & free pf_val + pinned buffers
+        # 7a. Repopulate active in-flight prefetch + sync_pinned, then verify compact! drains & frees both
+        compact_environments!(envs_host; force = true)
+        MPSKit.leftenv(envs_host, 1, ψ_gpu)
+        MPSKit.leftenv(envs_host, 2, ψ_gpu)
+        cache_cmp = ext_cuda._get_dev_cache(envs_host.GLs, DT)
+        @test cache_cmp.pf_key == 3
+        @test !isnothing(cache_cmp.pf_val)
+        @test !isnothing(cache_cmp.pf_pinned)
+        @test !isnothing(cache_cmp.sync_pinned)
         compact_environments!(envs_host; force = true)
         @test isempty(ext_cuda._HOST_ENV_DEV_CACHES)
-        @test isnothing(cache_mt.pf_val)
-        @test isnothing(cache_mt.pf_pinned)
-        @test isnothing(cache_mt.sync_pinned)
-        @test !cache_mt.pf_busy
-        @test !cache_mt.pf_pinned_busy
-        @test !cache_mt.pf_need_use_wait
+        @test isnothing(cache_cmp.pf_val)
+        @test isnothing(cache_cmp.pf_pinned)
+        @test isnothing(cache_cmp.sync_pinned)
+        @test !cache_cmp.pf_busy
+        @test !cache_cmp.pf_pinned_busy
+        @test !cache_cmp.pf_need_use_wait
 
-        # Repopulate and test reclaim_gpu_caches! path as well
+        # 7b. Repopulate active in-flight prefetch + sync_pinned, then verify reclaim_gpu_caches! drains & frees both
         MPSKit.leftenv(envs_host, 1, ψ_gpu)
         MPSKit.leftenv(envs_host, 2, ψ_gpu)
         cache_rec = ext_cuda._get_dev_cache(envs_host.GLs, DT)
+        @test cache_rec.pf_key == 3
+        @test !isnothing(cache_rec.pf_val)
         @test !isnothing(cache_rec.pf_pinned)
+        @test !isnothing(cache_rec.sync_pinned)
         MPSKit.reclaim_gpu_caches!()
         @test isempty(ext_cuda._HOST_ENV_DEV_CACHES)
         @test isnothing(cache_rec.pf_val)
