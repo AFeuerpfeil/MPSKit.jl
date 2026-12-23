@@ -706,7 +706,8 @@ function _tiered_orth_impl!(t::TensorMap{T, S, N₁, N₂, <:CuVector{T}}, out, 
         return F1, F2
     end
     dev_id = _gemm_device_id(t.data)
-    prefer_f32_chol = _gpu_prefer_f32_first_qr(alg, real(T), dev_id)
+    input_aliased = out !== nothing && (IS_LQ ? F2.data : F1.data) === t.data
+    prefer_f32_chol = !input_aliased && _gpu_prefer_f32_first_qr(alg, real(T), dev_id)
     use_f64_chol = alg.promote_f64 && real(T) === Float32 && !prefer_f32_chol
     cond_tol = real(T) === Float32 ? 1.0e-3 : 1.0e-7
     skip_pass2_tol = real(T) === Float64 ? 0.8 : Inf

@@ -908,7 +908,7 @@ if CUDA.functional()
             end
 
             # Simulated low-FP64 GPU: rank-2-like ill-conditioned block triggers F64 escalation
-            # (singular values [1, 1e-8, 0, ...])
+            # (singular values [1, 1e-6, 0, ...])
             W_r2 = ComplexSpace(64) ← ComplexSpace(64)
             for T in (Float32, ComplexF32)
                 T64 = T <: Complex ? ComplexF64 : Float64
@@ -923,6 +923,46 @@ if CUDA.functional()
                 @test norm(Uh' * Uh - id(domain(Uh))) <= 1.0e-5
                 @test norm(Vhh * Vhh' - id(codomain(Vhh))) <= 1.0e-5
                 @test norm(Uh * Sh * Vhh - t64) <= 1.0e-5 * max(norm(t64), 1.0)
+            end
+
+            # Simulated low-FP64 GPU: F32 Gram noise-floor tail guards for trunctol cutoff & error
+            W_tail = ComplexSpace(64) ← ComplexSpace(64)
+            for T in (Float32, ComplexF32)
+                T64 = T <: Complex ? ComplexF64 : Float64
+                Q1 = Matrix(qr(randn(rng, T64, 64, 64)).Q)
+                Q2 = Matrix(qr(randn(rng, T64, 64, 64)).Q)
+
+                # Counterexample 1: σ = [1.0, 2e-4, 0...] with trunctol(atol = 1e-4) must keep rank 2
+                sv_cut = zeros(Float64, 64); sv_cut[1] = 1.0; sv_cut[2] = 2.0e-4
+                A_cut = T.(Q1 * Diagonal(sv_cut) * Q2')
+                t64_cut = TensorMap(T64.(vec(A_cut)), W_tail)
+                d_cut = TensorMap(CuVector{T}(vec(A_cut)), W_tail)
+                tr_cut = trunctol(; atol = 1.0e-4)
+                U_c, S_c, Vh_c, ϵ_c = svd_trunc!(copy(d_cut); alg = alg_adapt, trunc = tr_cut)
+                _, S_cref, _, ϵ_cref = svd_trunc!(copy(t64_cut); trunc = tr_cut)
+                svs_c = _svd_svs_sorted(_to_host_diag(S_c))
+                svs_cref = _svd_svs_sorted(S_cref)
+                @test length(svs_c) == 2 && length(svs_cref) == 2
+                @test isapprox(svs_c, svs_cref; rtol = 1.0e-3, atol = 1.0e-6)
+                @test abs(Float64(ϵ_c) - ϵ_cref) <= 1.0e-5
+
+                # Counterexample 2: σ = [1.0, 0.05, 1e-5, 1e-6...] with trunctol(atol = 1e-3)
+                # must report accurate truncation error matching F64 reference (not inflated ~1e-3)
+                sv_err = zeros(Float64, 64)
+                sv_err[1] = 1.0; sv_err[2] = 0.05
+                for j in 3:64
+                    sv_err[j] = 1.0e-5 * 10.0^(-(j - 3) / 10.0)
+                end
+                A_err = T.(Q1 * Diagonal(sv_err) * Q2')
+                t64_err = TensorMap(T64.(vec(A_err)), W_tail)
+                d_err = TensorMap(CuVector{T}(vec(A_err)), W_tail)
+                tr_err = trunctol(; atol = 1.0e-3)
+                U_e, S_e, Vh_e, ϵ_e = svd_trunc!(copy(d_err); alg = alg_adapt, trunc = tr_err)
+                _, S_eref, _, ϵ_eref = svd_trunc!(copy(t64_err); trunc = tr_err)
+                @test length(_svd_svs_sorted(_to_host_diag(S_e))) == 2
+                @test abs(Float64(ϵ_e) - ϵ_eref) <= 1.0e-5
+                @test norm(_to_host_tm(U_e)' * _to_host_tm(U_e) - id(domain(U_e))) <= 1.0e-5
+                @test norm(_to_host_tm(Vh_e) * _to_host_tm(Vh_e)' - id(codomain(Vh_e))) <= 1.0e-5
             end
 
             # Simulated low-FP64 GPU: F32-first CholeskyQR2 escalates to F64 CholeskyQR2 on ill-conditioned QR/LQ

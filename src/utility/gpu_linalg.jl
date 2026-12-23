@@ -32,10 +32,10 @@ Tiered SVD algorithm for `CuArray`-backed `TensorMap`s (with CPU LAPACK fallback
     CholeskyQR2/Householder reorthogonalization run in on-device `Float64`/`ComplexF64`.
   - On low-FP64 GPUs (`gpu_fp32_to_fp64_ratio() >= 8`, e.g. T4/L4/L40S/B40/Ada) with
     `adaptive_f64 == true`, multi-sector or moderate blocks (`n_blocks >= 2 || max_dim <= 512`)
-    run native `Float32`/`ComplexF32` Gram first, and any individual sector that fails
-    or trips the condition guard (`σ_min / σ_max < max(cond_guard, sqrt(max(m, n) * eps(Float32)))`,
-    default `cond_guard = 1e-2` for `Float32`, `1e-6` for `Float64`) escalates to exact
-    `Float64` fallback.
+    run native `Float32`/`ComplexF32` Gram first. Any individual sector that fails,
+    trips the condition guard on kept modes, or has a discarded tail mode near the
+    `Float32` Gram noise floor escalates to on-device `Float64`/`ComplexF64` Gram
+    before falling back to Tier-3 exact SVD if needed.
   Set `promote_f64 = false` to disable all `Float64` promotion regardless of `adaptive_f64`.
   The runtime mode can also be overridden via `ENV["MPSKIT_GPU_FP64_MODE"]`
   (`"auto"`, `"always"`, or `"low_fp64"`).

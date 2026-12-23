@@ -370,7 +370,7 @@ function _MAK.svd_trunc!(t::TensorMap{T, S, N₁, N₂, <:CuVector{T}}, out, alg
     dev_id = _gemm_device_id(t.data)
     prefer_f32_gram = !isempty(tier2) && _gpu_prefer_f32_first_svd(salg, Tr, nb, max_tier2_dim, dev_id)
     use_f64_gram = salg.promote_f64 && Tr === Float32 && !prefer_f32_gram
-    f64_sc = ((use_f64_gram || prefer_f32_gram) && !isempty(tier2)) || (salg.promote_f64 && !isempty(tier3)) ?
+    f64_sc = (use_f64_gram && !isempty(tier2)) || (salg.promote_f64 && !isempty(tier3)) ?
         _checkout_svd_f64_scratch(_memory_type(t.data)) : nothing
     try
         for i in tier0; h_S[first(s_struct[sectors[i]])] = Tr(norm(block(t, sectors[i]))); end
@@ -386,19 +386,57 @@ function _MAK.svd_trunc!(t::TensorMap{T, S, N₁, N₂, <:CuVector{T}}, out, alg
         S_sv = TensorKit.SectorVector{Tr, TensorKit.sectortype(V_full), Vector{Tr}}(h_S, s_struct)
         inds = _MAK.findtruncated_svd(S_sv, trunc_strat)
         cond_tol = Float64(_svd_cond_guard(salg, Tr))
-        eps_gram = use_f64_gram ? eps(Float64) : Float64(eps(Tr))
+        has_trunc = !(trunc_strat isa _MAK.NoTruncation)
+        escalated_f64_gram = false
         while true
             any_fb = false
+            escalate_f64_gram = Int[]
             for i in tier2
                 exact_res[i] !== nothing && continue
                 d = descs[i]; c = sectors[i]; rs = s_struct[c]; smax = h_S[first(rs)]
+                is_f64_gram = eig_meta[i] !== nothing && eig_meta[i][1] === :f64
                 keep = _normalize_keep_idx(inds[c], d.minmn)
                 smin = isempty(keep) ? one(Tr) : minimum(j -> h_S[first(rs) + j - 1], keep)
-                cond_bad = !use_f64_gram && !isempty(keep) && (!(smax > zero(Tr)) || !(smin > zero(Tr)) || Float64(smin) / Float64(smax) < max(cond_tol, sqrt(Float64(max(d.m, d.n)) * eps_gram)))
-                if !info_ok[i] || cond_bad
+                gram_floor = is_f64_gram ? sqrt(Float64(max(d.m, d.n)) * eps(Float64)) :
+                    max(cond_tol, sqrt(Float64(max(d.m, d.n)) * Float64(eps(Tr))))
+                cond_bad = !is_f64_gram && !isempty(keep) &&
+                    (!(smax > zero(Tr)) || !(smin > zero(Tr)) || Float64(smin) / Float64(smax) < gram_floor)
+                if !cond_bad && prefer_f32_gram && !is_f64_gram && has_trunc && length(keep) < d.minmn
+                    # Guard discarded tail/cutoff against the F32 Gram noise floor so neither
+                    # trunctol rank cutoff nor truncation_error! is corrupted by squared κ(A).
+                    # Scan discarded modes from length(keep)+1:d.minmn (or s_next) when non-prefix keep.
+                    tail_idx = isempty(keep) ? 1 : (maximum(keep) + 1)
+                    if tail_idx <= d.minmn
+                        s_next = h_S[first(rs) + tail_idx - 1]
+                        if !(smax > zero(Tr)) || Float64(s_next) / Float64(smax) < 2.0 * gram_floor
+                            cond_bad = true
+                        end
+                    end
+                end
+                if prefer_f32_gram && !is_f64_gram && (!info_ok[i] || cond_bad)
+                    push!(escalate_f64_gram, i)
+                elseif !info_ok[i] || cond_bad
+                    f64_sc === nothing && salg.promote_f64 && (f64_sc = _checkout_svd_f64_scratch(_memory_type(t.data)))
                     res = _exact_fallback_block!(block(t, c), d, cpu_fb_thresh, salg.promote_f64, f64_sc)
                     exact_res[i] = res; copyto!(h_S, first(rs), res[3], 1, d.minmn); any_fb = true
                 end
+            end
+            if !isempty(escalate_f64_gram)
+                if escalated_f64_gram
+                    # `_run_tier2_gram_f64!` reuses `f64_sc.persist_alloc`; fall back to exact SVD
+                    # if a second escalation pass occurs so previously escalated F64 buffers stay valid.
+                    f64_sc === nothing && (f64_sc = _checkout_svd_f64_scratch(_memory_type(t.data)))
+                    for i in escalate_f64_gram
+                        d = descs[i]; c = sectors[i]; rs = s_struct[c]
+                        res = _exact_fallback_block!(block(t, c), d, cpu_fb_thresh, salg.promote_f64, f64_sc)
+                        exact_res[i] = res; copyto!(h_S, first(rs), res[3], 1, d.minmn)
+                    end
+                else
+                    f64_sc === nothing && (f64_sc = _checkout_svd_f64_scratch(_memory_type(t.data)))
+                    _run_tier2_gram_f64!(t, escalate_f64_gram, sectors, descs, s_struct, h_S, info_ok, eig_meta, tmp_allocs, f64_sc)
+                    escalated_f64_gram = true
+                end
+                any_fb = true
             end
             any_fb || break
             S_sv = TensorKit.SectorVector{Tr, TensorKit.sectortype(V_full), Vector{Tr}}(h_S, s_struct)
