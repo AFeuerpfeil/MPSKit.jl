@@ -6,7 +6,8 @@
 """
     TieredGPUSVD(; cpu_max_elems = 65536, cpu_total_max = 131072,
                    gram_max_dim = 1024, cond_guard = nothing,
-                   promote_f64 = true, tier1_promote_f64 = false) <: MatrixAlgebraKit.AbstractAlgorithm
+                   promote_f64 = true, tier1_promote_f64 = false,
+                   adaptive_f64 = true) <: MatrixAlgebraKit.AbstractAlgorithm
 
 Tiered SVD algorithm for `CuArray`-backed `TensorMap`s (with CPU LAPACK fallback):
 
@@ -24,11 +25,20 @@ Tiered SVD algorithm for `CuArray`-backed `TensorMap`s (with CPU LAPACK fallback
   forms the smaller Hermitian Gram matrix (`A Aᴴ` or `Aᴴ A`), eigendecomposes
   via `syevjBatched`/`heevjBatched` (`<= 32`), `cusolverDnXsyevBatched`, or
   `cusolverDnXsyevd`, truncates on host, and recovers the complementary factor.
-  When `promote_f64 == true` and `real(T) === Float32`, Gram formation,
-  eigensolve, and optional CholeskyQR2/Householder reorthogonalization run in
-  on-device `Float64`/`ComplexF64`. Otherwise, any sector with kept
-  `σ_min / σ_max < cond_guard` (default `1e-2` for `Float32`, `1e-6` for
-  `Float64`) falls back selectively to exact SVD.
+  When `promote_f64 == true` and `real(T) === Float32`:
+  - If `adaptive_f64 == false`, or the device has fast FP64 (e.g. V100/A100/H100/B200,
+    `gpu_fp32_to_fp64_ratio() < 8`), or the tensor is a single large block
+    (`n_blocks == 1 && max_dim > 512`), Gram formation, eigensolve, and optional
+    CholeskyQR2/Householder reorthogonalization run in on-device `Float64`/`ComplexF64`.
+  - On low-FP64 GPUs (`gpu_fp32_to_fp64_ratio() >= 8`, e.g. T4/L4/L40S/B40/Ada) with
+    `adaptive_f64 == true`, multi-sector or moderate blocks (`n_blocks >= 2 || max_dim <= 512`)
+    run native `Float32`/`ComplexF32` Gram first, and any individual sector that fails
+    or trips the condition guard (`σ_min / σ_max < max(cond_guard, sqrt(max(m, n) * eps(Float32)))`,
+    default `cond_guard = 1e-2` for `Float32`, `1e-6` for `Float64`) escalates to exact
+    `Float64` fallback.
+  Set `promote_f64 = false` to disable all `Float64` promotion regardless of `adaptive_f64`.
+  The runtime mode can also be overridden via `ENV["MPSKIT_GPU_FP64_MODE"]`
+  (`"auto"`, `"always"`, or `"low_fp64"`).
 - **Tier 3 fallback**: blocks exceeding `gram_max_dim` fall back to CPU LAPACK
   (small), `cusolverDnXgesvdp` (`promote_f64 == true`), or `MatrixAlgebraKit.Jacobi()`.
 """
@@ -39,6 +49,7 @@ struct TieredGPUSVD <: MatrixAlgebraKit.AbstractAlgorithm
     cond_guard::Union{Nothing, Float64}
     promote_f64::Bool
     tier1_promote_f64::Bool
+    adaptive_f64::Bool
     function TieredGPUSVD(;
             cpu_max_elems::Int = 65536,
             cpu_total_max::Int = 131072,
@@ -46,6 +57,7 @@ struct TieredGPUSVD <: MatrixAlgebraKit.AbstractAlgorithm
             cond_guard::Union{Nothing, Real} = nothing,
             promote_f64::Bool = true,
             tier1_promote_f64::Bool = false,
+            adaptive_f64::Bool = true,
         )
         cpu_max_elems >= 0 || throw(ArgumentError("cpu_max_elems must be >= 0, got $cpu_max_elems"))
         cpu_total_max >= 0 || throw(ArgumentError("cpu_total_max must be >= 0, got $cpu_total_max"))
@@ -54,14 +66,14 @@ struct TieredGPUSVD <: MatrixAlgebraKit.AbstractAlgorithm
         if cg !== nothing && !(cg >= 0.0 && isfinite(cg))
             throw(ArgumentError("cond_guard must be finite and >= 0 or nothing, got $cond_guard"))
         end
-        return new(cpu_max_elems, cpu_total_max, gram_max_dim, cg, promote_f64, tier1_promote_f64)
+        return new(cpu_max_elems, cpu_total_max, gram_max_dim, cg, promote_f64, tier1_promote_f64, adaptive_f64)
     end
 end
 
 """
     TieredGPUQR(; cpu_max_dim = 64, cpu_total_max = 131072,
                   use_cholesky_qr2 = true, positive = true,
-                  promote_f64 = true) <: MatrixAlgebraKit.AbstractAlgorithm
+                  promote_f64 = true, adaptive_f64 = true) <: MatrixAlgebraKit.AbstractAlgorithm
 
 Tiered QR/LQ orthogonalization algorithm for `CuArray`-backed `TensorMap`s
 (with CPU LAPACK fallback):
@@ -78,8 +90,13 @@ Tiered QR/LQ orthogonalization algorithm for `CuArray`-backed `TensorMap`s
 - **Tier 2 (Adaptive CholeskyQR / CholeskyQR2 on GPU)**: for well-conditioned tall
   (`m >= n`, QR) or wide (`m <= n`, LQ) blocks when `use_cholesky_qr2 == true`, runs
   1-pass (when well-conditioned) or 2-pass CholeskyQR directly on GPU using pooled
-  device/pinned scratch (promoted to on-device `Float64`/`ComplexF64` when
-  `promote_f64 == true` and `real(T) === Float32`).
+  device/pinned scratch. When `promote_f64 == true` and `real(T) === Float32`:
+  - If `adaptive_f64 == false` or the device has fast FP64 (`gpu_fp32_to_fp64_ratio() < 8`),
+    runs on-device `Float64`/`ComplexF64` CholeskyQR2 directly.
+  - On low-FP64 GPUs (`gpu_fp32_to_fp64_ratio() >= 8`) with `adaptive_f64 == true`,
+    tries native `Float32`/`ComplexF32` CholeskyQR2 first and escalates any failing
+    block to `Float64`/`ComplexF64` CholeskyQR2 before falling back to Tier 3.
+  Set `promote_f64 = false` to disable all `Float64` promotion regardless of `adaptive_f64`.
 - **Tier 3 fallback**: non-PD or ill-conditioned blocks fall back cleanly to
   CPU LAPACK (small) or `MatrixAlgebraKit.Householder(; positive)` (large).
 """
@@ -89,16 +106,18 @@ struct TieredGPUQR <: MatrixAlgebraKit.AbstractAlgorithm
     use_cholesky_qr2::Bool
     positive::Bool
     promote_f64::Bool
+    adaptive_f64::Bool
     function TieredGPUQR(;
             cpu_max_dim::Int = 64,
             cpu_total_max::Int = 131072,
             use_cholesky_qr2::Bool = true,
             positive::Bool = true,
             promote_f64::Bool = true,
+            adaptive_f64::Bool = true,
         )
         cpu_max_dim >= 0 || throw(ArgumentError("cpu_max_dim must be >= 0, got $cpu_max_dim"))
         cpu_total_max >= 0 || throw(ArgumentError("cpu_total_max must be >= 0, got $cpu_total_max"))
-        return new(cpu_max_dim, cpu_total_max, use_cholesky_qr2, positive, promote_f64)
+        return new(cpu_max_dim, cpu_total_max, use_cholesky_qr2, positive, promote_f64, adaptive_f64)
     end
 end
 
@@ -299,4 +318,17 @@ function reclaim_gpu_caches!(; include_pinned::Bool = false)::Nothing
     ext = Base.get_extension(@__MODULE__, :MPSKitCUDAExt)
     isnothing(ext) || ext.reclaim_gpu_caches!(; include_pinned)
     return nothing
+end
+
+"""
+    gpu_fp32_to_fp64_ratio()::Float64
+
+Return the active CUDA device's FP32-to-FP64 throughput ratio (`t_fp64 / t_fp32`),
+cached per physical device ID when `MPSKitCUDAExt` is loaded. Returns `1.0` when
+no CUDA extension or functional GPU is available.
+"""
+function gpu_fp32_to_fp64_ratio()::Float64
+    ext = Base.get_extension(@__MODULE__, :MPSKitCUDAExt)
+    isnothing(ext) && return 1.0
+    return ext.gpu_fp32_to_fp64_ratio()
 end

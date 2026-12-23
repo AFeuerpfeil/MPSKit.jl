@@ -705,16 +705,23 @@ function _tiered_orth_impl!(t::TensorMap{T, S, N₁, N₂, <:CuVector{T}}, out, 
         for i in large_idxs; c = sectors[i]; _fallback_orth_block!(block(F1, c), block(F2, c), block(t, c), alg, Val(IS_LQ)); end
         return F1, F2
     end
-    use_f64_chol = alg.promote_f64 && real(T) === Float32
+    dev_id = _gemm_device_id(t.data)
+    prefer_f32_chol = _gpu_prefer_f32_first_qr(alg, real(T), dev_id)
+    use_f64_chol = alg.promote_f64 && real(T) === Float32 && !prefer_f32_chol
     cond_tol = real(T) === Float32 ? 1.0e-3 : 1.0e-7
     skip_pass2_tol = real(T) === Float64 ? 0.8 : Inf
     qr_sc = _checkout_qr_scratch(_memory_type(t.data))
     try
         for i in large_idxs
             c = sectors[i]; A_c, F1_c, F2_c = block(t, c), block(F1, c), block(F2, c)
-            ok = use_f64_chol ?
-                _gpu_cholqr_block_f64!(F1_c, F2_c, A_c, qr_sc, Val(IS_LQ)) :
+            ok = if use_f64_chol
+                _gpu_cholqr_block_f64!(F1_c, F2_c, A_c, qr_sc, Val(IS_LQ))
+            elseif prefer_f32_chol
+                _gpu_cholqr_block_native!(F1_c, F2_c, A_c, qr_sc, cond_tol, skip_pass2_tol, Val(IS_LQ)) ||
+                    _gpu_cholqr_block_f64!(F1_c, F2_c, A_c, qr_sc, Val(IS_LQ))
+            else
                 _gpu_cholqr_block_native!(F1_c, F2_c, A_c, qr_sc, cond_tol, skip_pass2_tol, Val(IS_LQ))
+            end
             ok || _fallback_orth_block!(F1_c, F2_c, A_c, alg, Val(IS_LQ))
         end
     finally

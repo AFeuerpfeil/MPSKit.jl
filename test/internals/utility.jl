@@ -795,5 +795,17 @@ end
         n2_ref = sum(b -> Float64(norm(TensorMap(Float64.(b.data), space(b))))^2, nonzero_values(bt32)) * 1.0e50
         @test isfinite(n2_big)
         @test isapprox(n2_big, n2_ref; rtol = 1.0e-5)
+
+        # TieredGPUSVD / TieredGPUQR adaptive_f64 defaults & GPU FP64 ratio stub
+        s_def = MPSKit.TieredGPUSVD()
+        q_def = MPSKit.TieredGPUQR()
+        @test s_def.promote_f64 === true && s_def.adaptive_f64 === true
+        @test q_def.promote_f64 === true && q_def.adaptive_f64 === true
+        @test MPSKit.TieredGPUSVD(; adaptive_f64 = false).adaptive_f64 === false
+        @test MPSKit.TieredGPUQR(; adaptive_f64 = false).adaptive_f64 === false
+        @test MPSKit.TieredGPUSVD(; promote_f64 = false).promote_f64 === false
+        @test MPSKit.TieredGPUQR(; promote_f64 = false).promote_f64 === false
+        r_gpu = MPSKit.gpu_fp32_to_fp64_ratio()
+        @test r_gpu isa Float64 && isfinite(r_gpu) && r_gpu > 0.0
     end
 end

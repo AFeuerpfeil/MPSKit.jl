@@ -366,8 +366,11 @@ function _MAK.svd_trunc!(t::TensorMap{T, S, N₁, N₂, <:CuVector{T}}, out, alg
     eig_meta = fill!(Vector{Any}(undef, nb), nothing)
     exact_res = fill!(Vector{Any}(undef, nb), nothing)
     info_ok = trues(nb); tmp_allocs = Any[]
-    use_f64_gram = salg.promote_f64 && Tr === Float32
-    f64_sc = (use_f64_gram && !isempty(tier2)) || (salg.promote_f64 && !isempty(tier3)) ?
+    max_tier2_dim = isempty(tier2) ? 0 : maximum(i -> descs[i].minmn, tier2)
+    dev_id = _gemm_device_id(t.data)
+    prefer_f32_gram = !isempty(tier2) && _gpu_prefer_f32_first_svd(salg, Tr, nb, max_tier2_dim, dev_id)
+    use_f64_gram = salg.promote_f64 && Tr === Float32 && !prefer_f32_gram
+    f64_sc = ((use_f64_gram || prefer_f32_gram) && !isempty(tier2)) || (salg.promote_f64 && !isempty(tier3)) ?
         _checkout_svd_f64_scratch(_memory_type(t.data)) : nothing
     try
         for i in tier0; h_S[first(s_struct[sectors[i]])] = Tr(norm(block(t, sectors[i]))); end
