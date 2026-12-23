@@ -138,6 +138,8 @@ end
     @test TieredGPUSVD().cond_guard === nothing
     @test TieredGPUSVD().promote_f64 === true
     @test TieredGPUSVD().tier1_promote_f64 === false
+    @test TieredGPUSVD().adaptive_f64 === true
+    @test TieredGPUSVD(; adaptive_f64 = false).adaptive_f64 === false
     @test TieredGPUSVD(; tier1_promote_f64 = true).tier1_promote_f64 === true
     @test_throws ArgumentError TieredGPUSVD(; cpu_max_elems = -1)
     @test_throws ArgumentError TieredGPUSVD(; cpu_total_max = -1)
@@ -150,8 +152,12 @@ end
     @test TieredGPUQR().use_cholesky_qr2 === true
     @test TieredGPUQR().positive === true
     @test TieredGPUQR().promote_f64 === true
+    @test TieredGPUQR().adaptive_f64 === true
+    @test TieredGPUQR(; adaptive_f64 = false).adaptive_f64 === false
     @test_throws ArgumentError TieredGPUQR(; cpu_max_dim = -1)
     @test_throws ArgumentError TieredGPUQR(; cpu_total_max = -1)
+    @test MPSKit.gpu_fp32_to_fp64_ratio() isa Float64
+    @test isfinite(MPSKit.gpu_fp32_to_fp64_ratio()) && MPSKit.gpu_fp32_to_fp64_ratio() > 0.0
 
     # Zero method ambiguities involving TieredGPUSVD / TieredGPUQR
     ambs = Test.detect_ambiguities(MPSKit, MatrixAlgebraKit, TensorKit, BlockTensorKit)
@@ -818,5 +824,194 @@ if CUDA.functional()
             end
         ext._reclaim_host_scratch!()
         ext._reclaim_svd_params!()
+    end
+
+    @testset "CUDA: Runtime FP32/FP64 probe & adaptive low-FP64 F32-first escalation" begin
+        ext = Base.get_extension(MPSKit, :MPSKitCUDAExt)
+        rng = MersenneTwister(129)
+        dev_id = Int(CUDA.deviceid(CUDA.device()))
+
+        # Hardware probe returns a finite positive Float64 and caches consistently
+        ext._reset_gpu_fp64_probe_cache!()
+        r1 = MPSKit.gpu_fp32_to_fp64_ratio()
+        r2 = MPSKit.gpu_fp32_to_fp64_ratio()
+        @test r1 isa Float64 && isfinite(r1) && r1 > 0.0
+        @test r1 == r2
+        @test haskey(ext._GPU_FP64_RATIO_CACHE, dev_id)
+        @test ext._GPU_FP64_RATIO_CACHE[dev_id] == r1
+
+        # Env override validation & precedence
+        @test_throws ArgumentError ext._set_gpu_fp64_ratio_override!(0.0)
+        @test_throws ArgumentError ext._set_gpu_fp64_ratio_override!(NaN)
+        prev_env = get(ENV, "MPSKIT_GPU_FP64_MODE", nothing)
+        try
+            ENV["MPSKIT_GPU_FP64_MODE"] = "low_fp64"
+            @test MPSKit.gpu_fp32_to_fp64_ratio() == 64.0
+            @test ext._gpu_is_low_fp64(dev_id) === true
+            ENV["MPSKIT_GPU_FP64_MODE"] = "always"
+            @test MPSKit.gpu_fp32_to_fp64_ratio() == 1.0
+            @test ext._gpu_is_low_fp64(dev_id) === false
+            # Internal override takes precedence over ENV
+            ext._set_gpu_fp64_ratio_override!(32.0)
+            @test MPSKit.gpu_fp32_to_fp64_ratio() == 32.0
+            @test ext._gpu_is_low_fp64(dev_id) === true
+
+            # Clear internal override before testing fast-FP64 ENV mode
+            ext._set_gpu_fp64_ratio_override!(nothing)
+            ENV["MPSKIT_GPU_FP64_MODE"] = "always"
+            @test ext._gpu_prefer_f32_first_svd(TieredGPUSVD(), Float32, 4, 256, dev_id) === false
+            @test ext._gpu_prefer_f32_first_qr(TieredGPUQR(), Float32, dev_id) === false
+
+            # Re-enable low-FP64 override for policy & escalation tests
+            ext._set_gpu_fp64_ratio_override!(32.0)
+
+            # Policy predicates: fast-FP64, low-FP64, explicit promote_f64=false, adaptive_f64=false, huge single block
+            @test ext._gpu_prefer_f32_first_svd(TieredGPUSVD(), Float32, 4, 256, dev_id) === true
+            @test ext._gpu_prefer_f32_first_svd(TieredGPUSVD(), Float32, 1, 256, dev_id) === true
+            @test ext._gpu_prefer_f32_first_svd(TieredGPUSVD(), Float32, 1, 768, dev_id) === false
+            @test ext._gpu_prefer_f32_first_svd(TieredGPUSVD(), Float64, 4, 256, dev_id) === false
+            @test ext._gpu_prefer_f32_first_svd(TieredGPUSVD(; adaptive_f64 = false), Float32, 4, 256, dev_id) === false
+            @test ext._gpu_prefer_f32_first_svd(TieredGPUSVD(; promote_f64 = false), Float32, 4, 256, dev_id) === false
+            @test ext._gpu_prefer_f32_first_qr(TieredGPUQR(), Float32, dev_id) === true
+            @test ext._gpu_prefer_f32_first_qr(TieredGPUQR(), Float64, dev_id) === false
+            @test ext._gpu_prefer_f32_first_qr(TieredGPUQR(; adaptive_f64 = false), Float32, dev_id) === false
+            @test ext._gpu_prefer_f32_first_qr(TieredGPUQR(; promote_f64 = false), Float32, dev_id) === false
+
+            # Simulated low-FP64 GPU: F32-first Gram SVD + automatic per-block F64 escalation
+            # on ill-conditioned decay_1e8 multi-sector & single-block tensors (ortho & recon < 1e-5)
+            alg_adapt = TieredGPUSVD(; cpu_max_elems = 0, cpu_total_max = 0, gram_max_dim = 1024, adaptive_f64 = true)
+            alg_forced_f64 = TieredGPUSVD(; cpu_max_elems = 0, cpu_total_max = 0, gram_max_dim = 1024, adaptive_f64 = false)
+            P_u1 = U1Space(0 => 1, 1 => 1)
+            W_multi = (U1Space(-1 => 16, 0 => 36, 1 => 16) ⊗ P_u1) ← U1Space(-1 => 16, 0 => 36, 1 => 16)
+            for (lbl, Wspec) in (
+                    ("decay_1e8_tall", ComplexSpace(80) ← ComplexSpace(64)),
+                    ("decay_1e8_multi", W_multi),
+                )
+                for T in (Float32, ComplexF32)
+                    T64 = T <: Complex ? ComplexF64 : Float64
+                    t = TensorMap{T}(undef, Wspec)
+                    for (_, b) in blocks(t)
+                        copyto!(b, _make_spec_mat(rng, T, size(b, 1), size(b, 2), :decay_1e8))
+                    end
+                    t64 = TensorMap(T64.(t.data), Wspec)
+                    d = TensorMap(CuVector{T}(t.data), Wspec)
+                    _, Sref, _, _ = svd_trunc!(copy(t64); trunc = notrunc())
+                    for alg_s in (alg_adapt, alg_forced_f64)
+                        U, S, Vh, _ = svd_trunc!(copy(d); alg = alg_s, trunc = notrunc())
+                        Uh, Sh, Vhh = _to_host_tm(U), _to_host_diag(S), _to_host_tm(Vh)
+                        @test norm(Uh' * Uh - id(domain(Uh))) <= 1.0e-5
+                        @test norm(Vhh * Vhh' - id(codomain(Vhh))) <= 1.0e-5
+                        @test norm(Uh * Sh * Vhh - t64) <= 1.0e-5 * max(norm(t64), 1.0)
+                        @test isapprox(_svd_svs_sorted(Sh), _svd_svs_sorted(Sref); rtol = 1.0e-5, atol = 1.0e-5)
+                    end
+                end
+            end
+
+            # Simulated low-FP64 GPU: rank-2-like ill-conditioned block triggers F64 escalation
+            # (singular values [1, 1e-6, 0, ...])
+            W_r2 = ComplexSpace(64) ← ComplexSpace(64)
+            for T in (Float32, ComplexF32)
+                T64 = T <: Complex ? ComplexF64 : Float64
+                Q1 = Matrix(qr(randn(rng, T64, 64, 64)).Q)
+                Q2 = Matrix(qr(randn(rng, T64, 64, 64)).Q)
+                sv = zeros(Float64, 64); sv[1] = 1.0; sv[2] = 1.0e-6
+                A = T.(Q1 * Diagonal(sv) * Q2')
+                t64 = TensorMap(T64.(vec(A)), W_r2)
+                d = TensorMap(CuVector{T}(vec(A)), W_r2)
+                U, S, Vh, _ = svd_trunc!(copy(d); alg = alg_adapt, trunc = truncrank(2))
+                Uh, Sh, Vhh = _to_host_tm(U), _to_host_diag(S), _to_host_tm(Vh)
+                @test norm(Uh' * Uh - id(domain(Uh))) <= 1.0e-5
+                @test norm(Vhh * Vhh' - id(codomain(Vhh))) <= 1.0e-5
+                @test norm(Uh * Sh * Vhh - t64) <= 1.0e-5 * max(norm(t64), 1.0)
+            end
+
+            # Simulated low-FP64 GPU: F32 Gram noise-floor tail guards for trunctol cutoff & error
+            W_tail = ComplexSpace(64) ← ComplexSpace(64)
+            for T in (Float32, ComplexF32)
+                T64 = T <: Complex ? ComplexF64 : Float64
+                Q1 = Matrix(qr(randn(rng, T64, 64, 64)).Q)
+                Q2 = Matrix(qr(randn(rng, T64, 64, 64)).Q)
+
+                # Counterexample 1: σ = [1.0, 2e-4, 0...] with trunctol(atol = 1e-4) must keep rank 2
+                sv_cut = zeros(Float64, 64); sv_cut[1] = 1.0; sv_cut[2] = 2.0e-4
+                A_cut = T.(Q1 * Diagonal(sv_cut) * Q2')
+                t64_cut = TensorMap(T64.(vec(A_cut)), W_tail)
+                d_cut = TensorMap(CuVector{T}(vec(A_cut)), W_tail)
+                tr_cut = trunctol(; atol = 1.0e-4)
+                U_c, S_c, Vh_c, ϵ_c = svd_trunc!(copy(d_cut); alg = alg_adapt, trunc = tr_cut)
+                _, S_cref, _, ϵ_cref = svd_trunc!(copy(t64_cut); trunc = tr_cut)
+                svs_c = _svd_svs_sorted(_to_host_diag(S_c))
+                svs_cref = _svd_svs_sorted(S_cref)
+                @test length(svs_c) == 2 && length(svs_cref) == 2
+                @test isapprox(svs_c, svs_cref; rtol = 1.0e-3, atol = 1.0e-6)
+                @test abs(Float64(ϵ_c) - ϵ_cref) <= 1.0e-5
+
+                # Counterexample 2: σ = [1.0, 0.05, 1e-5, 1e-6...] with trunctol(atol = 1e-3)
+                # must report accurate truncation error matching F64 reference (not inflated ~1e-3)
+                sv_err = zeros(Float64, 64)
+                sv_err[1] = 1.0; sv_err[2] = 0.05
+                for j in 3:64
+                    sv_err[j] = 1.0e-5 * 10.0^(-(j - 3) / 10.0)
+                end
+                A_err = T.(Q1 * Diagonal(sv_err) * Q2')
+                t64_err = TensorMap(T64.(vec(A_err)), W_tail)
+                d_err = TensorMap(CuVector{T}(vec(A_err)), W_tail)
+                tr_err = trunctol(; atol = 1.0e-3)
+                U_e, S_e, Vh_e, ϵ_e = svd_trunc!(copy(d_err); alg = alg_adapt, trunc = tr_err)
+                _, S_eref, _, ϵ_eref = svd_trunc!(copy(t64_err); trunc = tr_err)
+                @test length(_svd_svs_sorted(_to_host_diag(S_e))) == 2
+                @test abs(Float64(ϵ_e) - ϵ_eref) <= 1.0e-5
+                @test norm(_to_host_tm(U_e)' * _to_host_tm(U_e) - id(domain(U_e))) <= 1.0e-5
+                @test norm(_to_host_tm(Vh_e) * _to_host_tm(Vh_e)' - id(codomain(Vh_e))) <= 1.0e-5
+            end
+
+            # Simulated low-FP64 GPU: F32-first CholeskyQR2 escalates to F64 CholeskyQR2 on ill-conditioned QR/LQ
+            W_qr = ComplexSpace(128) ← ComplexSpace(80)
+            W_lq = ComplexSpace(80) ← ComplexSpace(128)
+            alg_qr_adapt = TieredGPUQR(; cpu_max_dim = 0, cpu_total_max = 0, use_cholesky_qr2 = true, positive = true, adaptive_f64 = true)
+            alg_qr_f64 = TieredGPUQR(; cpu_max_dim = 0, cpu_total_max = 0, use_cholesky_qr2 = true, positive = true, adaptive_f64 = false)
+            for T in (Float32, ComplexF32)
+                T64 = T <: Complex ? ComplexF64 : Float64
+                A_sh = zeros(T, 128, 80)
+                for i in 1:80
+                    A_sh[i, i] = one(T)
+                end
+                A_sh[1, 2] = T(1.0e6)
+                h_qr = TensorMap(T64.(vec(A_sh)), W_qr)
+                d_qr = TensorMap(CuVector{T}(vec(A_sh)), W_qr)
+                A_lq = Matrix{T}(A_sh')
+                h_lq = TensorMap(T64.(vec(A_lq)), W_lq)
+                d_lq = TensorMap(CuVector{T}(vec(A_lq)), W_lq)
+                for alg_q in (alg_qr_adapt, alg_qr_f64)
+                    Q, R = left_orth!(copy(d_qr); alg = alg_q)
+                    Qh, Rh = _to_host_tm(Q), _to_host_tm(R)
+                    @test norm(Qh' * Qh - id(domain(Qh))) <= 1.0e-4
+                    @test norm(Qh * Rh - h_qr) <= 1.0e-4 * norm(h_qr)
+                    _check_pos_diag(Rh, 1.0e-4)
+
+                    L, Qr = right_orth!(copy(d_lq); alg = alg_q)
+                    Lh, Qrh = _to_host_tm(L), _to_host_tm(Qr)
+                    @test norm(Qrh * Qrh' - id(codomain(Qrh))) <= 1.0e-4
+                    @test norm(Lh * Qrh - h_lq) <= 1.0e-4 * norm(h_lq)
+                    _check_pos_diag(Lh, 1.0e-4)
+                end
+            end
+
+            # Explicit promote_f64 = false never escalates in low-FP64 mode
+            ext._set_gpu_fp64_ratio_override!(64.0)
+            alg_no_f64 = TieredGPUSVD(; cpu_max_elems = 0, cpu_total_max = 0, gram_max_dim = 0, promote_f64 = false, adaptive_f64 = true)
+            W_jac = ComplexSpace(160) ← ComplexSpace(128)
+            A_jac = randn(rng, Float32, 160, 128)
+            h_jac = TensorMap(vec(A_jac), W_jac)
+            Uj, Sj, Vhj, _ = svd_trunc!(TensorMap(CuVector{Float32}(vec(A_jac)), W_jac); alg = alg_no_f64, trunc = notrunc())
+            @test norm(_to_host_tm(Uj) * _to_host_diag(Sj) * _to_host_tm(Vhj) - h_jac) <= 1.0e-3 * norm(h_jac)
+        finally
+            ext._set_gpu_fp64_ratio_override!(nothing)
+            if prev_env === nothing
+                delete!(ENV, "MPSKIT_GPU_FP64_MODE")
+            else
+                ENV["MPSKIT_GPU_FP64_MODE"] = prev_env
+            end
+        end
     end
 end

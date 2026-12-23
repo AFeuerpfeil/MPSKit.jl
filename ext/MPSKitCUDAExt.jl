@@ -107,6 +107,7 @@ function _alloc_pinned_buf(::Type{T}, n::Int)::_PinnedHostBuf{T} where {T}
 end
 
 include("mpskit_krylov_vec.jl")
+include("mpskit_gpu_hw_probe.jl")
 include("mpskit_gpu_qr.jl")
 include("mpskit_gpu_svd_f64.jl")
 include("mpskit_gpu_svd.jl")

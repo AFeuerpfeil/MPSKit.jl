@@ -65,7 +65,7 @@ using Compat: @compat
 @compat public default_allocator
 @compat public graph_captured_operator, release!, cached_cutensor_backend
 @compat public EnvironmentStorage, MemoryStorage, DiskStorage, HostEnvStorage
-@compat public TieredGPUSVD, TieredGPUQR, reclaim_gpu_caches!
+@compat public TieredGPUSVD, TieredGPUQR, reclaim_gpu_caches!, gpu_fp32_to_fp64_ratio
 
 # Imports
 # -------
