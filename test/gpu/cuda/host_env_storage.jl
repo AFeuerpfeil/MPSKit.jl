@@ -535,4 +535,146 @@ end
         MPSKit.reclaim_gpu_caches!()
         @test isempty(ext_cuda._HOST_ENV_DEV_CACHES)
     end
+
+    @testset "Async 1-step-ahead prefetch & pinned staging buffers (disk = $disk)" for disk in disk_modes
+        L = 8
+        P = ℂ^2
+        D = ℂ^8
+        rng = MersenneTwister(2027)
+        O_cpu = _make_random_mpo_cpu(rng, L, P, ℂ^3, Float32)
+        ψ_cpu = FiniteMPS(randn, Float32, L, P, D)
+        O_gpu = adapt(CuVecF32, O_cpu)
+        ψ_gpu = adapt(CuVecF32, ψ_cpu)
+
+        MPSKit.reclaim_gpu_caches!()
+        envs_mem = environments(ψ_gpu, O_gpu, ψ_gpu; storage = MemoryStorage())
+        envs_host = environments(ψ_gpu, O_gpu, ψ_gpu; storage = HostEnvStorage(; disk))
+        # Force host environments to materialize cleanly before sequential sweep tests
+        gl_refs = Vector{Vector{Float32}}(undef, L)
+        gr_refs = Vector{Vector{Float32}}(undef, L)
+        for i in 1:L
+            gl_m = MPSKit.leftenv(envs_mem, i, ψ_gpu)
+            gr_m = MPSKit.rightenv(envs_mem, i, ψ_gpu)
+            gl_h = MPSKit.leftenv(envs_host, i, ψ_gpu)
+            gr_h = MPSKit.rightenv(envs_host, i, ψ_gpu)
+            @test norm(gl_h - gl_m) ≤ 1.0f-3 * max(1.0f0, norm(gl_m))
+            @test norm(gr_h - gr_m) ≤ 1.0f-3 * max(1.0f0, norm(gr_m))
+            gl_refs[i] = Array(gl_h.data)
+            gr_refs[i] = Array(gr_h.data)
+        end
+        compact_environments!(envs_host; force = true)
+        MPSKit.reclaim_gpu_caches!()
+
+        DT = typeof(MPSKit.leftenv(envs_mem, 1, ψ_gpu))
+
+        # 1. Forward sequential sweep triggers prefetch launches & hits with exact parity
+        for i in 1:L
+            gl = @inferred MPSKit.leftenv(envs_host, i, ψ_gpu)
+            @test Array(gl.data) == gl_refs[i]
+        end
+        cache_gl = ext_cuda._get_dev_cache(envs_host.GLs, DT)
+        @test cache_gl.pf_launches > 0
+        @test cache_gl.pf_hits > 0
+        @test !isnothing(cache_gl.pf_pinned)
+
+        # 2. Backward sequential sweep triggers prefetch launches & hits with exact parity
+        for i in L:-1:1
+            gr = @inferred MPSKit.rightenv(envs_host, i, ψ_gpu)
+            @test Array(gr.data) == gr_refs[i]
+        end
+        cache_gr = ext_cuda._get_dev_cache(envs_host.GRs, DT)
+        @test cache_gr.pf_launches > 0
+        @test cache_gr.pf_hits > 0
+        @test !isnothing(cache_gr.pf_pinned)
+
+        # 3. _active_host_env_dev_ptrs() includes pf_val device pointer
+        compact_environments!(envs_host; force = true)
+        MPSKit.leftenv(envs_host, 1, ψ_gpu)
+        MPSKit.leftenv(envs_host, 2, ψ_gpu)
+        cache_gl2 = ext_cuda._get_dev_cache(envs_host.GLs, DT)
+        @test cache_gl2.pf_key == 3
+        @test !isnothing(cache_gl2.pf_val)
+        active_ptrs = ext_cuda._active_host_env_dev_ptrs()
+        pf_ptr = reinterpret(UInt, pointer(cache_gl2.pf_val.data))
+        @test pf_ptr in active_ptrs
+
+        # 4a. Hazard invalidation: setslot! cancels pending prefetch for k+1
+        MPSKit.leftenv(envs_host, 1, ψ_gpu)
+        MPSKit.leftenv(envs_host, 2, ψ_gpu)
+        @test cache_gl2.pf_key == 3
+        x_new = scale!(copy(MPSKit.leftenv(envs_mem, 3, ψ_gpu)), 2.75f0)
+        x_new_ref = Array(x_new.data)
+        MPSKit.setslot!(envs_host.storage, envs_host.GLs, 3, x_new)
+        @test cache_gl2.pf_key == 0
+        @test Array(MPSKit.leftenv(envs_host, 3, ψ_gpu).data) == x_new_ref
+
+        # 4b. Hazard invalidation: _zero_slot! cancels pending prefetch for k+1
+        MPSKit.leftenv(envs_host, 4, ψ_gpu)
+        MPSKit.leftenv(envs_host, 5, ψ_gpu)
+        @test cache_gl2.pf_key == 6
+        MPSKit._zero_slot!(envs_host.storage, envs_host.GLs, 6, x_new)
+        @test cache_gl2.pf_key == 0
+        @test norm(MPSKit.leftenv(envs_host, 6, ψ_gpu)) == 0.0f0
+
+        # 4c. Hazard invalidation: _invalidate_host_env_dev_slot_slow! cancels pending prefetch
+        MPSKit.leftenv(envs_host, 1, ψ_gpu)
+        MPSKit.leftenv(envs_host, 2, ψ_gpu)
+        @test cache_gl2.pf_key == 3
+        ext_cuda._invalidate_host_env_dev_slot_slow!(envs_host.GLs, 3)
+        @test cache_gl2.pf_key == 0
+        @test Array(MPSKit.leftenv(envs_host, 3, ψ_gpu).data) == x_new_ref
+
+        # 5. Pinned byte-cap fallback: max pinned bytes = 1 byte falls back to unpinned copy
+        old_override = ext_cuda._HOST_ENV_MAX_PINNED_BYTES_OVERRIDE[]
+        try
+            compact_environments!(envs_host; force = true)
+            ext_cuda._HOST_ENV_MAX_PINNED_BYTES_OVERRIDE[] = 1
+            for i in 1:L
+                gr = @inferred MPSKit.rightenv(envs_host, i, ψ_gpu)
+                @test Array(gr.data) == gr_refs[i]
+            end
+            cache_cap = ext_cuda._get_dev_cache(envs_host.GRs, DT)
+            @test cache_cap.pf_launches == 0
+            @test cache_cap.pf_hits == 0
+            @test isnothing(cache_cap.pf_pinned)
+            @test isnothing(cache_cap.sync_pinned)
+        finally
+            ext_cuda._HOST_ENV_MAX_PINNED_BYTES_OVERRIDE[] = old_override
+        end
+
+        # 6. multi_task disables prefetch
+        compact_environments!(envs_host; force = true)
+        cache_mt = ext_cuda._get_dev_cache(envs_host.GRs, DT)
+        @lock cache_mt.lock (cache_mt.multi_task = true)
+        for i in 1:L
+            gr = MPSKit.rightenv(envs_host, i, ψ_gpu)
+            @test Array(gr.data) == gr_refs[i]
+        end
+        @test cache_mt.pf_launches == 0
+        @test cache_mt.pf_hits == 0
+
+        # 7. compact! and reclaim_gpu_caches! drain copy stream & free pf_val + pinned buffers
+        compact_environments!(envs_host; force = true)
+        @test isempty(ext_cuda._HOST_ENV_DEV_CACHES)
+        @test isnothing(cache_mt.pf_val)
+        @test isnothing(cache_mt.pf_pinned)
+        @test isnothing(cache_mt.sync_pinned)
+        @test !cache_mt.pf_busy
+        @test !cache_mt.pf_pinned_busy
+        @test !cache_mt.pf_need_use_wait
+
+        # Repopulate and test reclaim_gpu_caches! path as well
+        MPSKit.leftenv(envs_host, 1, ψ_gpu)
+        MPSKit.leftenv(envs_host, 2, ψ_gpu)
+        cache_rec = ext_cuda._get_dev_cache(envs_host.GLs, DT)
+        @test !isnothing(cache_rec.pf_pinned)
+        MPSKit.reclaim_gpu_caches!()
+        @test isempty(ext_cuda._HOST_ENV_DEV_CACHES)
+        @test isnothing(cache_rec.pf_val)
+        @test isnothing(cache_rec.pf_pinned)
+        @test isnothing(cache_rec.sync_pinned)
+        @test !cache_rec.pf_busy
+        @test !cache_rec.pf_pinned_busy
+        @test !cache_rec.pf_need_use_wait
+    end
 end
