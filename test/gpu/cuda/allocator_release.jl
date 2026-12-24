@@ -79,7 +79,7 @@ end
 
     @testset "M1: release device buffer allocators on InfiniteEnvironments & FiniteEnvironments" begin
         # InfiniteEnvironments: recalculate! releases explicit CUDABufferAllocators and clears halves
-        ψ_inf = adapt(_CuVecCF32_AR, InfiniteMPS(randn, ComplexF32, [ℂ^2, ℂ^2], [ℂ^4, ℂ^4]))
+        ψ_inf = adapt(_CuVecCF32_AR, InfiniteMPS(randn, ComplexF32, [ℂ^2], [ℂ^4]))
         H_inf = adapt(_CuVecCF32_AR, heisenberg_XXX(ComplexF32, Trivial; spin = 1 // 2))
         envs_inf = environments(ψ_inf, H_inf, ψ_inf; storage = MemoryStorage())
         @test isnothing(envs_inf.scratch.halves)
@@ -169,7 +169,7 @@ end
     end
 
     @testset "M4 & M5: identity-level buffer defense & HostEnvStorage half cache clear" begin
-        ψ_inf = adapt(_CuVecCF32_AR, InfiniteMPS(randn, ComplexF32, [ℂ^2, ℂ^2], [ℂ^4, ℂ^4]))
+        ψ_inf = adapt(_CuVecCF32_AR, InfiniteMPS(randn, ComplexF32, [ℂ^2], [ℂ^4]))
         H_inf = adapt(_CuVecCF32_AR, heisenberg_XXX(ComplexF32, Trivial; spin = 1 // 2))
         alg_env = MPSKit.Defaults.alg_environments(ComplexF32; tol = 1.0f-5, krylovdim = 8)
 
