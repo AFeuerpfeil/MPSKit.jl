@@ -68,7 +68,26 @@ function _cuda_capture(f::Function, cap_stream::CUDA.CuStream, mode)
     end
 end
 
-const _TK_CUDA = Base.get_extension(TensorKit, :TensorKitCUDAExt)
+# When `TensorKit` is baked into a custom sysimage (without `CUDA`), Julia's
+# precompilation subprocess clears `Base.EXT_DORMITORY` (`base/loading.jl`) while
+# leaving `TensorKit` already loaded in `Base.loaded_modules` — so `using CUDA, TensorKit`
+# inside a precompile worker does not re-insert `TensorKit`'s extension triggers.
+# Falling back to `Base.require` by extension `PkgId` (using `Base.uuid5` /
+# `Base.locate_package`, matching `Base.get_extension` internals) loads `TensorKitCUDAExt`
+# cleanly when its cache exists (under `--compiled-modules=strict` with a sysimage,
+# `TensorKitCUDAExt` must be precompiled before `MPSKitCUDAExt`).
+const _TK_CUDA = let ext = Base.get_extension(TensorKit, :TensorKitCUDAExt)
+    if ext === nothing
+        tk_id = Base.PkgId(TensorKit)
+        if tk_id.uuid !== nothing
+            ext_id = Base.PkgId(Base.uuid5(tk_id.uuid, "TensorKitCUDAExt"), "TensorKitCUDAExt")
+            if Base.locate_package(ext_id) !== nothing
+                ext = Base.require(ext_id)
+            end
+        end
+    end
+    ext
+end
 if _TK_CUDA === nothing ||
         !isdefined(_TK_CUDA, :_build_gemm_plan) ||
         !isdefined(_TK_CUDA, :_release_gemm_plan!) ||
