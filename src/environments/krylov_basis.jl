@@ -339,12 +339,23 @@ LinearAlgebra.rmul!(b::MmapBasis, H::KrylovKit.Householder) =
 
 KrylovKit.orthogonalize!!(v::T, b::MmapBasis{T}, alg::KrylovKit.Orthogonalizer) where {T} =
     KrylovKit.orthogonalize!!(v, b.inner, alg)
-KrylovKit.orthogonalize!!(
-    v::T, b::MmapBasis{T}, x::AbstractVector, alg::KrylovKit.Orthogonalizer
-) where {T} = KrylovKit.orthogonalize!!(v, b.inner, x, alg)
-KrylovKit.reorthogonalize!!(
-    v::T, b::MmapBasis{T}, x::AbstractVector, alg::KrylovKit.Orthogonalizer
-) where {T} = KrylovKit.reorthogonalize!!(v, b.inner, x, alg)
+for Orth in (
+        :(KrylovKit.ClassicalGramSchmidt),
+        :(KrylovKit.ClassicalGramSchmidt2),
+        :(KrylovKit.ClassicalGramSchmidtIR),
+        :(KrylovKit.ModifiedGramSchmidt),
+        :(KrylovKit.ModifiedGramSchmidt2),
+        :(KrylovKit.ModifiedGramSchmidtIR),
+    )
+    @eval KrylovKit.orthogonalize!!(
+        v::T, b::MmapBasis{T}, x::AbstractVector, alg::$Orth
+    ) where {T} = KrylovKit.orthogonalize!!(v, b.inner, x, alg)
+end
+for Orth in (:(KrylovKit.ClassicalGramSchmidt), :(KrylovKit.ModifiedGramSchmidt))
+    @eval KrylovKit.reorthogonalize!!(
+        v::T, b::MmapBasis{T}, x::AbstractVector, alg::$Orth
+    ) where {T} = KrylovKit.reorthogonalize!!(v, b.inner, x, alg)
+end
 KrylovKit.block_reorthogonalize!(R::KrylovKit.Block{T}, V::MmapBasis{T}) where {T} =
     KrylovKit.block_reorthogonalize!(R, V.inner)
 

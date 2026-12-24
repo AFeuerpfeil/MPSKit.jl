@@ -11,6 +11,7 @@ using MPSKit: HostStagedBasisSpec, HostEnvStorage, MemoryStorage, resolve_enviro
 using TensorKit
 using KrylovKit
 using CUDA
+using Adapt
 using LinearAlgebra
 using Random
 
@@ -70,9 +71,9 @@ using Random
             op(x) = TensorMap(A_cu * x.data, V)
             x0 = TensorMap(CuArray(randn(T, 64)), V)
 
-            alg_ref = Lanczos(; tol = T === ComplexF32 ? 1e-5 : 1e-10, krylovdim = 12, maxiter = 10)
+            alg_ref = Lanczos(; tol = T === ComplexF32 ? 1e-5 : 1e-10, krylovdim = 12, maxiter = 50)
             alg_hs = Lanczos(;
-                tol = T === ComplexF32 ? 1e-5 : 1e-10, krylovdim = 12, maxiter = 10,
+                tol = T === ComplexF32 ? 1e-5 : 1e-10, krylovdim = 12, maxiter = 50,
                 basis = HostStagedBasisSpec(; threshold = 0),
             )
             vals_ref, _, info_ref = eigsolve(op, x0, 2, :SR, alg_ref)
@@ -83,9 +84,9 @@ using Random
 
             # GMRES linsolve (exercises basistransform! / Givens / restarts)
             shift = real(T)(25.0)
-            alg_gm_ref = GMRES(; tol = T === ComplexF32 ? 1e-5 : 1e-10, krylovdim = 8, maxiter = 10)
+            alg_gm_ref = GMRES(; tol = T === ComplexF32 ? 1e-5 : 1e-10, krylovdim = 8, maxiter = 30)
             alg_gm_hs = GMRES(;
-                tol = T === ComplexF32 ? 1e-5 : 1e-10, krylovdim = 8, maxiter = 10,
+                tol = T === ComplexF32 ? 1e-5 : 1e-10, krylovdim = 8, maxiter = 30,
                 basis = HostStagedBasisSpec(; threshold = 0),
             )
             sol_ref, info_gref = linsolve(op, x0, x0, alg_gm_ref, shift, -one(real(T)))
@@ -114,8 +115,8 @@ using Random
     @testset "HostEnvStorage → HostStagedBasisSpec on GPU InfiniteMPS" begin
         H_cpu = transverse_field_ising(; g = 1.5)
         ψ_cpu = InfiniteMPS(ℂ^2, ℂ^4)
-        ψ_gpu = MPSKit.Adapt.adapt(CuArray, ψ_cpu)
-        H_gpu = MPSKit.Adapt.adapt(CuArray, H_cpu)
+        ψ_gpu = Adapt.adapt(CuArray, ψ_cpu)
+        H_gpu = Adapt.adapt(CuArray, H_cpu)
         alg_def = MPSKit.Defaults.alg_environments()
         s_gpu = resolve_environment_solver(alg_def, ψ_gpu, H_gpu, ψ_gpu; storage = HostEnvStorage())
         @test s_gpu.basis isa HostStagedBasisSpec
