@@ -4,6 +4,10 @@
 
 const _GEMM_SMALL_MAX_DIM = 64
 const _GEMM_TILE = 16
+# Large-block shape groups (every block has `max(m, n, k) > _GEMM_SMALL_MAX_DIM`) with at most this many
+# members are dispatched as direct per-block `cublasGemmEx` calls (`_GemmPlan.singles`), skipping the
+# pointer-scratch patch kernel + `cublasGemmBatchedEx`; larger groups stay batched (`_GemmPlan.buckets`).
+const _GEMM_DIRECT_MAX_COUNT = 2
 const _GEMM_SUPPORTED_T = Union{Float32, ComplexF32, Float64, ComplexF64}
 const _CuDenseTensor{T, S, N₁, N₂} = TensorMap{T, S, N₁, N₂, <:CuVector{T}}
 const _CuAdjDenseTensor{T, S, N₁, N₂} = TensorKit.AdjointTensorMap{T, S, N₁, N₂, <:_CuDenseTensor}
@@ -48,6 +52,7 @@ mutable struct _GemmPlan
     zero_max_tiles::Int
     large_descs::Union{Nothing, CuVector{GemmBlockDesc}}
     buckets::Vector{_GemmBatchBucket}
+    singles::Vector{GemmBlockDesc}  # host-only direct `cublasGemmEx` blocks (exact `Int64` offsets)
     max_dim::Int
     pinned_for_graph::Bool
     pinned_streams::Union{Nothing, Vector{Tuple{UInt64, WeakRef}}}

@@ -542,7 +542,8 @@ end
         end
 
         # (a) Async single-stream _gpu_mul! burst + immediate reclaim/clear/resize + hs overwrite
-        V_uaf = U1Space(-2 => 96, -1 => 128, 0 => 192, 1 => 128, 2 => 96)
+        # (4 equal 96³ sectors -> batched bucket + 192³ sector -> direct singles: covers both cuBLAS paths)
+        V_uaf = U1Space(-2 => 96, -1 => 96, 0 => 192, 1 => 96, 2 => 96)
         hA_u, hB_u, hC_u = _gg_rand_tm(rng, Float32, V_uaf ← V_uaf), _gg_rand_tm(rng, Float32, V_uaf ← V_uaf), _gg_rand_tm(rng, Float32, V_uaf ← V_uaf)
         ref_u = mul!(copy(_gg_f64_tm(hC_u)), _gg_f64_tm(hA_u), _gg_f64_tm(hB_u), 1.15f0, 0.35f0)
         dA_u, dB_u = _gg_to_gpu(hA_u), _gg_to_gpu(hB_u)
@@ -706,6 +707,184 @@ end
             p_old.last_used = ext._next_gemm_tick_locked!()
             @test ext._find_unpinned_key(ext._MPSKIT_GEMM_CACHE) === :lru_test_mid
         end
+        ext.reclaim_gpu_caches!(; include_pinned = true)
+    end
+
+    @testset "Direct cublasGemmEx singles dispatch & coalesced TA/TB tile kernel" begin
+        ctx = ext._cuda_ctx()
+        cid = ext._gemm_ctx_id(ctx)
+        _gg_capture(f, s) = ext._cuda_capture(f, s, CUDA.STREAM_CAPTURE_MODE_RELAXED)
+        _wide(::Type{T}) where {T} = T <: Complex ? ComplexF64 : Float64
+        # Contiguous packed layout with optional leading-dimension padding (lda > m/k, ldb > k/n, ldc > m).
+        function _layout(shapes, tA::Bool, tB::Bool; pad::Int = 0)
+            descs, oA, oB, oC = ext.GemmBlockDesc[], 0, 0, 0
+            for (m, n, k) in shapes
+                lda, ldb, ldc = max(1, (tA ? k : m) + pad), max(1, (tB ? n : k) + pad), max(1, m + pad)
+                push!(descs, ext.GemmBlockDesc(Int64(oA), Int64(oB), Int64(oC), Int32(m), Int32(n), Int32(k), Int32(lda), Int32(ldb), Int32(ldc)))
+                oA += lda * (tA ? m : k); oB += ldb * (tB ? k : n); oC += ldc * n
+            end
+            return descs, max(oA, 1), max(oB, 1), max(oC, 1)
+        end
+        # Widened host reference; `mask` marks every C entry owned by a block (padding must stay untouched).
+        function _ref_exec(hC, hA, hB, descs, α, β, tA::Bool, tB::Bool)
+            W = _wide(eltype(hC))
+            C, A, B, mask = W.(hC), W.(hA), W.(hB), falses(length(hC))
+            for d in descs
+                m, n, k = Int(d.m), Int(d.n), Int(d.k)
+                (m == 0 || n == 0) && continue
+                lda, ldb, ldc = Int(d.lda), Int(d.ldb), Int(d.ldc)
+                opA = W[tA ? conj(A[d.offA + p + (i - 1) * lda]) : A[d.offA + i + (p - 1) * lda] for i in 1:m, p in 1:k]
+                opB = W[tB ? conj(B[d.offB + j + (p - 1) * ldb]) : B[d.offB + p + (j - 1) * ldb] for p in 1:k, j in 1:n]
+                P = opA * opB
+                for j in 1:n, i in 1:m
+                    idx = d.offC + i + (j - 1) * ldc
+                    C[idx] = iszero(β) ? W(α) * P[i, j] : W(α) * P[i, j] + W(β) * C[idx]
+                    mask[idx] = true
+                end
+            end
+            return C, mask
+        end
+        function _check_plan(rng, ::Type{T}, shapes, tA::Bool, tB::Bool, α::T, β::T; pad::Int = 0) where {T}
+            descs, nA, nB, nC = _layout(shapes, tA, tB; pad)
+            hA, hB = randn(rng, T, nA), randn(rng, T, nB)
+            hC = iszero(β) ? fill(T(NaN), nC) : randn(rng, T, nC)
+            plan = ext._build_gemm_plan(descs, ctx)
+            dA, dB, dC = CuVector(hA), CuVector(hB), CuVector(hC)
+            ext._execute_gemm_plan!(plan, dC, dA, dB, α, β, tA, tB)
+            out = Array(dC)
+            ref, mask = _ref_exec(hC, hA, hB, descs, α, β, tA, tB)
+            tol = real(T) === Float32 ? 1.0e-4 : 1.0e-11
+            ok = all(isfinite, out[mask]) && norm(out[mask] - ref[mask]) <= tol * max(norm(ref[mask]), 1.0) &&
+                isequal(out[.!mask], hC[.!mask])
+            ext._free_gemm_plan!(plan)
+            return ok
+        end
+        _alpha(::Type{T}) where {T} = T <: Complex ? T(1.25 - 0.5im) : T(1.25)
+        _beta(::Type{T}) where {T} = T <: Complex ? T(-0.75 + 0.25im) : T(-0.75)
+        TF = ((false, false), (true, false), (false, true), (true, true))
+
+        # 1. Routing: 1- and 2-member large groups -> singles; >= 3-member large groups -> batched buckets.
+        ext.reclaim_gpu_caches!(; include_pinned = true)
+        route_shapes = [(100, 100, 100), (80, 90, 70), (80, 90, 70), (72, 72, 72), (72, 72, 72), (72, 72, 72), (16, 16, 16)]
+        p_route = ext._build_gemm_plan(first(_layout(route_shapes, false, false)), ctx)
+        @test length(p_route.singles) == 3
+        @test Set((Int(d.m), Int(d.n), Int(d.k)) for d in p_route.singles) == Set([(100, 100, 100), (80, 90, 70)])
+        @test length(p_route.buckets) == 1 && p_route.buckets[1].count == 3 && p_route.buckets[1].start_idx == 1
+        @test (p_route.buckets[1].m, p_route.buckets[1].n, p_route.buckets[1].k) == (Int32(72), Int32(72), Int32(72))
+        @test p_route.large_descs !== nothing && length(p_route.large_descs) == 3
+        @test p_route.small_descs !== nothing && p_route.zero_descs === nothing
+        @test p_route.max_dim == 100
+        ext._free_gemm_plan!(p_route)
+        p_unsup = ext._build_gemm_plan(first(_layout(route_shapes, false, false)), ctx; supported = false)
+        @test !p_unsup.supported && isempty(p_unsup.singles) && isempty(p_unsup.buckets)
+
+        # 2. Singles-only plan: parity for all dtypes / transposes / β (NaN-overwrite at β == 0), no ptr scratch.
+        singles_shapes = [(96, 80, 72), (70, 90, 100), (70, 90, 100)]
+        p_s = ext._build_gemm_plan(first(_layout(singles_shapes, false, false)), ctx)
+        @test p_s.large_descs === nothing && isempty(p_s.buckets) && length(p_s.singles) == 3
+        @test p_s.small_descs === nothing && p_s.zero_descs === nothing
+        for T in (Float32, ComplexF32, Float64, ComplexF64), (tA, tB) in TF, β in (zero(T), _beta(T))
+            @test _check_plan(rng, T, singles_shapes, tA, tB, _alpha(T), β; pad = 5)
+        end
+        @test isempty(ext._MPSKIT_GEMM_PTR_SCRATCH)
+
+        # Singles-only CUDA graph capture on a fresh stream: needs scalars only, never pointer scratch.
+        for (tA, tB) in ((false, false), (true, true))
+            descs_c, nA, nB, nC = _layout(singles_shapes, tA, tB; pad = 2)
+            hA, hB, hC = randn(rng, ComplexF32, nA), randn(rng, ComplexF32, nB), randn(rng, ComplexF32, nC)
+            dA, dB, dC = CuVector(hA), CuVector(hB), CuVector(hC)
+            plan_c = ext._build_gemm_plan(descs_c, ctx)
+            αc, βc = ComplexF32(0.6 + 0.2im), ComplexF32(0.3 - 0.4im)
+            s_c = CUDA.CuStream(; flags = CUDA.STREAM_NON_BLOCKING)
+            CUDA.stream!(() -> ext._execute_gemm_plan!(plan_c, dC, dA, dB, αc, βc, tA, tB), s_c)
+            CUDA.synchronize(s_c)
+            @test !haskey(ext._MPSKIT_GEMM_PTR_SCRATCH, (cid, ext._gemm_stream_id(s_c)))
+            g_c = _gg_capture(s_c) do
+                ext._execute_gemm_plan!(plan_c, dC, dA, dB, αc, βc, tA, tB)
+            end
+            @test !isnothing(g_c)
+            @test !haskey(ext._MPSKIT_GEMM_PTR_SCRATCH, (cid, ext._gemm_stream_id(s_c)))
+            copyto!(dC, hC)
+            exec_c = CUDA.instantiate(g_c)
+            CUDA.launch(exec_c, CUDA.stream())
+            CUDA.synchronize()
+            ref_c, mask_c = _ref_exec(hC, hA, hB, descs_c, αc, βc, tA, tB)
+            out_c = Array(dC)
+            @test norm(out_c[mask_c] - ref_c[mask_c]) <= 1.0e-4 * max(norm(ref_c[mask_c]), 1.0)
+            @test isequal(out_c[.!mask_c], hC[.!mask_c])
+            finalize(exec_c)
+            finalize(g_c)
+            ext._unpin_mpskit_graph_stream!(s_c)
+            # Singles-only scalar capture miss still throws cleanly (scalars fetched before any launch).
+            α_miss = ComplexF32(0.271828f0, 0.1f0)
+            @test !haskey(ext._MPSKIT_GEMM_SCALAR_REFS, (cid, ComplexF32, α_miss))
+            @test_throws ErrorException _gg_capture(s_c) do
+                ext._execute_gemm_plan!(plan_c, dC, dA, dB, α_miss, βc, tA, tB)
+            end
+            @test !haskey(ext._MPSKIT_GEMM_SCALAR_REFS, (cid, ComplexF32, α_miss))
+            ext._unpin_mpskit_graph_stream!(s_c)
+            ext._free_gemm_plan!(plan_c)
+        end
+
+        # 3. Mixed plan (zero + small + singles + buckets): parity, batched ptr-scratch capture miss & replay.
+        mixed_shapes = [(20, 18, 0), (17, 19, 23), (40, 64, 33), (96, 80, 72), (70, 90, 100), (70, 90, 100), (72, 72, 72), (72, 72, 72), (72, 72, 72)]
+        p_m = ext._build_gemm_plan(first(_layout(mixed_shapes, false, false)), ctx)
+        @test p_m.zero_descs !== nothing && p_m.small_descs !== nothing
+        @test length(p_m.singles) == 3 && length(p_m.buckets) == 1 && length(p_m.large_descs) == 3
+        ext._free_gemm_plan!(p_m)
+        for T in (Float32, ComplexF32), (tA, tB) in TF, β in (zero(T), _beta(T))
+            @test _check_plan(rng, T, mixed_shapes, tA, tB, _alpha(T), β; pad = 3)
+        end
+        descs_m, nA, nB, nC = _layout(mixed_shapes, true, false; pad = 1)
+        hA, hB, hC = randn(rng, Float32, nA), randn(rng, Float32, nB), randn(rng, Float32, nC)
+        dA, dB, dC = CuVector(hA), CuVector(hB), CuVector(hC)
+        plan_m = ext._build_gemm_plan(descs_m, ctx)
+        αm, βm = 0.7f0, 0.45f0
+        ext._execute_gemm_plan!(plan_m, dC, dA, dB, αm, βm, true, false)  # warm scalars on default stream
+        CUDA.synchronize()
+        s_m = CUDA.CuStream(; flags = CUDA.STREAM_NON_BLOCKING)
+        @test !haskey(ext._MPSKIT_GEMM_PTR_SCRATCH, (cid, ext._gemm_stream_id(s_m)))
+        @test_throws ErrorException _gg_capture(s_m) do
+            ext._execute_gemm_plan!(plan_m, dC, dA, dB, αm, βm, true, false)
+        end
+        @test !haskey(ext._MPSKIT_GEMM_PTR_SCRATCH, (cid, ext._gemm_stream_id(s_m)))
+        ext._unpin_mpskit_graph_stream!(s_m)
+        CUDA.stream!(() -> ext._execute_gemm_plan!(plan_m, dC, dA, dB, αm, βm, true, false), s_m)
+        CUDA.synchronize(s_m)
+        @test haskey(ext._MPSKIT_GEMM_PTR_SCRATCH, (cid, ext._gemm_stream_id(s_m)))
+        g_m = _gg_capture(s_m) do
+            ext._execute_gemm_plan!(plan_m, dC, dA, dB, αm, βm, true, false)
+        end
+        @test !isnothing(g_m)
+        copyto!(dC, hC)
+        exec_m = CUDA.instantiate(g_m)
+        CUDA.launch(exec_m, CUDA.stream())
+        CUDA.synchronize()
+        ref_m, mask_m = _ref_exec(hC, hA, hB, descs_m, αm, βm, true, false)
+        out_m = Array(dC)
+        @test norm(out_m[mask_m] - ref_m[mask_m]) <= 1.0e-4 * max(norm(ref_m[mask_m]), 1.0)
+        @test isequal(out_m[.!mask_m], hC[.!mask_m])
+        finalize(exec_m)
+        finalize(g_m)
+        ext._unpin_mpskit_graph_stream!(s_m)
+        ext._free_gemm_plan!(plan_m)
+
+        # 4. Coalesced TA/TB small-tile kernel: odd/prime dims, padded strides, conj on transposed loads.
+        edge_shapes = [(17, 19, 23), (33, 1, 17), (1, 35, 19), (64, 63, 61)]
+        p_e = ext._build_gemm_plan(first(_layout(edge_shapes, true, true; pad = 3)), ctx)
+        @test p_e.small_descs !== nothing && isempty(p_e.singles) && p_e.large_descs === nothing
+        ext._free_gemm_plan!(p_e)
+        for T in (Float32, ComplexF32, ComplexF64), (tA, tB) in TF, β in (zero(T), _beta(T)), pad in (0, 3)
+            @test _check_plan(rng, T, edge_shapes, tA, tB, _alpha(T), β; pad)
+        end
+
+        # 5. Int64 offsets survive plan construction for singles (no 31-bit truncation for > 8 GiB buffers).
+        big = ext.GemmBlockDesc(Int64(3_000_000_000), Int64(3_000_000_001), Int64(5_000_000_002), Int32(128), Int32(128), Int32(128), Int32(128), Int32(128), Int32(128))
+        p_big = ext._build_gemm_plan([big], ctx)
+        @test p_big.large_descs === nothing && isempty(p_big.buckets) && length(p_big.singles) == 1
+        @test p_big.singles[1].offA === Int64(3_000_000_000)
+        @test p_big.singles[1].offB === Int64(3_000_000_001)
+        @test p_big.singles[1].offC === Int64(5_000_000_002)
         ext.reclaim_gpu_caches!(; include_pinned = true)
     end
 

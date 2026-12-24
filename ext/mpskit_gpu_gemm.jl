@@ -3,7 +3,7 @@
 # -----------------------------------------------------------------------------
 
 function _build_gemm_plan(host_descs::Vector{GemmBlockDesc}, ctx::CUDA.CuContext; supported::Bool = true)::_GemmPlan
-    supported || return _GemmPlan(ctx, false, nothing, nothing, nothing, 0, nothing, _GemmBatchBucket[], 0, false, nothing, UInt64(0))
+    supported || return _GemmPlan(ctx, false, nothing, nothing, nothing, 0, nothing, _GemmBatchBucket[], GemmBlockDesc[], 0, false, nothing, UInt64(0))
     small_h, tiles_h, zero_h = GemmBlockDesc[], _GemmTileDesc[], GemmBlockDesc[]
     large_groups = Dict{NTuple{6, Int32}, Vector{GemmBlockDesc}}()
     max_dim, zero_max_tiles = 0, 0
@@ -24,10 +24,16 @@ function _build_gemm_plan(host_descs::Vector{GemmBlockDesc}, ctx::CUDA.CuContext
             push!(get!(large_groups, (d.m, d.n, d.k, d.lda, d.ldb, d.ldc), GemmBlockDesc[]), d)
         end
     end
-    large_h, buckets = GemmBlockDesc[], _GemmBatchBucket[]
+    # Small shape groups go to direct `cublasGemmEx` (`singles`); only groups that benefit from batching
+    # are uploaded to `large_h` for `_patch_gemm_ptrs_kernel!` + `cublasGemmBatchedEx`.
+    large_h, buckets, singles = GemmBlockDesc[], _GemmBatchBucket[], GemmBlockDesc[]
     for (bkey, grp) in large_groups
-        push!(buckets, _GemmBatchBucket(bkey..., length(large_h) + 1, length(grp)))
-        append!(large_h, grp)
+        if length(grp) <= _GEMM_DIRECT_MAX_COUNT
+            append!(singles, grp)
+        else
+            push!(buckets, _GemmBatchBucket(bkey..., length(large_h) + 1, length(grp)))
+            append!(large_h, grp)
+        end
     end
     has_dev = !isempty(small_h) || !isempty(tiles_h) || !isempty(zero_h) || !isempty(large_h)
     small_d, tiles_d, zero_d, large_d = if has_dev
@@ -44,7 +50,7 @@ function _build_gemm_plan(host_descs::Vector{GemmBlockDesc}, ctx::CUDA.CuContext
     end
     return _GemmPlan(
         ctx, true, small_d, tiles_d, zero_d, min(zero_max_tiles, 1024),
-        large_d, buckets, max_dim, false, nothing, UInt64(0),
+        large_d, buckets, singles, max_dim, false, nothing, UInt64(0),
     )
 end
 
@@ -59,29 +65,59 @@ function _grouped_gemm_tile_kernel!(
     m, n, k = Int(d.m), Int(d.n), Int(d.k)
     lda, ldb, ldc = Int(d.lda), Int(d.ldb), Int(d.ldc)
     offA, offB, offC = Int(d.offA), Int(d.offB), Int(d.offC)
-    row, col = Int(td.m0) + tx, Int(td.n0) + ty
+    m0, n0 = Int(td.m0), Int(td.n0)
+    row, col = m0 + tx, n0 + ty
     sA = CuStaticSharedArray(T, (16, 17)); sB = CuStaticSharedArray(T, (16, 17))
+    # Invariant: sA[r, q] = op(A)[m0 + r, p0 + q] and sB[q, c] = op(B)[p0 + q, n0 + c].
+    # Loads are coalesced along `tx` for every (TA, TB): transposed operands read the raw
+    # (k × m) / (n × k) slab with `tx` along the contiguous dim and store transposed into shared memory.
+    # Hoisted linear indices advance by one 16-wide k-slab per iteration and are only dereferenced
+    # under their bounds guard.
+    if TA  # thread loads A_raw[p0 + tx, m0 + ty] -> sA[ty, tx]
+        idxA, stepA, validA = offA + tx + (m0 + ty - 1) * lda, 16, (m0 + ty) <= m
+    else   # thread loads A[row, p0 + ty] -> sA[tx, ty]
+        idxA, stepA, validA = offA + row + (ty - 1) * lda, 16 * lda, row <= m
+    end
+    if TB  # thread loads B_raw[n0 + tx, p0 + ty] -> sB[ty, tx]
+        idxB, stepB, validB = offB + n0 + tx + (ty - 1) * ldb, 16 * ldb, (n0 + tx) <= n
+    else   # thread loads B[p0 + tx, col] -> sB[tx, ty]
+        idxB, stepB, validB = offB + tx + (col - 1) * ldb, 16, col <= n
+    end
     acc, p0 = zero(T), 0
     while p0 < k
-        pA = p0 + ty
-        if row <= m && pA <= k
-            idxA = TA ? (offA + pA + (row - 1) * lda) : (offA + row + (pA - 1) * lda)
-            @inbounds vA = baseA[idxA]
-            @inbounds sA[tx, ty] = TA ? conj(vA) : vA
+        if TA
+            if validA && p0 + tx <= k
+                @inbounds sA[ty, tx] = conj(baseA[idxA])
+            else
+                @inbounds sA[ty, tx] = zero(T)
+            end
         else
-            @inbounds sA[tx, ty] = zero(T)
+            if validA && p0 + ty <= k
+                @inbounds sA[tx, ty] = baseA[idxA]
+            else
+                @inbounds sA[tx, ty] = zero(T)
+            end
         end
-        pB = p0 + tx
-        if pB <= k && col <= n
-            idxB = TB ? (offB + col + (pB - 1) * ldb) : (offB + pB + (col - 1) * ldb)
-            @inbounds vB = baseB[idxB]
-            @inbounds sB[tx, ty] = TB ? conj(vB) : vB
+        if TB
+            if validB && p0 + ty <= k
+                @inbounds sB[ty, tx] = conj(baseB[idxB])
+            else
+                @inbounds sB[ty, tx] = zero(T)
+            end
         else
-            @inbounds sB[tx, ty] = zero(T)
+            if validB && p0 + tx <= k
+                @inbounds sB[tx, ty] = baseB[idxB]
+            else
+                @inbounds sB[tx, ty] = zero(T)
+            end
         end
         sync_threads()
-        @inbounds for q in 1:16; acc = muladd(sA[tx, q], sB[q, ty], acc); end
+        @inbounds begin
+            Base.Cartesian.@nexprs 16 q -> (acc = muladd(sA[tx, q], sB[q, ty], acc))
+        end
         sync_threads()
+        idxA += stepA
+        idxB += stepB
         p0 += 16
     end
     if row <= m && col <= n
@@ -134,13 +170,16 @@ function _execute_gemm_plan!(
         dataC::CuVector{T}, dataA::CuVector{T}, dataB::CuVector{T},
         α::T, β::T, transA::Bool, transB::Bool,
     ) where {T <: _GEMM_SUPPORTED_T}
-    has_large = plan.large_descs !== nothing && !isempty(plan.buckets)
-    # Fetch large-block pointer scratch and scalar refs BEFORE launching any kernels so a
+    has_singles = !isempty(plan.singles)
+    has_batched = plan.large_descs !== nothing && !isempty(plan.buckets)
+    has_cublas = has_singles || has_batched
+    # Fetch batched pointer scratch and scalar refs BEFORE launching any kernels so a
     # cache miss during CUDA stream capture throws cleanly without recording partial nodes.
-    nl = has_large ? Int32(length(plan.large_descs)) : Int32(0)
-    ps = has_large ? _get_ptr_scratch(plan.ctx, Int(nl)) : nothing
-    α_ref = has_large ? _gemm_scalar_ref(plan.ctx, T, α) : nothing
-    β_ref = has_large ? _gemm_scalar_ref(plan.ctx, T, β) : nothing
+    # Singles-only plans need no pointer scratch (direct `cublasGemmEx` with host-computed pointers).
+    nl = has_batched ? Int32(length(plan.large_descs)) : Int32(0)
+    ps = has_batched ? _get_ptr_scratch(plan.ctx, Int(nl)) : nothing
+    α_ref = has_cublas ? _gemm_scalar_ref(plan.ctx, T, α) : nothing
+    β_ref = has_cublas ? _gemm_scalar_ref(plan.ctx, T, β) : nothing
 
     zero_β = iszero(β)
     # Pass cached read-only metadata and strictly per-stream scratch via raw device views/pointers
@@ -158,28 +197,43 @@ function _execute_gemm_plan!(
                 α, β, zero_β, Val(transA), Val(transB),
             )
         end
-        if has_large && ps !== nothing
-            pA, pB, pC = ps.ptrA, ps.ptrB, ps.ptrC
+        if has_cublas
             opA = transA ? CUDA.cuBLAS.CUBLAS_OP_C : CUDA.cuBLAS.CUBLAS_OP_N
             opB = transB ? CUDA.cuBLAS.CUBLAS_OP_C : CUDA.cuBLAS.CUBLAS_OP_N
             ctype, hdl = _gemm_compute_type(T), CUDA.cuBLAS.handle()
             α_ptr = convert(CuPtr{Cvoid}, _raw_cu_ptr(α_ref))
             β_ptr = convert(CuPtr{Cvoid}, _raw_cu_ptr(β_ref))
-            GC.@preserve α_ref β_ref dataA dataB dataC ps pA pB pC begin
-                CUDA.@cuda threads = min(Int(nl), 256) blocks = cld(Int(nl), 256) _patch_gemm_ptrs_kernel!(
-                    _raw_device_vec(pA), _raw_device_vec(pB), _raw_device_vec(pC),
-                    UInt64(pointer(dataA)), UInt64(pointer(dataB)), UInt64(pointer(dataC)),
-                    _raw_device_vec(plan.large_descs), nl, UInt64(sizeof(T)),
-                )
-                bpA, bpB, bpC = UInt64(_raw_cu_ptr(pA)), UInt64(_raw_cu_ptr(pB)), UInt64(_raw_cu_ptr(pC))
-                for b in plan.buckets
-                    boff = UInt64(b.start_idx - 1) * UInt64(sizeof(UInt64))
-                    CUDA.cuBLAS.cublasGemmBatchedEx(
-                        hdl, opA, opB, Cint(b.m), Cint(b.n), Cint(b.k),
-                        α_ptr, CuPtr{Ptr{Cvoid}}(bpA + boff), T, Cint(b.lda),
-                        CuPtr{Ptr{Cvoid}}(bpB + boff), T, Cint(b.ldb),
-                        β_ptr, CuPtr{Ptr{Cvoid}}(bpC + boff), T, Cint(b.ldc),
-                        Cint(b.count), ctype, CUDA.cuBLAS.CUBLAS_GEMM_DEFAULT,
+            GC.@preserve α_ref β_ref dataA dataB dataC ps begin
+                baseA_u, baseB_u, baseC_u = UInt64(pointer(dataA)), UInt64(pointer(dataB)), UInt64(pointer(dataC))
+                elem_sz = UInt64(sizeof(T))
+                if has_batched && ps !== nothing
+                    pA, pB, pC = ps.ptrA, ps.ptrB, ps.ptrC
+                    GC.@preserve pA pB pC begin
+                        CUDA.@cuda threads = min(Int(nl), 256) blocks = cld(Int(nl), 256) _patch_gemm_ptrs_kernel!(
+                            _raw_device_vec(pA), _raw_device_vec(pB), _raw_device_vec(pC),
+                            baseA_u, baseB_u, baseC_u,
+                            _raw_device_vec(plan.large_descs), nl, elem_sz,
+                        )
+                        bpA, bpB, bpC = UInt64(_raw_cu_ptr(pA)), UInt64(_raw_cu_ptr(pB)), UInt64(_raw_cu_ptr(pC))
+                        for b in plan.buckets
+                            boff = UInt64(b.start_idx - 1) * UInt64(sizeof(UInt64))
+                            CUDA.cuBLAS.cublasGemmBatchedEx(
+                                hdl, opA, opB, Cint(b.m), Cint(b.n), Cint(b.k),
+                                α_ptr, CuPtr{Ptr{Cvoid}}(bpA + boff), T, Cint(b.lda),
+                                CuPtr{Ptr{Cvoid}}(bpB + boff), T, Cint(b.ldb),
+                                β_ptr, CuPtr{Ptr{Cvoid}}(bpC + boff), T, Cint(b.ldc),
+                                Cint(b.count), ctype, CUDA.cuBLAS.CUBLAS_GEMM_DEFAULT,
+                            )
+                        end
+                    end
+                end
+                for d in plan.singles
+                    CUDA.cuBLAS.cublasGemmEx(
+                        hdl, opA, opB, Cint(d.m), Cint(d.n), Cint(d.k),
+                        α_ptr, CuPtr{Cvoid}(baseA_u + UInt64(d.offA) * elem_sz), T, Cint(d.lda),
+                        CuPtr{Cvoid}(baseB_u + UInt64(d.offB) * elem_sz), T, Cint(d.ldb),
+                        β_ptr, CuPtr{Cvoid}(baseC_u + UInt64(d.offC) * elem_sz), T, Cint(d.ldc),
+                        ctype, CUDA.cuBLAS.CUBLAS_GEMM_DEFAULT,
                     )
                 end
             end
