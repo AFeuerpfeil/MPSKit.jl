@@ -300,71 +300,74 @@ end
                 ),
             )
             envs = environments(ψ, H_j, ψ)
-            alloc = MPSKit.default_allocator(ψ, MPSKit.SerialScheduler())
-
-            # Test JordanMPO_C, JordanMPO_AC, and JordanMPO_AC2 with zero explicit backend kwarg!
-            ops_and_vecs = (
-                ("C", MPSKit.C_hamiltonian(pos, ψ, H_j, ψ, envs; allocator = alloc), copy(ψ.C[pos])),
-                ("AC", MPSKit.AC_hamiltonian(pos, ψ, H_j, ψ, envs; allocator = alloc), copy(ψ.AC[pos])),
-                ("AC2", MPSKit.AC2_hamiltonian(pos, ψ, H_j, ψ, envs; allocator = alloc), MPSKit.AC2(ψ, pos; kind = :ACAR)),
-            )
-            for (kind, Heff_def, x0) in ops_and_vecs
-                x_alt = adapt(_CuVecF32, _gg_rand_tm(rng, Float32, space(x0)))
-                y_ref = Array(Heff_def(x0).data)
-                y_alt_ref = Array(Heff_def(x_alt).data)
-
-                # Eager GraphCapturedOperator (zero warnings, active[] == true on BOTH CUDA 6.4.2 and 6.5.1!)
-                g = @test_logs min_level = Base.CoreLogging.Warn MPSKit.graph_captured_operator(Heff_def, x0)
-                try
-                    @test g.active[]
-                    @test maximum(abs, Array(g(x0).data) .- y_ref) < 1.0f-4
-                    @test maximum(abs, Array(g(x_alt).data) .- y_alt_ref) < 1.0f-4
-                finally
-                    MPSKit.release!(g)
-                end
-
-                # LazyGraphCapturedOperator (zero warnings, active on BOTH CUDA 6.4.2 and 6.5.1, < 60 µs replay!)
-                lg = @test_logs min_level = Base.CoreLogging.Warn ext.LazyGraphCapturedOperator(
-                    MPSKit._with_cached_cutensor(Heff_def, x0), x0; capture_after = 1
+            alloc = TensorOperations.CUDABufferAllocator(; memory = CUDA.DeviceMemory)
+            try
+                # Test JordanMPO_C, JordanMPO_AC, and JordanMPO_AC2 with zero explicit backend kwarg!
+                ops_and_vecs = (
+                    ("C", MPSKit.C_hamiltonian(pos, ψ, H_j, ψ, envs; allocator = alloc), copy(ψ.C[pos])),
+                    ("AC", MPSKit.AC_hamiltonian(pos, ψ, H_j, ψ, envs; allocator = alloc), copy(ψ.AC[pos])),
+                    ("AC2", MPSKit.AC2_hamiltonian(pos, ψ, H_j, ψ, envs; allocator = alloc), MPSKit.AC2(ψ, pos; kind = :ACAR)),
                 )
-                try
-                    y_lg = @test_logs min_level = Base.CoreLogging.Warn begin
-                        empty!(alloc)
-                        MPSKit.apply_into_scratch(lg, x0, alloc)
-                    end
-                    @test lg.state == ext._GRAPH_ACTIVE
-                    @test lg.captures == 1
-                    @test maximum(abs, Array(y_lg.data) .- y_ref) < 1.0f-4
+                for (kind, Heff_def, x0) in ops_and_vecs
+                    x_alt = adapt(_CuVecF32, _gg_rand_tm(rng, Float32, space(x0)))
+                    y_ref = Array(Heff_def(x0).data)
+                    y_alt_ref = Array(Heff_def(x_alt).data)
 
-                    empty!(alloc)
-                    y_lg_alt = MPSKit.apply_into_scratch(lg, x_alt, alloc)
-                    @test lg.replays == 1
-                    @test maximum(abs, Array(y_lg_alt.data) .- y_alt_ref) < 1.0f-4
-
-                    # Warmup + measure pure graph replay launch+exec latency (min across 5 batches to filter GC/slot jitter)
-                    for _ in 1:10
-                        empty!(alloc)
-                        MPSKit.apply_into_scratch(lg, x0, alloc)
+                    # Eager GraphCapturedOperator (zero warnings, active[] == true on BOTH CUDA 6.4.2 and 6.5.1!)
+                    g = @test_logs min_level = Base.CoreLogging.Warn MPSKit.graph_captured_operator(Heff_def, x0)
+                    try
+                        @test g.active[]
+                        @test maximum(abs, Array(g(x0).data) .- y_ref) < 1.0f-4
+                        @test maximum(abs, Array(g(x_alt).data) .- y_alt_ref) < 1.0f-4
+                    finally
+                        MPSKit.release!(g)
                     end
-                    CUDA.synchronize()
-                    n_rep = 50
-                    batch_us = Float64[]
-                    for _ in 1:5
-                        t_rep = @elapsed begin
-                            for _ in 1:n_rep
-                                empty!(alloc)
-                                MPSKit.apply_into_scratch(lg, x0, alloc)
-                            end
-                            CUDA.synchronize()
+
+                    # LazyGraphCapturedOperator (zero warnings, active on BOTH CUDA 6.4.2 and 6.5.1, < 60 µs replay!)
+                    lg = @test_logs min_level = Base.CoreLogging.Warn ext.LazyGraphCapturedOperator(
+                        MPSKit._with_cached_cutensor(Heff_def, x0), x0; capture_after = 1
+                    )
+                    try
+                        y_lg = @test_logs min_level = Base.CoreLogging.Warn begin
+                            empty!(alloc)
+                            MPSKit.apply_into_scratch(lg, x0, alloc)
                         end
-                        push!(batch_us, 1.0e6 * t_rep / n_rep)
+                        @test lg.state == ext._GRAPH_ACTIVE
+                        @test lg.captures == 1
+                        @test maximum(abs, Array(y_lg.data) .- y_ref) < 1.0f-4
+
+                        empty!(alloc)
+                        y_lg_alt = MPSKit.apply_into_scratch(lg, x_alt, alloc)
+                        @test lg.replays == 1
+                        @test maximum(abs, Array(y_lg_alt.data) .- y_alt_ref) < 1.0f-4
+
+                        # Warmup + measure pure graph replay launch+exec latency (min across 5 batches to filter GC/slot jitter)
+                        for _ in 1:10
+                            empty!(alloc)
+                            MPSKit.apply_into_scratch(lg, x0, alloc)
+                        end
+                        CUDA.synchronize()
+                        n_rep = 50
+                        batch_us = Float64[]
+                        for _ in 1:5
+                            t_rep = @elapsed begin
+                                for _ in 1:n_rep
+                                    empty!(alloc)
+                                    MPSKit.apply_into_scratch(lg, x0, alloc)
+                                end
+                                CUDA.synchronize()
+                            end
+                            push!(batch_us, 1.0e6 * t_rep / n_rep)
+                        end
+                        replay_us = minimum(batch_us)
+                        @info "LazyGraphCapturedOperator JordanMPO replay" sector = lbl kind replay_us batches_us = round.(batch_us; digits = 2) captures = lg.captures replays = lg.replays
+                        @test replay_us < 60.0
+                    finally
+                        MPSKit.release!(lg)
                     end
-                    replay_us = minimum(batch_us)
-                    @info "LazyGraphCapturedOperator JordanMPO replay" sector = lbl kind replay_us batches_us = round.(batch_us; digits = 2) captures = lg.captures replays = lg.replays
-                    @test replay_us < 60.0
-                finally
-                    MPSKit.release!(lg)
                 end
+            finally
+                MPSKit._release_allocator!(alloc)
             end
         end
     end

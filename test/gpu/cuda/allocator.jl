@@ -1,10 +1,10 @@
 using Test, TestExtras
-using CUDA, cuTENSOR
+using CUDA, cuTENSOR, TensorOperations
 using MPSKit
 
 const ArrType = CuArray
-const expected_serial_allocator = MPSKit.Defaults.buffering ?
-    MPSKit.BufferAllocator{CuArray{UInt8, 1, CUDA.DeviceMemory}} : MPSKit.DefaultAllocator
+const expected_serial_allocator = TensorOperations.CUDAAllocator{CUDA.DeviceMemory, CUDA.DeviceMemory, CUDA.DeviceMemory}
+const expected_dynamic_allocator = TensorOperations.CUDAAllocator{CUDA.DeviceMemory, CUDA.DeviceMemory, CUDA.DeviceMemory}
 
 @testset "CUDA allocator" begin
     include(joinpath(@__DIR__, "..", "..", "setup", "gpu_allocator.jl"))
