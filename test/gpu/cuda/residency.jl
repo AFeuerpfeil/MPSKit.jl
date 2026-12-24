@@ -119,7 +119,8 @@ function _build_tfim_infinite_gpu(L::Int, D::Int; T = ComplexF32, g = 1.5, seed 
     lattice = PeriodicArray(fill(P, L))
     H_cpu = InfiniteMPOHamiltonian(lattice, (i,) => T(-g) * X for i in 1:L) +
         InfiniteMPOHamiltonian(lattice, (i, i + 1) => -ZZ for i in 1:L)
-    ψ_cpu = InfiniteMPS(randn, T, fill(P, L), fill(ℂ^D, L))
+    # Match Float32 precision for canonicalization (default tol=1e-12 stalls for minutes in ComplexF32)
+    ψ_cpu = InfiniteMPS(randn, T, fill(P, L), fill(ℂ^D, L); tol = real(T)(1e-4), maxiter = 20)
     return adapt(CuVecCF32, ψ_cpu), adapt(CuVecCF32, H_cpu)
 end
 
@@ -137,7 +138,7 @@ end
     ext_cuda = Base.get_extension(MPSKit, :MPSKitCUDAExt)
     @test !isnothing(ext_cuda)
 
-    D = 256
+    D = 192
     krylovdim = 12
     pool_slots = 4
     # Deterministic fast env solve (residency check, not ground-state convergence)
@@ -145,15 +146,18 @@ end
     solve_alg_base = (; tol = 1.0f-6, krylovdim, maxiter = 1)
     spec_hs = HostStagedBasisSpec(; threshold = 0, pool_slots)
 
+    # Build L=4 and L=16 GPU states once and share across testsets to keep CI < 20s
+    ψ4, H4 = _build_tfim_infinite_gpu(4, D; seed = 2026)
+    ψ16, H16 = _build_tfim_infinite_gpu(16, D; seed = 2026)
+
     @testset "Local AC eigsolve residency & L-independence (HostEnvStorage + HostStagedBasis)" begin
         deltas = Dict{Int, Int64}()
         b_env_totals = Dict{Int, Int64}()
         b_vecs = Dict{Int, Int64}()
         delta_ortho_4 = Int64(0)
 
-        for L in (4, 16)
+        for (L, ψ, H) in ((4, ψ4, H4), (16, ψ16, H16))
             MPSKit.reclaim_gpu_caches!()
-            ψ, H = _build_tfim_infinite_gpu(L, D; seed = 2026)
             envs = environments(ψ, H, ψ, env_alg; storage = HostEnvStorage())
             compact_environments!(envs; force = true)
             @test envs.storage isa HostEnvStorage
@@ -206,8 +210,6 @@ end
 
             envs = nothing
             Hc = nothing
-            ψ = nothing
-            H = nothing
             MPSKit.reclaim_gpu_caches!()
         end
 
@@ -220,7 +222,7 @@ end
     @testset "Storage contrast: MemoryStorage vs HostEnvStorage environments (L = 16)" begin
         L = 16
         MPSKit.reclaim_gpu_caches!()
-        ψ, H = _build_tfim_infinite_gpu(L, D; seed = 3030)
+        ψ, H = ψ16, H16
 
         base_mem = _gpu_used_bytes()
         envs_mem = environments(ψ, H, ψ, env_alg; storage = MemoryStorage())
@@ -246,7 +248,7 @@ end
     @testset "Infinite-env GMRES linsolve residency & M5 mid-build cache check" begin
         L = 16
         MPSKit.reclaim_gpu_caches!()
-        ψ, H = _build_tfim_infinite_gpu(L, D; seed = 4040)
+        ψ, H = ψ16, H16
         envs = environments(ψ, H, ψ, env_alg; storage = HostEnvStorage())
         compact_environments!(envs; force = true)
 
@@ -307,7 +309,7 @@ end
     @testset "_with_krylov_context wrapper path (ScratchOutputOperator / M3 guard)" begin
         L = 4
         MPSKit.reclaim_gpu_caches!()
-        ψ, H = _build_tfim_infinite_gpu(L, D; seed = 5050)
+        ψ, H = ψ4, H4
         envs = environments(ψ, H, ψ, env_alg; storage = HostEnvStorage())
         compact_environments!(envs; force = true)
         B_env = _residency_tensor_bytes(envs.GLs[1])
@@ -378,9 +380,9 @@ end
     end
 
     @testset "No retention over 3 environments(...) builds" begin
-        L = 8
+        L = 16
         MPSKit.reclaim_gpu_caches!()
-        ψ, H = _build_tfim_infinite_gpu(L, D; seed = 6060)
+        ψ, H = ψ16, H16
         function _build_and_drop_gpu_env(ψ, H, env_alg)
             envs = environments(ψ, H, ψ, env_alg; storage = HostEnvStorage())
             compact_environments!(envs; force = true)
