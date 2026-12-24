@@ -10,7 +10,7 @@ using MPSKit
 using MPSKit: DiskStorage, MemoryStorage, HostEnvStorage, MmapBasisSpec, MmapBasis,
     REFCOUNTED_MMAP, live_mappings, compact_environments!, resolve_environment_solver,
     BufferAllocator, DefaultAllocator, ScratchOutputOperator, _with_krylov_context,
-    TransferMatrix
+    TransferMatrix, regularize, l_RR, r_RR
 using TensorKit
 using BlockTensorKit: BlockTensorMap, SparseBlockTensorMap, nonzero_values
 using KrylovKit
@@ -215,21 +215,20 @@ end
                 @test alg_gm_resolved.basis.threshold == 0
                 @test alg_gm_resolved.basis.fallback == false
 
-                # Build the diagonal transfer matrix from compute_rightenvs!
-                diag, λ = MPSKit._diagonal_entries(H, 2)
-                T_op = TransferMatrix(ψ.AR, diag, ψ.AR; allocator = DefaultAllocator())
-                b = copy(envs.GRs[end][2])
+                # Build the regularized identity-level transfer matrix from compute_rightenvs! (GR1)
+                T_op = regularize(TransferMatrix(ψ.AR, ψ.AR; allocator = DefaultAllocator()), l_RR(ψ), r_RR(ψ))
+                b = copy(envs.GRs[end][1])
                 x0 = zerovector(b)
                 B_vec = _residency_tensor_bytes(b)
                 B_env = _residency_tensor_bytes(envs.GLs[1])
                 B_env_total = _residency_env_total_bytes(envs)
 
                 # Warmup
-                linsolve(T_op, b, x0, GMRES(; tol = 1e-12, krylovdim = 4, maxiter = 1, basis = alg_gm_resolved.basis), 1, -λ)
+                linsolve(T_op, b, x0, GMRES(; tol = 1e-12, krylovdim = 4, maxiter = 1, basis = alg_gm_resolved.basis), 1, -1)
 
                 base = _cpu_live_bytes()
                 probe = CPUResidencyProbeOp(T_op, base)
-                linsolve(probe, b, x0, alg_gm_resolved, 1, -λ)
+                linsolve(probe, b, x0, alg_gm_resolved, 1, -1)
                 bound = _residency_bound(;
                     B_env, B_vec, n_env = 0, n_res = 0, n_work = 4, c = 2
                 )
@@ -242,7 +241,7 @@ end
                 alg_gm_ortho = GMRES(; solve_alg_base..., basis = KrylovKit.OrthonormalBasisSpec())
                 base_o = _cpu_live_bytes()
                 probe_o = CPUResidencyProbeOp(T_op, base_o)
-                linsolve(probe_o, b, x0, alg_gm_ortho, 1, -λ)
+                linsolve(probe_o, b, x0, alg_gm_ortho, 1, -1)
                 @info "CPU GMRES linsolve contrast (OrthonormalBasis)" applies = probe_o.applies Δpeak = probe_o.peak_delta vs_mmap = probe.peak_delta
                 @test probe_o.peak_delta > probe.peak_delta + Int64(krylovdim ÷ 2) * B_vec
 
@@ -293,17 +292,16 @@ end
 
                 # (b) TransferMatrix GMRES through _with_krylov_context with BufferAllocator (catches M3)
                 scratch_tm = BufferAllocator()
-                diag, λ = MPSKit._diagonal_entries(H, 2)
-                T_op = TransferMatrix(ψ.AR, diag, ψ.AR; allocator = scratch_tm)
-                b = copy(envs.GRs[end][2])
+                T_op = regularize(TransferMatrix(ψ.AR, ψ.AR; allocator = scratch_tm), l_RR(ψ), r_RR(ψ))
+                b = copy(envs.GRs[end][1])
                 x0_tm = zerovector(b)
                 B_vec_tm = _residency_tensor_bytes(b)
                 alg_gm_mm = GMRES(; solve_alg_base..., basis = spec_mm)
 
                 base_tm = _cpu_live_bytes()
                 probe_tm = CPUResidencyProbeOp(T_op, base_tm)
-                _with_krylov_context(probe_tm, (b, x0_tm), alg_gm_mm; scratch = scratch_tm, extra_scalars = (1, -λ)) do op, (b_k, x_k)
-                    linsolve(op, b_k, x_k, alg_gm_mm, 1, -λ)
+                _with_krylov_context(probe_tm, (b, x0_tm), alg_gm_mm; scratch = scratch_tm, extra_scalars = (1, -1)) do op, (b_k, x_k)
+                    linsolve(op, b_k, x_k, alg_gm_mm, 1, -1)
                 end
                 bound_tm = _residency_bound(;
                     B_env, B_vec = B_vec_tm, n_env = 0, n_res = 0, n_work = 4, c = 2
@@ -338,7 +336,7 @@ end
                     push!(deltas, _cpu_live_bytes() - base_bytes)
                 end
                 after_maps = live_mappings()
-                @info "CPU 3-build retention" deltas base_maps after_maps
+                @info "CPU 3-build retention" deltas = Tuple(deltas) base_maps after_maps
                 @test deltas[end] <= Int64(512 * 1024)
                 @test after_maps == base_maps
             end
