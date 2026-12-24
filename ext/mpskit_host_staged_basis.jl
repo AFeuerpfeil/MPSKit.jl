@@ -305,7 +305,7 @@ end
 
 function Base.push!(b::HostStagedBasis{T, S}, v::T) where {T, S}
     knew = b.k + 1
-    knew <= b.maxdim || throw(BoundsError(b, knew))
+    knew <= b.maxdim || throw(ArgumentError("HostStagedBasis capacity maxdim = $(b.maxdim) exceeded (attempted push to index $knew)"))
     _check_hs_ctx!(b)
     _hs_compatible(b.proto, v) || throw(ArgumentError("incompatible vector for HostStagedBasis"))
     col_off = (knew - 1) * b.n + 1
@@ -334,6 +334,20 @@ function Base.popfirst!(b::HostStagedBasis)
     end
     b.k -= 1
     return out
+end
+
+function KrylovKit._dropfirst!(b::HostStagedBasis)
+    b.k >= 1 || throw(ArgumentError("cannot drop first from an empty HostStagedBasis"))
+    _sync_hs_reads!(b)
+    if b.n > 0
+        GC.@preserve b begin
+            for j in 1:(b.k - 1)
+                copyto!(view(b.host_mat, :, j), view(b.host_mat, :, j + 1))
+            end
+        end
+    end
+    b.k -= 1
+    return b
 end
 
 Base.empty!(b::HostStagedBasis) = (b.k = 0; return b)
@@ -370,7 +384,7 @@ end
 
 function KrylovKit.pushscaled!(b::HostStagedBasis{T, S}, r::T, α::Number) where {T, S}
     knew = b.k + 1
-    knew <= b.maxdim || throw(BoundsError(b, knew))
+    knew <= b.maxdim || throw(ArgumentError("HostStagedBasis capacity maxdim = $(b.maxdim) exceeded (attempted pushscaled! to index $knew)"))
     _check_hs_ctx!(b)
     _hs_compatible(b.proto, r) || throw(ArgumentError("incompatible vector for HostStagedBasis"))
     col_off = (knew - 1) * b.n + 1

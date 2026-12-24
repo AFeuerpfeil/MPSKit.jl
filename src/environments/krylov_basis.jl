@@ -262,6 +262,8 @@ end
 
 # Traits & copying
 KrylovKit.is_threadsafe_basis(b::MmapBasis) = KrylovKit.is_threadsafe_basis(b.inner)
+KrylovKit.is_threadsafe_basis(::Type{<:MmapBasis{<:Any, SB}}) where {SB} =
+    KrylovKit.is_threadsafe_basis(SB)
 
 function _copy_mmap_basis(b::MmapBasis)
     sb = b.inner
@@ -290,10 +292,11 @@ end
 Base.length(b::MmapBasis) = length(b.inner)
 Base.sizehint!(b::MmapBasis, n::Int) = (sizehint!(b.inner, n); return b)
 @inline Base.getindex(b::MmapBasis, i::Integer) = getindex(b.inner, i)
-Base.setindex!(b::MmapBasis, v, i::Integer) = (setindex!(b.inner, v, i); return b)
-Base.push!(b::MmapBasis, v) = (push!(b.inner, v); return b)
+Base.setindex!(b::MmapBasis{T}, v::T, i::Integer) where {T} = (setindex!(b.inner, v, i); return b)
+Base.push!(b::MmapBasis{T}, v::T) where {T} = (push!(b.inner, v); return b)
 Base.pop!(b::MmapBasis) = pop!(b.inner)
 Base.popfirst!(b::MmapBasis) = popfirst!(b.inner)
+KrylovKit._dropfirst!(b::MmapBasis) = (KrylovKit._dropfirst!(b.inner); return b)
 Base.empty!(b::MmapBasis) = (empty!(b.inner); return b)
 Base.resize!(b::MmapBasis, k::Int) = (resize!(b.inner, k); return b)
 

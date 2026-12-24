@@ -113,13 +113,13 @@ using Random
     end
 
     if REFCOUNTED_MMAP
-        @testset "MmapBasis primitives, ENOSPC/fallback & live_mappings GC" begin
+        @testset "MmapBasis primitives (plain Vector), ENOSPC/fallback & live_mappings GC" begin
             GC.gc(true)
             base_mappings = live_mappings()
 
             mktempdir() do dir
                 spec = MmapBasisSpec(; dir, threshold = 0, fallback = false)
-                v = randn(ComplexF64, ℂ^4 ← ℂ^4)
+                v = randn(ComplexF64, 32)
                 let
                     b = KrylovKit.allocate_basis(spec, v, 8)
                     @test b isa MmapBasis
@@ -130,12 +130,11 @@ using Random
                     @test length(b) == 1
                     @test b[1] ≈ v
 
-                    # Column views must have zero offset (`memoryrefoffset == 1` on Julia ≥ 1.11)
                     @static if VERSION >= v"1.11"
-                        @test Base.memoryrefoffset(b[1].data.ref) == 1
+                        @test Base.memoryrefoffset(b[1].ref) == 1
                     end
 
-                    v2 = randn(ComplexF64, ℂ^4 ← ℂ^4)
+                    v2 = randn(ComplexF64, 32)
                     push!(b, v2)
                     @test length(b) == 2
                     @test b[2] ≈ v2
@@ -160,6 +159,19 @@ using Random
                     @test bcopy isa MmapBasis
                     @test bcopy.storage !== b.storage
                     @test length(bcopy) == 1
+
+                    # eigsolve & linsolve with MmapBasisSpec on plain Vector
+                    rng_m = MersenneTwister(1234)
+                    A = randn(rng_m, ComplexF64, 32, 32)
+                    A = (A + A') / 2
+                    x0 = randn(rng_m, ComplexF64, 32)
+                    alg_ref = Lanczos(; tol = 1e-10, krylovdim = 12, maxiter = 50)
+                    alg_mm = Lanczos(; tol = 1e-10, krylovdim = 12, maxiter = 50, basis = spec)
+                    vals_r, _, info_r = eigsolve(A, x0, 2, :SR, alg_ref)
+                    vals_m, _, info_m = eigsolve(A, x0, 2, :SR, alg_mm)
+                    @test info_r.converged >= 2 && info_m.converged >= 2
+                    @test vals_m[1] ≈ vals_r[1] rtol = 1e-9
+                    @test vals_m[2] ≈ vals_r[2] rtol = 1e-9
                 end
             end
 
@@ -170,7 +182,7 @@ using Random
             # Threshold fallback: huge threshold returns OrthonormalBasis
             mktempdir() do dir
                 spec_big = MmapBasisSpec(; dir, threshold = 10^12, fallback = false)
-                v = randn(ComplexF64, ℂ^2 ← ℂ^2)
+                v = randn(ComplexF64, 16)
                 b = KrylovKit.allocate_basis(spec_big, v, 4)
                 @test b isa KrylovKit.OrthonormalBasis
             end
@@ -182,15 +194,38 @@ using Random
                 chmod(ro_dir, 0o555)
                 try
                     spec_fb = MmapBasisSpec(; dir = ro_dir, threshold = 0, fallback = true)
-                    v = randn(ComplexF64, ℂ^4 ← ℂ^4)
+                    v = randn(ComplexF64, 16)
                     # Only test if current user is not root (root ignores 0o555)
-                    if geteuid() != 0
+                    if ccall(:geteuid, UInt32, ()) != 0
                         b = @test_logs (:warn, r"could not allocate preallocated mmap Krylov basis") KrylovKit.allocate_basis(spec_fb, v, 4)
                         @test b isa KrylovKit.OrthonormalBasis
                     end
                 finally
                     chmod(ro_dir, 0o755)
                 end
+            end
+        end
+
+        @testset "MmapBasis on TensorMap (when TensorKitKrylovKitExt is loaded)" begin
+            v_tm = randn(ComplexF64, ℂ^4 ← ℂ^4)
+            if KrylovKit.flatstorage(v_tm) !== nothing
+                GC.gc(true)
+                base_mappings = live_mappings()
+                mktempdir() do dir
+                    spec = MmapBasisSpec(; dir, threshold = 0, fallback = false)
+                    let
+                        b = KrylovKit.allocate_basis(spec, v_tm, 8)
+                        @test b isa MmapBasis
+                        push!(b, v_tm)
+                        @test b[1] ≈ v_tm
+                        @static if VERSION >= v"1.11"
+                            @test Base.memoryrefoffset(b[1].data.ref) == 1
+                        end
+                    end
+                end
+                GC.gc(true)
+                GC.gc(true)
+                @test live_mappings() == base_mappings
             end
         end
 
@@ -202,8 +237,8 @@ using Random
                 H = transverse_field_ising(; g = 1.5)
                 ψ = InfiniteMPS(ℂ^2, ℂ^6)
                 ψ, envs_mem, _ = find_groundstate(
-                    ψ, H, VUMPS(; tol = 1e-8, maxiter = 10, verbosity = 0);
-                    environments = environments(ψ, H, ψ; storage = MemoryStorage()),
+                    ψ, H, VUMPS(; tol = 1e-8, maxiter = 10, verbosity = 0),
+                    environments(ψ, H, ψ; storage = MemoryStorage()),
                 )
 
                 let
