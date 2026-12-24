@@ -131,8 +131,11 @@ Default solver configuration for infinite and quasiparticle environment solves.
 !!! note "GPU VRAM usage"
     With the default `krylovdim = 30`, the Krylov subspace basis kept on GPU scales linearly
     with `krylovdim` and can consume substantial VRAM at large bond dimensions. Pass an explicit
-    smaller `krylovdim` to lower peak VRAM, or enable storage-driven Krylov bases via
-    `MPSKIT_KRYLOV_BASIS_STORAGE=1` / [`set_krylov_basis_storage!`](@ref).
+    smaller `krylovdim` to lower peak VRAM. To offload the Krylov basis to pinned host memory
+    ([`HostStagedBasisSpec`](@ref MPSKit.HostStagedBasisSpec)), both the toggle
+    (`MPSKIT_KRYLOV_BASIS_STORAGE=1` / [`set_krylov_basis_storage!`](@ref)) **and** environments
+    built with `storage = HostEnvStorage(...)` are required; the default `DiskStorage` selects
+    `MmapBasisSpec`, which falls back to `OrthonormalBasisSpec` for device vectors.
 """
 function alg_environments(
         ::Type{T} = eltype;
@@ -403,10 +406,7 @@ Controlled by the `MPSKIT_CUDA_GRAPH` environment variable (takes precedence) or
 function graph_capture_enabled()::Bool
     env = get(ENV, "MPSKIT_CUDA_GRAPH", "")
     isempty(env) && return graph_capture[]
-    val = lowercase(strip(env))
-    val in ("1", "true", "yes", "on") && return true
-    val in ("0", "false", "no", "off") && return false
-    throw(ArgumentError("invalid `MPSKIT_CUDA_GRAPH` value `$env`, expected a boolean"))
+    return _parse_bool_setting(env, "`MPSKIT_CUDA_GRAPH`")
 end
 
 """

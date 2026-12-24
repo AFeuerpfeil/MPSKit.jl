@@ -68,23 +68,27 @@ leftenv(cache,3,different_state)
 ## Storage-driven Krylov bases
 
 For large environment solves, MPSKit provides two `KrylovKit.AbstractBasisSpec` implementations
-that mirror its `EnvironmentStorage` hierarchy:
+that mirror its `EnvironmentStorage` hierarchy (`DiskStorage` → `MmapBasisSpec`, `HostEnvStorage`
+on GPU → `HostStagedBasisSpec`, `MemoryStorage` → `OrthonormalBasisSpec`):
 
 - `MPSKit.MmapBasisSpec(; dir = Defaults.envdir(), threshold = Defaults.environment_threshold, fallback = true)`:
   places the Krylov basis columns into a preallocated, memory-mapped `(n, maxdim)` scratch file
-  backed by `MmapStorage(..., preallocate = true)` on host vectors. Below `threshold`, for device
-  or non-bits vectors, or when allocation fails with `fallback = true`, it falls back to
-  `KrylovKit.OrthonormalBasisSpec()` (with a one-time warning per directory on `SystemError` /
-  `IOError`). Copying or `deepcopy`ing a live `MmapBasis` under fallback returns a type-preserving
-  heap-backed `MmapBasis`.
+  backed by `MmapStorage(..., preallocate = true)` on host vectors. It falls back to
+  `KrylovKit.OrthonormalBasisSpec()` when `!REFCOUNTED_MMAP`, `KrylovKit.flatstorage(v) === nothing`,
+  `v` is device-backed / non-`DenseVector` / non-bits, `nbytes < threshold`, or (when
+  `fallback = true`) allocation fails with `SystemError` / `Base.IOError` (with a one-time warning
+  per directory). Copying or `deepcopy`ing a live `MmapBasis` under fallback returns a
+  type-preserving heap-backed `MmapBasis` (and `basistransform!` falls back to a heap-backed buffer).
 - `MPSKit.HostStagedBasisSpec(; threshold = Defaults.environment_threshold, pool_slots = 8, fallback = true)`:
-  when `MPSKitCUDAExt` is loaded and the vector lives on a GPU, stores Krylov basis columns in
-  pinned host memory (`HostMemory`) with async device↔host transfers synchronized by `CuEvent` and
-  a deterministic round-robin device staging ring of `pool_slots` slots (default `8`; a vector
+  stores GPU Krylov basis columns for `TensorMap{<:CuVector}` / `GPUKrylovVec` in pinned host
+  memory (`HostMemory`) with async device↔host transfers synchronized by `CuEvent` and a
+  deterministic round-robin device staging ring of `pool_slots` slots (default `8`; a vector
   returned by `getindex` remains valid until `pool_slots - 1` subsequent `getindex` calls, and
   `push!(b, ::KrylovKit.Block)` automatically grows the ring to at least `2 * length(blk) + 2`
-  slots for block solvers). On CPU vectors or without CUDA, it falls back to
-  `KrylovKit.OrthonormalBasisSpec()`.
+  slots for block solvers). It falls back to `KrylovKit.OrthonormalBasisSpec()` on CPU vectors or
+  when `MPSKitCUDAExt` is not loaded, for types other than `TensorMap{<:CuVector}` /
+  `GPUKrylovVec`, for unsupported scalar or non-Euclidean inner products, during active CUDA graph
+  capture, when `nbytes < threshold`, or on pinned-host allocation failure when `fallback = true`.
 
 ### Opt-in toggle
 

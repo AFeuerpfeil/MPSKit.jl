@@ -36,6 +36,8 @@ When releasing a new version, move the "Unreleased" changes to a new version sec
   bases) and `MPSKit.HostStagedBasisSpec` (pinned-host bases for GPU solves via `MPSKitCUDAExt`),
   controlled by `MPSKIT_KRYLOV_BASIS_STORAGE`, the `"krylov_basis_storage"` preference, and
   `MPSKit.Defaults.set_krylov_basis_storage!`.
+- `basis` keyword argument on `MPSKit.Defaults.alg_linsolve`, forwarded to `GMRES` (short-recurrence
+  `CG` ignores it).
 
 ### Changed
 

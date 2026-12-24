@@ -125,8 +125,10 @@ function _warn_if_tmpfs(dir::AbstractString)
     return nothing
 end
 
-function _warn_mmap_basis_failure(dir::AbstractString, err)
-    @warn "could not allocate preallocated mmap Krylov basis in $(repr(dir)); falling back to OrthonormalBasis" exception = err _id = (:mpskit_mmap_basis_failure, String(dir)) maxlog = 1
+function _warn_mmap_basis_failure(
+        dir::AbstractString, err, target::AbstractString = "OrthonormalBasis"
+    )
+    @warn "could not allocate preallocated mmap Krylov basis in $(repr(dir)); falling back to $target" exception = err _id = (:mpskit_mmap_basis_failure, String(dir)) maxlog = 1
     return nothing
 end
 
@@ -254,7 +256,7 @@ function _ensure_mmap_buf!(b::MmapBasis)
             _alloc_preallocated_mmap_matrix(S, n, maxdim, b.dir)
         catch err
             if b.fallback && err isa Union{SystemError, Base.IOError}
-                _warn_mmap_basis_failure(b.dir, err)
+                _warn_mmap_basis_failure(b.dir, err, "heap-backed transform buffer")
                 return (sb.buf = Matrix{S}(undef, n, maxdim))
             end
             rethrow()
@@ -296,7 +298,7 @@ function _copy_mmap_basis(b::MmapBasis)
         _alloc_preallocated_mmap_matrix(S, n, maxdim, b.dir)
     catch err
         if b.fallback && err isa Union{SystemError, Base.IOError}
-            _warn_mmap_basis_failure(b.dir, err)
+            _warn_mmap_basis_failure(b.dir, err, "heap-backed MmapBasis")
             return _copy_heap_backed_mmap_basis(b)
         end
         rethrow()

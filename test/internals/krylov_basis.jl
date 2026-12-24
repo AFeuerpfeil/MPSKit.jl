@@ -300,46 +300,53 @@ using Random
             mktempdir() do parent_dir
                 copy_dir = joinpath(parent_dir, "copy_dir")
                 mkdir(copy_dir)
-                spec_fb = MmapBasisSpec(; dir = copy_dir, threshold = 0, fallback = true)
-                v1 = randn(ComplexF64, 16)
-                v2 = randn(ComplexF64, 16)
-                b = KrylovKit.allocate_basis(spec_fb, v1, 6)
-                @test b isa MmapBasis
-                push!(b, v1)
-                push!(b, v2)
+                let
+                    spec_fb = MmapBasisSpec(; dir = copy_dir, threshold = 0, fallback = true)
+                    v1 = randn(ComplexF64, 16)
+                    v2 = randn(ComplexF64, 16)
+                    b = KrylovKit.allocate_basis(spec_fb, v1, 6)
+                    @test b isa MmapBasis
+                    push!(b, v1)
+                    push!(b, v2)
+                    after_b_mappings = live_mappings()
 
-                # Replace directory with a regular file so subsequent mmap allocations fail (even as root)
-                rm(copy_dir; recursive = true)
-                write(copy_dir, "")
+                    # Replace directory with a regular file so subsequent mmap allocations fail (even as root)
+                    rm(copy_dir; recursive = true)
+                    write(copy_dir, "")
 
-                bcopy = @test_logs (:warn, r"could not allocate preallocated mmap Krylov basis") KrylovKit.copy_basis(b)
-                @test typeof(bcopy) == typeof(b)
-                @test bcopy.storage === nothing
-                @test length(bcopy) == 2
-                @test bcopy[1] ≈ v1
-                @test bcopy[2] ≈ v2
+                    bcopy = @test_logs (:warn, r"falling back to heap-backed MmapBasis") KrylovKit.copy_basis(b)
+                    @test typeof(bcopy) == typeof(b)
+                    @test bcopy.storage === nothing
+                    @test length(bcopy) == 2
+                    @test bcopy[1] ≈ v1
+                    @test bcopy[2] ≈ v2
 
-                bdcopy = deepcopy(b)
-                @test typeof(bdcopy) == typeof(b)
-                @test bdcopy.storage === nothing
-                @test length(bdcopy) == 2
-                @test bdcopy[1] ≈ v1
-                @test bdcopy[2] ≈ v2
+                    bdcopy = deepcopy(b)
+                    @test typeof(bdcopy) == typeof(b)
+                    @test bdcopy.storage === nothing
+                    @test length(bdcopy) == 2
+                    @test bdcopy[1] ≈ v1
+                    @test bdcopy[2] ≈ v2
 
-                # Heap-backed fallback works with basistransform! and repeated copy_basis
-                U = ComplexF64[1.0 0.0; 0.0 1.0]
-                KrylovKit.basistransform!(bcopy, U)
-                @test bcopy.buf_storage === nothing
-                @test bcopy[1] ≈ v1
-                @test bcopy[2] ≈ v2
+                    # Heap-backed fallback works with basistransform! and repeated copy_basis
+                    U = ComplexF64[1.0 0.0; 0.0 1.0]
+                    KrylovKit.basistransform!(bcopy, U)
+                    @test bcopy.buf_storage === nothing
+                    @test bcopy[1] ≈ v1
+                    @test bcopy[2] ≈ v2
 
-                bcopy2 = KrylovKit.copy_basis(bcopy)
-                @test typeof(bcopy2) == typeof(b)
-                @test bcopy2.storage === nothing
-                @test length(bcopy2) == 2
-                @test bcopy2[1] ≈ v1
-                @test bcopy2[2] ≈ v2
+                    bcopy2 = KrylovKit.copy_basis(bcopy)
+                    @test typeof(bcopy2) == typeof(b)
+                    @test bcopy2.storage === nothing
+                    @test length(bcopy2) == 2
+                    @test bcopy2[1] ≈ v1
+                    @test bcopy2[2] ≈ v2
+                    @test live_mappings() == after_b_mappings
+                end
             end
+            GC.gc(true)
+            GC.gc(true)
+            @test live_mappings() == base_mappings
         end
 
         @testset "MmapBasis on TensorMap (when TensorKitKrylovKitExt is loaded)" begin
