@@ -320,23 +320,35 @@ end
                 ds = DiskStorage(; dir, threshold = 0, fallback = false)
                 envs = environments(ψ, H, ψ, env_alg; storage = ds)
                 compact_environments!(envs; force = true)
-                return nothing
+                return WeakRef(envs), WeakRef(ds), WeakRef(envs.scratch)
             end
             mktempdir() do dir
                 # Warmup build to stabilize caches and JIT
-                _build_and_drop_cpu_env(ψ, H, dir, env_alg)
+                wr_warm = _build_and_drop_cpu_env(ψ, H, dir, env_alg)
                 GC.gc(true); GC.gc(true)
                 base_bytes = _cpu_live_bytes()
                 base_maps = live_mappings()
                 deltas = Int64[]
+                wrs = Any[]
 
                 for iter in 1:3
-                    _build_and_drop_cpu_env(ψ, H, dir, env_alg)
+                    wr = _build_and_drop_cpu_env(ψ, H, dir, env_alg)
+                    push!(wrs, wr)
                     GC.gc(true); GC.gc(true)
                     push!(deltas, _cpu_live_bytes() - base_bytes)
                 end
                 after_maps = live_mappings()
-                @info "CPU 3-build retention" deltas = Tuple(deltas) base_maps after_maps
+                warm_alive = map(w -> !isnothing(w.value), wr_warm)
+                iter_alive = [map(w -> !isnothing(w.value), wr) for wr in wrs]
+                @info "CPU 3-build retention" deltas = Tuple(deltas) base_maps after_maps warm_alive iter_alive
+                if any(warm_alive) || any(any, iter_alive)
+                    for (idx, wr) in enumerate(vcat([wr_warm], wrs))
+                        e = wr[1].value
+                        if !isnothing(e)
+                            @info "CPU retained envs #$idx" scratch_halves_bytes = Base.summarysize(e.scratch) envs_bytes = Base.summarysize(e) has_retired = !isnothing(e.storage.retired) tls_keys = collect(keys(Base.task_local_storage()))
+                        end
+                    end
+                end
                 @test deltas[end] <= Int64(512 * 1024)
                 @test after_maps == base_maps
             end

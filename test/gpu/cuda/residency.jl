@@ -65,23 +65,36 @@ function _host_env_cache_stats(ext)
     end
 end
 
+function _ts(msg::AbstractString)
+    println("[gpu-residency ", round(time(); digits = 1), "] ", msg)
+    flush(stdout)
+    return nothing
+end
+
 # Instrumented GPU operator wrapper sampling VRAM and `_HOST_ENV_DEV_CACHES` on each apply.
 # Forwards scratch-output traits so `_with_krylov_context` exercises `ScratchOutputOperator`.
 mutable struct GPUResidencyProbeOp{O, E}
     const op::O
     const ext::E
     const base_bytes::Int64
+    const sample_every::Int
     applies::Int
+    samples::Int
+    sample_time_s::Float64
     peak_delta::Int64
     last_delta::Int64
     max_live_slots::Int
     max_total_live::Int
 end
-GPUResidencyProbeOp(op, ext, base_bytes::Int64) =
-    GPUResidencyProbeOp(op, ext, base_bytes, 0, Int64(0), Int64(0), 0, 0)
+GPUResidencyProbeOp(op, ext, base_bytes::Int64; sample_every::Int = 1) =
+    GPUResidencyProbeOp(op, ext, base_bytes, sample_every, 0, 0, 0.0, Int64(0), Int64(0), 0, 0)
 
 function _record_gpu_sample!(p::GPUResidencyProbeOp)
+    (p.applies == 1 || mod(p.applies, p.sample_every) == 0) || return nothing
+    t0 = time()
     d = _gpu_used_bytes() - p.base_bytes
+    p.sample_time_s += time() - t0
+    p.samples += 1
     p.last_delta = d
     if d > p.peak_delta
         p.peak_delta = d
@@ -138,7 +151,7 @@ end
     ext_cuda = Base.get_extension(MPSKit, :MPSKitCUDAExt)
     @test !isnothing(ext_cuda)
 
-    D = 192
+    D = 128
     krylovdim = 12
     pool_slots = 4
     # Deterministic fast env solve (residency check, not ground-state convergence)
@@ -146,20 +159,26 @@ end
     solve_alg_base = (; tol = 1.0f-6, krylovdim, maxiter = 1)
     spec_hs = HostStagedBasisSpec(; threshold = 0, pool_slots)
 
-    # Build L=4 and L=16 GPU states once and share across testsets to keep CI < 20s
+    # Build L=4 and L=16 GPU states once and share across testsets to keep CI fast
+    _ts("building ψ4, H4 (D=$D)")
     ψ4, H4 = _build_tfim_infinite_gpu(4, D; seed = 2026)
+    _ts("building ψ16, H16 (D=$D)")
     ψ16, H16 = _build_tfim_infinite_gpu(16, D; seed = 2026)
+    _ts("states ready")
 
     @testset "Local AC eigsolve residency & L-independence (HostEnvStorage + HostStagedBasis)" begin
+        _ts("START testset 1: Local AC eigsolve")
         deltas = Dict{Int, Int64}()
         b_env_totals = Dict{Int, Int64}()
         b_vecs = Dict{Int, Int64}()
         delta_ortho_4 = Int64(0)
 
         for (L, ψ, H) in ((4, ψ4, H4), (16, ψ16, H16))
+            _ts("AC L=$L: building envs")
             MPSKit.reclaim_gpu_caches!()
             envs = environments(ψ, H, ψ, env_alg; storage = HostEnvStorage())
             compact_environments!(envs; force = true)
+            _ts("AC L=$L: envs ready")
             @test envs.storage isa HostEnvStorage
             @test all(t -> TensorKit.storagetype(t) <: Vector, envs.GLs)
             @test all(t -> TensorKit.storagetype(t) <: Vector, envs.GRs)
@@ -178,16 +197,19 @@ end
 
             if L == 4
                 # Warmup to exclude kernel/cuTENSOR compilation allocations
+                _ts("AC L=4: warmup")
                 eigsolve(Hc, x0, 1, :SR, Lanczos(; tol = 1.0f-6, krylovdim = 4, maxiter = 1, basis = spec_hs))
                 MPSKit.reclaim_gpu_caches!()
                 compact_environments!(envs; force = true)
                 Hc = MPSKit.AC_hamiltonian(2, ψ, H, ψ, envs; prepare = false, allocator = DefaultAllocator())
             end
 
+            _ts("AC L=$L: probed eigsolve (HostStagedBasis)")
             base = _gpu_used_bytes()
             probe = GPUResidencyProbeOp(Hc, ext_cuda, base)
             eigsolve(probe, x0, 1, :SR, alg_hs)
             deltas[L] = probe.peak_delta
+            _ts("AC L=$L: probed done (applies=$(probe.applies), samples=$(probe.samples), sample_s=$(round(probe.sample_time_s; digits=2)))")
 
             bound = _gpu_residency_bound(;
                 B_env, B_vec, n_env = 2, n_res = pool_slots, n_work = 3, c = 2
@@ -220,6 +242,7 @@ end
     end
 
     @testset "Storage contrast: MemoryStorage vs HostEnvStorage environments (L = 16)" begin
+        _ts("START testset 2: Storage contrast")
         L = 16
         MPSKit.reclaim_gpu_caches!()
         ψ, H = ψ16, H16
@@ -246,6 +269,7 @@ end
     end
 
     @testset "Infinite-env GMRES linsolve residency & M5 mid-build cache check" begin
+        _ts("START testset 3: GMRES linsolve + M5")
         L = 16
         MPSKit.reclaim_gpu_caches!()
         ψ, H = ψ16, H16
@@ -307,6 +331,7 @@ end
     end
 
     @testset "_with_krylov_context wrapper path (ScratchOutputOperator / M3 guard)" begin
+        _ts("START testset 4: _with_krylov_context M3")
         L = 4
         MPSKit.reclaim_gpu_caches!()
         ψ, H = ψ4, H4
@@ -380,27 +405,32 @@ end
     end
 
     @testset "No retention over 3 environments(...) builds" begin
+        _ts("START testset 5: 3-build retention")
         L = 16
         MPSKit.reclaim_gpu_caches!()
         ψ, H = ψ16, H16
         function _build_and_drop_gpu_env(ψ, H, env_alg)
             envs = environments(ψ, H, ψ, env_alg; storage = HostEnvStorage())
             compact_environments!(envs; force = true)
-            return nothing
+            return WeakRef(envs)
         end
 
         # Warmup build to stabilize caches and JIT
-        _build_and_drop_gpu_env(ψ, H, env_alg)
+        wr_warm = _build_and_drop_gpu_env(ψ, H, env_alg)
         MPSKit.reclaim_gpu_caches!()
         base_bytes = _gpu_used_bytes()
         deltas = Int64[]
+        wrs = WeakRef[]
 
         for iter in 1:3
-            _build_and_drop_gpu_env(ψ, H, env_alg)
+            push!(wrs, _build_and_drop_gpu_env(ψ, H, env_alg))
             MPSKit.reclaim_gpu_caches!()
             push!(deltas, _gpu_used_bytes() - base_bytes)
         end
-        @info "GPU 3-build retention" deltas = Tuple(deltas)
+        warm_alive = !isnothing(wr_warm.value)
+        iter_alive = [!isnothing(w.value) for w in wrs]
+        @info "GPU 3-build retention" deltas = Tuple(deltas) warm_alive iter_alive
+        _ts("DONE all GPU residency tests")
         @test deltas[end] <= Int64(2 * 1024 * 1024)
         # No monotonic creep across the 3 builds
         @test !(deltas[1] < deltas[2] < deltas[3] && (deltas[3] - deltas[1]) > Int64(256 * 1024))
