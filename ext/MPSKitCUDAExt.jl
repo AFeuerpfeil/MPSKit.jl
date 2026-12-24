@@ -16,12 +16,17 @@ const _MAK = MPSKit.MatrixAlgebraKit
 
 @inline MPSKit._is_device_storage(::Type{<:CuArray}) = true
 
-if MPSKit.Defaults.buffering
-    function MPSKit.default_allocator(
-            ::Type{<:CuArray{<:Any, 1, M}}, ::MPSKit.SerialScheduler
-        ) where {M}
-        return TensorOperations.CUDABufferAllocator(; memory = M)
-    end
+# Unconditionally use `TensorOperations.CUDAAllocator{M, M, M}()` for CuArray storage across
+# all schedulers: it is stateless/thread-safe, keeps temporaries in memory space `M`, frees
+# them eagerly via `CUDACore.unsafe_free!` (including inside `ProductTransferMatrix`'s
+# `_apply_buffered`), and avoids retaining multi-GiB `CUDABufferAllocator` buffers on GPU.
+# `GraphCapturedOperator` / `LazyGraphCapturedOperator` allocate their own dedicated
+# `CUDABufferAllocator`s and rebind all leaves via `_with_backend_and_allocator`, so
+# `CUDAAllocator`'s `unsafe_free!` is never invoked under active stream capture.
+function MPSKit.default_allocator(
+        ::Type{<:CuArray{<:Any, <:Any, M}}, ::MPSKit.Scheduler
+    ) where {M}
+    return TensorOperations.CUDAAllocator{M, M, M}()
 end
 
 function MPSKit._release_allocator!(alloc::TensorOperations.BufferAllocator{<:CuArray})

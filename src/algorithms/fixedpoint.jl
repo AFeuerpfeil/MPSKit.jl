@@ -36,10 +36,11 @@ end
 # buffer, and whatever the solver returns that still lives in the buffer is copied out before
 # the reset.
 #
-# How much of the Krylov basis ends up in the buffer depends on the solver (KrylovKit 0.10.4).
-# Lanczos orthogonalizes an output in place and reuses it as the next basis vector. Arnoldi, and
-# GMRES which is built on it, instead push a rescaled copy, `push!(V, scale(r, 1 / β))`, which
-# lives on the heap, so for them the buffer only serves the operator outputs themselves.
+# How much of the Krylov basis ends up in the buffer depends on the solver and basis spec
+# (KrylovKit 0.10.6). Only `Lanczos` with `OrthonormalBasisSpec` reuses operator outputs
+# directly as basis vectors; `Arnoldi`, `GMRES`, and copy-in basis specs (e.g. `MmapBasisSpec`,
+# `HostStagedBasisSpec`) copy outputs into their own basis storage, so `_run_krylov_direct`
+# wraps operators in `ScratchOutputOperator` only for `Lanczos` with `OrthonormalBasisSpec`.
 
 """
     ScratchOutputOperator(op, allocator, limit)
