@@ -101,8 +101,11 @@ end
         fbufR = TensorOperations.CUDABufferAllocator(; memory = CUDA.DeviceMemory)
         envs_fin.scratch.halves = (fbufL, fbufR)
         MPSKit.leftenv(envs_fin, 3, ψ_fin)
+        @test isnothing(envs_fin.scratch.halves)
         @test isempty(fbufL.buffer) && fbufL.max_offset == 0
+        envs_fin.scratch.halves = (fbufL, fbufR)
         MPSKit.rightenv(envs_fin, 2, ψ_fin)
+        @test isnothing(envs_fin.scratch.halves)
         @test isempty(fbufR.buffer) && fbufR.max_offset == 0
 
         # User-supplied allocator is NOT released
@@ -182,6 +185,14 @@ end
         @test !any(k -> k[2] in host_ids, keys(ext_cuda._HOST_ENV_DEV_CACHES))
         e_host = expectation_value(ψ_inf, H_inf, envs_host)
         @test isapprox(e_host, e_mem; rtol = 1.0f-4)
+
+        # M5 (direct callers): compute_leftenvs! and compute_rightenvs! clear dev caches themselves
+        MPSKit.compute_leftenvs!(envs_host, ψ_inf, H_inf, ψ_inf, alg_env)
+        left_ids = Set(objectid(MPSKit._slot_container_key(c)) for (c, _) in MPSKit.tensor_slots(envs_host.GLs))
+        @test !any(k -> k[2] in left_ids, keys(ext_cuda._HOST_ENV_DEV_CACHES))
+        MPSKit.compute_rightenvs!(envs_host, ψ_inf, H_inf, ψ_inf, alg_env)
+        right_ids = Set(objectid(MPSKit._slot_container_key(c)) for (c, _) in MPSKit.tensor_slots(envs_host.GRs))
+        @test !any(k -> k[2] in right_ids, keys(ext_cuda._HOST_ENV_DEV_CACHES))
 
         # M4: passing CUDABufferAllocator directly still produces identical energies
         buf_id = TensorOperations.CUDABufferAllocator(; memory = CUDA.DeviceMemory)

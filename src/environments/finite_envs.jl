@@ -266,7 +266,8 @@ function rightenv(
 
     if !isnothing(a)
         owns_alloc = isnothing(allocator)
-        is_dev = owns_alloc && _is_device_storage(TensorKit.storagetype(state))
+        release_scratch = owns_alloc &&
+            (_is_device_storage(TensorKit.storagetype(state)) || !(ca.storage isa MemoryStorage))
         allocator_eff = owns_alloc ? half_allocators!(ca.scratch, state)[2] : allocator
         try
             #we need to recalculate
@@ -278,7 +279,10 @@ function rightenv(
                 ca.rdependencies[j] = state.AR[j]
             end
         finally
-            is_dev && _release_allocator!(allocator_eff)
+            if release_scratch
+                _release_allocator!(allocator_eff)
+                ca.scratch.halves = nothing
+            end
         end
     end
 
@@ -303,7 +307,8 @@ function leftenv(
 
     if !isnothing(a)
         owns_alloc = isnothing(allocator)
-        is_dev = owns_alloc && _is_device_storage(TensorKit.storagetype(state))
+        release_scratch = owns_alloc &&
+            (_is_device_storage(TensorKit.storagetype(state)) || !(ca.storage isa MemoryStorage))
         allocator_eff = owns_alloc ? half_allocators!(ca.scratch, state)[1] : allocator
         try
             #we need to recalculate
@@ -315,7 +320,10 @@ function leftenv(
                 ca.ldependencies[j] = state.AL[j]
             end
         finally
-            is_dev && _release_allocator!(allocator_eff)
+            if release_scratch
+                _release_allocator!(allocator_eff)
+                ca.scratch.halves = nothing
+            end
         end
     end
 
