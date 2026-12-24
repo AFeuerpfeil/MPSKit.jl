@@ -49,7 +49,7 @@ Used as the `algorithm` argument of [`find_groundstate`](@ref) and [`leading_bou
     "algorithm used for the eigenvalue solvers"
     alg_eigsolve = Defaults.alg_eigsolve()
 
-    "algorithm used for the MPS environments"
+    "algorithm used for the MPS environments (on GPU, VRAM scales with `krylovdim = 30`; pass a smaller `krylovdim` or enable `MPSKIT_KRYLOV_BASIS_STORAGE=1` / [`Defaults.set_krylov_basis_storage!`](@ref MPSKit.Defaults.set_krylov_basis_storage!))"
     alg_environments = Defaults.alg_environments()
 
     "callback function applied after each iteration, of signature `finalize(iter, ψ, H, envs) -> ψ, envs`"

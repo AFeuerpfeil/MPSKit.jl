@@ -38,6 +38,15 @@ using Random
         @test alg_adap isa AdaptiveKrylov
         @test alg_adap.basis === spec
 
+        # Defaults.alg_linsolve forwards `basis` to GMRES (and ignores it for short-recurrence CG)
+        alg_lin_gmres = MPSKit.Defaults.alg_linsolve(Float64; dynamic_tols = false, basis = spec)
+        @test alg_lin_gmres isa GMRES
+        @test alg_lin_gmres.basis === spec
+        alg_lin_dyn = MPSKit.Defaults.alg_linsolve(Float64; basis = spec)
+        @test alg_lin_dyn.alg.basis === spec
+        alg_lin_cg = MPSKit.Defaults.alg_linsolve(Float64; isposdef = true, dynamic_tols = false, basis = spec)
+        @test alg_lin_cg isa CG
+
         # `_precision_integrator` clamps default tol even when a custom basis spec is attached
         t32 = randn(ComplexF32, ℂ^2 ← ℂ^2)
         base_int = MPSKit.Defaults.alg_expsolve(; ishermitian = true)
@@ -104,6 +113,64 @@ using Random
                     user_alg = GMRES(; tol = 1e-10, krylovdim = 12, basis = StridedBasisSpec())
                     s_user = resolve_environment_solver(user_alg, ψ, H, ψ; storage = ds)
                     @test s_user.basis === StridedBasisSpec()
+                end
+
+                # Env var and preference value parsing (Bool & String forms)
+                for (raw, expected) in (
+                        ("true", true), (" TRUE ", true), ("1", true), (" 1 ", true),
+                        ("yes", true), ("On", true),
+                        ("false", false), (" FaLsE ", false), ("0", false), (" 0 ", false),
+                        ("no", false), ("OFF", false),
+                    )
+                    withenv("MPSKIT_KRYLOV_BASIS_STORAGE" => raw) do
+                        @test MPSKit.Defaults.krylov_basis_storage() === expected
+                    end
+                    @test MPSKit.Defaults._parse_bool_setting(raw, "test") === expected
+                end
+                @test MPSKit.Defaults._parse_bool_setting(true, "test") === true
+                @test MPSKit.Defaults._parse_bool_setting(false, "test") === false
+                for bad in ("maybe", "2", "invalid")
+                    withenv("MPSKIT_KRYLOV_BASIS_STORAGE" => bad) do
+                        @test_throws ArgumentError MPSKit.Defaults.krylov_basis_storage()
+                    end
+                    @test_throws ArgumentError MPSKit.Defaults._parse_bool_setting(bad, "test")
+                end
+                @test_throws ArgumentError MPSKit.Defaults._parse_bool_setting("", "test")
+                @test_throws ArgumentError MPSKit.Defaults._parse_bool_setting(1, "test")
+
+                # End-to-end preference loading via LocalPreferences.toml (String & invalid values)
+                mktempdir() do prefdir
+                    prev_proj = Base.ACTIVE_PROJECT[]
+                    prev_pref = MPSKit.Defaults.KRYLOV_BASIS_STORAGE_PREFERENCE[]
+                    try
+                        write(
+                            joinpath(prefdir, "Project.toml"),
+                            "name = \"MPSKitPrefTest\"\n[deps]\nMPSKit = \"bb1c41ca-d63c-52ed-829e-0820dda26502\"\n",
+                        )
+                        Base.ACTIVE_PROJECT[] = joinpath(prefdir, "Project.toml")
+                        withenv("MPSKIT_KRYLOV_BASIS_STORAGE" => nothing) do
+                            for (toml_val, expected) in (
+                                    ("true", true), ("\" TRUE \"", true), ("\"1\"", true),
+                                    ("false", false), ("\" False \"", false), ("\"0\"", false),
+                                )
+                                write(
+                                    joinpath(prefdir, "LocalPreferences.toml"),
+                                    "[MPSKit]\nkrylov_basis_storage = $toml_val\n",
+                                )
+                                MPSKit.Defaults.KRYLOV_BASIS_STORAGE_PREFERENCE[] = nothing
+                                @test MPSKit.Defaults.krylov_basis_storage() === expected
+                            end
+                            write(
+                                joinpath(prefdir, "LocalPreferences.toml"),
+                                "[MPSKit]\nkrylov_basis_storage = \"maybe\"\n",
+                            )
+                            MPSKit.Defaults.KRYLOV_BASIS_STORAGE_PREFERENCE[] = nothing
+                            @test_throws ArgumentError MPSKit.Defaults.krylov_basis_storage()
+                        end
+                    finally
+                        Base.ACTIVE_PROJECT[] = prev_proj
+                        MPSKit.Defaults.KRYLOV_BASIS_STORAGE_PREFERENCE[] = prev_pref
+                    end
                 end
             end
         end
@@ -227,6 +294,51 @@ using Random
                 finally
                     chmod(ro_dir, 0o755)
                 end
+            end
+
+            # `_copy_mmap_basis` / `deepcopy` ENOSPC/SystemError fallback must preserve typeof(b)
+            mktempdir() do parent_dir
+                copy_dir = joinpath(parent_dir, "copy_dir")
+                mkdir(copy_dir)
+                spec_fb = MmapBasisSpec(; dir = copy_dir, threshold = 0, fallback = true)
+                v1 = randn(ComplexF64, 16)
+                v2 = randn(ComplexF64, 16)
+                b = KrylovKit.allocate_basis(spec_fb, v1, 6)
+                @test b isa MmapBasis
+                push!(b, v1)
+                push!(b, v2)
+
+                # Replace directory with a regular file so subsequent mmap allocations fail (even as root)
+                rm(copy_dir; recursive = true)
+                write(copy_dir, "")
+
+                bcopy = @test_logs (:warn, r"could not allocate preallocated mmap Krylov basis") KrylovKit.copy_basis(b)
+                @test typeof(bcopy) == typeof(b)
+                @test bcopy.storage === nothing
+                @test length(bcopy) == 2
+                @test bcopy[1] ≈ v1
+                @test bcopy[2] ≈ v2
+
+                bdcopy = deepcopy(b)
+                @test typeof(bdcopy) == typeof(b)
+                @test bdcopy.storage === nothing
+                @test length(bdcopy) == 2
+                @test bdcopy[1] ≈ v1
+                @test bdcopy[2] ≈ v2
+
+                # Heap-backed fallback works with basistransform! and repeated copy_basis
+                U = ComplexF64[1.0 0.0; 0.0 1.0]
+                KrylovKit.basistransform!(bcopy, U)
+                @test bcopy.buf_storage === nothing
+                @test bcopy[1] ≈ v1
+                @test bcopy[2] ≈ v2
+
+                bcopy2 = KrylovKit.copy_basis(bcopy)
+                @test typeof(bcopy2) == typeof(b)
+                @test bcopy2.storage === nothing
+                @test length(bcopy2) == 2
+                @test bcopy2[1] ≈ v1
+                @test bcopy2[2] ≈ v2
             end
         end
 

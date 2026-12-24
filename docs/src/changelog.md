@@ -32,6 +32,10 @@ When releasing a new version, move the "Unreleased" changes to a new version sec
   accept it through the `storage` keyword of `environments`. Finite environments in `DiskStorage`
   do not cache the prepared halves of the effective Hamiltonians, which would live on the heap and
   can be several times larger than the environments; they are recomputed at every local update.
+- Opt-in storage-driven Krylov basis specifications `MPSKit.MmapBasisSpec` (memory-mapped host
+  bases) and `MPSKit.HostStagedBasisSpec` (pinned-host bases for GPU solves via `MPSKitCUDAExt`),
+  controlled by `MPSKIT_KRYLOV_BASIS_STORAGE`, the `"krylov_basis_storage"` preference, and
+  `MPSKit.Defaults.set_krylov_basis_storage!`.
 
 ### Changed
 
@@ -76,6 +80,12 @@ When releasing a new version, move the "Unreleased" changes to a new version sec
 
 ### Fixed
 
+- `MmapBasis` copy / `deepcopy` fallback on `SystemError` / `Base.IOError` now returns a
+  type-preserving heap-backed `MmapBasis` (`storage === nothing`) instead of a bare
+  `KrylovKit.StridedBasis`, restoring the `::typeof(b)` assertion in `Base.deepcopy_internal`.
+- `MPSKit.Defaults.krylov_basis_storage()` now parses string values stored in the
+  `"krylov_basis_storage"` preference (case-insensitive, trimmed `"true"`/`"false"`/`"1"`/`"0"`/
+  `"yes"`/`"no"`/`"on"`/`"off"`) in addition to `Bool`, throwing `ArgumentError` on invalid values.
 - `DiskStorage` is no longer silently replaced by `MemoryStorage` in the environments that
   algorithms build next to or instead of those they were given: the right-hand side and squared
   environments of finite `linear_solve`, the environments rebuilt when `timestep` or `time_evolve`

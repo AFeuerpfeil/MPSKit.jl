@@ -112,14 +112,28 @@ function alg_linsolve(
         isposdef = false, tol = default_tol(T), maxiter = maxiter,
         krylovdim = krylovdim, verbosity = 0, dynamic_tols = dynamic_tols,
         tol_min = default_tol_min(T), tol_max = tol_max, tol_factor = eigs_tolfactor,
-        truncation_factor = 1.0e-1
+        truncation_factor = 1.0e-1,
+        basis = KrylovKit.KrylovDefaults.basis
     ) where {T <: Number}
     # KrylovKit has no `linsolve` for `MINRES`, so the hermitian-indefinite case also uses GMRES
     base = isposdef ? CG(; tol, maxiter, verbosity) :
-        GMRES(; tol, maxiter, krylovdim, verbosity)
+        GMRES(; tol, maxiter, krylovdim, verbosity, basis)
     return dynamic_tols ? DynamicTol(base, tol_min, max(tol_max, tol_min), tol_factor, truncation_factor) : base
 end
 
+"""
+    alg_environments(T = eltype; tol = default_tol(T), maxiter = maxiter, verbosity = 0,
+                     krylovdim = krylovdim, eager = true, dynamic_tols = dynamic_tols,
+                     tol_min = default_tol_min(T), tol_max = tol_max, tol_factor = envs_tolfactor)
+
+Default solver configuration for infinite and quasiparticle environment solves.
+
+!!! note "GPU VRAM usage"
+    With the default `krylovdim = 30`, the Krylov subspace basis kept on GPU scales linearly
+    with `krylovdim` and can consume substantial VRAM at large bond dimensions. Pass an explicit
+    smaller `krylovdim` to lower peak VRAM, or enable storage-driven Krylov bases via
+    `MPSKIT_KRYLOV_BASIS_STORAGE=1` / [`set_krylov_basis_storage!`](@ref).
+"""
 function alg_environments(
         ::Type{T} = eltype;
         tol = default_tol(T), maxiter = maxiter, verbosity = 0, krylovdim = krylovdim, eager = true,
@@ -184,7 +198,8 @@ from an allocator that bypasses Julia's memory manager, which cuts both the allo
 garbage-collection time substantially. Disabling it trades that back for lower memory use, which is
 worthwhile when memory rather than time is the binding constraint.
 
-This only affects storage types for which MPSKit has such an allocator, i.e. host memory; see
+This only affects storage types for which MPSKit provides a dedicated allocator (host memory, and
+device storage when a backend extension overrides [`MPSKit.default_allocator`](@ref)); see
 [`MPSKit.default_allocator`](@ref).
 
 !!! note
@@ -209,10 +224,25 @@ function cached_preference(cache::Ref{Union{Nothing, String}}, key::String, defa
     cache[] = value
     return value
 end
+function _parse_bool_setting(raw, source::AbstractString)::Bool
+    raw isa Bool && return raw
+    if raw isa AbstractString
+        val = lowercase(strip(raw))
+        val in ("1", "true", "yes", "on") && return true
+        val in ("0", "false", "no", "off") && return false
+    end
+    throw(
+        ArgumentError(
+            "invalid $source value $(repr(raw)), expected a Bool or one of \"true\", \"false\", \"1\", \"0\", \"yes\", \"no\", \"on\", \"off\""
+        )
+    )
+end
+
 function cached_preference(cache::Ref{Union{Nothing, Bool}}, key::String, default::Bool)
     value = cache[]
     value === nothing || return value
-    value = Preferences.load_preference(@__MODULE__, key, default)::Bool
+    raw = Preferences.load_preference(@__MODULE__, key, default)
+    value = _parse_bool_setting(raw, "preference `$key`")
     cache[] = value
     return value
 end
@@ -341,12 +371,7 @@ unless explicitly requested. Controlled by the `MPSKIT_KRYLOV_BASIS_STORAGE` env
 """
 function krylov_basis_storage()::Bool
     env = get(ENV, "MPSKIT_KRYLOV_BASIS_STORAGE", "")
-    if !isempty(env)
-        val = lowercase(strip(env))
-        val in ("1", "true", "yes", "on") && return true
-        val in ("0", "false", "no", "off") && return false
-        throw(ArgumentError("invalid `MPSKIT_KRYLOV_BASIS_STORAGE` value `$env`, expected a boolean"))
-    end
+    isempty(env) || return _parse_bool_setting(env, "`MPSKIT_KRYLOV_BASIS_STORAGE`")
     return cached_preference(KRYLOV_BASIS_STORAGE_PREFERENCE, "krylov_basis_storage", false)
 end
 

@@ -18,6 +18,9 @@ one by one, when the allocator is shared between tasks - a buffer is not thread-
 manual allocator holds no state at all. Any other storage type falls back on
 `TensorOperations.DefaultAllocator`, which allocates through the storage type itself and is
 therefore correct on any device, at the cost of leaving intermediates to the garbage collector.
+When `MPSKitCUDAExt` is loaded, it overrides `default_allocator` for `CuArray`-backed storage
+to use a dedicated CUDA scratch allocator (unless buffering is disabled via
+`MPSKit.Defaults.set_buffering!`).
 
 Extend this function to serve a storage type that MPSKit does not know about. Dedicated scratch space
 can be turned off altogether with `MPSKit.Defaults.set_buffering!`.

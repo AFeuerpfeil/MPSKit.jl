@@ -196,7 +196,7 @@ mutable struct MmapBasis{T, SB <: KrylovKit.StridedBasis{T}} <: KrylovKit.Basis{
     inner::SB
     const dir::String
     const fallback::Bool
-    storage::MmapStorage
+    storage::Union{Nothing, MmapStorage} # `nothing` for heap-backed fallback copies
     buf_storage::Union{Nothing, MmapStorage}
 end
 
@@ -247,6 +247,9 @@ function _ensure_mmap_buf!(b::MmapBasis)
     if sb.buf === nothing
         S = eltype(sb.data)
         n, maxdim = size(sb.data)
+        if b.storage === nothing
+            return (sb.buf = Matrix{S}(undef, n, maxdim))
+        end
         buf, buf_storage = try
             _alloc_preallocated_mmap_matrix(S, n, maxdim, b.dir)
         catch err
@@ -267,7 +270,25 @@ KrylovKit.is_threadsafe_basis(b::MmapBasis) = KrylovKit.is_threadsafe_basis(b.in
 KrylovKit.is_threadsafe_basis(::Type{<:MmapBasis{<:Any, SB}}) where {SB} =
     KrylovKit.is_threadsafe_basis(SB)
 
+function _copy_heap_backed_mmap_basis(b::MmapBasis)
+    sb = b.inner
+    S = eltype(sb.data)
+    n, maxdim = size(sb.data)
+    memdata = Matrix{S}(undef, n, maxdim)
+    if sb.weights !== nothing
+        fill!(memdata, zero(S))
+    end
+    if sb.k > 0
+        copyto!(view(memdata, :, 1:sb.k), view(sb.data, :, 1:sb.k))
+    end
+    newsb = KrylovKit.StridedBasis(memdata, sb.k, sb.proto, sb.weights)
+    return MmapBasis{eltype(newsb.colvecs), typeof(newsb)}(
+        newsb, b.dir, b.fallback, nothing, nothing
+    )
+end
+
 function _copy_mmap_basis(b::MmapBasis)
+    b.storage === nothing && return _copy_heap_backed_mmap_basis(b)
     sb = b.inner
     S = eltype(sb.data)
     n, maxdim = size(sb.data)
@@ -276,14 +297,7 @@ function _copy_mmap_basis(b::MmapBasis)
     catch err
         if b.fallback && err isa Union{SystemError, Base.IOError}
             _warn_mmap_basis_failure(b.dir, err)
-            memdata = Matrix{S}(undef, n, maxdim)
-            if sb.weights !== nothing
-                fill!(memdata, zero(S))
-            end
-            if sb.k > 0
-                copyto!(view(memdata, :, 1:sb.k), view(sb.data, :, 1:sb.k))
-            end
-            return KrylovKit.StridedBasis(memdata, sb.k, sb.proto, sb.weights)
+            return _copy_heap_backed_mmap_basis(b)
         end
         rethrow()
     end
@@ -302,7 +316,7 @@ end
 
 KrylovKit.copy_basis(b::MmapBasis) = _copy_mmap_basis(b)
 function Base.deepcopy_internal(b::MmapBasis, dict::IdDict)
-    return get!(() -> _copy_mmap_basis(b), dict, b)
+    return get!(() -> _copy_mmap_basis(b), dict, b)::typeof(b)
 end
 
 # Required Basis{T} primitives (§4.1) & I/O-avoidance hooks (§4.4)

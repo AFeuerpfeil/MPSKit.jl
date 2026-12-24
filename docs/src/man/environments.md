@@ -64,3 +64,49 @@ different_state = InfiniteMPS([ℂ^2],[ℂ^10]);
 recalculate!(cache,different_state)
 leftenv(cache,3,different_state)
 ```
+
+## Storage-driven Krylov bases
+
+For large environment solves, MPSKit provides two `KrylovKit.AbstractBasisSpec` implementations
+that mirror its `EnvironmentStorage` hierarchy:
+
+- `MPSKit.MmapBasisSpec(; dir = Defaults.envdir(), threshold = Defaults.environment_threshold, fallback = true)`:
+  places the Krylov basis columns into a preallocated, memory-mapped `(n, maxdim)` scratch file
+  backed by `MmapStorage(..., preallocate = true)` on host vectors. Below `threshold`, for device
+  or non-bits vectors, or when allocation fails with `fallback = true`, it falls back to
+  `KrylovKit.OrthonormalBasisSpec()` (with a one-time warning per directory on `SystemError` /
+  `IOError`). Copying or `deepcopy`ing a live `MmapBasis` under fallback returns a type-preserving
+  heap-backed `MmapBasis`.
+- `MPSKit.HostStagedBasisSpec(; threshold = Defaults.environment_threshold, pool_slots = 8, fallback = true)`:
+  when `MPSKitCUDAExt` is loaded and the vector lives on a GPU, stores Krylov basis columns in
+  pinned host memory (`HostMemory`) with async device↔host transfers synchronized by `CuEvent` and
+  a deterministic round-robin device staging ring of `pool_slots` slots (default `8`; a vector
+  returned by `getindex` remains valid until `pool_slots - 1` subsequent `getindex` calls, and
+  `push!(b, ::KrylovKit.Block)` automatically grows the ring to at least `2 * length(blk) + 2`
+  slots for block solvers). On CPU vectors or without CUDA, it falls back to
+  `KrylovKit.OrthonormalBasisSpec()`.
+
+### Opt-in toggle
+
+Automatic selection of storage-driven Krylov bases inside `MPSKit.resolve_environment_solver` is
+**off by default** so solves retain `KrylovKit.OrthonormalBasisSpec()` unless requested. Any
+explicit `basis` specification passed by the user is always preserved.
+
+- Environment variable (highest precedence): `MPSKIT_KRYLOV_BASIS_STORAGE` (accepts `"true"`,
+  `"false"`, `"1"`, `"0"`, `"yes"`, `"no"`, `"on"`, `"off"`, case-insensitive and trimmed).
+- Preference key: `"krylov_basis_storage"` in `LocalPreferences.toml` (accepts `Bool` or the same
+  `String` forms; invalid values throw an `ArgumentError`).
+- Runtime setter / getter: `MPSKit.Defaults.set_krylov_basis_storage!(true)` and
+  `MPSKit.Defaults.krylov_basis_storage()`.
+
+### Recommendation and limitations
+
+- **Orthogonalizer**: prefer `orth = ClassicalGramSchmidt2()` with `MmapBasisSpec` or
+  `HostStagedBasisSpec` to minimize repeated column passes and host↔device transfers.
+- **Not fork-safe**: memory-mapped Krylov bases (`MmapBasis`) are not fork-safe; do not call
+  `fork()` while an `MmapBasis` is live.
+- **`tmpfs` warning**: `dir` should reside on a real, preferably node-local disk. A RAM-backed
+  `tmpfs`/`ramfs` (such as `/tmp` on many Linux systems) provides no memory relief; a one-time
+  warning is logged when `dir` is detected to be on `tmpfs`/`ramfs`.
+- **`Float64` accumulation on `HostStagedBasis`**: reductions for `Float32`/`ComplexF32` vectors
+  are accumulated in `Float64` on the pinned host matrix.
