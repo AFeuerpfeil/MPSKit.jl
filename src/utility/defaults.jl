@@ -201,10 +201,18 @@ end
 # read at runtime are cached: read on first use, and updated by their setters.
 const ENVDIR_PREFERENCE = Ref{Union{Nothing, String}}(nothing)
 const ENV_STORAGE_PREFERENCE = Ref{Union{Nothing, String}}(nothing)
+const KRYLOV_BASIS_STORAGE_PREFERENCE = Ref{Union{Nothing, Bool}}(nothing)
 function cached_preference(cache::Ref{Union{Nothing, String}}, key::String, default::String)
     value = cache[]
     value === nothing || return value
     value = Preferences.load_preference(@__MODULE__, key, default)::String
+    cache[] = value
+    return value
+end
+function cached_preference(cache::Ref{Union{Nothing, Bool}}, key::String, default::Bool)
+    value = cache[]
+    value === nothing || return value
+    value = Preferences.load_preference(@__MODULE__, key, default)::Bool
     cache[] = value
     return value
 end
@@ -317,6 +325,45 @@ function set_environment_storage!(kind::Union{Symbol, AbstractString})
     @set_preferences!("env_storage" => kind)
     ENV_STORAGE_PREFERENCE[] = kind
     return Symbol(kind)
+end
+
+"""
+    krylov_basis_storage() -> Bool
+
+Whether [`MPSKit.resolve_environment_solver`](@ref) automatically attaches a storage-mapped
+Krylov basis specification ([`MmapBasisSpec`](@ref MPSKit.MmapBasisSpec) for [`DiskStorage`](@ref MPSKit.DiskStorage),
+[`HostStagedBasisSpec`](@ref MPSKit.HostStagedBasisSpec) for [`HostEnvStorage`](@ref MPSKit.HostEnvStorage)
+on GPU states) when the solver uses the default `KrylovKit.OrthonormalBasisSpec()`.
+
+Defaults to `false` (opt-in) so standard environment solves retain `OrthonormalBasisSpec()`
+unless explicitly requested. Controlled by the `MPSKIT_KRYLOV_BASIS_STORAGE` environment variable
+(takes precedence) or the `"krylov_basis_storage"` preference via [`set_krylov_basis_storage!`](@ref).
+"""
+function krylov_basis_storage()::Bool
+    env = get(ENV, "MPSKIT_KRYLOV_BASIS_STORAGE", "")
+    if !isempty(env)
+        val = lowercase(strip(env))
+        val in ("1", "true", "yes", "on") && return true
+        val in ("0", "false", "no", "off") && return false
+        throw(ArgumentError("invalid `MPSKIT_KRYLOV_BASIS_STORAGE` value `$env`, expected a boolean"))
+    end
+    return cached_preference(KRYLOV_BASIS_STORAGE_PREFERENCE, "krylov_basis_storage", false)
+end
+
+"""
+    set_krylov_basis_storage!(enabled::Bool) -> Bool
+
+Enable or disable automatic storage-driven Krylov basis selection in
+[`MPSKit.resolve_environment_solver`](@ref), see [`krylov_basis_storage`](@ref).
+
+This setting is stored in a `LocalPreferences.toml` file next to the active `Project.toml`, and
+takes effect immediately. The environment variable `MPSKIT_KRYLOV_BASIS_STORAGE` takes precedence
+over it.
+"""
+function set_krylov_basis_storage!(enabled::Bool)
+    @set_preferences!("krylov_basis_storage" => enabled)
+    KRYLOV_BASIS_STORAGE_PREFERENCE[] = enabled
+    return enabled
 end
 
 const graph_capture = Ref(false)

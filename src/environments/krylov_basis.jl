@@ -46,7 +46,7 @@ function MmapBasisSpec(;
 end
 
 """
-    HostStagedBasisSpec(; threshold = 0, pool_slots = 8, fallback = true)
+    HostStagedBasisSpec(; threshold = Defaults.environment_threshold, pool_slots = 8, fallback = true)
         <: KrylovKit.AbstractBasisSpec
 
 Krylov basis specification that stores GPU Krylov basis vectors (`TensorMap{<:CuVector}` or
@@ -55,9 +55,11 @@ Krylov basis specification that stores GPU Krylov basis vectors (`TensorMap{<:Cu
 On CPU vectors (or when `MPSKitCUDAExt` is not loaded), `KrylovKit.allocate_basis` falls back to
 `OrthonormalBasisSpec()`. In `MPSKitCUDAExt`, `allocate_basis(::HostStagedBasisSpec, v, maxdim)`
 returns a `HostStagedBasis <: KrylovKit.Basis{typeof(v)}` using pinned host storage, async
-device↔host copies with `CuEvent` synchronization, a small device staging ring (`>= pool_slots`
-slots, returning owned device copies if exceeded), and `Float64`-accumulated reductions for
-`Float32`/`ComplexF32` vectors.
+device↔host copies with `CuEvent` synchronization, a deterministic round-robin device staging ring
+of `pool_slots` slots (default `8`; a vector returned by `getindex` remains valid until
+`pool_slots - 1` subsequent `getindex` calls, and `push!(b, ::KrylovKit.Block)` automatically grows
+the ring to `>= 2 * length(blk) + 2` slots for block solvers), and `Float64`-accumulated
+reductions for `Float32`/`ComplexF32` vectors.
 """
 struct HostStagedBasisSpec <: KrylovKit.AbstractBasisSpec
     threshold::Int
@@ -65,7 +67,7 @@ struct HostStagedBasisSpec <: KrylovKit.AbstractBasisSpec
     fallback::Bool
 end
 function HostStagedBasisSpec(;
-        threshold::Integer = 0,
+        threshold::Integer = Defaults.environment_threshold,
         pool_slots::Integer = 8,
         fallback::Bool = true,
     )
@@ -269,7 +271,22 @@ function _copy_mmap_basis(b::MmapBasis)
     sb = b.inner
     S = eltype(sb.data)
     n, maxdim = size(sb.data)
-    newdata, newstorage = _alloc_preallocated_mmap_matrix(S, n, maxdim, b.dir)
+    newdata, newstorage = try
+        _alloc_preallocated_mmap_matrix(S, n, maxdim, b.dir)
+    catch err
+        if b.fallback && err isa Union{SystemError, Base.IOError}
+            _warn_mmap_basis_failure(b.dir, err)
+            memdata = Matrix{S}(undef, n, maxdim)
+            if sb.weights !== nothing
+                fill!(memdata, zero(S))
+            end
+            if sb.k > 0
+                copyto!(view(memdata, :, 1:sb.k), view(sb.data, :, 1:sb.k))
+            end
+            return KrylovKit.StridedBasis(memdata, sb.k, sb.proto, sb.weights)
+        end
+        rethrow()
+    end
     if sb.weights !== nothing
         fill!(newdata, zero(S))
     end
@@ -285,7 +302,7 @@ end
 
 KrylovKit.copy_basis(b::MmapBasis) = _copy_mmap_basis(b)
 function Base.deepcopy_internal(b::MmapBasis, dict::IdDict)
-    return get!(() -> _copy_mmap_basis(b), dict, b)::typeof(b)
+    return get!(() -> _copy_mmap_basis(b), dict, b)
 end
 
 # Required Basis{T} primitives (§4.1) & I/O-avoidance hooks (§4.4)
@@ -360,7 +377,7 @@ KrylovKit.block_reorthogonalize!(R::KrylovKit.Block{T}, V::MmapBasis{T}) where {
     KrylovKit.block_reorthogonalize!(R, V.inner)
 
 # ----------------------------------------------------------------------------
-# Storage → Krylov basis selection helper
+# Storage → Krylov basis selection helper (opt-in via Defaults.krylov_basis_storage())
 # ----------------------------------------------------------------------------
 
 @inline _state_uses_device_storage(x) = try
@@ -371,16 +388,23 @@ end
 
 _storage_basis_spec(::MemoryStorage, below, operator, above) = KrylovKit.OrthonormalBasisSpec()
 function _storage_basis_spec(storage::DiskStorage, below, operator, above)
+    Defaults.krylov_basis_storage() || return KrylovKit.OrthonormalBasisSpec()
+    storage.failed && return KrylovKit.OrthonormalBasisSpec()
     return MmapBasisSpec(; dir = storage.dir, threshold = storage.threshold, fallback = storage.fallback)
 end
 function _storage_basis_spec(storage::HostEnvStorage, below, operator, above)
+    Defaults.krylov_basis_storage() || return KrylovKit.OrthonormalBasisSpec()
     if _state_uses_device_storage(below) || _state_uses_device_storage(above)
-        return HostStagedBasisSpec()
+        backing = storage.backing
+        threshold = backing isa DiskStorage ? backing.threshold : Defaults.environment_threshold
+        fallback = backing isa DiskStorage ? backing.fallback : true
+        return HostStagedBasisSpec(; threshold, fallback)
     end
     return _storage_basis_spec(storage.backing, below, operator, above)
 end
 
 function _attach_storage_basis(alg, storage::EnvironmentStorage, below, operator, above)
+    Defaults.krylov_basis_storage() || return alg
     hasproperty(alg, :basis) || return alg
     alg.basis isa KrylovKit.OrthonormalBasisSpec || return alg
     spec = _storage_basis_spec(storage, below, operator, above)

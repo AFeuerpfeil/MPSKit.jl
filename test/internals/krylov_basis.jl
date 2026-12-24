@@ -62,25 +62,49 @@ using Random
         if REFCOUNTED_MMAP
             mktempdir() do dir
                 ds = DiskStorage(; dir, threshold = 0, fallback = true)
-                s_disk = resolve_environment_solver(alg_def, ψ, H, ψ; storage = ds)
-                @test s_disk.basis isa MmapBasisSpec
-                @test s_disk.basis.dir == dir
-                @test s_disk.basis.threshold == 0
-                @test s_disk.basis.fallback == true
 
-                # HostEnvStorage on CPU delegates to backing storage
-                hs_disk = HostEnvStorage(ds)
-                s_hs_disk = resolve_environment_solver(alg_def, ψ, H, ψ; storage = hs_disk)
-                @test s_hs_disk.basis isa MmapBasisSpec
+                # Default (opt-in toggle off): DiskStorage stays on OrthonormalBasisSpec
+                withenv("MPSKIT_KRYLOV_BASIS_STORAGE" => nothing) do
+                    prev_pref = MPSKit.Defaults.KRYLOV_BASIS_STORAGE_PREFERENCE[]
+                    MPSKit.Defaults.KRYLOV_BASIS_STORAGE_PREFERENCE[] = false
+                    try
+                        @test !MPSKit.Defaults.krylov_basis_storage()
+                        s_default = resolve_environment_solver(alg_def, ψ, H, ψ; storage = ds)
+                        @test s_default.basis isa KrylovKit.OrthonormalBasisSpec
+                    finally
+                        MPSKit.Defaults.KRYLOV_BASIS_STORAGE_PREFERENCE[] = prev_pref
+                    end
+                end
 
-                hs_mem = HostEnvStorage(MemoryStorage())
-                s_hs_mem = resolve_environment_solver(alg_def, ψ, H, ψ; storage = hs_mem)
-                @test s_hs_mem.basis isa KrylovKit.OrthonormalBasisSpec
+                # Toggle on via env var: DiskStorage -> MmapBasisSpec, failed DiskStorage -> default
+                withenv("MPSKIT_KRYLOV_BASIS_STORAGE" => "1") do
+                    @test MPSKit.Defaults.krylov_basis_storage()
+                    s_disk = resolve_environment_solver(alg_def, ψ, H, ψ; storage = ds)
+                    @test s_disk.basis isa MmapBasisSpec
+                    @test s_disk.basis.dir == dir
+                    @test s_disk.basis.threshold == 0
+                    @test s_disk.basis.fallback == true
 
-                # Explicit user basis MUST be preserved even with DiskStorage
-                user_alg = GMRES(; tol = 1e-10, krylovdim = 12, basis = StridedBasisSpec())
-                s_user = resolve_environment_solver(user_alg, ψ, H, ψ; storage = ds)
-                @test s_user.basis === StridedBasisSpec()
+                    # Failed DiskStorage stays on OrthonormalBasisSpec
+                    ds_failed = DiskStorage(; dir, threshold = 0, fallback = true)
+                    ds_failed.failed = true
+                    s_failed = resolve_environment_solver(alg_def, ψ, H, ψ; storage = ds_failed)
+                    @test s_failed.basis isa KrylovKit.OrthonormalBasisSpec
+
+                    # HostEnvStorage on CPU delegates to backing storage
+                    hs_disk = HostEnvStorage(ds)
+                    s_hs_disk = resolve_environment_solver(alg_def, ψ, H, ψ; storage = hs_disk)
+                    @test s_hs_disk.basis isa MmapBasisSpec
+
+                    hs_mem = HostEnvStorage(MemoryStorage())
+                    s_hs_mem = resolve_environment_solver(alg_def, ψ, H, ψ; storage = hs_mem)
+                    @test s_hs_mem.basis isa KrylovKit.OrthonormalBasisSpec
+
+                    # Explicit user basis MUST be preserved even with DiskStorage + toggle on
+                    user_alg = GMRES(; tol = 1e-10, krylovdim = 12, basis = StridedBasisSpec())
+                    s_user = resolve_environment_solver(user_alg, ψ, H, ψ; storage = ds)
+                    @test s_user.basis === StridedBasisSpec()
+                end
             end
         end
     end
@@ -242,26 +266,28 @@ using Random
                 )
 
                 let
-                    ds = DiskStorage(; dir, threshold = 0, fallback = false)
-                    envs_disk = environments(ψ, H, ψ; storage = ds)
-                    @test envs_disk.storage isa DiskStorage
-                    E_mem = expectation_value(ψ, H, envs_mem)
-                    E_disk = expectation_value(ψ, H, envs_disk)
-                    @test E_disk ≈ E_mem rtol = 1e-8
+                    withenv("MPSKIT_KRYLOV_BASIS_STORAGE" => "1") do
+                        ds = DiskStorage(; dir, threshold = 0, fallback = false)
+                        envs_disk = environments(ψ, H, ψ; storage = ds)
+                        @test envs_disk.storage isa DiskStorage
+                        E_mem = expectation_value(ψ, H, envs_mem)
+                        E_disk = expectation_value(ψ, H, envs_disk)
+                        @test E_disk ≈ E_mem rtol = 1e-8
 
-                    # Quasiparticle environments with DiskStorage vs MemoryStorage
-                    qp = LeftGaugedQP(rand, ψ, ψ)
-                    qpenvs_mem = environments(
-                        qp, H, qp; lenvs = envs_mem, renvs = envs_mem, storage = MemoryStorage()
-                    )
-                    qpenvs_disk = environments(
-                        qp, H, qp; lenvs = envs_disk, renvs = envs_disk,
-                        storage = DiskStorage(; dir, threshold = 0, fallback = false),
-                    )
-                    @test qpenvs_disk.storage isa DiskStorage
-                    for i in 1:length(qp)
-                        @test qpenvs_disk.leftBenvs[i] ≈ qpenvs_mem.leftBenvs[i] rtol = 1e-7
-                        @test qpenvs_disk.rightBenvs[i] ≈ qpenvs_mem.rightBenvs[i] rtol = 1e-7
+                        # Quasiparticle environments with DiskStorage vs MemoryStorage
+                        qp = LeftGaugedQP(rand, ψ, ψ)
+                        qpenvs_mem = environments(
+                            qp, H, qp; lenvs = envs_mem, renvs = envs_mem, storage = MemoryStorage()
+                        )
+                        qpenvs_disk = environments(
+                            qp, H, qp; lenvs = envs_disk, renvs = envs_disk,
+                            storage = DiskStorage(; dir, threshold = 0, fallback = false),
+                        )
+                        @test qpenvs_disk.storage isa DiskStorage
+                        for i in 1:length(qp)
+                            @test qpenvs_disk.leftBenvs[i] ≈ qpenvs_mem.leftBenvs[i] rtol = 1e-7
+                            @test qpenvs_disk.rightBenvs[i] ≈ qpenvs_mem.rightBenvs[i] rtol = 1e-7
+                        end
                     end
                 end
             end

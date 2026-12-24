@@ -27,12 +27,15 @@ end
 # operator applications run on the GPU:
 #   - `push!` / `setindex!` = D2H copy into pinned host column (with `GC.@preserve` + `CuEvent`
 #     wait before reusing pinned host memory; single-stream rule, no CUDA graph capture).
-#   - `getindex` = H2D copy into a small ring of device staging buffers (`>= pool_slots` slots;
-#     if all slots are currently in use or the caller needs more than `pool_slots` live vectors,
-#     returns a freshly allocated owned device vector so the ≥ 2·bs_max liveness contract holds).
+#   - `getindex` = H2D copy into a deterministic round-robin ring of `pool_slots` device staging
+#     buffers (default `pool_slots = 8`). A vector returned by `getindex` stays valid until
+#     `pool_slots - 1` subsequent `getindex` calls (each slot waits on its `CuEvent` before reuse).
+#     `push!(b, blk::KrylovKit.Block)` automatically grows the ring to `>= 2 * length(blk) + 2`
+#     slots before pushing so block solvers (e.g. `BlockLanczos`, holding `X` and `Xprev`) never
+#     alias live staging buffers.
 #   - `pop!` / `popfirst!` = H2D copy into a freshly allocated owned device vector.
-#   - `project!!` / `orthogonalize!!` = streams columns or computes on pinned host matrix with
-#     Float64 accumulation for Float32/ComplexF32 types (matching `GPUKrylovVec` precision).
+#   - `project!!` / `orthogonalize!!` = computes on pinned host matrix with `Float64` accumulation
+#     for `Float32`/`ComplexF32` types (and weighted SU(2)/non-Abelian metrics).
 #   - `unproject!!` / `rank1update!` / `basistransform!` = exact in `S` on pinned host matrix
 #     (with H2D/D2H for the single target vector `y`).
 
@@ -95,9 +98,8 @@ mutable struct HostStagedBasis{T <: _HostStagedVec, S <: _GPUKrylovScalar} <: Kr
     const host_mat::Matrix{S}                       # (n, maxdim) view over `host_buf.data`
     const weights::Union{Nothing, Vector{Float64}}  # dense host Float64 weights, or `nothing`
     const scratch_vec::_PinnedHostBuf{S}            # length-n pinned host staging vector for D2H/H2D
-    const stage_ring::Vector{T}                     # device staging ring (`length == pool_slots`)
-    const stage_events::Vector{CUDA.CuEvent}        # per-slot completion event
-    const stage_slot_col::Vector{Int}               # column index currently staged in each slot (0 = unused)
+    const stage_ring::Vector{T}                     # deterministic round-robin device staging ring
+    const stage_events::Vector{CUDA.CuEvent}        # per-slot H2D completion event
     stage_cursor::Int
     const d2h_event::CUDA.CuEvent                   # event guarding `scratch_vec` / `host_buf`
     buf_host::Union{Nothing, _PinnedHostBuf{S}}     # lazy pinned (n, maxdim) scratch for `basistransform!`
@@ -166,7 +168,6 @@ function _construct_host_staged_basis(
     ctx_id = _cuda_ctx_id()
     total_elems = max(n * maxdim, 1)
     host_buf = _alloc_pinned_buf(S, total_elems)
-    host_mat = reshape(view(host_buf.data, 1:(n * maxdim)), n, maxdim)
     # Use `unsafe_wrap` onto `host_buf.data` so `host_mat::Matrix{S}` is a concrete StridedMatrix
     # (GC lifetime pinned by `b.host_buf`).
     host_mat_concrete = unsafe_wrap(Array, pointer(host_buf.data), (n, maxdim); own = false)
@@ -178,13 +179,12 @@ function _construct_host_staged_basis(
     pool_slots = max(spec.pool_slots, 2)
     stage_ring = T[_hs_alloc_owned(v) for _ in 1:pool_slots]
     stage_events = CUDA.CuEvent[CUDA.CuEvent(CUDA.EVENT_DISABLE_TIMING) for _ in 1:pool_slots]
-    stage_slot_col = zeros(Int, pool_slots)
     d2h_event = CUDA.CuEvent(CUDA.EVENT_DISABLE_TIMING)
     hbuf = Vector{S}(undef, maxdim)
     return HostStagedBasis{T, S}(
         ctx, ctx_id, v, n, maxdim, 0,
         host_buf, host_mat_concrete, weights, scratch_vec,
-        stage_ring, stage_events, stage_slot_col, 0, d2h_event,
+        stage_ring, stage_events, 0, d2h_event,
         nothing, nothing, hbuf, spec.fallback,
     )
 end
@@ -264,24 +264,42 @@ end
 Base.length(b::HostStagedBasis) = b.k
 Base.sizehint!(b::HostStagedBasis, ::Int) = b
 
+# Deterministic round-robin staging ring: a vector returned by `getindex` stays valid until
+# `length(b.stage_ring) - 1` subsequent `getindex` calls; the `length(b.stage_ring)`-th call
+# waits on that slot's `CuEvent` before overwriting it.
 function Base.getindex(b::HostStagedBasis{T, S}, i::Integer) where {T, S}
     @boundscheck (1 <= i <= b.k) || throw(BoundsError(b, i))
     _check_hs_ctx!(b)
-    # Advance ring slot. If that slot's previous H2D event is still in flight, return a freshly
-    # allocated owned device copy so callers holding more than `pool_slots` live vectors (e.g.
-    # BlockLanczos with large `bs`) never alias an in-use staging buffer.
     nslots = length(b.stage_ring)
     slot = mod1(b.stage_cursor + 1, nslots)
     b.stage_cursor = slot
     ev = b.stage_events[slot]
+    CUDA.synchronize(ev)
     col_off = (Int(i) - 1) * b.n + 1
-    if b.stage_slot_col[slot] != 0 && !CUDA.isdone(ev)
-        return _hs_copy_owned_col(b, Int(i))
-    end
     dst = b.stage_ring[slot]
-    b.stage_slot_col[slot] = Int(i)
     _hs_h2d_async!(_hs_data(dst), b.host_buf, col_off, b.n, ev)
     return dst
+end
+
+# Grow the device staging ring to at least `min_slots` buffers (used by block solvers so
+# `BlockLanczos` holding `X` and `Xprev` = `2 * bs` live vectors never aliases a ring slot).
+function _ensure_hs_pool_slots!(b::HostStagedBasis{T}, min_slots::Int) where {T}
+    cur = length(b.stage_ring)
+    cur >= min_slots && return b
+    for _ in (cur + 1):min_slots
+        push!(b.stage_ring, _hs_alloc_owned(b.proto))
+        push!(b.stage_events, CUDA.CuEvent(CUDA.EVENT_DISABLE_TIMING))
+    end
+    return b
+end
+
+function Base.push!(b::HostStagedBasis{T, S}, blk::KrylovKit.Block{T}) where {T, S}
+    bs = length(blk)
+    _ensure_hs_pool_slots!(b, 2 * bs + 2)
+    for v in blk
+        push!(b, v)
+    end
+    return b
 end
 
 function _hs_copy_owned_col(b::HostStagedBasis{T, S}, i::Int) where {T, S}

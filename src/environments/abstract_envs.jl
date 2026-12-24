@@ -153,10 +153,11 @@ end
 
 Resolve an environment algorithm `alg` into a concrete iterative solver for the given problem.
 `DefaultAlgorithm`/`DynamicTol` configuration wrappers are translated via [`environment_alg`](@ref).
-When `storage` is a non-default [`EnvironmentStorage`](@ref) (`DiskStorage` or `HostEnvStorage`)
-and the resolved solver uses the default `KrylovKit.OrthonormalBasisSpec`, a storage-driven
-basis specification (`MmapBasisSpec` or `HostStagedBasisSpec`) is attached; any explicit user
-basis specification is preserved.
+When [`Defaults.krylov_basis_storage`](@ref MPSKit.Defaults.krylov_basis_storage) is enabled
+(opt-in; default `false`), `storage` is a non-default [`EnvironmentStorage`](@ref) (`DiskStorage`
+with `!storage.failed`, or `HostEnvStorage`), and the resolved solver uses the default
+`KrylovKit.OrthonormalBasisSpec`, a storage-driven basis specification (`MmapBasisSpec` or
+`HostStagedBasisSpec`) is attached; any explicit user basis specification is always preserved.
 """
 function resolve_environment_solver(
         alg, below, operator, above; storage::EnvironmentStorage = MemoryStorage()
