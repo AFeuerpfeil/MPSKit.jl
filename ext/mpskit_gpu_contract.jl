@@ -1,15 +1,12 @@
 # -----------------------------------------------------------------------------
-# Grouped-GEMM TensorMap Contraction for `CachedCuTENSORBackend`
+# TensorMap Contraction & cuBLAS Matrix Multiplication for `CachedCuTENSORBackend`
 # -----------------------------------------------------------------------------
-# Specializes `TensorOperations.tensorcontract!` for `CuVector`-backed
-# `TensorMap` / `AdjointTensorMap` under `CachedCuTENSORBackend`:
-# - `Trivial` (`has_array_view`) with `cuTENSOR` loaded: delegates to cached
-#   `cuTENSOR` on `t[]` (normalizing conjugated destination views).
-# - Symmetric (`U1Irrep`, `SU2Irrep`, `Z2Irrep`, `FermionParity`, ...): mirrors
-#   `TensorKit.contract!` / `TensorKit.blas_contract!` using `allocator` +
-#   cached `cuTENSOR` permutations and `_gpu_mul!` instead of serial
-#   `LinearAlgebra.mul!` (eliminating per-sector `CuRefValue` allocations inside
-#   `CUDA.capture()` and launching grouped GEMM / batched cuBLAS).
+# - `Trivial` (`has_array_view`) with `cuTENSOR` loaded: normalizes conjugated
+#   destination views and delegates to cached `cuTENSOR` on `t[]`.
+# - Symmetric (`U1Irrep`, `SU2Irrep`, `Z2Irrep`, `FermionParity`, ...) or
+#   without `cuTENSOR`: normalizes compatible scalar types to `TC` and delegates
+#   directly to `TensorKit.tensorcontract!`, which routes `_dense_block_mul!` to
+#   `TensorKitCUDAExt`'s grouped GEMM / batched cuBLAS kernel.
 
 function TensorOperations.tensorcontract!(
         C::_CuGemmTensor,
@@ -37,105 +34,18 @@ function TensorOperations.tensorcontract!(
             C, A, pA, conjA, B, pB, conjB, pAB, α, β, TensorOperations.DefaultBackend(), allocator
         )
     end
-    if conjA && conjB
-        return _mpskit_contract!(C, A', TensorKit.adjointtensorindices(A, pA), B', TensorKit.adjointtensorindices(B, pB), pAB′, α, β, b, allocator)
-    elseif conjA
-        return _mpskit_contract!(C, A', TensorKit.adjointtensorindices(A, pA), B, pB, pAB′, α, β, b, allocator)
-    elseif conjB
-        return _mpskit_contract!(C, A, pA, B', TensorKit.adjointtensorindices(B, pB), pAB′, α, β, b, allocator)
-    else
-        return _mpskit_contract!(C, A, pA, B, pB, pAB′, α, β, b, allocator)
-    end
-end
-
-@noinline function _mpskit_contract!(
-        C::_CuGemmTensor,
-        A::_CuGemmTensor, pA::TensorOperations.Index2Tuple,
-        B::_CuGemmTensor, pB::TensorOperations.Index2Tuple,
-        pAB::TensorOperations.Index2Tuple,
-        α::Number, β::Number,
-        b::CachedCuTENSORBackend, allocator,
+    α_n = (α isa Real || TC <: Complex) ? _gemm_scalar(TC, α) : α
+    β_n = (β isa Real || TC <: Complex) ? _gemm_scalar(TC, β) : β
+    return invoke(
+        TensorOperations.tensorcontract!,
+        Tuple{
+            TensorKit.AbstractTensorMap,
+            TensorKit.AbstractTensorMap, TensorOperations.Index2Tuple, Bool,
+            TensorKit.AbstractTensorMap, TensorOperations.Index2Tuple, Bool,
+            TensorOperations.Index2Tuple, Number, Number, Any, Any,
+        },
+        C, A, pA, conjA, B, pB, conjB, pAB′, α_n, β_n, b, allocator,
     )
-    length(pA[2]) == length(pB[1]) ||
-        throw(TensorOperations.IndexError("number of contracted indices does not match"))
-    pA′, pB′, pA″, pB″, pAB′ = TensorKit._contract_candidates(pA, pB, pAB)
-    dA, dB, dC = TensorKit.dim(A), TensorKit.dim(B), TensorKit.dim(C)
-    memcost1 = TensorKit._contract_memcost(dA, dB, dC, C, A, pA′, B, pB′, pAB)
-    memcost2 = TensorKit._contract_memcost(dA, dB, dC, C, A, pA″, B, pB″, pAB)
-    memcost3 = TensorKit._contract_memcost(dB, dA, dC, C, B, reverse(pB′), A, reverse(pA′), pAB′)
-    memcost4 = TensorKit._contract_memcost(dB, dA, dC, C, B, reverse(pB″), A, reverse(pA″), pAB′)
-    if min(memcost1, memcost2) <= min(memcost3, memcost4)
-        if memcost1 <= memcost2
-            return _mpskit_blas_contract!(C, A, pA′, B, pB′, pAB, α, β, b, allocator)
-        else
-            return _mpskit_blas_contract!(C, A, pA″, B, pB″, pAB, α, β, b, allocator)
-        end
-    else
-        if memcost3 <= memcost4
-            return _mpskit_blas_contract!(C, B, reverse(pB′), A, reverse(pA′), pAB′, α, β, b, allocator)
-        else
-            return _mpskit_blas_contract!(C, B, reverse(pB″), A, reverse(pA″), pAB′, α, β, b, allocator)
-        end
-    end
-end
-
-@noinline function _mpskit_blas_contract!(
-        C::_CuGemmTensor,
-        A::_CuGemmTensor, pA::TensorOperations.Index2Tuple,
-        B::_CuGemmTensor, pB::TensorOperations.Index2Tuple,
-        pAB::TensorOperations.Index2Tuple,
-        α::Number, β::Number,
-        b::CachedCuTENSORBackend, allocator,
-    )
-    bstyle = TensorKit.BraidingStyle(TensorKit.sectortype(C))
-    bstyle isa TensorKit.SymmetricBraiding ||
-        throw(TensorKit.SectorMismatch("only tensors with symmetric braiding rules can be contracted; try `@planar` instead"))
-    TC = TensorKit.scalartype(C)
-    copyA = !(TensorOperations.isblascontractable(A, pA) && TensorKit.scalartype(A) === TC)
-    copyB = !(TensorOperations.isblascontractable(B, pB) && TensorKit.scalartype(B) === TC)
-    if bstyle isa TensorKit.Fermionic && any(TensorKit.isdual ∘ Base.Fix1(space, B), pB[1])
-        twistA = !(copyA ⊻ copyB) ? (TensorKit.dim(A) < TensorKit.dim(B)) : copyA
-        twistB = !twistA
-        copyA |= twistA
-        copyB |= twistB
-    else
-        twistA = false
-        twistB = false
-    end
-
-    if copyA
-        Anew = TensorOperations.tensoralloc_add(TC, A, pA, false, Val(true), allocator)
-        Anew = TensorOperations.tensoradd!(Anew, A, pA, false, TensorOperations.One(), TensorOperations.Zero(), b, allocator)
-        twistA && TensorKit.twist!(Anew, filter(!TensorKit.isdual ∘ Base.Fix1(space, Anew), TensorKit.domainind(Anew)))
-    else
-        Anew = TensorKit.permute(A, pA)
-    end
-    pAnew = (TensorKit.codomainind(Anew), TensorKit.domainind(Anew))
-
-    if copyB
-        Bnew = TensorOperations.tensoralloc_add(TC, B, pB, false, Val(true), allocator)
-        Bnew = TensorOperations.tensoradd!(Bnew, B, pB, false, TensorOperations.One(), TensorOperations.Zero(), b, allocator)
-        twistB && TensorKit.twist!(Bnew, filter(TensorKit.isdual ∘ Base.Fix1(space, Bnew), TensorKit.codomainind(Bnew)))
-    else
-        Bnew = TensorKit.permute(B, pB)
-    end
-    pBnew = (TensorKit.codomainind(Bnew), TensorKit.domainind(Bnew))
-
-    ipAB = TensorOperations.oindABinC(pAB, pAnew, pBnew)
-    copyC = !TensorOperations.isblasdestination(C, ipAB)
-    if copyC
-        Cnew = TensorOperations.tensoralloc_add(TC, C, ipAB, false, Val(true), allocator)
-        _gpu_mul!(Cnew, Anew, Bnew)
-        TensorOperations.tensoradd!(C, Cnew, pAB, false, α, β, b, allocator)
-        TensorOperations.tensorfree!(Cnew, allocator)
-    else
-        Cnew = TensorKit.permute(C, ipAB)
-        _gpu_mul!(Cnew, Anew, Bnew, α, β)
-    end
-
-    copyB && TensorOperations.tensorfree!(Bnew, allocator)
-    copyA && TensorOperations.tensorfree!(Anew, allocator)
-    return C
 end
 
 for (T, fn64, fn32) in (

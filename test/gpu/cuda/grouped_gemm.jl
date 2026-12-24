@@ -49,6 +49,11 @@ end
         mpskit_ambs = [p for p in ambs if any(m -> m.module === ext || occursin("CachedCuTENSORBackend", string(m)), p)]
         @test isempty(mpskit_ambs)
         Aqua.test_piracies(MPSKit)
+        tk_ext = Base.get_extension(TensorKit, :TensorKitCUDAExt)
+        @test tk_ext !== nothing
+        @test ext._MPSKIT_GEMM_CACHE === tk_ext._TK_GEMM_CACHE
+        @test ext._MPSKIT_GEMM_PTR_SCRATCH === tk_ext._TK_GEMM_PTR_SCRATCH
+        @test ext._MPSKIT_GEMM_SCALAR_REFS === tk_ext._TK_GEMM_SCALAR_REFS
     end
 
     @testset "_gpu_mul! & _block_mul! parity (Trivial / U1 / SU2, F32/C32/F64/C64, Adj, k==0, NaN β=0)" begin
@@ -76,6 +81,12 @@ end
                 MPSKit._block_mul!(dC4, dA, dB, bk)
                 ref4 = mul!(copy(_gg_f64_tm(hC0)), _gg_f64_tm(hA), _gg_f64_tm(hB), true, false)
                 @test all(isfinite, Array(dC4.data)) && norm(_gg_to_host(dC4) - ref4) <= tol * max(norm(ref4), 1.0)
+
+                # Plain LinearAlgebra.mul! (no CachedCuTENSORBackend) routes directly into TensorKitCUDAExt's unified cache
+                dC_mul = _gg_to_gpu(hC0)
+                mul!(dC_mul, dA, dB, α, β_nz)
+                @test norm(_gg_to_host(dC_mul) - ref) <= tol * max(norm(ref), 1.0)
+                @test !isempty(ext._MPSKIT_GEMM_CACHE)
 
                 hA_t, hB_t = _gg_rand_tm(rng, T, V2 ← V1), _gg_rand_tm(rng, T, V3 ← V2)
                 dA_t, dB_t = _gg_to_gpu(hA_t), _gg_to_gpu(hB_t)
