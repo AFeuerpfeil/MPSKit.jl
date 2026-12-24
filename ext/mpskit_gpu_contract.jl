@@ -34,8 +34,10 @@ function TensorOperations.tensorcontract!(
             C, A, pA, conjA, B, pB, conjB, pAB, α, β, TensorOperations.DefaultBackend(), allocator
         )
     end
-    α_n = (α isa Real || TC <: Complex) ? _gemm_scalar(TC, α) : α
-    β_n = (β isa Real || TC <: Complex) ? _gemm_scalar(TC, β) : β
+    α_n = (α isa TensorOperations.One || α isa TensorOperations.Zero) ? α :
+        (TC <: _GEMM_SUPPORTED_T && (α isa Real || TC <: Complex) ? _gemm_scalar(TC, α) : α)
+    β_n = (β isa TensorOperations.One || β isa TensorOperations.Zero) ? β :
+        (TC <: _GEMM_SUPPORTED_T && (β isa Real || TC <: Complex) ? _gemm_scalar(TC, β) : β)
     return invoke(
         TensorOperations.tensorcontract!,
         Tuple{
