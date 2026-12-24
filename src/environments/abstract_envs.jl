@@ -149,16 +149,30 @@ function environment_alg(
 end
 
 """
-    resolve_environment_solver(alg, below, operator, above)
+    resolve_environment_solver(alg, below, operator, above; storage = MemoryStorage())
 
 Resolve an environment algorithm `alg` into a concrete iterative solver for the given problem.
-A `KrylovKit` algorithm is returned as-is; the `DefaultAlgorithm`/`DynamicTol` configuration
-wrappers are translated via [`environment_alg`](@ref).
+`DefaultAlgorithm`/`DynamicTol` configuration wrappers are translated via [`environment_alg`](@ref).
+When `storage` is a non-default [`EnvironmentStorage`](@ref) (`DiskStorage` or `HostEnvStorage`)
+and the resolved solver uses the default `KrylovKit.OrthonormalBasisSpec`, a storage-driven
+basis specification (`MmapBasisSpec` or `HostStagedBasisSpec`) is attached; any explicit user
+basis specification is preserved.
 """
-resolve_environment_solver(alg, below, operator, above) = alg
-function resolve_environment_solver(alg::DefaultAlgorithm, below, operator, above)
-    return environment_alg(below, operator, above; alg.kwargs...)
+function resolve_environment_solver(
+        alg, below, operator, above; storage::EnvironmentStorage = MemoryStorage()
+    )
+    return _attach_storage_basis(alg, storage, below, operator, above)
 end
-function resolve_environment_solver(alg::DynamicTol, below, operator, above)
-    return resolve_environment_solver(alg.alg, below, operator, above)
+function resolve_environment_solver(
+        alg::DefaultAlgorithm, below, operator, above;
+        storage::EnvironmentStorage = MemoryStorage()
+    )
+    resolved = environment_alg(below, operator, above; alg.kwargs...)
+    return _attach_storage_basis(resolved, storage, below, operator, above)
+end
+function resolve_environment_solver(
+        alg::DynamicTol, below, operator, above;
+        storage::EnvironmentStorage = MemoryStorage()
+    )
+    return resolve_environment_solver(alg.alg, below, operator, above; storage)
 end

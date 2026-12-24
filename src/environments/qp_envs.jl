@@ -122,7 +122,8 @@ function right_qp_environments(
     exci isa InfiniteQP && H isa InfiniteMPO && istopological(exci) &&
         @warn "there is a phase ambiguity in topologically nontrivial statmech excitations"
     envs = RightQPEnvironments(rBs, lenvs, renvs, storage)
-    solver = exci isa InfiniteQP ? resolve_environment_solver(alg, exci, H, exci) : nothing
+    solver = exci isa InfiniteQP ?
+        resolve_environment_solver(alg, exci, H, exci; storage = envs.storage) : nothing
     compute_rightenvs!(envs, exci, H, exci, solver; backend, allocator)
     compact_environments!(envs)
     return envs
@@ -136,7 +137,9 @@ function left_qp_sweep(
         exci::QP, H, alg = DefaultAlgorithm(); lenvs, left = nothing,
         backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator()
     )
-    solver = exci isa InfiniteQP ? resolve_environment_solver(alg, exci, H, exci) : nothing
+    storage = isnothing(left) ? environment_storage(lenvs) : left.storage
+    solver = exci isa InfiniteQP ?
+        resolve_environment_solver(alg, exci, H, exci; storage) : nothing
     GBL₀ = allocate_GBL(exci, H, exci, 1)
     GBL, step = _left_sweep(exci, H, lenvs, solver, GBL₀; backend, allocator)
     isnothing(left) && return GBL, step
@@ -153,8 +156,8 @@ function environments(
         backend::AbstractBackend = DefaultBackend(), scheduler = Defaults.scheduler[],
         allocators = nothing, envs = nothing, storage::EnvironmentStorage = default_storage(exci, H, above)
     )
-    solver = resolve_environment_solver(alg, exci, H, exci)
     envs = _qp_benvs(exci, H, lenvs, renvs, envs, storage)
+    solver = resolve_environment_solver(alg, exci, H, exci; storage = envs.storage)
 
     # concurrency depends on scheduler, but each half takes its own dedicated scratch allocator
     sched_eff = _excitation_scheduler(exci, scheduler)
@@ -466,8 +469,8 @@ function environments(
     )
     istopological(exci) &&
         @warn "there is a phase ambiguity in topologically nontrivial statmech excitations"
-    solver = resolve_environment_solver(alg, exci, O, exci)
     envs = _qp_benvs(exci, O, lenvs, renvs, envs, storage)
+    solver = resolve_environment_solver(alg, exci, O, exci; storage = envs.storage)
 
     # concurrency depends on scheduler, but each half takes its own dedicated scratch allocator
     sched_eff = _excitation_scheduler(exci, scheduler)

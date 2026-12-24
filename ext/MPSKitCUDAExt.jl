@@ -34,19 +34,25 @@ function MPSKit._release_allocator!(alloc::TensorOperations.BufferAllocator{<:Cu
     return nothing
 end
 
+@inline function _is_derived_cu_vec(v::CuVector)::Bool
+    return v.offset != 0 || v.maxsize > length(v) * sizeof(eltype(v))
+end
+
 function MPSKit._free_temp_gpu_tensor!(t::TensorMap{<:Any, <:Any, <:Any, <:Any, <:CuVector})
-    !isempty(t.data) && _safe_unsafe_free!(t.data)
+    # Never free a derived/offset view (e.g. StridedBasis column backed by a shared CuMatrix
+    # allocation): `unsafe_free!` would release the entire shared `Managed` buffer!
+    !isempty(t.data) && !_is_derived_cu_vec(t.data) && _safe_unsafe_free!(t.data)
     return nothing
 end
 function MPSKit._free_temp_gpu_tensor!(t::BlockTensorMap{<:TensorMap{<:Any, <:Any, <:Any, <:Any, <:CuVector}})
     for b in parent(t)
-        !isempty(b.data) && _safe_unsafe_free!(b.data)
+        !isempty(b.data) && !_is_derived_cu_vec(b.data) && _safe_unsafe_free!(b.data)
     end
     return nothing
 end
 function MPSKit._free_temp_gpu_tensor!(t::SparseBlockTensorMap{<:TensorMap{<:Any, <:Any, <:Any, <:Any, <:CuVector}})
     for b in nonzero_values(t)
-        !isempty(b.data) && _safe_unsafe_free!(b.data)
+        !isempty(b.data) && !_is_derived_cu_vec(b.data) && _safe_unsafe_free!(b.data)
     end
     return nothing
 end
@@ -190,6 +196,7 @@ function _alloc_pinned_buf(::Type{T}, n::Int)::_PinnedHostBuf{T} where {T}
 end
 
 include("mpskit_krylov_vec.jl")
+include("mpskit_host_staged_basis.jl")
 include("mpskit_gpu_hw_probe.jl")
 include("mpskit_gpu_qr.jl")
 include("mpskit_gpu_svd_f64.jl")
@@ -805,8 +812,14 @@ end
 end
 
 @inline MPSKit._can_graph_capture_instance(op, ::TensorMap) = !_op_aliases_host_env_cache(op)
-@inline MPSKit._can_graph_capture_instance(op, x::TensorMap, alg) =
-    _worth_graph_capture(alg) && MPSKit._can_graph_capture_instance(op, x)
+@inline function MPSKit._can_graph_capture_instance(op, x::TensorMap, alg)
+    # Never graph-capture solves whose Krylov basis uses host-staged or non-default GPU storage
+    # (`project!!` / `_ensure_buf!` perform D2H transfers / lazy allocations — R-MEM7).
+    if hasproperty(alg, :basis) && !(alg.basis isa KrylovKit.OrthonormalBasisSpec)
+        return false
+    end
+    return _worth_graph_capture(alg) && MPSKit._can_graph_capture_instance(op, x)
+end
 @inline MPSKit._can_graph_capture_instance(::MPSKit.JordanMPO_C_Hamiltonian, ::TensorMap) = false
 @inline MPSKit._can_graph_capture_instance(op::MPSKit.SingleTransferMatrix, x::TensorMap) =
     !isnothing(MPSKit._transfer_space(op, space(x)))

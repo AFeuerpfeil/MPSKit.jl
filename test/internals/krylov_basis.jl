@@ -1,0 +1,239 @@
+println("
+------------------------------
+|   Storage Krylov basis     |
+------------------------------
+")
+
+using .TestSetup
+using Test, TestExtras
+using MPSKit
+using MPSKit: MemoryStorage, DiskStorage, HostEnvStorage, MmapBasisSpec, HostStagedBasisSpec,
+    MmapBasis, REFCOUNTED_MMAP, live_mappings, resolve_environment_solver,
+    AdaptiveKrylov, _precision_integrator, BufferAllocator, ScratchOutputOperator
+using TensorKit
+using KrylovKit
+using Accessors
+using LinearAlgebra
+using Random
+
+@testset "Storage-driven Krylov basis" begin
+    @testset "AdaptiveKrylov & _precision_integrator basis handling" begin
+        spec = StridedBasisSpec()
+        ak_def = AdaptiveKrylov(Float64)
+        @test ak_def.basis === KrylovKit.KrylovDefaults.basis
+        s_def = MPSKit.DynamicTols.adapt_solver(ak_def; g_global = 1e-4)
+        @test s_def.basis === KrylovKit.KrylovDefaults.basis
+
+        ak_custom = AdaptiveKrylov(Float64; basis = spec)
+        @test ak_custom.basis === spec
+        s_cold = MPSKit.DynamicTols.adapt_solver(ak_custom; g_global = 1e-4, decay_rate = 0.0)
+        @test s_cold.basis === spec
+        s_warm = MPSKit.DynamicTols.adapt_solver(ak_custom; g_global = 1e-4, g_local = 1e-3, decay_rate = 0.5)
+        @test s_warm.basis === spec
+
+        # Defaults.alg_eigsolve forwards `basis` in both adaptive and non-adaptive modes
+        alg_nonadap = MPSKit.Defaults.alg_eigsolve(Float64; dynamic_tols = false, basis = spec)
+        @test alg_nonadap.basis === spec
+        alg_adap = MPSKit.Defaults.alg_eigsolve(Float64; adaptive = true, basis = spec)
+        @test alg_adap isa AdaptiveKrylov
+        @test alg_adap.basis === spec
+
+        # `_precision_integrator` clamps default tol even when a custom basis spec is attached
+        t32 = randn(ComplexF32, ℂ^2 ← ℂ^2)
+        base_int = MPSKit.Defaults.alg_expsolve(; ishermitian = true)
+        custom_int = Accessors.@set base_int.basis = spec
+        clamped = _precision_integrator(custom_int, t32)
+        @test clamped.basis === spec
+        @test clamped.tol >= MPSKit.Defaults.default_tol(Float32)
+
+        # Explicit non-default tol is preserved untouched
+        user_int = Lanczos(; tol = 1e-9, basis = spec)
+        @test _precision_integrator(user_int, t32) === user_int
+    end
+
+    @testset "resolve_environment_solver storage selection & user-basis preservation" begin
+        H = transverse_field_ising(; g = 1.5)
+        ψ = InfiniteMPS(ℂ^2, ℂ^4)
+
+        alg_def = MPSKit.Defaults.alg_environments()
+        s_mem = resolve_environment_solver(alg_def, ψ, H, ψ; storage = MemoryStorage())
+        @test s_mem.basis isa KrylovKit.OrthonormalBasisSpec
+
+        if REFCOUNTED_MMAP
+            mktempdir() do dir
+                ds = DiskStorage(; dir, threshold = 0, fallback = true)
+                s_disk = resolve_environment_solver(alg_def, ψ, H, ψ; storage = ds)
+                @test s_disk.basis isa MmapBasisSpec
+                @test s_disk.basis.dir == dir
+                @test s_disk.basis.threshold == 0
+                @test s_disk.basis.fallback == true
+
+                # HostEnvStorage on CPU delegates to backing storage
+                hs_disk = HostEnvStorage(ds)
+                s_hs_disk = resolve_environment_solver(alg_def, ψ, H, ψ; storage = hs_disk)
+                @test s_hs_disk.basis isa MmapBasisSpec
+
+                hs_mem = HostEnvStorage(MemoryStorage())
+                s_hs_mem = resolve_environment_solver(alg_def, ψ, H, ψ; storage = hs_mem)
+                @test s_hs_mem.basis isa KrylovKit.OrthonormalBasisSpec
+
+                # Explicit user basis MUST be preserved even with DiskStorage
+                user_alg = GMRES(; tol = 1e-10, krylovdim = 12, basis = StridedBasisSpec())
+                s_user = resolve_environment_solver(user_alg, ψ, H, ψ; storage = ds)
+                @test s_user.basis === StridedBasisSpec()
+            end
+        end
+    end
+
+    @testset "ScratchOutputOperator + StridedBasisSpec" begin
+        rng = MersenneTwister(4242)
+        L = 4
+        H = heisenberg_XXX(ComplexF64, Trivial; spin = 1 // 2, L)
+        H_mpo = FiniteMPO(H)
+        ψ = FiniteMPS(randn, ComplexF64, L, ℂ^2, ℂ^6)
+        envs = environments(ψ, H_mpo, ψ; storage = MemoryStorage())
+        buf = BufferAllocator()
+        Hc = MPSKit.C_hamiltonian(2, ψ, H_mpo, ψ, envs; allocator = buf)
+        c0 = copy(ψ.C[2])
+
+        alg_ref = Lanczos(; tol = 1e-10, krylovdim = 10, maxiter = 5)
+        alg_strided = Lanczos(; tol = 1e-10, krylovdim = 10, maxiter = 5, basis = StridedBasisSpec())
+
+        vals_ref, vecs_ref, info_ref = eigsolve(Hc, c0, 1, :SR, alg_ref)
+        vals_str, vecs_str, info_str = eigsolve(Hc, c0, 1, :SR, alg_strided)
+        @test info_ref.converged >= 1 && info_str.converged >= 1
+        @test vals_str[1] ≈ vals_ref[1] rtol = 1e-9
+        @test !MPSKit.in_scratch(vecs_str[1], buf)
+
+        # Also test direct ScratchOutputOperator invocation with StridedBasisSpec
+        S_op = ScratchOutputOperator(Hc, buf, 12)
+        vals_s, vecs_s, info_s = eigsolve(S_op, c0, 1, :SR, alg_strided)
+        @test info_s.converged >= 1
+        @test vals_s[1] ≈ vals_ref[1] rtol = 1e-9
+    end
+
+    if REFCOUNTED_MMAP
+        @testset "MmapBasis primitives, ENOSPC/fallback & live_mappings GC" begin
+            GC.gc(true)
+            base_mappings = live_mappings()
+
+            mktempdir() do dir
+                spec = MmapBasisSpec(; dir, threshold = 0, fallback = false)
+                v = randn(ComplexF64, ℂ^4 ← ℂ^4)
+                let
+                    b = KrylovKit.allocate_basis(spec, v, 8)
+                    @test b isa MmapBasis
+                    @test length(b) == 0
+                    @test live_mappings() > base_mappings
+
+                    push!(b, v)
+                    @test length(b) == 1
+                    @test b[1] ≈ v
+
+                    # Column views must have zero offset (`memoryrefoffset == 1` on Julia ≥ 1.11)
+                    @static if VERSION >= v"1.11"
+                        @test Base.memoryrefoffset(b[1].data.ref) == 1
+                    end
+
+                    v2 = randn(ComplexF64, ℂ^4 ← ℂ^4)
+                    push!(b, v2)
+                    @test length(b) == 2
+                    @test b[2] ≈ v2
+
+                    # basistransform! allocates preallocated mmap buf and preserves length(b)
+                    U = ComplexF64[1.0 0.0; 0.0 1.0]
+                    KrylovKit.basistransform!(b, U)
+                    @test length(b) == 2
+                    @test b.buf_storage !== nothing
+                    @test b[1] ≈ v
+                    @test b[2] ≈ v2
+
+                    # pop! copies out an owned vector (not aliasing mmap)
+                    popped = pop!(b)
+                    @test popped ≈ v2
+                    @test length(b) == 1
+                    b[1] = zerovector(v)
+                    @test popped ≈ v2
+
+                    # copy_basis produces independent mmap backing
+                    bcopy = KrylovKit.copy_basis(b)
+                    @test bcopy isa MmapBasis
+                    @test bcopy.storage !== b.storage
+                    @test length(bcopy) == 1
+                end
+            end
+
+            GC.gc(true)
+            GC.gc(true)
+            @test live_mappings() == base_mappings
+
+            # Threshold fallback: huge threshold returns OrthonormalBasis
+            mktempdir() do dir
+                spec_big = MmapBasisSpec(; dir, threshold = 10^12, fallback = false)
+                v = randn(ComplexF64, ℂ^2 ← ℂ^2)
+                b = KrylovKit.allocate_basis(spec_big, v, 4)
+                @test b isa KrylovKit.OrthonormalBasis
+            end
+
+            # ENOSPC / unwritable dir fallback: simulate with a read-only directory
+            mktempdir() do parent_dir
+                ro_dir = joinpath(parent_dir, "readonly_dir")
+                mkdir(ro_dir)
+                chmod(ro_dir, 0o555)
+                try
+                    spec_fb = MmapBasisSpec(; dir = ro_dir, threshold = 0, fallback = true)
+                    v = randn(ComplexF64, ℂ^4 ← ℂ^4)
+                    # Only test if current user is not root (root ignores 0o555)
+                    if geteuid() != 0
+                        b = @test_logs (:warn, r"could not allocate preallocated mmap Krylov basis") KrylovKit.allocate_basis(spec_fb, v, 4)
+                        @test b isa KrylovKit.OrthonormalBasis
+                    end
+                finally
+                    chmod(ro_dir, 0o755)
+                end
+            end
+        end
+
+        @testset "InfiniteMPS & QP environment solves: DiskStorage (MmapBasis) vs MemoryStorage" begin
+            GC.gc(true)
+            base_mappings = live_mappings()
+
+            mktempdir() do dir
+                H = transverse_field_ising(; g = 1.5)
+                ψ = InfiniteMPS(ℂ^2, ℂ^6)
+                ψ, envs_mem, _ = find_groundstate(
+                    ψ, H, VUMPS(; tol = 1e-8, maxiter = 10, verbosity = 0);
+                    environments = environments(ψ, H, ψ; storage = MemoryStorage()),
+                )
+
+                let
+                    ds = DiskStorage(; dir, threshold = 0, fallback = false)
+                    envs_disk = environments(ψ, H, ψ; storage = ds)
+                    @test envs_disk.storage isa DiskStorage
+                    E_mem = expectation_value(ψ, H, envs_mem)
+                    E_disk = expectation_value(ψ, H, envs_disk)
+                    @test E_disk ≈ E_mem rtol = 1e-8
+
+                    # Quasiparticle environments with DiskStorage vs MemoryStorage
+                    qp = LeftGaugedQP(rand, ψ, ψ)
+                    qpenvs_mem = environments(
+                        qp, H, qp; lenvs = envs_mem, renvs = envs_mem, storage = MemoryStorage()
+                    )
+                    qpenvs_disk = environments(
+                        qp, H, qp; lenvs = envs_disk, renvs = envs_disk,
+                        storage = DiskStorage(; dir, threshold = 0, fallback = false),
+                    )
+                    @test qpenvs_disk.storage isa DiskStorage
+                    for i in 1:length(qp)
+                        @test qpenvs_disk.leftBenvs[i] ≈ qpenvs_mem.leftBenvs[i] rtol = 1e-7
+                        @test qpenvs_disk.rightBenvs[i] ≈ qpenvs_mem.rightBenvs[i] rtol = 1e-7
+                    end
+                end
+            end
+
+            GC.gc(true)
+            GC.gc(true)
+            @test live_mappings() == base_mappings
+        end
+    end
+end

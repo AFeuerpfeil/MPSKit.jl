@@ -51,7 +51,7 @@ function environments(
     )
     # `backend`, `scheduler` and `storage` are named explicitly so that they are not swept into
     # `environment_alg`'s keyword arguments, which describe the linear solver.
-    alg = environment_alg(below, operator, above; kwargs...)
+    alg = resolve_environment_solver(DefaultAlgorithm(; kwargs...), below, operator, above; storage)
     return environments(below, operator, above, alg; timeroutput, backend, scheduler, storage)
 end
 function environments(
@@ -96,25 +96,10 @@ function recalculate!(
     )
     # `backend` and `scheduler` are named explicitly so that they are not swept into
     # `environment_alg`'s keyword arguments, which describe the linear solver.
-    alg = environment_alg(below, operator, above; kwargs...)
+    alg = resolve_environment_solver(
+        DefaultAlgorithm(; kwargs...), below, operator, above; storage = envs.storage
+    )
     return recalculate!(envs, below, operator, above, alg; timeroutput, backend, scheduler)
-end
-function recalculate!(
-        envs::InfiniteEnvironments, below::InfiniteMPS,
-        operator::Union{InfiniteMPO, InfiniteMPOHamiltonian},
-        above::InfiniteMPS, alg::DefaultAlgorithm;
-        kwargs...
-    )
-    alg = environment_alg(below, operator, above; alg.kwargs...)
-    return recalculate!(envs, below, operator, above, alg; kwargs...)
-end
-function recalculate!(
-        envs::InfiniteEnvironments, below::InfiniteMPS,
-        operator::Union{InfiniteMPO, InfiniteMPOHamiltonian},
-        above::InfiniteMPS, alg::DynamicTol;
-        kwargs...
-    )
-    return recalculate!(envs, below, operator, above, alg.alg; kwargs...)
 end
 function recalculate!(
         envs::InfiniteEnvironments, below::InfiniteMPS,
@@ -123,6 +108,7 @@ function recalculate!(
         timeroutput = NoTimerOutput(),
         backend::AbstractBackend = DefaultBackend(), scheduler = Defaults.scheduler[],
     )
+    alg = resolve_environment_solver(alg, below, operator, above; storage = envs.storage)
     if !issamespace(envs, below, operator, above)
         # TODO: in-place initialization?
         _clear_host_env_dev_caches!(tensor_slots(envs.GLs, envs.GRs))

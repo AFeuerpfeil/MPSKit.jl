@@ -32,7 +32,11 @@ _eval_x(f, x) = Base.Fix1(f, x)
 function _precision_integrator(integrator::Union{Lanczos, Arnoldi}, x)
     T = real(scalartype(x))
     T === Float64 && return integrator
-    (integrator == Defaults.alg_expsolve() || integrator == Defaults.alg_expsolve(; ishermitian = false)) ||
+    # Compare against defaults with `basis` reset to `KrylovDefaults.basis` so a custom basis
+    # spec does not disable the precision floor.
+    cmp = hasproperty(integrator, :basis) ?
+        (Accessors.@set integrator.basis = KrylovKit.KrylovDefaults.basis) : integrator
+    (cmp == Defaults.alg_expsolve() || cmp == Defaults.alg_expsolve(; ishermitian = false)) ||
         return integrator
     tol = max(integrator.tol, Defaults.default_tol(T))
     tol == integrator.tol && return integrator

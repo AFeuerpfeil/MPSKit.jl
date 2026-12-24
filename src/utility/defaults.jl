@@ -5,7 +5,7 @@ Some default values and settings for MPSKit.
 """
 module Defaults
 
-import KrylovKit: GMRES, CG, Arnoldi, Lanczos
+import KrylovKit: KrylovKit, GMRES, CG, Arnoldi, Lanczos
 using OhMyThreads
 using ..MPSKit: DynamicTol, AdaptiveKrylov
 import ..MPSKit
@@ -98,11 +98,12 @@ function alg_eigsolve(
         ishermitian = true, tol = default_tol(T), maxiter = maxiter, verbosity = 0,
         eager = true, krylovdim = krylovdim, dynamic_tols = dynamic_tols,
         tol_min = default_tol_min(T), tol_max = tol_max, tol_factor = eigs_tolfactor,
+        basis = KrylovKit.KrylovDefaults.basis,
         adaptive = false, adaptive_kwargs...
     ) where {T <: Number}
-    adaptive && return AdaptiveKrylov(T; ishermitian, adaptive_kwargs...)
-    alg = ishermitian ? Lanczos(; tol, maxiter, eager, krylovdim, verbosity) :
-        Arnoldi(; tol, maxiter, eager, krylovdim, verbosity)
+    adaptive && return AdaptiveKrylov(T; ishermitian, basis, adaptive_kwargs...)
+    alg = ishermitian ? Lanczos(; tol, maxiter, eager, krylovdim, verbosity, basis) :
+        Arnoldi(; tol, maxiter, eager, krylovdim, verbosity, basis)
     return dynamic_tols ? DynamicTol(alg, tol_min, max(tol_max, tol_min), tol_factor) : alg
 end
 

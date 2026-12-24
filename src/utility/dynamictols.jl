@@ -148,7 +148,7 @@ $(TYPEDFIELDS)
 
 [`adapt_solver`](@ref)
 """
-struct AdaptiveKrylov{T, O <: KrylovKit.Orthogonalizer} <: Algorithm
+struct AdaptiveKrylov{T, O <: KrylovKit.Orthogonalizer, B <: KrylovKit.AbstractBasisSpec} <: Algorithm
     "orthogonalizer passed to the instantiated `Lanczos`/`Arnoldi`"
     orth::O
 
@@ -179,10 +179,14 @@ struct AdaptiveKrylov{T, O <: KrylovKit.Orthogonalizer} <: Algorithm
     "hermitian flag (`Val(true)` → `Lanczos`, `Val(false)` → `Arnoldi`)"
     ishermitian::Val{T}
 
-    function AdaptiveKrylov{T, O}(
+    "Krylov basis specification passed to the instantiated `Lanczos`/`Arnoldi`"
+    basis::B
+
+    function AdaptiveKrylov{T, O, B}(
             orth::O, krylovdim_min, krylovdim_max, iter_min, iter_max,
-            tol_min, tol_max, truncation_factor, tol_factor, eager, verbosity, ishermitian::Val{T}
-        ) where {T, O <: KrylovKit.Orthogonalizer}
+            tol_min, tol_max, truncation_factor, tol_factor, eager, verbosity,
+            ishermitian::Val{T}, basis::B = KrylovKit.KrylovDefaults.basis
+        ) where {T, O <: KrylovKit.Orthogonalizer, B <: KrylovKit.AbstractBasisSpec}
         0 < krylovdim_min <= krylovdim_max ||
             throw(ArgumentError("need 0 < krylovdim_min ≤ krylovdim_max, got ($krylovdim_min, $krylovdim_max)"))
         1 <= iter_min <= iter_max ||
@@ -193,11 +197,32 @@ struct AdaptiveKrylov{T, O <: KrylovKit.Orthogonalizer} <: Algorithm
             throw(ArgumentError("truncation_factor must be non-negative, got $truncation_factor"))
         tol_factor >= 0 ||
             throw(ArgumentError("tol_factor must be non-negative, got $tol_factor"))
-        return new{T, O}(
+        return new{T, O, B}(
             orth, krylovdim_min, krylovdim_max, iter_min, iter_max,
-            tol_min, tol_max, truncation_factor, tol_factor, eager, verbosity, ishermitian
+            tol_min, tol_max, truncation_factor, tol_factor, eager, verbosity, ishermitian, basis
         )
     end
+end
+
+function AdaptiveKrylov{T, O}(
+        orth::O, krylovdim_min, krylovdim_max, iter_min, iter_max,
+        tol_min, tol_max, truncation_factor, tol_factor, eager, verbosity,
+        ishermitian::Val{T}, basis::B = KrylovKit.KrylovDefaults.basis
+    ) where {T, O <: KrylovKit.Orthogonalizer, B <: KrylovKit.AbstractBasisSpec}
+    return AdaptiveKrylov{T, O, B}(
+        orth, krylovdim_min, krylovdim_max, iter_min, iter_max,
+        tol_min, tol_max, truncation_factor, tol_factor, eager, verbosity, ishermitian, basis
+    )
+end
+function AdaptiveKrylov(
+        orth::O, krylovdim_min, krylovdim_max, iter_min, iter_max,
+        tol_min, tol_max, truncation_factor, tol_factor, eager, verbosity,
+        ishermitian::Val{T}, basis::B = KrylovKit.KrylovDefaults.basis
+    ) where {T, O <: KrylovKit.Orthogonalizer, B <: KrylovKit.AbstractBasisSpec}
+    return AdaptiveKrylov{T, O, B}(
+        orth, krylovdim_min, krylovdim_max, iter_min, iter_max,
+        tol_min, tol_max, truncation_factor, tol_factor, eager, verbosity, ishermitian, basis
+    )
 end
 
 function AdaptiveKrylov(
@@ -208,11 +233,12 @@ function AdaptiveKrylov(
         tol_min::Real = real(T) === Float64 ? 1.0e-12 : Float64(10 * eps(real(T))),
         tol_max::Real = 1.0e-2,
         truncation_factor::Real = 1.0e-1, tol_factor::Real = 1.0e-1,
-        eager::Bool = true, verbosity::Int = 0
+        eager::Bool = true, verbosity::Int = 0,
+        basis::KrylovKit.AbstractBasisSpec = KrylovKit.KrylovDefaults.basis,
     ) where {T <: Number}
-    return AdaptiveKrylov{ishermitian, typeof(orth)}(
+    return AdaptiveKrylov{ishermitian, typeof(orth), typeof(basis)}(
         orth, krylovdim_min, krylovdim_max, iter_min, iter_max,
-        tol_min, tol_max, truncation_factor, tol_factor, eager, verbosity, Val(ishermitian)
+        tol_min, tol_max, truncation_factor, tol_factor, eager, verbosity, Val(ishermitian), basis
     )
 end
 
@@ -242,7 +268,7 @@ function adapt_solver(
     if !(0 < ρ < 1)
         krylovdim = iszero(ρ) ? alg.krylovdim_min : alg.krylovdim_max
         maxiter = iszero(ρ) ? alg.iter_min : alg.iter_max
-        return (T ? Lanczos : Arnoldi)(; alg.orth, krylovdim, maxiter, tol, alg.eager, alg.verbosity)
+        return (T ? Lanczos : Arnoldi)(; alg.orth, krylovdim, maxiter, tol, alg.eager, alg.verbosity, alg.basis)
     end
 
     # 2. predicted matvecs from the *measured* decay and local convergence
@@ -257,7 +283,7 @@ function adapt_solver(
     krylovdim = clamp(nmatvecs, alg.krylovdim_min, alg.krylovdim_max)
     maxiter = clamp(cld(5nmatvecs, 2krylovdim) - 3, alg.iter_min, alg.iter_max)
 
-    return (T ? Lanczos : Arnoldi)(; alg.orth, krylovdim, maxiter, tol, alg.eager, alg.verbosity)
+    return (T ? Lanczos : Arnoldi)(; alg.orth, krylovdim, maxiter, tol, alg.eager, alg.verbosity, alg.basis)
 end
 
 # ============================================================

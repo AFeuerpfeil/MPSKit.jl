@@ -65,6 +65,7 @@ using Compat: @compat
 @compat public default_allocator
 @compat public graph_captured_operator, release!, cached_cutensor_backend
 @compat public EnvironmentStorage, MemoryStorage, DiskStorage, HostEnvStorage
+@compat public MmapBasisSpec, HostStagedBasisSpec
 @compat public TieredGPUSVD, TieredGPUQR, reclaim_gpu_caches!, gpu_fp32_to_fp64_ratio
 
 # Imports
@@ -175,6 +176,7 @@ include("transfermatrix/transfermatrix.jl")
 include("transfermatrix/transfer.jl")
 
 include("environments/storage.jl")
+include("environments/krylov_basis.jl")
 include("environments/abstract_envs.jl")
 include("environments/finite_envs.jl")
 include("environments/infinite_envs.jl")
