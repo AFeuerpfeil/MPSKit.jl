@@ -24,12 +24,15 @@ end
     return nothing
 end
 
-function _get_mul_front_plan(WA, WB, WC, transA::Bool, ::Type{T}, ctx::CUDA.CuContext)::_GemmPlan where {T}
+function _get_mul_front_plan(
+        WA, WB, WC, transA::Bool, ::Type{T}, ctx::CUDA.CuContext;
+        lease::Bool = false,
+    )::_GemmPlan where {T}
     key = (:front, WA, WB, WC, transA, T, _gemm_ctx_id(ctx))
     st = CUDA.stream()
     capturing = _is_gemm_capturing()
     sid = _gemm_stream_id(st)
-    hit = _lookup_gemm_plan(key, st, capturing, sid)
+    hit = _lookup_gemm_plan(key, st, capturing, sid; lease)
     hit !== nothing && return hit
     capturing && throw(
         ErrorException("MPSKit: GEMM mul_front plan cache miss during CUDA stream capture (warm up outside capture first)")
@@ -69,7 +72,7 @@ function _get_mul_front_plan(WA, WB, WC, transA::Bool, ::Type{T}, ctx::CUDA.CuCo
     plan = _build_gemm_plan(descs, ctx; supported)
     supported && T <: _GEMM_SUPPORTED_T && _ensure_gemm_scalars_seeded!(ctx, T)
     _drain_retired_streams!()
-    return _cache_gemm_plan!(key, plan)
+    return _cache_gemm_plan!(key, plan; lease)
 end
 
 function _gpu_mul!(
@@ -127,10 +130,14 @@ function _mul_front_or_fallback!(
         transA = tA isa _CuAdjDenseTensor
         WA = transA ? space(parent(tA)) : space(tA)
         supported = _with_gemm_dev(did) do
-            plan = _get_mul_front_plan(WA, space(tB), space(tC), transA, T, _cuda_ctx())
-            plan.supported || return false
-            _execute_gemm_plan!(plan, dataC, dataA, dataB, _gemm_scalar(T, α), _gemm_scalar(T, β), transA, false)
-            return true
+            plan = _get_mul_front_plan(WA, space(tB), space(tC), transA, T, _cuda_ctx(); lease = true)
+            try
+                plan.supported || return false
+                _execute_gemm_plan!(plan, dataC, dataA, dataB, _gemm_scalar(T, α), _gemm_scalar(T, β), transA, false)
+                return true
+            finally
+                _release_gemm_plan!(plan)
+            end
         end
         supported && return tC
     end

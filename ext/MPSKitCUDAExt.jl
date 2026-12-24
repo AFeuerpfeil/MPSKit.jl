@@ -129,6 +129,7 @@ const _gemm_scalar_ref = _TK_CUDA._gemm_scalar_ref
 const _get_ptr_scratch = _TK_CUDA._get_ptr_scratch
 const _lookup_gemm_plan = _TK_CUDA._lookup_gemm_plan
 const _cache_gemm_plan! = _TK_CUDA._cache_gemm_plan!
+const _release_gemm_plan! = _TK_CUDA._release_gemm_plan!
 const _build_gemm_plan = _TK_CUDA._build_gemm_plan
 const _execute_gemm_plan! = _TK_CUDA._execute_gemm_plan!
 const _grouped_gemm_tile_kernel! = _TK_CUDA._grouped_gemm_tile_kernel!
