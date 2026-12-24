@@ -187,10 +187,11 @@ end
         @test isapprox(e_host, e_mem; rtol = 1.0f-4)
 
         # M5 (direct callers): compute_leftenvs! and compute_rightenvs! clear dev caches themselves
-        MPSKit.compute_leftenvs!(envs_host, ψ_inf, H_inf, ψ_inf, alg_env)
+        alg_direct = MPSKit.resolve_environment_solver(alg_env, ψ_inf, H_inf, ψ_inf; storage = HostEnvStorage())
+        MPSKit.compute_leftenvs!(envs_host, ψ_inf, H_inf, ψ_inf, alg_direct)
         left_ids = Set(objectid(MPSKit._slot_container_key(c)) for (c, _) in MPSKit.tensor_slots(envs_host.GLs))
         @test !any(k -> k[2] in left_ids, keys(ext_cuda._HOST_ENV_DEV_CACHES))
-        MPSKit.compute_rightenvs!(envs_host, ψ_inf, H_inf, ψ_inf, alg_env)
+        MPSKit.compute_rightenvs!(envs_host, ψ_inf, H_inf, ψ_inf, alg_direct)
         right_ids = Set(objectid(MPSKit._slot_container_key(c)) for (c, _) in MPSKit.tensor_slots(envs_host.GRs))
         @test !any(k -> k[2] in right_ids, keys(ext_cuda._HOST_ENV_DEV_CACHES))
 
@@ -201,8 +202,9 @@ end
                 MPSKit.initialize_environments(ψ_inf, H_inf, ψ_inf; storage = MemoryStorage())...,
                 MemoryStorage(),
             )
-            MPSKit.compute_leftenvs!(envs_buf, ψ_inf, H_inf, ψ_inf, alg_env; allocator = buf_id)
-            MPSKit.compute_rightenvs!(envs_buf, ψ_inf, H_inf, ψ_inf, alg_env; allocator = buf_id)
+            alg_mem = MPSKit.resolve_environment_solver(alg_env, ψ_inf, H_inf, ψ_inf; storage = MemoryStorage())
+            MPSKit.compute_leftenvs!(envs_buf, ψ_inf, H_inf, ψ_inf, alg_mem; allocator = buf_id)
+            MPSKit.compute_rightenvs!(envs_buf, ψ_inf, H_inf, ψ_inf, alg_mem; allocator = buf_id)
             e_buf = expectation_value(ψ_inf, H_inf, envs_buf)
             @test isapprox(e_buf, e_mem; rtol = 1.0f-4)
         finally
