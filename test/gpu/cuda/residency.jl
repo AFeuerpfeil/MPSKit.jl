@@ -85,9 +85,13 @@ mutable struct GPUResidencyProbeOp{O, E}
     last_delta::Int64
     max_live_slots::Int
     max_total_live::Int
+    sample_applies::Vector{Int}
+    sample_deltas::Vector{Int64}
 end
 GPUResidencyProbeOp(op, ext, base_bytes::Int64; sample_every::Int = 1) =
-    GPUResidencyProbeOp(op, ext, base_bytes, sample_every, 0, 0, 0.0, Int64(0), Int64(0), 0, 0)
+    GPUResidencyProbeOp(
+        op, ext, base_bytes, sample_every, 0, 0, 0.0, Int64(0), Int64(0), 0, 0, Int[], Int64[]
+    )
 
 function _record_gpu_sample!(p::GPUResidencyProbeOp; force::Bool = false)
     (force || p.applies == 1 || mod(p.applies, p.sample_every) == 0) || return nothing
@@ -96,6 +100,8 @@ function _record_gpu_sample!(p::GPUResidencyProbeOp; force::Bool = false)
     p.sample_time_s += time() - t0
     p.samples += 1
     p.last_delta = d
+    push!(p.sample_applies, p.applies)
+    push!(p.sample_deltas, d)
     if d > p.peak_delta
         p.peak_delta = d
     end
@@ -103,6 +109,13 @@ function _record_gpu_sample!(p::GPUResidencyProbeOp; force::Bool = false)
     p.max_live_slots = max(p.max_live_slots, stats.live_slots)
     p.max_total_live = max(p.max_total_live, stats.total_live)
     return nothing
+end
+
+function _max_plateau_drift(p::GPUResidencyProbeOp; from_apply::Int = 3)::Int64
+    idxs = findall(>=(from_apply), p.sample_applies)
+    length(idxs) >= 2 || return Int64(0)
+    d0 = p.sample_deltas[first(idxs)]
+    return maximum(p.sample_deltas[i] - d0 for i in idxs)
 end
 
 function (p::GPUResidencyProbeOp)(x)
@@ -317,21 +330,25 @@ end
         bound = _gpu_residency_bound(;
             B_env, B_vec, n_env = 2, n_res = pool_slots, n_work = 3, c = 2
         )
-        @info "GPU GMRES linsolve (L=$L, D=$D, HostStagedBasis)" applies = probe.applies Δpeak = probe.peak_delta bound B_vec B_env_total max_live_slots = probe.max_live_slots
+        @info "GPU GMRES linsolve (L=$L, D=$D, HostStagedBasis)" applies = probe.applies Δpeak = probe.peak_delta bound B_vec B_env_total max_live_slots = probe.max_live_slots plateau_drift = _max_plateau_drift(probe)
         @test probe.applies >= pool_slots + 3
         @test probe.max_live_slots <= 2
         @test probe.peak_delta <= bound
         @test probe.peak_delta < B_env_total ÷ 4
+        @test _max_plateau_drift(probe) <= B_vec
 
         # Contrast: OrthonormalBasisSpec GMRES on L=4 (a random L=16 unit cell raises
         # subleading eigenvalues to the 16th power so GMRES converges in <=8 ops; L=4 with
         # krylovdim=20 forces a full Krylov subspace where OrthonormalBasis clearly exceeds
         # the 4-slot HostStagedBasis ring).
+        # Warm `(T_c, b_c)` without calling `reclaim_gpu_caches!` so the one-time rank-2
+        # cuTENSOR plan/workspace cache (12·B_vec) is already resident in both baselines.
         gm_c_alg_base = (; tol = 1.0f-10, krylovdim = 20, maxiter = 1)
         T_c = regularize(TransferMatrix(ψ4.AR, ψ4.AR; allocator = DefaultAllocator()), l_RR(ψ4), r_RR(ψ4))
         b_c = adapt(CuVecCF32, randn(MersenneTwister(777), ComplexF32, space(r_RR(ψ4))))
         x0_c = zerovector(b_c)
         B_vec_c = _residency_tensor_bytes(b_c)
+        linsolve(T_c, b_c, x0_c, GMRES(; gm_c_alg_base..., basis = spec_hs), 1, -1)
         base_chs = _gpu_used_bytes()
         probe_chs = GPUResidencyProbeOp(T_c, ext_cuda, base_chs; sample_every)
         linsolve(probe_chs, b_c, x0_c, GMRES(; gm_c_alg_base..., basis = spec_hs), 1, -1)
@@ -340,7 +357,8 @@ end
         probe_o = GPUResidencyProbeOp(T_c, ext_cuda, base_o; sample_every)
         linsolve(probe_o, b_c, x0_c, GMRES(; gm_c_alg_base..., basis = KrylovKit.OrthonormalBasisSpec()), 1, -1)
         _record_gpu_sample!(probe_o; force = true)
-        @info "GPU GMRES linsolve contrast (L=4, krylovdim=20, OrthonormalBasis vs HostStagedBasis)" applies_hs = probe_chs.applies applies_ortho = probe_o.applies Δ_hs = probe_chs.peak_delta Δ_ortho = probe_o.peak_delta B_vec_c
+        @info "GPU GMRES linsolve contrast (L=4, krylovdim=20, OrthonormalBasis vs HostStagedBasis)" applies_hs = probe_chs.applies applies_ortho = probe_o.applies Δ_hs = probe_chs.peak_delta Δ_ortho = probe_o.peak_delta plateau_drift_hs = _max_plateau_drift(probe_chs) B_vec_c
+        @test _max_plateau_drift(probe_chs) <= B_vec_c
         @test probe_o.applies >= pool_slots + 8
         @test probe_o.peak_delta >= probe_chs.peak_delta + Int64(max(2, probe_o.applies - pool_slots - 6)) * B_vec_c
 
@@ -414,6 +432,11 @@ end
             B_vec_tm = _residency_tensor_bytes(b)
             alg_gm_hs = GMRES(; solve_alg_base..., basis = spec_hs)
 
+            # Warm scratch_tm and rank-3 plan cache (mirroring warmup_ac in (a)).
+            _with_krylov_context(T_op, (b, x0_tm), alg_gm_hs; scratch = scratch_tm, extra_scalars = (1, -1), graph_capture = false) do op, (b_k, x_k)
+                linsolve(op, b_k, x_k, alg_gm_hs, 1, -1)
+            end
+
             base_tm = _gpu_used_bytes()
             probe_tm = GPUResidencyProbeOp(T_op, ext_cuda, base_tm; sample_every)
             _with_krylov_context(probe_tm, (b, x0_tm), alg_gm_hs; scratch = scratch_tm, extra_scalars = (1, -1), graph_capture = false) do op, (b_k, x_k)
@@ -423,11 +446,12 @@ end
             bound_tm = _gpu_residency_bound(;
                 B_env, B_vec = B_vec_tm, n_env = 2, n_res = pool_slots, n_work = 3, c = 2
             )
-            @info "GPU _with_krylov_context TM GMRES+HostStagedBasis (M3 check)" applies = probe_tm.applies Δpeak = probe_tm.peak_delta bound = bound_tm scratch_max = Int64(scratch_tm.max_offset) max_live_slots = probe_tm.max_live_slots
+            @info "GPU _with_krylov_context TM GMRES+HostStagedBasis (M3 check)" applies = probe_tm.applies Δpeak = probe_tm.peak_delta bound = bound_tm scratch_max = Int64(scratch_tm.max_offset) max_live_slots = probe_tm.max_live_slots plateau_drift = _max_plateau_drift(probe_tm)
             @test probe_tm.applies >= krylovdim ÷ 2
             @test probe_tm.max_live_slots <= 2
             @test probe_tm.peak_delta <= bound_tm
             @test Int64(scratch_tm.max_offset) <= bound_tm
+            @test _max_plateau_drift(probe_tm) <= B_vec_tm
         finally
             MPSKit._release_allocator!(scratch_tm)
         end
