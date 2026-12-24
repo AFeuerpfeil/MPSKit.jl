@@ -298,6 +298,12 @@ end
                 B_vec_tm = _residency_tensor_bytes(b)
                 alg_gm_mm = GMRES(; solve_alg_base..., basis = spec_mm)
 
+                # Warm `scratch_tm` before taking `base_tm` so Δpeak excludes initial buffer allocation
+                alg_gm_warm = GMRES(; tol = 1e-12, krylovdim = 4, maxiter = 1, basis = spec_mm)
+                _with_krylov_context(T_op, (b, x0_tm), alg_gm_warm; scratch = scratch_tm, extra_scalars = (1, -1)) do op, (b_k, x_k)
+                    linsolve(op, b_k, x_k, alg_gm_warm, 1, -1)
+                end
+
                 base_tm = _cpu_live_bytes()
                 probe_tm = CPUResidencyProbeOp(T_op, base_tm)
                 _with_krylov_context(probe_tm, (b, x0_tm), alg_gm_mm; scratch = scratch_tm, extra_scalars = (1, -1)) do op, (b_k, x_k)
