@@ -69,10 +69,15 @@ function _cuda_capture(f::Function, cap_stream::CUDA.CuStream, mode)
 end
 
 const _TK_CUDA = Base.get_extension(TensorKit, :TensorKitCUDAExt)
-if _TK_CUDA === nothing || !isdefined(_TK_CUDA, :_build_gemm_plan) || !isdefined(TensorKit, :_reclaim_gpu_gemm_caches!)
+if _TK_CUDA === nothing ||
+        !isdefined(_TK_CUDA, :_build_gemm_plan) ||
+        !isdefined(_TK_CUDA, :_release_gemm_plan!) ||
+        !isdefined(TensorKit, :_reclaim_gpu_gemm_caches!) ||
+        !isdefined(TensorKit, :_unpin_gpu_gemm_stream!)
     error(
         "MPSKitCUDAExt requires AFeuerpfeil/TensorKit.jl with CUDA grouped-GEMM support in TensorKitCUDAExt " *
-            "(expected TensorKitCUDAExt._build_gemm_plan and TensorKit._reclaim_gpu_gemm_caches!)."
+            "(expected TensorKitCUDAExt._build_gemm_plan, _release_gemm_plan!, " *
+            "TensorKit._reclaim_gpu_gemm_caches!, and _unpin_gpu_gemm_stream!)."
     )
 end
 
@@ -86,16 +91,9 @@ const _CuGemmTensor = Union{_CuDenseTensor, _CuAdjDenseTensor}
 # Shared grouped-GEMM types, constants, caches & stream-safe CUDA helpers from TensorKitCUDAExt
 # (single unified cache across TensorKit and MPSKit; `_is_entry_pinned` stays local so
 # `mpskit_cutensor_cache.jl` can define `_is_entry_pinned(::_CuTensorPlanEntry)` without conflict).
-const _GEMM_SMALL_MAX_DIM = _TK_CUDA._GEMM_SMALL_MAX_DIM
-const _GEMM_TILE = _TK_CUDA._GEMM_TILE
-const _GEMM_DIRECT_MAX_COUNT = _TK_CUDA._GEMM_DIRECT_MAX_COUNT
 const _GEMM_SUPPORTED_T = _TK_CUDA._GEMM_SUPPORTED_T
 const GemmBlockDesc = _TK_CUDA.GemmBlockDesc
-const _GemmTileDesc = _TK_CUDA._GemmTileDesc
-const _GemmBatchBucket = _TK_CUDA._GemmBatchBucket
 const _GemmPlan = _TK_CUDA._GemmPlan
-const _GemmPtrScratch = _TK_CUDA._GemmPtrScratch
-const _GemmScalarEntry = _TK_CUDA._GemmScalarEntry
 
 const _MPSKIT_GEMM_LOCK = _TK_CUDA._TK_GEMM_LOCK
 const _MPSKIT_GEMM_CACHE = _TK_CUDA._TK_GEMM_CACHE
@@ -116,14 +114,10 @@ const _cuda_stream_id = _TK_CUDA._cuda_stream_id
 const _gemm_device_id = _TK_CUDA._gemm_device_id
 const _with_gemm_dev = _TK_CUDA._with_gemm_dev
 const _gemm_scalar = _TK_CUDA._gemm_scalar
-const _gemm_compute_type = _TK_CUDA._gemm_compute_type
 const _raw_cu_ptr = _TK_CUDA._raw_cu_ptr
-const _raw_device_vec = _TK_CUDA._raw_device_vec
 const _drain_retired_streams! = _TK_CUDA._drain_retired_streams!
 const _is_stream_live = _TK_CUDA._is_stream_live
-const _get_alloc_stream = _TK_CUDA._get_alloc_stream
 const _alloc_on_helper_stream = _TK_CUDA._alloc_on_helper_stream
-const _upload_uncached = _TK_CUDA._upload_uncached
 const _ensure_gemm_scalars_seeded! = _TK_CUDA._ensure_gemm_scalars_seeded!
 const _gemm_scalar_ref = _TK_CUDA._gemm_scalar_ref
 const _get_ptr_scratch = _TK_CUDA._get_ptr_scratch
@@ -132,9 +126,6 @@ const _cache_gemm_plan! = _TK_CUDA._cache_gemm_plan!
 const _release_gemm_plan! = _TK_CUDA._release_gemm_plan!
 const _build_gemm_plan = _TK_CUDA._build_gemm_plan
 const _execute_gemm_plan! = _TK_CUDA._execute_gemm_plan!
-const _grouped_gemm_tile_kernel! = _TK_CUDA._grouped_gemm_tile_kernel!
-const _scale_blocks_kernel! = _TK_CUDA._scale_blocks_kernel!
-const _patch_gemm_ptrs_kernel! = _TK_CUDA._patch_gemm_ptrs_kernel!
 const _get_dense_mul_plan = _TK_CUDA._get_dense_mul_plan
 const _cu_buffers_overlap = _TK_CUDA._cu_buffers_overlap
 const _with_valid_ctx = _TK_CUDA._with_valid_ctx
@@ -142,9 +133,6 @@ const _collect_valid_ctxs! = _TK_CUDA._collect_valid_ctxs!
 const _sync_context! = _TK_CUDA._sync_context!
 const _safe_unsafe_free! = _TK_CUDA._safe_unsafe_free!
 const _free_gemm_plan! = _TK_CUDA._free_gemm_plan!
-const _free_ptr_scratch! = _TK_CUDA._free_ptr_scratch!
-const _reclaim_gemm_cache! = _TK_CUDA._reclaim_gemm_cache!
-const _unpin_gemm_graph_stream! = _TK_CUDA._unpin_gemm_graph_stream!
 
 include("mpskit_cutensor_cache.jl")
 include("mpskit_cutensor_backend.jl")

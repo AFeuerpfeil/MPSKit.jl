@@ -219,6 +219,22 @@ end
             end
         end
 
+        # Symmetric Float32 tensorcontract! with Float64 literal scalars & One()/Zero() hits _TK_GEMM_CACHE
+        Pu_sc = U1Space(-1 => 1, 1 => 1)
+        hAu_sc = _gg_rand_tm(rng, Float32, Pu_sc ⊗ Pu_sc ← Pu_sc ⊗ Pu_sc)
+        hBu_sc = _gg_rand_tm(rng, Float32, Pu_sc ⊗ Pu_sc ← Pu_sc ⊗ Pu_sc)
+        hCu_sc = _gg_rand_tm(rng, Float32, Pu_sc ⊗ Pu_sc ← Pu_sc ⊗ Pu_sc)
+        dAu_sc, dBu_sc = _gg_to_gpu(hAu_sc), _gg_to_gpu(hBu_sc)
+        for (α_sc, β_sc) in ((1.25, 0.5), (TensorOperations.One(), TensorOperations.Zero()))
+            ext.reclaim_gpu_caches!(; include_pinned = true)
+            dCu_sc = _gg_to_gpu(copy(hCu_sc))
+            hCu_ref = copy(hCu_sc)
+            TensorOperations.tensorcontract!(dCu_sc, dAu_sc, ((1, 2), (3, 4)), false, dBu_sc, ((1, 2), (3, 4)), false, ((1, 2), (3, 4)), α_sc, β_sc, bk)
+            TensorOperations.tensorcontract!(hCu_ref, hAu_sc, ((1, 2), (3, 4)), false, hBu_sc, ((1, 2), (3, 4)), false, ((1, 2), (3, 4)), α_sc, β_sc)
+            @test !isempty(ext._MPSKIT_GEMM_CACHE)
+            @test norm(_gg_to_host(dCu_sc) - hCu_ref) <= 1.0e-4 * max(norm(hCu_ref), 1.0)
+        end
+
         if _GG_HAS_CUTENSOR
             V2a, V2b, V2c = ComplexSpace(6), ComplexSpace(5), ComplexSpace(7)
             for T in (ComplexF32, ComplexF64)
@@ -942,8 +958,14 @@ end
             @test !ext._get_mul_front_plan(space(dAt'), space(dB), space(hC), true, T, ctx).supported
             dCt = _gg_to_gpu(hC)
             ext._gpu_mul_front!(dCt, adjoint(dAt), dB, α, β)
+            @test plan_t.in_flight == 0
             reft = MPSKit.mul_front!(copy(_gg_f64_tm(hC)), adjoint(_gg_f64_tm(hAt)), _gg_f64_tm(hB), α, β)
             @test norm(_gg_to_host(dCt) - reft) <= tol * max(norm(reft), 1.0)
+            # Verify unsupported-plan lease acquires and releases cleanly (in_flight returns to 0)
+            p_unsup_leased = ext._get_mul_front_plan(space(dAt'), space(dB), space(hC), true, T, ctx; lease = true)
+            @test !p_unsup_leased.supported && p_unsup_leased.in_flight == 1
+            ext._release_gemm_plan!(p_unsup_leased)
+            @test p_unsup_leased.in_flight == 0
         end
 
         # Unmatched sector triggering _push_zero_front! with d3 == 1 && d2 > 1

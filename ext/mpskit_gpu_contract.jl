@@ -4,8 +4,9 @@
 # - `Trivial` (`has_array_view`) with `cuTENSOR` loaded: normalizes conjugated
 #   destination views and delegates to cached `cuTENSOR` on `t[]`.
 # - Symmetric (`U1Irrep`, `SU2Irrep`, `Z2Irrep`, `FermionParity`, ...) or
-#   without `cuTENSOR`: normalizes compatible scalar types to `TC` and delegates
-#   directly to `TensorKit.tensorcontract!`, which routes `_dense_block_mul!` to
+#   without `cuTENSOR`: normalizes compatible scalar types to `TC` (preserving
+#   `One`/`Zero`) and calls `TensorKit._contract!` directly (bypassing
+#   `_array_view_contract!`), which routes `_dense_block_mul!` to
 #   `TensorKitCUDAExt`'s grouped GEMM / batched cuBLAS kernel.
 
 function TensorOperations.tensorcontract!(
@@ -35,19 +36,13 @@ function TensorOperations.tensorcontract!(
         )
     end
     α_n = (α isa TensorOperations.One || α isa TensorOperations.Zero) ? α :
-        (TC <: _GEMM_SUPPORTED_T && (α isa Real || TC <: Complex) ? _gemm_scalar(TC, α) : α)
+        ((α isa Real || TC <: Complex) ? _gemm_scalar(TC, α) : α)
     β_n = (β isa TensorOperations.One || β isa TensorOperations.Zero) ? β :
-        (TC <: _GEMM_SUPPORTED_T && (β isa Real || TC <: Complex) ? _gemm_scalar(TC, β) : β)
-    return invoke(
-        TensorOperations.tensorcontract!,
-        Tuple{
-            TensorKit.AbstractTensorMap,
-            TensorKit.AbstractTensorMap, TensorOperations.Index2Tuple, Bool,
-            TensorKit.AbstractTensorMap, TensorOperations.Index2Tuple, Bool,
-            TensorOperations.Index2Tuple, Number, Number, Any, Any,
-        },
-        C, A, pA, conjA, B, pB, conjB, pAB′, α_n, β_n, b, allocator,
-    )
+        ((β isa Real || TC <: Complex) ? _gemm_scalar(TC, β) : β)
+    A′, pA′, conjA′ = TensorKit._unwrap_conj(A, pA, conjA)
+    B′, pB′, conjB′ = TensorKit._unwrap_conj(B, pB, conjB)
+    TensorKit._contract!(C, A′, pA′, conjA′, B′, pB′, conjB′, pAB′, α_n, β_n, b, allocator)
+    return C
 end
 
 for (T, fn64, fn32) in (
