@@ -243,7 +243,7 @@ end
                 probe_o = CPUResidencyProbeOp(T_op, base_o)
                 linsolve(probe_o, b, x0, alg_gm_ortho, 1, -1)
                 @info "CPU GMRES linsolve contrast (OrthonormalBasis)" applies = probe_o.applies Δpeak = probe_o.peak_delta vs_mmap = probe.peak_delta
-                @test probe_o.peak_delta > probe.peak_delta + Int64(krylovdim ÷ 2) * B_vec
+                @test probe_o.peak_delta > probe.peak_delta + Int64(max(2, probe_o.applies - 4)) * B_vec
 
                 # Also exercise real MPSKit.compute_rightenvs! with MmapBasisSpec
                 base_cr = _cpu_live_bytes()

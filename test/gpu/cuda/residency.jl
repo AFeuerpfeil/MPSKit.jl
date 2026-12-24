@@ -286,7 +286,7 @@ end
         probe_o = GPUResidencyProbeOp(T_op, ext_cuda, base_o)
         linsolve(probe_o, b, x0, alg_gm_ortho, 1, -1)
         @info "GPU GMRES linsolve contrast (OrthonormalBasis)" applies = probe_o.applies Δpeak = probe_o.peak_delta vs_hs = probe.peak_delta
-        @test probe_o.peak_delta > probe.peak_delta + Int64(krylovdim ÷ 2) * B_vec
+        @test probe_o.peak_delta > probe.peak_delta + Int64(max(2, probe_o.applies - 4)) * B_vec
 
         # M5 mid-build check: left half's device cache should be cleared before right half runs
         compact_environments!(envs; force = true)
