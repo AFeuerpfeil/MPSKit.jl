@@ -9,7 +9,8 @@ using Test
 using MPSKit
 using MPSKit: HostEnvStorage, MemoryStorage, HostStagedBasisSpec,
     compact_environments!, resolve_environment_solver, DefaultAllocator,
-    BufferAllocator, ScratchOutputOperator, _with_krylov_context
+    BufferAllocator, ScratchOutputOperator, _with_krylov_context,
+    TransferMatrix
 using TensorKit
 using TensorOperations
 using BlockTensorKit: BlockTensorMap, SparseBlockTensorMap, nonzero_values
@@ -320,8 +321,14 @@ end
             B_vec_ac = _residency_tensor_bytes(x0)
             alg_lanczos_hs = Lanczos(; solve_alg_base..., basis = spec_hs)
 
-            _with_krylov_context(Hc, x0, Lanczos(; tol = 1.0f-6, krylovdim = 4, maxiter = 1, basis = spec_hs); scratch = scratch_ac, graph_capture = false) do op, x
-                eigsolve(op, x, 1, :SR, Lanczos(; tol = 1.0f-6, krylovdim = 4, maxiter = 1, basis = spec_hs))
+            warmup_ac = TensorOperations.CUDABufferAllocator(; memory = CUDA.DeviceMemory)
+            try
+                Hc_warm = MPSKit.AC_hamiltonian(2, ψ, H, ψ, envs; prepare = false, allocator = warmup_ac)
+                _with_krylov_context(Hc_warm, x0, Lanczos(; tol = 1.0f-6, krylovdim = 4, maxiter = 1, basis = spec_hs); scratch = warmup_ac, graph_capture = false) do op, x
+                    eigsolve(op, x, 1, :SR, Lanczos(; tol = 1.0f-6, krylovdim = 4, maxiter = 1, basis = spec_hs))
+                end
+            finally
+                MPSKit._release_allocator!(warmup_ac)
             end
 
             base_ac = _gpu_used_bytes()
@@ -332,10 +339,11 @@ end
             bound_ac = _gpu_residency_bound(;
                 B_env, B_vec = B_vec_ac, n_env = 2, n_res = pool_slots, n_work = 3, c = 2
             )
-            @info "GPU _with_krylov_context AC Lanczos+HostStagedBasis (M3 check)" applies = probe_ac.applies Δpeak = probe_ac.peak_delta bound = bound_ac scratch_max = scratch_ac.max_offset max_live_slots = probe_ac.max_live_slots
+            @info "GPU _with_krylov_context AC Lanczos+HostStagedBasis (M3 check)" applies = probe_ac.applies Δpeak = probe_ac.peak_delta bound = bound_ac scratch_max = Int64(scratch_ac.max_offset) max_live_slots = probe_ac.max_live_slots
             @test probe_ac.applies >= krylovdim ÷ 2
             @test probe_ac.max_live_slots <= 2
             @test probe_ac.peak_delta <= bound_ac
+            @test Int64(scratch_ac.max_offset) <= bound_ac
         finally
             MPSKit._release_allocator!(scratch_ac)
         end
@@ -358,10 +366,11 @@ end
             bound_tm = _gpu_residency_bound(;
                 B_env, B_vec = B_vec_tm, n_env = 2, n_res = pool_slots, n_work = 3, c = 2
             )
-            @info "GPU _with_krylov_context TM GMRES+HostStagedBasis (M3 check)" applies = probe_tm.applies Δpeak = probe_tm.peak_delta bound = bound_tm scratch_max = scratch_tm.max_offset max_live_slots = probe_tm.max_live_slots
+            @info "GPU _with_krylov_context TM GMRES+HostStagedBasis (M3 check)" applies = probe_tm.applies Δpeak = probe_tm.peak_delta bound = bound_tm scratch_max = Int64(scratch_tm.max_offset) max_live_slots = probe_tm.max_live_slots
             @test probe_tm.applies >= krylovdim ÷ 2
             @test probe_tm.max_live_slots <= 2
             @test probe_tm.peak_delta <= bound_tm
+            @test Int64(scratch_tm.max_offset) <= bound_tm
         finally
             MPSKit._release_allocator!(scratch_tm)
         end
@@ -374,21 +383,20 @@ end
         L = 8
         MPSKit.reclaim_gpu_caches!()
         ψ, H = _build_tfim_infinite_gpu(L, D; seed = 6060)
-
-        # Warmup build to stabilize caches and JIT
-        let
+        function _build_and_drop_gpu_env(ψ, H, env_alg)
             envs = environments(ψ, H, ψ, env_alg; storage = HostEnvStorage())
             compact_environments!(envs; force = true)
+            return nothing
         end
+
+        # Warmup build to stabilize caches and JIT
+        _build_and_drop_gpu_env(ψ, H, env_alg)
         MPSKit.reclaim_gpu_caches!()
         base_bytes = _gpu_used_bytes()
         deltas = Int64[]
 
         for iter in 1:3
-            let
-                envs = environments(ψ, H, ψ, env_alg; storage = HostEnvStorage())
-                compact_environments!(envs; force = true)
-            end
+            _build_and_drop_gpu_env(ψ, H, env_alg)
             MPSKit.reclaim_gpu_caches!()
             push!(deltas, _gpu_used_bytes() - base_bytes)
         end

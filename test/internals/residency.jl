@@ -9,7 +9,8 @@ using Test
 using MPSKit
 using MPSKit: DiskStorage, MemoryStorage, HostEnvStorage, MmapBasisSpec, MmapBasis,
     REFCOUNTED_MMAP, live_mappings, compact_environments!, resolve_environment_solver,
-    BufferAllocator, DefaultAllocator, ScratchOutputOperator, _with_krylov_context
+    BufferAllocator, DefaultAllocator, ScratchOutputOperator, _with_krylov_context,
+    TransferMatrix
 using TensorKit
 using BlockTensorKit: BlockTensorMap, SparseBlockTensorMap, nonzero_values
 using KrylovKit
@@ -270,8 +271,10 @@ end
                 B_env = _residency_tensor_bytes(envs.GLs[1])
                 B_vec_ac = _residency_tensor_bytes(x0)
                 alg_lanczos_mm = Lanczos(; solve_alg_base..., basis = spec_mm)
-                # Warmup
-                _with_krylov_context(Hc, x0, Lanczos(; tol = 1e-12, krylovdim = 4, maxiter = 1, basis = spec_mm); scratch = scratch_ac) do op, x
+                # Warmup with a throwaway allocator so `scratch_ac` starts empty at baseline
+                warmup_ac = BufferAllocator()
+                Hc_warm = MPSKit.AC_hamiltonian(2, ψ, H, ψ, envs; allocator = warmup_ac)
+                _with_krylov_context(Hc_warm, x0, Lanczos(; tol = 1e-12, krylovdim = 4, maxiter = 1, basis = spec_mm); scratch = warmup_ac) do op, x
                     eigsolve(op, x, 1, :SR, Lanczos(; tol = 1e-12, krylovdim = 4, maxiter = 1, basis = spec_mm))
                 end
 
@@ -283,9 +286,10 @@ end
                 bound_ac = _residency_bound(;
                     B_env, B_vec = B_vec_ac, n_env = 0, n_res = 0, n_work = 4, c = 2
                 )
-                @info "CPU _with_krylov_context AC Lanczos+MmapBasis (M3 check)" applies = probe_ac.applies Δpeak = probe_ac.peak_delta bound = bound_ac scratch_max = scratch_ac.max_offset
+                @info "CPU _with_krylov_context AC Lanczos+MmapBasis (M3 check)" applies = probe_ac.applies Δpeak = probe_ac.peak_delta bound = bound_ac scratch_max = Int64(scratch_ac.max_offset)
                 @test probe_ac.applies >= krylovdim ÷ 2
                 @test probe_ac.peak_delta <= bound_ac
+                @test Int64(scratch_ac.max_offset) <= bound_ac
 
                 # (b) TransferMatrix GMRES through _with_krylov_context with BufferAllocator (catches M3)
                 scratch_tm = BufferAllocator()
@@ -304,33 +308,32 @@ end
                 bound_tm = _residency_bound(;
                     B_env, B_vec = B_vec_tm, n_env = 0, n_res = 0, n_work = 4, c = 2
                 )
-                @info "CPU _with_krylov_context TM GMRES+MmapBasis (M3 check)" applies = probe_tm.applies Δpeak = probe_tm.peak_delta bound = bound_tm scratch_max = scratch_tm.max_offset
+                @info "CPU _with_krylov_context TM GMRES+MmapBasis (M3 check)" applies = probe_tm.applies Δpeak = probe_tm.peak_delta bound = bound_tm scratch_max = Int64(scratch_tm.max_offset)
                 @test probe_tm.applies >= krylovdim ÷ 2
                 @test probe_tm.peak_delta <= bound_tm
+                @test Int64(scratch_tm.max_offset) <= bound_tm
             end
         end
 
         @testset "No retention over 3 environments(...) builds" begin
             L = 8
             ψ, H = _build_tfim_infinite_cpu(L, D; seed = 6060)
+            function _build_and_drop_cpu_env(ψ, H, dir, env_alg)
+                ds = DiskStorage(; dir, threshold = 0, fallback = false)
+                envs = environments(ψ, H, ψ, env_alg; storage = ds)
+                compact_environments!(envs; force = true)
+                return nothing
+            end
             mktempdir() do dir
                 # Warmup build to stabilize caches and JIT
-                let
-                    ds = DiskStorage(; dir, threshold = 0, fallback = false)
-                    envs = environments(ψ, H, ψ, env_alg; storage = ds)
-                    compact_environments!(envs; force = true)
-                end
+                _build_and_drop_cpu_env(ψ, H, dir, env_alg)
                 GC.gc(true); GC.gc(true)
                 base_bytes = _cpu_live_bytes()
                 base_maps = live_mappings()
                 deltas = Int64[]
 
                 for iter in 1:3
-                    let
-                        ds = DiskStorage(; dir, threshold = 0, fallback = false)
-                        envs = environments(ψ, H, ψ, env_alg; storage = ds)
-                        compact_environments!(envs; force = true)
-                    end
+                    _build_and_drop_cpu_env(ψ, H, dir, env_alg)
                     GC.gc(true); GC.gc(true)
                     push!(deltas, _cpu_live_bytes() - base_bytes)
                 end
