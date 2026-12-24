@@ -2,11 +2,14 @@
 # Grouped GEMM (`_gpu_mul!` delegation & `_gpu_mul_front!`) for CuVector TensorMaps
 # -----------------------------------------------------------------------------
 
-_get_mul_plan(WA, WB, WC, transA::Bool, transB::Bool, ::Type{T}, ctx::CUDA.CuContext)::_GemmPlan where {T} =
-    _get_dense_mul_plan(
+function _get_mul_plan(
+        WA, WB, WC, transA::Bool, transB::Bool, ::Type{T}, ctx::CUDA.CuContext,
+    )::_GemmPlan where {T}
+    return _get_dense_mul_plan(
         TensorKit.blockstructure(WA), TensorKit.blockstructure(WB), TensorKit.blockstructure(WC),
         transA, transB, T, ctx,
     )
+end
 
 @inline function _is_gemm_front_2to1(sz::NTuple{3, Int}, str::NTuple{3, Int})::Bool
     return (sz[1] == 1 || str[1] == 1) && (sz[2] == 1 || str[2] == sz[1]) &&
