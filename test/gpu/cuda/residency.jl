@@ -323,15 +323,26 @@ end
         @test probe.peak_delta <= bound
         @test probe.peak_delta < B_env_total ÷ 4
 
-        # Contrast: OrthonormalBasisSpec GMRES
-        alg_gm_ortho = GMRES(; gm_alg_base..., basis = KrylovKit.OrthonormalBasisSpec())
+        # Contrast: OrthonormalBasisSpec GMRES on L=4 (a random L=16 unit cell raises
+        # subleading eigenvalues to the 16th power so GMRES converges in <=8 ops; L=4 with
+        # krylovdim=20 forces a full Krylov subspace where OrthonormalBasis clearly exceeds
+        # the 4-slot HostStagedBasis ring).
+        gm_c_alg_base = (; tol = 1.0f-10, krylovdim = 20, maxiter = 1)
+        T_c = regularize(TransferMatrix(ψ4.AR, ψ4.AR; allocator = DefaultAllocator()), l_RR(ψ4), r_RR(ψ4))
+        b_c = adapt(CuVecCF32, randn(MersenneTwister(777), ComplexF32, space(r_RR(ψ4))))
+        x0_c = zerovector(b_c)
+        B_vec_c = _residency_tensor_bytes(b_c)
+        base_chs = _gpu_used_bytes()
+        probe_chs = GPUResidencyProbeOp(T_c, ext_cuda, base_chs; sample_every)
+        linsolve(probe_chs, b_c, x0_c, GMRES(; gm_c_alg_base..., basis = spec_hs), 1, -1)
+        _record_gpu_sample!(probe_chs; force = true)
         base_o = _gpu_used_bytes()
-        probe_o = GPUResidencyProbeOp(T_op, ext_cuda, base_o; sample_every)
-        linsolve(probe_o, b, x0, alg_gm_ortho, 1, -1)
+        probe_o = GPUResidencyProbeOp(T_c, ext_cuda, base_o; sample_every)
+        linsolve(probe_o, b_c, x0_c, GMRES(; gm_c_alg_base..., basis = KrylovKit.OrthonormalBasisSpec()), 1, -1)
         _record_gpu_sample!(probe_o; force = true)
-        @info "GPU GMRES linsolve contrast (OrthonormalBasis)" applies = probe_o.applies Δpeak = probe_o.peak_delta vs_hs = probe.peak_delta
-        @test probe_o.applies >= pool_slots + 3
-        @test probe_o.peak_delta >= probe.peak_delta + Int64(max(2, probe_o.applies - pool_slots - 2)) * B_vec
+        @info "GPU GMRES linsolve contrast (L=4, krylovdim=20, OrthonormalBasis vs HostStagedBasis)" applies_hs = probe_chs.applies applies_ortho = probe_o.applies Δ_hs = probe_chs.peak_delta Δ_ortho = probe_o.peak_delta B_vec_c
+        @test probe_o.applies >= pool_slots + 8
+        @test probe_o.peak_delta >= probe_chs.peak_delta + Int64(max(2, probe_o.applies - pool_slots - 6)) * B_vec_c
 
         # M5 mid-build check: left half's device cache should be cleared before right half runs
         compact_environments!(envs; force = true)
