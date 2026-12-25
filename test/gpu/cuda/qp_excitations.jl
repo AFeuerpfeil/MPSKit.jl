@@ -245,12 +245,13 @@ using MPSKit
         end
 
         # 2. InfiniteQP + InfiniteMPOHamiltonian (exercises _left_sweep, compute_rightenvs!, exci_transfer_system)
+        CuVc = CuVector{ComplexF32, CUDA.DeviceMemory}
         H_inf_cpu = InfiniteMPOHamiltonian([P, P], (1, 2) => adapt(Array, h2), (2, 3) => adapt(Array, h2))
         ψ_inf_cpu = InfiniteMPS(randn, Float32, [P, P], [ℂ^4, ℂ^4]; tol = 1.0f-4)
         H_inf = adapt(CuV, H_inf_cpu)
         ψ_inf = adapt(CuV, ψ_inf_cpu)
         ϕ_inf_cpu = LeftGaugedQP(randn, ψ_inf_cpu, ψ_inf_cpu; momentum = Float32(pi / 2))
-        ϕ_inf = LeftGaugedQP(ψ_inf, ψ_inf, adapt.(CuV, ϕ_inf_cpu.VLs), adapt.(CuV, ϕ_inf_cpu.Xs), ϕ_inf_cpu.momentum)
+        ϕ_inf = LeftGaugedQP(ψ_inf, ψ_inf, adapt.(CuV, ϕ_inf_cpu.VLs), adapt.(CuVc, ϕ_inf_cpu.Xs), ϕ_inf_cpu.momentum)
         env_kw = (; tol = 1.0f-3, maxiter = 15)
         alg_env = MPSKit.Defaults.alg_environments(; env_kw...)
 
@@ -292,7 +293,7 @@ using MPSKit
         H_inf3 = adapt(CuV, H_inf3_cpu)
         ψ_inf3 = adapt(CuV, ψ_inf3_cpu)
         ϕ_inf3_cpu = LeftGaugedQP(randn, ψ_inf3_cpu, ψ_inf3_cpu; momentum = Float32(pi / 3))
-        ϕ_inf3 = LeftGaugedQP(ψ_inf3, ψ_inf3, adapt.(CuV, ϕ_inf3_cpu.VLs), adapt.(CuV, ϕ_inf3_cpu.Xs), ϕ_inf3_cpu.momentum)
+        ϕ_inf3 = LeftGaugedQP(ψ_inf3, ψ_inf3, adapt.(CuV, ϕ_inf3_cpu.VLs), adapt.(CuVc, ϕ_inf3_cpu.Xs), ϕ_inf3_cpu.momentum)
         storage_h3 = MPSKit.HostEnvStorage(; disk = false)
         envs_inf3_mem = environments(ψ_inf3, H_inf3, ψ_inf3; storage = MPSKit.MemoryStorage(), env_kw...)
         E_inf3 = MPSKit.effective_excitation_renormalization_energy(H_inf3, ϕ_inf3, envs_inf3_mem, envs_inf3_mem)
@@ -316,7 +317,7 @@ using MPSKit
         H_inf1 = adapt(CuV, H_inf1_cpu)
         ψ_inf1 = adapt(CuV, ψ_inf1_cpu)
         ϕ_inf1_cpu = LeftGaugedQP(randn, ψ_inf1_cpu, ψ_inf1_cpu; momentum = Float32(pi / 2))
-        ϕ_inf1 = LeftGaugedQP(ψ_inf1, ψ_inf1, adapt.(CuV, ϕ_inf1_cpu.VLs), adapt.(CuV, ϕ_inf1_cpu.Xs), ϕ_inf1_cpu.momentum)
+        ϕ_inf1 = LeftGaugedQP(ψ_inf1, ψ_inf1, adapt.(CuV, ϕ_inf1_cpu.VLs), adapt.(CuVc, ϕ_inf1_cpu.Xs), ϕ_inf1_cpu.momentum)
         envs_inf1 = environments(ψ_inf1, H_inf1, ψ_inf1; storage = MPSKit.MemoryStorage(), env_kw...)
         E_inf1 = MPSKit.effective_excitation_renormalization_energy(H_inf1, ϕ_inf1, envs_inf1, envs_inf1)
         Heff_inf1 = MPSKit.EffectiveExcitationHamiltonian(H_inf1, envs_inf1, envs_inf1, E_inf1; storage = MPSKit.MemoryStorage())
@@ -343,7 +344,7 @@ using MPSKit
         O_inf = adapt(CuV, O_inf_cpu)
         ψ_mpo = adapt(CuV, ψ_mpo_cpu)
         ϕ_mpo_cpu = LeftGaugedQP(randn, ψ_mpo_cpu, ψ_mpo_cpu; momentum = Float32(pi / 2))
-        ϕ_mpo = LeftGaugedQP(ψ_mpo, ψ_mpo, adapt.(CuV, ϕ_mpo_cpu.VLs), adapt.(CuV, ϕ_mpo_cpu.Xs), ϕ_mpo_cpu.momentum)
+        ϕ_mpo = LeftGaugedQP(ψ_mpo, ψ_mpo, adapt.(CuV, ϕ_mpo_cpu.VLs), adapt.(CuVc, ϕ_mpo_cpu.Xs), ϕ_mpo_cpu.momentum)
         for (sname, storage) in (("MemoryStorage", MPSKit.MemoryStorage()), ("HostEnvStorage", MPSKit.HostEnvStorage(; disk = false)))
             envs_mpo = environments(ψ_mpo, O_inf, ψ_mpo; storage, env_kw...)
             E_mpo = MPSKit.effective_excitation_renormalization_energy(O_inf, ϕ_mpo, envs_mpo, envs_mpo)
