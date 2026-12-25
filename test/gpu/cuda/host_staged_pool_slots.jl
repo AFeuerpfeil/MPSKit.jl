@@ -7,7 +7,8 @@ println("
 using .TestSetup
 using Test
 using MPSKit
-using MPSKit: HostStagedBasisSpec, _is_freed, _tensor_aliases_data, _free_non_aliasing_gpu_tensor!
+using MPSKit: HostStagedBasisSpec, MemoryStorage, InfiniteEnvironments, recalculate!,
+    _is_freed, _tensor_aliases_data, _free_non_aliasing_gpu_tensor!
 using TensorKit
 using KrylovKit
 using CUDA
@@ -59,7 +60,7 @@ using Random
         O = Adapt.adapt(CuArray, InfiniteMPO([randn(ComplexF32, ℂ^2 ⊗ ℂ^2 ← ℂ^2 ⊗ ℂ^2)]))
         envs = environments(ψ, O, ψ; storage = MemoryStorage())
         @test envs isa InfiniteEnvironments
-        recalculate!(envs, ψ, O, ψ)
+        MPSKit.recalculate!(envs, ψ, O, ψ)
         @test MPSKit.issamespace(envs, ψ, O, ψ)
     end
 
