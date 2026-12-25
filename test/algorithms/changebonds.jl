@@ -683,7 +683,7 @@ struct _M12BoomBackend <: MPSKit.AbstractBackend end
         @test !MPSKit.issamespace(envs_n, ψ_n, H, ψ_n)
         @test sum(expectation_value(ψ₀, H, envs₀)) ≈ E₀ atol = 1.0e-12
         @test abs(dot(ψ_n, ψ_b)) ≈ 1 atol = 1.0e-12
-        recalculate!(envs_n, ψ_n, H, ψ_n)
+        MPSKit.recalculate!(envs_n, ψ_n, H, ψ_n)
         _check_envs_match(ψ_n, H, envs_n, ref_envs)
 
         # changebonds! default (:reuse_inplace) mutates ψ and envs in place
@@ -703,7 +703,7 @@ struct _M12BoomBackend <: MPSKit.AbstractBackend end
         @test envs_inr === envs_in
         @test isempty(envs_in.GLs) && isempty(envs_in.GRs)
         @test !MPSKit.issamespace(envs_in, ψ_in, H, ψ_in)
-        recalculate!(envs_in, ψ_in, H, ψ_in)
+        MPSKit.recalculate!(envs_in, ψ_in, H, ψ_in)
         _check_envs_match(ψ_in, H, envs_in, ref_envs)
     end
 
@@ -728,7 +728,7 @@ struct _M12BoomBackend <: MPSKit.AbstractBackend end
         mψ_n, menvs_n = changebonds(mψ₀, mO, alg, menvs₀; envs_policy = :none)
         @test all(e -> isempty(e.GLs) && isempty(e.GRs), parent(menvs_n))
         @test leading_eigenvalue(mψ₀, mO, menvs₀) ≈ leading_eigenvalue(mψ₀, mO) atol = 1.0e-10
-        recalculate!(menvs_n, mψ_n, mO, mψ_n)
+        MPSKit.recalculate!(menvs_n, mψ_n, mO, mψ_n)
         @test leading_eigenvalue(mψ_n, mO, menvs_n) ≈ leading_eigenvalue(mψ_n, mO) atol = 1.0e-10
     end
 
@@ -761,7 +761,7 @@ struct _M12BoomBackend <: MPSKit.AbstractBackend end
         ψ_rr, envs_rr = changebonds!(ψ_r, H, re, envs_r; envs_policy = :none)
         @test ψ_rr === ψ_r && envs_rr === envs_r && isempty(envs_r.GLs)
         @test dim(left_virtualspace(ψ_r, 1)) == 7
-        recalculate!(envs_r, ψ_r, H, ψ_r)
+        MPSKit.recalculate!(envs_r, ψ_r, H, ψ_r)
         @test sum(expectation_value(ψ_r, H, envs_r)) ≈ sum(expectation_value(ψ_r, H)) atol = 1.0e-12
     end
 
@@ -937,7 +937,7 @@ struct _M12BoomBackend <: MPSKit.AbstractBackend end
             envs_n = environments(ψ_n, H, ψ_n; storage = MPSKit.owned_storage(storage))
             changebonds!(ψ_n, H, alg, envs_n; envs_policy = :none)
             @test isempty(envs_n.GLs) && !MPSKit.issamespace(envs_n, ψ_n, H, ψ_n)
-            recalculate!(envs_n, ψ_n, H, ψ_n)
+            MPSKit.recalculate!(envs_n, ψ_n, H, ψ_n)
             @test sum(expectation_value(ψ_n, H, envs_n)) ≈ sum(expectation_value(ψ_n, H)) atol = 1.0e-10
         end
 

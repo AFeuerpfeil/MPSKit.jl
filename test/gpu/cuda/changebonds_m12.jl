@@ -7,7 +7,7 @@ println("
 using .TestSetup
 using Test
 using MPSKit
-using MPSKit: MemoryStorage, HostEnvStorage, release_environments!
+using MPSKit: MemoryStorage, HostEnvStorage, release_environments!, recalculate!
 using TensorKit
 using BlockTensorKit: BlockTensorMap, SparseBlockTensorMap, nonzero_values
 using CUDA, cuTENSOR
