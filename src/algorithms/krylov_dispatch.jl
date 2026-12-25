@@ -34,10 +34,12 @@ release!(op) = op
 release!(S::ScratchOutputOperator) = release!(S.op)
 
 """
-    cached_cutensor_backend(; max_entries = 512, shared = true) -> backend
+    cached_cutensor_backend(; max_entries = 512, max_workspace_bytes = 256 MiB, shared = true) -> backend
 
 Return a `TensorOperations.AbstractBackend` that caches `cuTENSOR` plans across calls when
 both `CUDA` and `cuTENSOR` are loaded, or `DefaultBackend()` otherwise.
+The plan cache bounds both entry count (`max_entries`) and total private workspace bytes
+(`max_workspace_bytes`, default `256 MiB`, overridable via `ENV["MPSKIT_CUTENSOR_CACHE_BYTES"]`).
 """
 function cached_cutensor_backend(; kwargs...)
     ext = Base.get_extension(@__MODULE__, :MPSKitCUDAExt)

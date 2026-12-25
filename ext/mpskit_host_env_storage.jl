@@ -677,7 +677,16 @@ function _alloc_dev_tensor_oom(::Type{DT}, V; include_shared_caches::Bool = fals
     catch err
         _is_oom_recoverable(err) || rethrow()
         _reclaim_for_gpu_oom!(; include_shared_caches)
-        return _alloc_dev_tensor(DT, V)
+        if include_shared_caches
+            return _alloc_dev_tensor(DT, V)
+        end
+        try
+            return _alloc_dev_tensor(DT, V)
+        catch err2
+            _is_oom_recoverable(err2) || rethrow()
+            _reclaim_for_gpu_oom!(; include_shared_caches = true)
+            return _alloc_dev_tensor(DT, V)
+        end
     end
 end
 
@@ -709,7 +718,16 @@ function _to_device_like_tensor(::Type{DT}, src; include_shared_caches::Bool = f
     catch err
         _is_oom_recoverable(err) || rethrow()
         _reclaim_for_gpu_oom!(; include_shared_caches)
-        return _to_device_like_tensor_raw(DT, src)
+        if include_shared_caches
+            return _to_device_like_tensor_raw(DT, src)
+        end
+        try
+            return _to_device_like_tensor_raw(DT, src)
+        catch err2
+            _is_oom_recoverable(err2) || rethrow()
+            _reclaim_for_gpu_oom!(; include_shared_caches = true)
+            return _to_device_like_tensor_raw(DT, src)
+        end
     end
 end
 
@@ -839,7 +857,7 @@ function _acquire_dev_dst!(cache::_DevSlotCache{DT}, k::Int, V, src)::DT where {
 end
 
 function _get_dev_slot_sparse(slots, i, k::Int, ::Type{DT})::DT where {DT <: _CuEnvSparseBlockTensorMap}
-    for attempt in 1:2
+    for attempt in 1:3
         cache = _get_dev_cache(slots, DT)
         hit, to_free = @lock cache.lock begin
             multi = _note_task_locked!(cache)
@@ -889,7 +907,7 @@ function _get_dev_slot_sparse(slots, i, k::Int, ::Type{DT})::DT where {DT <: _Cu
                         _put_dev_slot_locked!(cache, k, v)
                     end
                 catch err
-                    if attempt == 1 && _is_oom_recoverable(err)
+                    if attempt <= 2 && _is_oom_recoverable(err)
                         need_reclaim = true
                         (nothing, nothing)
                     else
@@ -899,7 +917,7 @@ function _get_dev_slot_sparse(slots, i, k::Int, ::Type{DT})::DT where {DT <: _Cu
             end
         end
         if need_reclaim
-            _reclaim_for_gpu_oom!(; include_shared_caches = false)
+            _reclaim_for_gpu_oom!(; include_shared_caches = (attempt == 2))
             continue
         end
         dv, tf2 = res
@@ -1176,7 +1194,13 @@ function MPSKit._set_dev_slot!(
                 catch err
                     _is_oom_recoverable(err) || rethrow()
                     _reclaim_for_gpu_oom!(; include_shared_caches = false)
-                    copy(x_dev)::DT
+                    try
+                        copy(x_dev)::DT
+                    catch err2
+                        _is_oom_recoverable(err2) || rethrow()
+                        _reclaim_for_gpu_oom!(; include_shared_caches = true)
+                        copy(x_dev)::DT
+                    end
                 end
             else
                 d = _acquire_dev_dst!(cache, k, space(x_dev), nothing)

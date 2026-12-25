@@ -249,12 +249,14 @@ function _cached_tensoradd_aligned!(
     ctx_id, stream_id = _cut_ctx_stream(ct)
     szA, szC, stA, stC = map(Int64, size(svA)), map(Int64, size(svC)), map(Int64, strides(svA)), map(Int64, strides(svC))
     key = (ctx_id, stream_id, is_perm ? _OP_TAG_PERMUTE : _OP_TAG_BINARY, (tA, tC), (szA, szC), (stA, stC), (alA, alC), UInt32(opA), (map(Int8, Ainds), map(Int8, Cinds)))
-    plan = _get_or_create_plan!(backend.cache, key, ct) do
-        is_perm ? _build_permute_plan(ct, szA, stA, TA, Ainds, opA, alA, szC, stC, TC, Cinds, alC) :
-            _build_binary_plan(ct, szA, stA, TA, Ainds, opA, alA, szC, stC, TC, Cinds, alC)
+    _with_cutensor_plan(
+        () -> is_perm ? _build_permute_plan(ct, szA, stA, TA, Ainds, opA, alA, szC, stC, TC, Cinds, alC) :
+            _build_binary_plan(ct, szA, stA, TA, Ainds, opA, alA, szC, stC, TC, Cinds, alC),
+        backend.cache, key, ct,
+    ) do plan
+        is_perm ? ct.permute!(plan, _gemm_scalar(plan.scalar_type, α), svA, svC) :
+            ct.elementwise_binary_execute!(plan, _gemm_scalar(plan.scalar_type, α), svA, _gemm_scalar(plan.scalar_type, β), svC, svC)
     end
-    is_perm ? ct.permute!(plan, _gemm_scalar(plan.scalar_type, α), svA, svC) :
-        ct.elementwise_binary_execute!(plan, _gemm_scalar(plan.scalar_type, α), svA, _gemm_scalar(plan.scalar_type, β), svC, svC)
     return svC
 end
 
@@ -344,10 +346,12 @@ function _cached_tensorcontract_aligned!(
     szA, szB, szC = map(Int64, size(svA)), map(Int64, size(svB)), map(Int64, size(svC))
     stA, stB, stC = map(Int64, strides(svA)), map(Int64, strides(svB)), map(Int64, strides(svC))
     key = (ctx_id, stream_id, _OP_TAG_CONTRACT, (tA, tB, tC), (szA, szB, szC), (stA, stB, stC), (alA, alB, alC), (UInt32(opA), UInt32(opB)), (map(Int8, Ainds), map(Int8, Binds), map(Int8, Cinds)))
-    plan = _get_or_create_plan!(backend.cache, key, ct) do
-        _build_contract_plan(ct, szA, stA, TA, Ainds, opA, alA, szB, stB, TB, Binds, opB, alB, szC, stC, TC, Cinds, alC)
+    _with_cutensor_plan(
+        () -> _build_contract_plan(ct, szA, stA, TA, Ainds, opA, alA, szB, stB, TB, Binds, opB, alB, szC, stC, TC, Cinds, alC),
+        backend.cache, key, ct,
+    ) do plan
+        _cut_exec_contract!(ct, plan, α, svA, svB, β, svC)
     end
-    _cut_exec_contract!(ct, plan, α, svA, svB, β, svC)
     return svC
 end
 
@@ -431,10 +435,12 @@ function _cached_tensortrace_aligned!(
     ctx_id, stream_id = _cut_ctx_stream(ct)
     szA, szC, stA, stC = map(Int64, size(svA)), map(Int64, size(svC)), map(Int64, strides(svA)), map(Int64, strides(svC))
     key = (ctx_id, stream_id, _OP_TAG_TRACE, (tA, tC), (szA, szC), (stA, stC), (alA, alC), UInt32(opA), (map(Int8, Ainds), map(Int8, Cinds), map(Int8, q[1]), map(Int8, q[2])))
-    plan = _get_or_create_plan!(backend.cache, key, ct) do
-        _build_trace_plan(ct, szA, stA, TA, Ainds, q, opA, alA, szC, stC, TC, Cinds, alC)
+    _with_cutensor_plan(
+        () -> _build_trace_plan(ct, szA, stA, TA, Ainds, q, opA, alA, szC, stC, TC, Cinds, alC),
+        backend.cache, key, ct,
+    ) do plan
+        _cut_exec_reduce!(ct, plan, α, svA, β, svC)
     end
-    _cut_exec_reduce!(ct, plan, α, svA, β, svC)
     return svC
 end
 
