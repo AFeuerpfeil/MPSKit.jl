@@ -71,7 +71,7 @@ end
 # the entire underlying `Managed` buffer until GC and defeating deterministic `_free_temp_qp_xs!`.
 # Preserve exact per-block semantics (so callers passing shape/block-aware `dfun` remain valid)
 # while explicitly releasing both derived wrappers after each block finishes.
-function MPSKit.fill_data!(a::TensorMap{<:Any, <:Any, <:Any, <:Any, <:CuVector}, dfun)
+function MPSKit.fill_data!(a::_CuDenseTensor, dfun)
     d = a.data
     isempty(d) && return a
     for (sz, r) in values(TensorKit.blockstructure(space(a)))
