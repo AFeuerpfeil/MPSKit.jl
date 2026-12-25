@@ -17,14 +17,14 @@ using Random
 
 const _BV_CuVecCF32 = CuVector{ComplexF32, CUDA.DeviceMemory}
 
-@inline _bv_rc(t::TensorMap) = t.data.data.rc.count[]
+@inline _bv_rc(t::Union{TensorMap, DiagonalTensorMap}) = t.data.data.rc.count[]
 
 function _bv_used_bytes()::Int64
     u = CUDA.used_memory()
     return ismissing(u) ? Int64(-1) : Int64(u)
 end
 
-function _bv_check_eager_free!(t::TensorMap, label::AbstractString)
+function _bv_check_eager_free!(t::Union{TensorMap, DiagonalTensorMap}, label::AbstractString)
     @test _bv_rc(t) == 1
     nbytes = Int64(length(t.data) * sizeof(eltype(t.data)))
     rc = t.data.data.rc
