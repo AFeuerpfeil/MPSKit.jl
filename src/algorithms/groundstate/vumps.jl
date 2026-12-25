@@ -147,16 +147,29 @@ function _dominant_eigsolve(operator, mps, alg::VUMPS, envs; which)
 
     mps = copy(mps)
     scratch = vumps_scratch(alg, mps, _env_scheduler(envs, mps, Defaults.scheduler[]))
-    ϵ = try
-        calc_galerkin(mps, operator, mps, envs; alg.backend, allocator = scratch.serial)
-    finally
-        _clear_env_dev_caches!(envs)
+    if !issamespace(envs, mps, operator, mps)
+        alg_env0 = adapt_solver(alg.alg_environments; iter, g_global = one(real(scalartype(mps))))
+        recalculate!(
+            envs, mps, operator, mps, alg_env0;
+            timeroutput, alg.backend
+        )
+        ϵ = try
+            calc_galerkin(mps, operator, mps, envs; alg.backend, allocator = scratch.serial)
+        finally
+            _clear_env_dev_caches!(envs)
+        end
+    else
+        ϵ = try
+            calc_galerkin(mps, operator, mps, envs; alg.backend, allocator = scratch.serial)
+        finally
+            _clear_env_dev_caches!(envs)
+        end
+        alg_environments = adapt_solver(alg.alg_environments; iter, g_global = ϵ)
+        recalculate!(
+            envs, mps, operator, mps, alg_environments;
+            timeroutput, alg.backend
+        )
     end
-    alg_environments = adapt_solver(alg.alg_environments; iter, g_global = ϵ)
-    recalculate!(
-        envs, mps, operator, mps, alg_environments;
-        timeroutput, alg.backend
-    )
 
     state = VUMPSState(mps, operator, envs, iter, Float64(ϵ), which, timeroutput, scratch)
     it = IterativeSolver(alg, state)
@@ -203,6 +216,17 @@ function Base.iterate(it::IterativeSolver{<:VUMPS}, state::VUMPSState)
     mps, envs = @timeit timeroutput "finalize" it.finalize(
         iter, mps, operator, envs
     )::typeof((mps, envs))
+
+    # rebuild environments if finalize released or mismatched them (e.g. `envs_policy = :none`)
+    if !issamespace(envs, mps, operator, mps)
+        alg_env_fin = adapt_solver(
+            it.alg_environments; iter, g_global = one(real(scalartype(mps)))
+        )
+        envs = @timeit timeroutput "envs (finalize rebuild)" recalculate!(
+            envs, mps, operator, mps, alg_env_fin;
+            timeroutput, it.backend
+        )
+    end
 
     # error criterion
     ϵ = @timeit timeroutput "calc_galerkin" try

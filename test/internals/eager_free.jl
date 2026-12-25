@@ -90,4 +90,19 @@ end
         @test envs_lc isa MPSKit.LazyLincoCache
         @test isfinite(real(expectation_value(ψ_lc, H_lc, envs_lc)))
     end
+
+    @testset "VUMPS on released environments matches fresh run (M12 interop)" begin
+        H = transverse_field_ising(; g = 1.1)
+        ψ0 = InfiniteMPS(ℂ^2, ℂ^6)
+        alg = VUMPS(; maxiter = 4, tol = 1e-6, verbosity = 0)
+        ψ_fresh, envs_fresh, _ = find_groundstate(copy(ψ0), H, alg)
+        e_fresh = real(expectation_value(ψ_fresh, H, envs_fresh))
+
+        envs_rel = environments(ψ0, H, ψ0; storage = MemoryStorage())
+        MPSKit.release_environments!(envs_rel)
+        @test !MPSKit.issamespace(envs_rel, ψ0, H, ψ0)
+        ψ_rel, envs_rel_out, _ = find_groundstate(copy(ψ0), H, alg, envs_rel)
+        e_rel = real(expectation_value(ψ_rel, H, envs_rel_out))
+        @test isapprox(e_rel, e_fresh; rtol = 1e-6, atol = 1e-6)
+    end
 end
