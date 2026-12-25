@@ -33,18 +33,18 @@ function _pp_dense_prepare_left_ref(GL, O)
     tdense = TensorOperations.tensoralloc(TT, V, Val(true), DefaultAllocator())
     BlockTensorKit.issparse(GL_O) && zerovector!(tdense)
     BlockTensorKit._copy_subblocks!(tdense, GL_O)
-    return repartition(MPSKit.fuse_legs(tdense, 2, 2), 2, 2; copy = true)
+    return repartition(MPSKit.fuse_legs(tdense, 1, 2), 2, 2; copy = true)
 end
 
 function _pp_dense_prepare_right_val2_ref(GR, O)
     TC = TensorOperations.promote_contract(scalartype(O), scalartype(GR))
     O_GR = TensorOperations.tensoralloc_contract(
         TC, O, ((1, 2, 3), (4,)), false, GR, ((2,), (1, 3)), false,
-        ((1, 2, 4), (3, 5)), Val(true), DefaultAllocator()
+        ((4, 3), (5, 2, 1)), Val(true), DefaultAllocator()
     )
     TensorOperations.tensorcontract!(
         O_GR, O, ((1, 2, 3), (4,)), false, GR, ((2,), (1, 3)), false,
-        ((1, 2, 4), (3, 5)), 1, 0, DefaultBackend(), DefaultAllocator()
+        ((4, 3), (5, 2, 1)), 1, 0, DefaultBackend(), DefaultAllocator()
     )
     TT = TensorKit.tensormaptype(spacetype(O_GR), numout(O_GR), numin(O_GR), storagetype(O_GR))
     S = spacetype(O_GR)
@@ -53,7 +53,7 @@ function _pp_dense_prepare_right_val2_ref(GR, O)
     tdense = TensorOperations.tensoralloc(TT, V, Val(true), DefaultAllocator())
     BlockTensorKit.issparse(O_GR) && zerovector!(tdense)
     BlockTensorKit._copy_subblocks!(tdense, O_GR)
-    return repartition(MPSKit.fuse_legs(tdense, 2, 2), 2, 2; copy = true)
+    return repartition(MPSKit.fuse_legs(tdense, 2, 1), 2, 2; copy = true)
 end
 
 @testset "CPU bitwise identity (==) of single-block fast path vs dense path" begin
