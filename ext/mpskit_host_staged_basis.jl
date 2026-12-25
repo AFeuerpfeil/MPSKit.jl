@@ -100,7 +100,7 @@ end
 #     `d2h_event` (copy -> compute), waiting on `d2h_event` on the host only before CPU reads/writes
 #     `host_buf` (single-stream rule, no CUDA graph capture).
 #   - `getindex` = H2D copy into a deterministic round-robin ring of `pool_slots` device staging
-#     buffers (default `pool_slots = 8`). A vector returned by `getindex` stays valid until
+#     buffers (default `pool_slots = 2`). A vector returned by `getindex` stays valid until
 #     `pool_slots - 1` subsequent `getindex` calls (each slot waits on its `CuEvent` before reuse).
 #     `push!(b, blk::KrylovKit.Block)` automatically grows the ring to `>= 2 * length(blk) + 2`
 #     slots before pushing so block solvers (e.g. `BlockLanczos`, holding `X` and `Xprev`) never
