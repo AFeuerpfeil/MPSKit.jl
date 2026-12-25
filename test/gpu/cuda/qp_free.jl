@@ -274,21 +274,21 @@ const ext = Base.get_extension(MPSKit, :MPSKitCUDAExt)
 
     @testset "Multi-block (U1 & SU2) fill_data! preserves exact refcounts" begin
         rng = MersenneTwister(42)
-        for (sec_name, P, D, sec) in (
+        for (L, sec_name, P, D, sec) in (
                 (
-                    "U1",
+                    4, "U1",
                     U1Space(1 // 2 => 1, -1 // 2 => 1),
                     U1Space(0 => 4, 1 // 2 => 4, -1 // 2 => 4, 1 => 2, -1 => 2),
                     U1Irrep(0),
                 ),
                 (
-                    "SU2",
+                    6, "SU2",
                     SU2Space(1 // 2 => 1),
                     SU2Space(0 => 3, 1 // 2 => 3, 1 => 2),
                     SU2Irrep(0),
                 ),
             )
-            ψ_cpu = FiniteMPS((T, V) -> randn(rng, T, V), ComplexF32, 4, P, D)
+            ψ_cpu = FiniteMPS((T, V) -> randn(rng, T, V), ComplexF32, L, P, D)
             ψ_gpu = Adapt.adapt(CuArray, ψ_cpu)
             qp = LeftGaugedQP(randn, ψ_gpu, ψ_gpu; sector = sec)
             nonempty = filter(x -> !isempty(x.data), qp.Xs)
@@ -304,7 +304,40 @@ const ext = Base.get_extension(MPSKit, :MPSKitCUDAExt)
             used_after = _used_bytes()
             @test all(x -> x.data.data.freed, nonempty)
             @test rc.count[] == 0
-            _check_freed_bytes(used_before, used_after, total_bytes, "Multi-block $sec_name")
+            _check_freed_bytes(used_before, used_after, total_bytes, "Multi-block $sec_name (L=$L)")
+        end
+    end
+
+    @testset "GPUArrays.AllocCache recycling does not poison StridedBasis(maxdim=1) (L=1 & L=5)" begin
+        GPUArrays = CUDA.GPUArrays
+        for (L, P, D) in ((1, ℂ^2, ℂ^64), (5, ℂ^4, ℂ^16))
+            ψ_gpu = Adapt.adapt(CuArray, FiniteMPS(randn, ComplexF64, L, P, D))
+            qp_proto = LeftGaugedQP(randn, ψ_gpu, ψ_gpu)
+            cache = GPUArrays.AllocCache()
+            try
+                # First pass: allocate a packed QP under AllocCache (buf.data.cached == true).
+                # Its rc must NOT be registered in _OWNED_QP_PACKS.
+                GPUArrays.@cached cache begin
+                    qp_cached = similar(qp_proto)
+                    copy!(qp_cached, qp_proto)
+                    ne = filter(x -> !isempty(x.data), qp_cached.Xs)
+                    @test !isempty(ne)
+                    @test ne[1].data.data.cached
+                end
+                # Second pass: recycle the same AllocCache buffer for a StridedBasis(maxdim=1)
+                # column view via wrapflat. Calling _free_temp_qp_xs! must NOT free or poison it.
+                GPUArrays.@cached cache begin
+                    b_one = KrylovKit.allocate_basis(StridedBasisSpec(), qp_proto, 1)
+                    push!(b_one, qp_proto)
+                    c1 = b_one[1]
+                    snap = Array(KrylovKit.flatstorage(c1))
+                    MPSKit._free_temp_qp_xs!(c1)
+                    @test all(x -> isempty(x.data) || !x.data.data.freed, c1.Xs)
+                    @test Array(KrylovKit.flatstorage(b_one[1])) == snap
+                end
+            finally
+                CUDA.unsafe_free!(cache)
+            end
         end
     end
 end

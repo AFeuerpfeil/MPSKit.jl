@@ -104,7 +104,10 @@ function MPSKit._qp_slice_buf_owned(buf::CuVector{T, M}, ::Nothing, off::Int, n:
 end
 
 function MPSKit._qp_register_owned_pack!(buf::CuVector)
-    if !isempty(buf) && !buf.data.freed
+    # Never register `GPUArrays.AllocCache`-backed (`@cached`) buffers: `AllocCache` recycles
+    # the same `DataRef.rc` across subsequent allocations, so a cached pack's `rc` remaining in
+    # `_OWNED_QP_PACKS` could later match a recycled `StridedBasis(maxdim=1)` / `wrapflat` view.
+    if !isempty(buf) && !buf.data.freed && !buf.data.cached
         _register_owned_qp_rc!(buf.data.rc)
     end
     return nothing
