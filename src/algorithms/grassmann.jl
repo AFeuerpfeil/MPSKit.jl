@@ -12,8 +12,8 @@ module GrassmannMPS
 
 using ..MPSKit
 using ..MPSKit: AbstractMPSEnvironments, InfiniteEnvironments, MultilineEnvironments, site_type, width,
-    AC_projection, recalculate!, compact_environments!, NoTimerOutput, @timeit, default_allocator,
-    _env_scheduler
+    AC_projection, recalculate!, compact_environments!, release_outdated_halves!,
+    NoTimerOutput, @timeit, default_allocator, _env_scheduler
 using TensorOperations: AbstractBackend, DefaultBackend
 using TensorKit
 using OhMyThreads
@@ -170,10 +170,11 @@ function fg(
     allocator = isnothing(scratch) ? default_allocator(state, SerialScheduler()) : first(scratch)
     gs = @timeit timeroutput "gradient" map(1:length(state)) do i
         AC′ = AC_projection(i, state, operator, state, envs; backend, allocator)
+        release_outdated_halves!(envs, state, Val(:right), i)
         g = Grassmann.project(AC′, state.AL[i])
         return rmul(g, state.C[i]')
     end
-    compact_environments!(envs)
+    compact_environments!(envs; release_retired = true)
     return real(f), gs
 end
 function fg(

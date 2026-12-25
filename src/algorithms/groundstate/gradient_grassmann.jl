@@ -106,13 +106,15 @@ function find_groundstate(
 
     # read the scheduler here rather than in `fg`, so that the allocator it selects is inferable
     scheduler = Defaults.scheduler[]
+    sched_eff = _env_scheduler(envs, ψ, scheduler)
 
     # an infinite state with a concurrent scheduler uses the environments of all sites at once
-    convert_envs = !(ψ isa AbstractFiniteMPS) && !(scheduler isa SerialScheduler)
+    # (on device-backed states `_env_scheduler` forces `SerialScheduler`, avoiding conversion)
+    convert_envs = !(ψ isa AbstractFiniteMPS) && !(sched_eff isa SerialScheduler)
     envs_in = convert_envs ? with_verbosity(; verbosity = method_verbosity) do
         in_memory_environments(
             envs, alg.disk_environments, "GradientGrassmann",
-            "the sites are handled concurrently (`$(typeof(scheduler))`)"
+            "the sites are handled concurrently (`$(typeof(sched_eff))`)"
         )
     end : envs
 

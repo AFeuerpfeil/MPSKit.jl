@@ -232,7 +232,18 @@ abstract type EnvironmentStorage end
 """
     MemoryStorage()
 
-Store environment tensors on the regular, garbage-collected heap.
+Store environment tensors on the regular, garbage-collected heap (or directly in device memory for
+GPU-backed states).
+
+On CPU, replacing a slot rebinds the entry without mutating the old tensor, so anyone holding a
+previously returned tensor keeps it unchanged. On device-backed storage (e.g. `CuArray`),
+`MemoryStorage` follows the same lifetime contract as [`HostEnvStorage`](@ref): tensors returned
+by `leftenv`, `rightenv`, or direct `GLs`/`GRs` indexing are valid only until the next mutating
+operation on that environments object (`recalculate!`, `leftenv`/`rightenv` after a state change,
+`changebonds!`, or `release_environments!`), as replaced slots may be overwritten in place or
+eagerly freed to prevent double environment residency in VRAM. Set `MPSKIT_ENV_EAGER_FREE=false`
+(or the `"env_eager_free"` preference to `false`) to disable eager freeing and revert to plain
+rebinding on device storage.
 
 This is not the default of [`environments`](@ref), which constructs [`DiskStorage`](@ref) where it
 is supported, see [`Defaults.environment_storage`](@ref MPSKit.Defaults.environment_storage). Pass
@@ -240,7 +251,7 @@ is supported, see [`Defaults.environment_storage`](@ref MPSKit.Defaults.environm
 `MPSKit.Defaults.set_environment_storage!(:memory)`. Environments that algorithms construct for their
 own temporary use are always in `MemoryStorage`.
 
-See also [`DiskStorage`](@ref).
+See also [`DiskStorage`](@ref) and [`HostEnvStorage`](@ref).
 """
 struct MemoryStorage <: EnvironmentStorage end
 
@@ -864,15 +875,47 @@ function compact_skipped!(storage::DiskStorage, err, required, available, inside
     return nothing
 end
 
-function compact!(storage::DiskStorage, slots; force::Bool = false)
+function compact!(
+        storage::DiskStorage, slots; force::Bool = false, release_retired::Bool = false
+    )
     slots = collect(slots) # traversed several times
     # The retired buffer is released, and garbage is collected, outside of the lock, at most once.
     # The decision is then taken anew, as other tasks may have changed `storage` in the meantime.
     r = compact_step!(storage, slots, force, true)
-    r isa Bool && return r
-    release_scratch_space!(r, storage.dir)
-    return compact_step!(storage, slots, force, false)::Bool
+    compacted = if r isa Bool
+        r
+    else
+        release_scratch_space!(r, storage.dir)
+        compact_step!(storage, slots, force, false)::Bool
+    end
+    release_retired && release_retired!(storage)
+    return compacted
 end
+
+"""
+    release_retired!(storage::EnvironmentStorage; gc::Bool = false) -> Bool
+
+Drop any previously retired buffer held by `storage` (such as a previous-generation mmap
+buffer kept alive after [`compact!`](@ref MPSKit.compact!) on [`DiskStorage`](@ref))
+outside `storage.lock`. Any live tensors or views carved out of that buffer remain valid
+because the underlying `MmapStorage` handle is reference-counted and is only unmapped once
+no references remain. Set `gc = true` to trigger a minor GC if a retired buffer was dropped.
+Returns `true` if a retired buffer was released, and `false` otherwise.
+"""
+function release_retired!(storage::DiskStorage; gc::Bool = false)::Bool
+    retired = lock(storage) do
+        r = storage.retired
+        storage.retired = nothing
+        return r
+    end
+    isnothing(retired) && return false
+    retired = nothing
+    gc && GC.gc(false)
+    return true
+end
+release_retired!(storage::HostEnvStorage; kwargs...) =
+    release_retired!(storage.backing; kwargs...)
+release_retired!(::EnvironmentStorage; kwargs...) = false
 
 # One locked attempt at compacting `storage`: returns whether a compaction took place, or, if
 # `may_unlock`, a `RetiredRelease` when space has to be released outside of the lock first.
@@ -1097,10 +1140,95 @@ function _zero_slot!(storage::HostEnvStorage, slots, idx, like = nothing)
     return @inbounds slots[idx]
 end
 
-# Set `slots[i]` to `x`. For `DiskStorage` the data is copied into the tensor that is already
-# there, such that anyone who holds on to that tensor sees it change. For `HostEnvStorage` on GPU
-# this writes through to host `slots[i]` and updates the staged device cache.
-setslot!(::MemoryStorage, slots, i, x) = (slots[i] = x)
+@inline function _slot_assigned(slots, i::Int)::Bool
+    backing = _slot_container_key(slots)
+    isempty(backing) && return false
+    idx = _canonical_slot_index(slots, i)
+    return checkbounds(Bool, backing, idx) && isassigned(backing, idx)
+end
+
+function _slot_aliases_other(slots, i::Int, target)::Bool
+    backing = _slot_container_key(slots)
+    isempty(backing) && return false
+    idx = _canonical_slot_index(slots, i)
+    for j in eachindex(backing)
+        j == idx && continue
+        isassigned(backing, j) || continue
+        _tensor_aliases_data(@inbounds(backing[j]), target) && return true
+    end
+    return false
+end
+
+function _aliases_any_slot(slots, target)::Bool
+    backing = _slot_container_key(slots)
+    for j in eachindex(backing)
+        isassigned(backing, j) || continue
+        _tensor_aliases_data(@inbounds(backing[j]), target) && return true
+    end
+    return false
+end
+
+# Free GPU buffers of `old` (block-by-block for `AbstractBlockTensorMap`) except any buffer
+# aliased by `new_val` or another assigned slot of `slots`. Assumes `slots[i]` already holds
+# `new_val`.
+function _free_replaced_slot_gpu!(old, slots, i::Int, new_val)
+    backing = _slot_container_key(slots)
+    all_assigned = true
+    for j in eachindex(backing)
+        if !isassigned(backing, j)
+            all_assigned = false
+            break
+        end
+    end
+    if all_assigned
+        return _free_non_aliasing_gpu_tensor!(old, new_val, backing)
+    end
+    live = Any[new_val]
+    for j in eachindex(backing)
+        isassigned(backing, j) && push!(live, @inbounds(backing[j]))
+    end
+    return _free_non_aliasing_gpu_tensor!(old, live)
+end
+
+const _ENV_EAGER_FREE_PREFERENCE = Ref{Union{Nothing, Bool}}(nothing)
+
+"""
+    _env_eager_free() -> Bool
+
+Whether device-backed [`MemoryStorage`](@ref) eagerly frees (or overwrites in place) replaced
+environment slot tensors in `setslot!`/`update_slot!`. Defaults to `true` on device storage
+(irrelevant on CPU, which never frees). Controlled by the `MPSKIT_ENV_EAGER_FREE` environment
+variable (takes precedence) or the `"env_eager_free"` preference.
+"""
+function _env_eager_free()::Bool
+    env = get(ENV, "MPSKIT_ENV_EAGER_FREE", "")
+    isempty(env) || return Defaults._parse_bool_setting(env, "`MPSKIT_ENV_EAGER_FREE`")
+    return Defaults.cached_preference(_ENV_EAGER_FREE_PREFERENCE, "env_eager_free", true)
+end
+
+"""
+    setslot!(storage, slots, i, x; free_old = true)
+
+Set `slots[i]` to `x`. On CPU `MemoryStorage` this rebinds the entry without mutating the old
+tensor. On device-backed `MemoryStorage`, when `free_old = true` (default), eager freeing is
+enabled (not opted out via `MPSKIT_ENV_EAGER_FREE=false` or the `"env_eager_free"` preference),
+and the previous tensor is not aliased by `x` or any other entry of `slots`, the previous slot
+tensor may be freed; callers must not use it afterwards. For `DiskStorage` the data is copied into
+the tensor that is already there when the spaces match. For `HostEnvStorage` on GPU this writes
+through to host `slots[i]` and updates the staged device cache.
+"""
+function setslot!(::MemoryStorage, slots, i, x; free_old::Bool = true)
+    if _is_device_storage(TensorKit.storagetype(x)) && free_old && _env_eager_free()
+        has_old = _slot_assigned(slots, i)
+        old = has_old ? @inbounds(slots[i]) : nothing
+        slots[i] = x
+        if has_old && !isnothing(old)
+            _free_replaced_slot_gpu!(old, slots, i, x)
+        end
+        return x
+    end
+    return (slots[i] = x)
+end
 function setslot!(storage::DiskStorage, slots, i, x)
     x′ = convert(eltype(slots), x)
     y = slots[i]
@@ -1134,9 +1262,38 @@ function transfer_into!(y, T, x)
     return y
 end
 
-# `slots[i] = T(x)`. `MemoryStorage` rebinds the entry, such that anyone who holds on to the old
-# tensor keeps it unchanged, while `DiskStorage` writes into the existing tensor.
-update_slot!(storage::MemoryStorage, slots, i, T, x) = (slots[i] = T(x))
+"""
+    update_slot!(storage, slots, i, T, x; free_old = true)
+
+Compute `T(x)` and store it in `slots[i]`. On CPU `MemoryStorage` this rebinds the entry so
+anyone holding the old tensor keeps it unchanged. On device-backed `MemoryStorage`, when
+`free_old = true` (default) and eager freeing is enabled (not opted out via
+`MPSKIT_ENV_EAGER_FREE=false` or the `"env_eager_free"` preference), writes in place via
+`_apply_inplace!` whenever `_isinplace_destination` holds and `slots[i]` is unaliased; otherwise
+computes `T(x)`, stores it, and frees the previous tensor if unaliased. Because the previous slot
+tensor may be freed (or overwritten in place), callers must not use it afterwards. `DiskStorage`
+writes into the existing tensor when possible.
+"""
+function update_slot!(::MemoryStorage, slots, i, T, x; free_old::Bool = true)
+    if _is_device_storage(TensorKit.storagetype(x)) && free_old && _env_eager_free()
+        has_old = _slot_assigned(slots, i)
+        if has_old
+            y = @inbounds slots[i]
+            if _isinplace_destination(y, T, x) &&
+                    !_tensor_aliases_data(y, x) && !_slot_aliases_other(slots, i, y)
+                return _apply_inplace!(y, T, x)
+            end
+        end
+        old = has_old ? @inbounds(slots[i]) : nothing
+        y′ = T(x)
+        slots[i] = y′
+        if has_old && !isnothing(old)
+            _free_replaced_slot_gpu!(old, slots, i, y′)
+        end
+        return y′
+    end
+    return (slots[i] = T(x))
+end
 function update_slot!(storage::DiskStorage, slots, i, T, x)
     y = slots[i]
     _isinplace_destination(y, T, x) && return transfer_into!(y, T, x)

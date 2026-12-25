@@ -23,43 +23,50 @@ function environments(
     return Multiline(PeriodicVector(envs))
 end
 
+function _recalculate_multiline!(
+        f::F, envs::MultilineEnvironments, below::MultilineMPS,
+        operator::MultilineMPO, above::MultilineMPS;
+        kwargs...
+    ) where {F}
+    (rows = size(above, 1)) == size(operator, 1) == size(below, 1) ||
+        throw(ArgumentError("Incompatible sizes"))
+    # Release any mismatched rows before allocating new tensors on device/disk storage so
+    # old and new environments never coexist across rows (M12 / audit 842aaba1).
+    is_dev = _is_device_storage(TensorKit.storagetype(below)) ||
+        _is_device_storage(TensorKit.storagetype(above))
+    if is_dev || environment_storage(envs) isa DiskStorage
+        for row in 1:rows
+            if !issamespace(envs[row], below[row + 1], operator[row], above[row])
+                release_environments!(envs[row])
+            end
+        end
+    end
+    sched_eff = is_dev ? SerialScheduler() :
+        _env_scheduler(envs, below, get(kwargs, :scheduler, Defaults.scheduler[]))
+    tforeach(1:rows; scheduler = sched_eff) do row
+        f(row)
+        return nothing
+    end
+    return envs
+end
+
 function recalculate!(
         envs::MultilineEnvironments, below::MultilineMPS,
         operator::MultilineMPO, above::MultilineMPS;
         kwargs...
     )
-    (rows = size(above, 1)) == size(operator, 1) == size(below, 1) ||
-        throw(ArgumentError("Incompatible sizes"))
-    @threads for row in 1:rows
+    return _recalculate_multiline!(envs, below, operator, above; kwargs...) do row
         recalculate!(envs[row], below[row + 1], operator[row], above[row]; kwargs...)
     end
-    return envs
 end
 function recalculate!(
         envs::MultilineEnvironments, below::MultilineMPS,
         operator::MultilineMPO, above::MultilineMPS, alg;
         kwargs...
     )
-    (rows = size(above, 1)) == size(operator, 1) == size(below, 1) ||
-        throw(ArgumentError("Incompatible sizes"))
-    # On device-backed states, serialize rows and release any mismatched rows before allocating
-    # new tensors so old and new environments never coexist in VRAM (M12 / audit 842aaba1).
-    is_dev = _is_device_storage(TensorKit.storagetype(below))
-    if is_dev
-        for row in 1:rows
-            if !issamespace(envs[row], below[row + 1], operator[row], above[row])
-                release_environments!(envs[row])
-            end
-        end
-        for row in 1:rows
-            recalculate!(envs[row], below[row + 1], operator[row], above[row], alg; kwargs...)
-        end
-    else
-        @threads for row in 1:rows
-            recalculate!(envs[row], below[row + 1], operator[row], above[row], alg; kwargs...)
-        end
+    return _recalculate_multiline!(envs, below, operator, above; kwargs...) do row
+        recalculate!(envs[row], below[row + 1], operator[row], above[row], alg; kwargs...)
     end
-    return envs
 end
 function recalculate!(
         envs::MultilineEnvironments, below, (operator, above)::Tuple; kwargs...

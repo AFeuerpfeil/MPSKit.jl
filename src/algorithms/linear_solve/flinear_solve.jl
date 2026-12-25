@@ -119,6 +119,9 @@ function sweep!(
         x, res, state.truncation_errors[pos] = local_update!(
             pos, direction, x, it.alg, state, g_global, iter
         )
+        foreach(e -> release_outdated_halves!(e, x, direction, pos), state.context)
+        state.envs === state.context.openvs ||
+            release_outdated_halves!(state.envs, x, direction, pos)
         state.residuals[pos] = res / state.normb
     end
     return setproperties(state; mps = x, ϵ = maximum(state.residuals))
@@ -132,8 +135,8 @@ function Base.iterate(
     state = sweep!(it, state, Val(:left), iter)
     # `openvs` is `envs` unless `finalize` replaced the latter; compacting twice is harmless,
     # as is compacting the operator `Asq`, which is part of the context
-    compact_environments!(state.envs)
-    foreach(compact_environments!, state.context)
+    compact_environments!(state.envs; release_retired = true)
+    foreach(e -> compact_environments!(e; release_retired = true), state.context)
     x, envs = it.finalize(
         iter, state.mps, state.operator, state.envs
     )::Tuple{typeof(state.mps), typeof(state.envs)}

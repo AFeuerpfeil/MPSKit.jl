@@ -41,7 +41,7 @@ function Base.iterate(it::IterativeSolver{<:Union{DMRG, DMRG2}}, state::Approxim
     state = setproperties(state; ϵ = 0.0)
     state = sweep!(it, state, Val(:right), iter)
     state = sweep!(it, state, Val(:left), iter)
-    compact_environments!(state.envs)
+    compact_environments!(state.envs; release_retired = true)
     ψ, envs = it.finalize(
         iter, state.mps, state.operator, state.envs
     )::Tuple{typeof(state.mps), typeof(state.envs)}
@@ -62,6 +62,7 @@ function sweep!(it::IterativeSolver{<:DMRG2}, state::ApproximateState, direction
 
         ψ.AC[pos] = (al, complex(c))
         ψ.AC[pos + 1] = (complex(c), _transpose_front(ar))
+        release_outdated_halves!(envs, ψ, direction, pos)
     end
     return setproperties(state; mps = ψ, ϵ)
 end
@@ -76,6 +77,7 @@ function sweep!(it::IterativeSolver{<:DMRG}, state::ApproximateState, direction,
         ϵ = max(ϵ, norm(AC′ - AC) / norm(AC′))
 
         ψ.AC[pos] = AC′
+        release_outdated_halves!(envs, ψ, direction, pos)
     end
     return setproperties(state; mps = ψ, ϵ)
 end

@@ -9,11 +9,12 @@ function leading_boundary(
     method_verbosity = hasproperty(alg.method, :verbosity) ? alg.method.verbosity : 0
     # read the scheduler here rather than in `fg`, so that the allocator it selects is inferable
     scheduler = Defaults.scheduler[]
+    sched_eff = _env_scheduler(envs, state, scheduler)
     # all sites are handled concurrently unless `SerialScheduler` is used
-    envs_in = !(scheduler isa SerialScheduler) ? with_verbosity(; verbosity = method_verbosity) do
+    envs_in = !(sched_eff isa SerialScheduler) ? with_verbosity(; verbosity = method_verbosity) do
         in_memory_environments(
             envs, alg.disk_environments, "GradientGrassmann",
-            "the sites are handled concurrently (`$(typeof(scheduler))`)"
+            "the sites are handled concurrently (`$(typeof(sched_eff))`)"
         )
     end : envs
     return _leading_boundary(state, operator, alg, envs_in, scheduler)
