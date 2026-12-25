@@ -444,7 +444,8 @@ end
             finally
                 CUDA.synchronize(cap_stream)
             end
-            @test length(@lock c_pin.lock length(c_pin.retired)) == 1
+            @test (@lock c_pin.lock length(c_pin.retired)) == 1
+            @test cap_entry in (@lock c_pin.lock copy(c_pin.retired))
             ext_cuda._drain_retired_cutensor_entries!(c_pin)
             @test @lock c_pin.lock isempty(c_pin.retired)
 

@@ -79,7 +79,17 @@ fast_tests && (quasiparticle_infinite_cases = quasiparticle_infinite_cases[1:1])
         # Direct RightGaugedQP construction + indexing catches constructor space mismatches
         # before any `setindex!` call can mask them.
         rg_direct = RightGaugedQP(rand, ψ)
-        @test space(rg_direct[1], 1) == left_virtualspace(ψ, 1)
+        B_valid = rg_direct[1]
+        @test space(B_valid, 1) == left_virtualspace(ψ, 1)
+
+        # RightGaugedQP setindex! must throw SpaceMismatch on wrong-space X instead of masking it.
+        rg_bad = RightGaugedQP(rand, ψ)
+        aux_sp = space(rg_bad.Xs[1], 2)
+        rg_bad.Xs[1] = similar(
+            rg_bad.Xs[1],
+            left_virtualspace(ψ, 1)' ← (aux_sp ⊗ space(rg_bad.VRs[1], 1))
+        )
+        @test_throws SpaceMismatch rg_bad[1] = B_valid
 
         @test GeometryStyle(ϕ₁) == InfiniteChainStyle()
         @test GeometryStyle(typeof(ϕ₂)) == InfiniteChainStyle()

@@ -302,11 +302,12 @@ end
 function _free_cutensor_entries!(
         entries::Vector{_CuTensorPlanEntry};
         allow_pinned::Bool = false, fresh_duplicate::Bool = false,
-    )::Nothing
-    (isempty(entries) || !CUDA.functional() || _is_cut_capturing()) && return nothing
+    )::Vector{_CuTensorPlanEntry}
+    isempty(entries) && return _CuTensorPlanEntry[]
+    (!CUDA.functional() || _is_cut_capturing()) && return copy(entries)
     if fresh_duplicate
         foreach(_destroy_cutensor_plan!, entries)
-        return nothing
+        return _CuTensorPlanEntry[]
     end
     cur_ctx, cur_st = _cuda_ctx(), _cut_stream()
     cur_stream_id = _gemm_stream_id(cur_st)
@@ -318,7 +319,7 @@ function _free_cutensor_entries!(
             all_cur_stream = false
         end
     end
-    has_valid || return nothing
+    has_valid || return _CuTensorPlanEntry[]
     synced = CUDA.CuContext[]
     GC.@preserve entries begin
         if all_cur_stream
@@ -332,12 +333,17 @@ function _free_cutensor_entries!(
             end
         end
     end
-    isempty(synced) && return nothing
+    unfreed = _CuTensorPlanEntry[]
     for e in entries
+        CUDA.CUDACore.isvalid(e.ctx) || continue
         (!allow_pinned && _is_entry_pinned(e)) && continue
-        any(c -> c == e.ctx, synced) && _destroy_cutensor_plan!(e)
+        if any(c -> c == e.ctx, synced)
+            _destroy_cutensor_plan!(e)
+        else
+            push!(unfreed, e)
+        end
     end
-    return nothing
+    return unfreed
 end
 
 function _drain_retired_cutensor_entries!(c::CuTensorPlanCache)::Nothing
@@ -358,16 +364,22 @@ function _drain_retired_cutensor_entries!(c::CuTensorPlanCache)::Nothing
             push!(unpinned, e)
         end
     end
-    isempty(unpinned) || _free_cutensor_entries!(unpinned; allow_pinned = false)
-    isempty(pinned_ok) || _free_cutensor_entries!(pinned_ok; allow_pinned = true)
+    unfreed = _CuTensorPlanEntry[]
+    isempty(unpinned) || append!(unfreed, _free_cutensor_entries!(unpinned; allow_pinned = false))
+    isempty(pinned_ok) || append!(unfreed, _free_cutensor_entries!(pinned_ok; allow_pinned = true))
+    if !isempty(unfreed)
+        lock(c.lock) do
+            append!(c.retired, unfreed)
+        end
+    end
     return nothing
 end
 
 function _retire_or_free_cutensor_entry!(
         c::CuTensorPlanCache, entry::_CuTensorPlanEntry;
-        allow_pinned::Bool = false, fresh_duplicate::Bool = false,
+        allow_pinned::Bool = false, is_pinned::Bool = false, fresh_duplicate::Bool = false,
     )::Nothing
-    if !allow_pinned && _is_entry_pinned(entry)
+    if !allow_pinned && is_pinned
         return nothing
     end
     if !CUDA.functional() || _is_cut_capturing()
@@ -376,7 +388,12 @@ function _retire_or_free_cutensor_entry!(
         end
         return nothing
     end
-    _free_cutensor_entries!(_CuTensorPlanEntry[entry]; allow_pinned, fresh_duplicate)
+    unfreed = _free_cutensor_entries!(_CuTensorPlanEntry[entry]; allow_pinned, fresh_duplicate)
+    if !isempty(unfreed)
+        lock(c.lock) do
+            append!(c.retired, unfreed)
+        end
+    end
     return nothing
 end
 
@@ -501,17 +518,25 @@ function _acquire_cutensor_plan_entry!(creator::F, c::CuTensorPlanCache, key, ct
         c.workspace_bytes += new_ws_bytes
         return (e, new_plan, ev, false)
     end
-    victims !== nothing && _free_cutensor_entries!(victims; fresh_duplicate = is_dup)
+    if victims !== nothing
+        try
+            _free_cutensor_entries!(victims; fresh_duplicate = is_dup)
+        catch
+            _release_cutensor_plan_entry!(c, entry)
+            rethrow()
+        end
+    end
     return (entry, plan)
 end
 
 function _release_cutensor_plan_entry!(c::CuTensorPlanCache, entry::Union{Nothing, _CuTensorPlanEntry})::Nothing
     entry === nothing && return nothing
-    should_free, allow_pinned = lock(c.lock) do
+    should_free, allow_pinned, is_pinned = lock(c.lock) do
         entry.in_use = max(0, entry.in_use - 1)
-        (entry.evicted && entry.in_use == 0, entry.allow_free_pinned)
+        free_now = entry.evicted && entry.in_use == 0
+        (free_now, entry.allow_free_pinned, free_now ? _is_entry_pinned(entry) : false)
     end
-    should_free && _retire_or_free_cutensor_entry!(c, entry; allow_pinned)
+    should_free && _retire_or_free_cutensor_entry!(c, entry; allow_pinned, is_pinned)
     return nothing
 end
 
@@ -522,12 +547,6 @@ function _with_cutensor_plan(use::U, creator::F, c::CuTensorPlanCache, key, ct =
     finally
         _release_cutensor_plan_entry!(c, entry)
     end
-end
-
-function _get_or_create_plan!(creator::F, c::CuTensorPlanCache, key, ct = nothing) where {F}
-    entry, plan = _acquire_cutensor_plan_entry!(creator, c, key, ct)
-    entry !== nothing && _release_cutensor_plan_entry!(c, entry)
-    return plan
 end
 
 function _unpin_cutensor_graph_stream!(sid::UInt64, stream::Union{Nothing, CUDA.CuStream} = nothing)::Nothing
