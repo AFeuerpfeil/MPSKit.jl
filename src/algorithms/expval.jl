@@ -421,11 +421,24 @@ end
 function _streaming_expval(ψ::FiniteMPS, H::FiniteMPOHamiltonian; backend, allocator)
     AC = ψ.AC[1] # first, as this moves the gauge center all the way to the left
     GR = finite_rightstart(ψ, H, ψ)
-    for site in length(ψ):-1:2
-        AR = ψ.AR[site]
-        GR = TransferMatrix(AR, H[site], AR; backend, allocator) * GR
+    is_dev = _is_device_storage(storagetype(GR))
+    owned = false
+    try
+        for site in length(ψ):-1:2
+            AR = ψ.AR[site]
+            GR_next = TransferMatrix(AR, H[site], AR; backend, allocator) * GR
+            if is_dev && owned && !_may_alias_tensor(GR_next, GR)
+                _free_temp_gpu_tensor!(GR)
+            end
+            GR = GR_next
+            owned = true
+        end
+        return contract_mpo_expval(AC, finite_leftstart(ψ, H, ψ), H[1], GR, AC; backend, allocator)
+    finally
+        if is_dev && owned
+            _free_temp_gpu_tensor!(GR)
+        end
     end
-    return contract_mpo_expval(AC, finite_leftstart(ψ, H, ψ), H[1], GR, AC; backend, allocator)
 end
 
 function expectation_value(

@@ -92,6 +92,15 @@ function prepare_operator!!(H::JordanMPO_C_Hamiltonian{O1, O2}) where {O1, O2}
     )
 end
 
+# For `JordanMPO_C_Hamiltonian`, `A.leftenv`/`A.rightenv` share block storage with `envs`,
+# so only the fused copies `leftenv_fused`/`rightenv_fused` (if distinct) may be freed.
+function _free_prepared!(H::JordanMPO_C_Hamiltonian, keep...)
+    if !ismissing(H.A) && H.A isa PrecomputedDerivative
+        _free_prepared_precomputed!(H.A, false, (H.I, H.E, H.GL_I, H.GR_E, keep...))
+    end
+    return nothing
+end
+
 (H::JordanMPO_C_Hamiltonian)(x::MPSBondTensor) = _jordan_apply(H, x, nothing)
 apply_into_scratch(H::JordanMPO_C_Hamiltonian, x::MPSBondTensor, out) = _jordan_apply(H, x, out)
 

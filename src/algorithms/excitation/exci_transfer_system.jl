@@ -51,6 +51,14 @@ function _exci_transfer_step_right(cur, W::JordanMPOTensor, A, Ab, src_range, ds
     return out
 end
 
+function _free_exci_cur!(cur, keep)
+    _is_device_storage(storagetype(eltype(cur))) || return nothing
+    for t in cur
+        _may_alias_tensor(keep, t) || _free_temp_gpu_tensor!(t)
+    end
+    return nothing
+end
+
 function left_excitation_transfer_system(
         GBL, H::InfiniteMPOHamiltonian, exci;
         mom = exci.momentum, solver = Defaults.linearsolver,
@@ -73,34 +81,44 @@ function left_excitation_transfer_system(
             start = zerovector(found[i])
         else
             # `found[i]` is zero on entry, so site 1 only reads `1:(i - 1)`.
-            if len == 1
-                cur = [found[j] for j in 1:(i - 1)]
-                src_last = 1:(i - 1)
-            else
-                cur = _exci_transfer_step_left(
-                    [found[j] for j in 1:(i - 1)], H[1], AR[1], AL[1], 1:(i - 1), 1:i, One(), backend, allocator
-                )
-                for site in 2:(len - 1)
-                    cur = _exci_transfer_step_left(cur, H[site], AR[site], AL[site], 1:i, 1:i, One(), backend, allocator)
-                end
-                src_last = 1:i
-            end
-            # final site only needs output channel `i`
-            start = similar(found[i])
-            written = false
-            W = H[len]
-            for (j_idx, j) in enumerate(src_last)
-                K = CartesianIndex(j, 1, 1, i)
-                haskey(W, K) || continue
-                O, c = _jordan_entry(W, K)
-                if written
-                    transfer_left!(start, cur[j_idx], O, AR[len], AL[len], phase * c, One(); backend, allocator)
+            cur = nothing
+            try
+                if len == 1
+                    cur = [found[j] for j in 1:(i - 1)]
+                    src_last = 1:(i - 1)
                 else
-                    transfer_left!(start, cur[j_idx], O, AR[len], AL[len], phase * c, Zero(); backend, allocator)
+                    cur = _exci_transfer_step_left(
+                        [found[j] for j in 1:(i - 1)], H[1], AR[1], AL[1], 1:(i - 1), 1:i, One(), backend, allocator
+                    )
+                    for site in 2:(len - 1)
+                        cur_next = _exci_transfer_step_left(cur, H[site], AR[site], AL[site], 1:i, 1:i, One(), backend, allocator)
+                        # Only site >= 2 `cur` vectors are freshly owned (never `found` slices on site 1).
+                        _free_exci_cur!(cur, cur_next)
+                        cur = cur_next
+                    end
+                    src_last = 1:i
                 end
-                written = true
+                # final site only needs output channel `i`
+                start = similar(found[i])
+                written = false
+                W = H[len]
+                for (j_idx, j) in enumerate(src_last)
+                    K = CartesianIndex(j, 1, 1, i)
+                    haskey(W, K) || continue
+                    O, c = _jordan_entry(W, K)
+                    if written
+                        transfer_left!(start, cur[j_idx], O, AR[len], AL[len], phase * c, One(); backend, allocator)
+                    else
+                        transfer_left!(start, cur[j_idx], O, AR[len], AL[len], phase * c, Zero(); backend, allocator)
+                    end
+                    written = true
+                end
+                written || zerovector!(start)
+            finally
+                if len > 1 && !isnothing(cur)
+                    _free_exci_cur!(cur, found)
+                end
             end
-            written || zerovector!(start)
         end
 
         if istrivial(exci) && isidentitylevel(H, i)
@@ -153,34 +171,43 @@ function right_excitation_transfer_system(
             start = zerovector(found[i])
         else
             # `found[i]` is zero on entry, so site `len` only reads `(i + 1):odim`.
-            if len == 1
-                cur = [found[j] for j in (i + 1):odim]
-                src_first = (i + 1):odim
-            else
-                cur = _exci_transfer_step_right(
-                    [found[j] for j in (i + 1):odim], H[len], AL[len], AR[len], (i + 1):odim, i:odim, One(), backend, allocator
-                )
-                for site in (len - 1):-1:2
-                    cur = _exci_transfer_step_right(cur, H[site], AL[site], AR[site], i:odim, i:odim, One(), backend, allocator)
-                end
-                src_first = i:odim
-            end
-            # first site only needs output channel `i`
-            start = similar(found[i])
-            written = false
-            W = H[1]
-            for (j_idx, j) in enumerate(src_first)
-                K = CartesianIndex(i, 1, 1, j)
-                haskey(W, K) || continue
-                O, c = _jordan_entry(W, K)
-                if written
-                    transfer_right!(start, cur[j_idx], O, AL[1], AR[1], phase * c, One(); backend, allocator)
+            cur = nothing
+            try
+                if len == 1
+                    cur = [found[j] for j in (i + 1):odim]
+                    src_first = (i + 1):odim
                 else
-                    transfer_right!(start, cur[j_idx], O, AL[1], AR[1], phase * c, Zero(); backend, allocator)
+                    cur = _exci_transfer_step_right(
+                        [found[j] for j in (i + 1):odim], H[len], AL[len], AR[len], (i + 1):odim, i:odim, One(), backend, allocator
+                    )
+                    for site in (len - 1):-1:2
+                        cur_next = _exci_transfer_step_right(cur, H[site], AL[site], AR[site], i:odim, i:odim, One(), backend, allocator)
+                        _free_exci_cur!(cur, cur_next)
+                        cur = cur_next
+                    end
+                    src_first = i:odim
                 end
-                written = true
+                # first site only needs output channel `i`
+                start = similar(found[i])
+                written = false
+                W = H[1]
+                for (j_idx, j) in enumerate(src_first)
+                    K = CartesianIndex(i, 1, 1, j)
+                    haskey(W, K) || continue
+                    O, c = _jordan_entry(W, K)
+                    if written
+                        transfer_right!(start, cur[j_idx], O, AL[1], AR[1], phase * c, One(); backend, allocator)
+                    else
+                        transfer_right!(start, cur[j_idx], O, AL[1], AR[1], phase * c, Zero(); backend, allocator)
+                    end
+                    written = true
+                end
+                written || zerovector!(start)
+            finally
+                if len > 1 && !isnothing(cur)
+                    _free_exci_cur!(cur, found)
+                end
             end
-            written || zerovector!(start)
         end
 
         if istrivial(exci) && isidentitylevel(H, i)

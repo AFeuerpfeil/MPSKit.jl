@@ -26,14 +26,24 @@ function correlator(
     @plansor Vₗ[-1 -2; -3] := state.AC[i][2 3; -3] * removeunit(O₁, 1)[1; 3 -2] *
         conj(state.AC[i][2 1; -1])
     ctr = i + 1
+    is_dev = _is_device_storage(storagetype(Vₗ))
 
-    for (k, j) in enumerate(js)
-        if j > ctr
-            Vₗ = Vₗ * TransferMatrix(state.AR[ctr:(j - 1)])
+    try
+        for (k, j) in enumerate(js)
+            if j > ctr
+                Vₗ_next = Vₗ * TransferMatrix(state.AR[ctr:(j - 1)])
+                # `Vₗ` is exclusively owned by this loop; free it once consumed by the next transfer.
+                if is_dev && !_may_alias_tensor(Vₗ_next, Vₗ)
+                    _free_temp_gpu_tensor!(Vₗ)
+                end
+                Vₗ = Vₗ_next
+            end
+            G[k] = @plansor Vₗ[1 2; 4] * state.AR[j][4 5; 6] * removeunit(O₂, 4)[2 3; 5] *
+                conj(state.AR[j][1 3; 6])
+            ctr = j
         end
-        G[k] = @plansor Vₗ[1 2; 4] * state.AR[j][4 5; 6] * removeunit(O₂, 4)[2 3; 5] *
-            conj(state.AR[j][1 3; 6])
-        ctr = j
+    finally
+        is_dev && _free_temp_gpu_tensor!(Vₗ)
     end
     return G
 end

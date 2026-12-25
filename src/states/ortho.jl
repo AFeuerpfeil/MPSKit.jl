@@ -189,9 +189,31 @@ regauge!
 function regauge!(
         AC::GenericMPSTensor, C::MPSBondTensor; alg = Defaults.alg_orth()
     )
-    Q_AC, _ = left_orth!(AC; alg = _resolve_orth_alg(alg, AC))
-    Q_C, _ = left_orth!(C; alg = _resolve_orth_alg(alg, C))
-    return mul!(AC, Q_AC, Q_C')
+    if !_is_device_storage(storagetype(AC))
+        Q_AC, _ = left_orth!(AC; alg = _resolve_orth_alg(alg, AC))
+        Q_C, _ = left_orth!(C; alg = _resolve_orth_alg(alg, C))
+        return mul!(AC, Q_AC, Q_C')
+    end
+    Q_AC, R_AC = left_orth!(AC; alg = _resolve_orth_alg(alg, AC))
+    Q_C = nothing
+    R_C = nothing
+    out = nothing
+    try
+        Q_C, R_C = left_orth!(C; alg = _resolve_orth_alg(alg, C))
+        out = mul!(AC, Q_AC, Q_C')
+        return out
+    finally
+        # `R_AC`, `R_C`, `Q_AC`, `Q_C` are freshly allocated factorization outputs;
+        # never free anything that may alias the caller's `AC`/`C` or the returned `out`.
+        (_may_alias_tensor(Q_AC, R_AC) || _may_alias_tensor(AC, R_AC) ||
+            _may_alias_tensor(out, R_AC)) || _free_temp_gpu_tensor!(R_AC)
+        (isnothing(R_C) || _may_alias_tensor(Q_C, R_C) || _may_alias_tensor(C, R_C) ||
+            _may_alias_tensor(out, R_C)) || _free_temp_gpu_tensor!(R_C)
+        (_may_alias_tensor(out, Q_AC) || _may_alias_tensor(AC, Q_AC)) ||
+            _free_temp_gpu_tensor!(Q_AC)
+        (isnothing(Q_C) || _may_alias_tensor(out, Q_C) || _may_alias_tensor(C, Q_C)) ||
+            _free_temp_gpu_tensor!(Q_C)
+    end
 end
 function regauge!(AC::AbstractVector{<:GenericMPSTensor}, C::AbstractVector{<:MPSBondTensor}; kwargs...)
     for i in 1:length(AC)

@@ -11,6 +11,9 @@ end
 
 Compute the fixed point of a given linear operator `A` with initial guess `x₀`.
 The dominant eigenvector is assumed to be unique.
+
+When supplying `alg` explicitly, pass a concrete `KrylovKit.Lanczos` or `KrylovKit.Arnoldi`
+instance (`DynamicTol` / `AdaptiveKrylov` wrappers must be lowered with `adapt_solver` first).
 """
 function _fixedpoint(A, x₀, which::Symbol, alg::Lanczos)
     vals, vecs, info = eigsolve(A, x₀, 1, which, alg)
@@ -120,13 +123,20 @@ function linsolve_scratch(A, b, x₀, alg, a₀, a₁, scratch::BufferAllocator)
 end
 
 # `f(t′)` for a temporary copy `t′` of `t`, which lives in `allocator` if that is a buffer.
-# On device storage without a `BufferAllocator`, eagerly free the owned copy on return.
-function with_scratch_copy(f, t, allocator)
+# On device storage (where `allocator` is `CUDAAllocator` / `DefaultAllocator`, not a
+# `BufferAllocator`), `t′` is exclusively owned by this call and eagerly freed on return or
+# exception unless the return value may alias `t′` (unknown return types are treated
+# conservatively by `_may_alias_conservative`). On CPU this returns `f(copy(t))` directly.
+with_scratch_copy(f, t, allocator) = f(copy(t))
+function with_scratch_copy(f, t::Union{TensorMap, AbstractBlockTensorMap}, allocator)
+    _is_device_storage(storagetype(t)) || return f(copy(t))
     t′ = copy(t)
-    return try
-        f(t′)
+    res = nothing
+    try
+        res = f(t′)
+        return res
     finally
-        t′ !== t && _free_temp_gpu_tensor!(t′)
+        _may_alias_conservative(res, t′) || _free_non_aliasing_gpu_tensor!(t′, t, res)
     end
 end
 function with_scratch_copy(f, t::TensorMap, allocator::BufferAllocator)
