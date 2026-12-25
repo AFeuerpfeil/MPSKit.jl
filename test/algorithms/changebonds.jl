@@ -876,7 +876,8 @@ struct _M12BoomBackend <: MPSKit.AbstractBackend end
             @test sum(expectation_value(ψ_3, H, envs_3)) ≈ sum(expectation_value(ψ_3, H)) atol = 1.0e-10
         end
         ψ_un, envs_un = changebonds(ψ₀, H, OptimalExpand(; trunc = truncrank(3)) & SvdCut(; trunc = truncrank(5)), envs₀; envs_policy = :none)
-        @test isempty(envs_un.GLs) && envs_un !== envs₀ && sum(expectation_value(ψ₀, H, envs₀)) ≈ E₀ atol = 1.0e-12
+        @test isempty(envs_un.GLs) && envs_un !== envs₀
+        @test sum(expectation_value(ψ₀, H, envs₀)) ≈ E₀ atol = 1.0e-12
         envs_uri = deepcopy(envs₀)
         ψ_uri, envs_uri_out = changebonds(ψ₀, H, SVD3SExpand(; add_rank = 2) & SvdCut(; trunc = truncrank(5)), envs_uri; envs_policy = :reuse_inplace)
         @test envs_uri_out === envs_uri && ψ_uri !== ψ₀
@@ -884,7 +885,8 @@ struct _M12BoomBackend <: MPSKit.AbstractBackend end
 
         # 4-arg changebonds with :none when alg2 uses envs leaves caller envs untouched
         ψ_un2, envs_un2 = changebonds(ψ₀, H, OptimalExpand(; trunc = truncrank(1)) & OptimalExpand(; trunc = truncrank(1)), envs₀; envs_policy = :none)
-        @test isempty(envs_un2.GLs) && envs_un2 !== envs₀ && sum(expectation_value(ψ₀, H, envs₀)) ≈ E₀ atol = 1.0e-12
+        @test isempty(envs_un2.GLs) && envs_un2 !== envs₀
+        @test sum(expectation_value(ψ₀, H, envs₀)) ≈ E₀ atol = 1.0e-12
 
         # changebonds! with envs_policy = :build must NOT mutate caller envs (both alg2 orderings)
         for alg in (
@@ -904,7 +906,8 @@ struct _M12BoomBackend <: MPSKit.AbstractBackend end
         ψ_n3, envs_n3 = changebonds(ψ₀, H, nested)
         @test sum(expectation_value(ψ_n3, H, envs_n3)) ≈ sum(expectation_value(ψ_n3, H)) atol = 1.0e-10
         ψ_n4, envs_n4 = changebonds(ψ₀, H, nested, envs₀)
-        @test envs_n4 !== envs₀ && sum(expectation_value(ψ₀, H, envs₀)) ≈ E₀ atol = 1.0e-12
+        @test envs_n4 !== envs₀
+        @test sum(expectation_value(ψ₀, H, envs₀)) ≈ E₀ atol = 1.0e-12
         @test sum(expectation_value(ψ_n4, H, envs_n4)) ≈ sum(expectation_value(ψ_n4, H)) atol = 1.0e-10
     end
 
@@ -944,7 +947,8 @@ struct _M12BoomBackend <: MPSKit.AbstractBackend end
                 es = environments(ψ₀, H, ψ₀; storage = MPSKit.owned_storage(storage))
                 Es = sum(expectation_value(ψ₀, H, es))
                 ψs, es_b = changebonds(ψ₀, H, alg2, es)
-                @test es_b !== es && sum(expectation_value(ψ₀, H, es)) ≈ Es atol = 1.0e-12
+                @test es_b !== es
+                @test sum(expectation_value(ψ₀, H, es)) ≈ Es atol = 1.0e-12
                 @test sum(expectation_value(ψs, H, es_b)) ≈ sum(expectation_value(ψs, H)) atol = 1.0e-8
             end
         end
@@ -968,7 +972,8 @@ struct _M12BoomBackend <: MPSKit.AbstractBackend end
         envs_ok = environments(ψ₀, H, ψ₀; storage = MPSKit.MemoryStorage())
         E_ok = sum(expectation_value(ψ₀, H, envs_ok))
         @test_throws Exception changebonds!(copy(ψ₀), H, OptimalExpand(; trunc = _M12BoomTrunc()), envs_ok)
-        @test !isempty(envs_ok.GLs) && sum(expectation_value(ψ₀, H, envs_ok)) ≈ E_ok atol = 1.0e-12
+        @test !isempty(envs_ok.GLs)
+        @test sum(expectation_value(ψ₀, H, envs_ok)) ≈ E_ok atol = 1.0e-12
 
         # Exception safety: 1-site VUMPSSvdCut releases envs cleanly on throw (basic guarantee)
         H1 = transverse_field_ising(; g = 1.5)
