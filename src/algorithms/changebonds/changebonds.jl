@@ -25,9 +25,31 @@ For `FiniteMPS`, `changebonds` also modifies the provided environments.
 * `:none`: skip the trailing environment rebuild altogether. For `changebonds!`, the passed
   `envs` is released (emptied) and returned; for `changebonds`, the caller's `envs` is left
   untouched and a fresh empty environment container of the same type and storage is returned
-  (or `nothing` if `envs === nothing`). Call `recalculate!(envs′, ψ′, H, ψ′)` before reading
-  from the returned environments, or discard them (e.g. call `find_groundstate(ψ′, H, alg)`
-  without `envs`).
+  (or `nothing` if `envs === nothing`). The returned environments satisfy
+  `!issamespace(envs′, ψ′, H, ψ′)` and **must** be recalculated with
+  `recalculate!(envs′, ψ′, H, ψ′)` before passing them to routines that evaluate
+  `calc_galerkin` before rebuilding (currently `VUMPS`, `IDMRG`/`IDMRG2`, and `VOMPS` at
+  iteration 0) or before calling `expectation_value`; alternatively discard them (e.g. call
+  `find_groundstate(ψ′, H, alg)` without `envs`).
+
+For two-pass algorithms ([`SVD3SExpand`](@ref) and infinite [`SketchedExpand`](@ref)),
+non-mutating 4-argument `changebonds` (and `changebonds!` with `envs_policy = :build`) copies
+the input environment slot tensors so the caller's environments share no tensors with the
+sweep; prefer `changebonds!` with `:reuse_inplace` or `:none` on GPU to avoid this copy.
+
+# Exception safety (`changebonds!`)
+
+* Single-step methods ([`OptimalExpand`](@ref), [`SvdCut`](@ref), [`RandExpand`](@ref))
+  perform all fallible expansion work before releasing `envs`, leaving `envs` valid if
+  expansion throws; if the trailing `recalculate!` fails, `envs` is left cleanly released
+  (`!issamespace`).
+* [`VUMPSSvdCut`](@ref) (1-site and multi-site past site 1) and two-pass methods
+  ([`SVD3SExpand`](@ref), infinite [`SketchedExpand`](@ref)) provide a **basic (weak)**
+  exception guarantee to preserve single-environment VRAM: 1-site `VUMPSSvdCut` releases
+  `envs` before allocating its temporary 2-site environments, and multi-site/two-pass sweeps
+  update `envs` incrementally. On any exception after `envs` is touched, `envs` is cleanly
+  released via `MPSKit.release_environments!` (never left silently mismatched) and must be
+  recalculated before reuse.
 
 See also: [`SvdCut`](@ref), [`RandExpand`](@ref), [`VUMPSSvdCut`](@ref), [`OptimalExpand`](@ref)
 
@@ -86,103 +108,71 @@ const _ENVS_POLICIES = (:build, :reuse_inplace, :none)
     return policy
 end
 
-# GPU eager-free helpers (no-ops on CPU via `_is_device_storage` / `_free_temp_gpu_tensor!`).
-@inline _tensor_is_device(t) = false
-@inline _tensor_is_device(t::TensorMap) = _is_device_storage(typeof(t.data))
-@inline _tensor_is_device(t::AbstractBlockTensorMap) = _is_device_storage(TensorKit.storagetype(t))
-
-@inline function _may_alias_tensor(a, b)::Bool
-    (isnothing(a) || isnothing(b)) && return false
-    a === b && return true
-    if a isa TensorMap && b isa TensorMap
-        a.data === b.data && return true
-        return !isempty(a.data) && !isempty(b.data) && pointer(a.data) == pointer(b.data)
-    elseif a isa AbstractBlockTensorMap && b isa AbstractBlockTensorMap
-        for ba in BlockTensorKit.nonzero_values(a), bb in BlockTensorKit.nonzero_values(b)
-            _may_alias_tensor(ba, bb) && return true
-        end
+# GPU eager-free helpers delegating all alias and freed-buffer checks to the canonical
+# helpers in `src/utility/allocator.jl`. Zero-alloc no-op on CPU via `_has_device_storage`.
+# Callers MUST pass only live (not yet freed) tensors in `protected`.
+@inline function _free_temps_gpu!(temps::Tuple, protected::Tuple = ())
+    _has_device_storage(temps) || return nothing
+    seen = IdDict{Any, Nothing}()
+    for t in temps
+        isnothing(t) || _free_non_aliasing_gpu_tensor_dedup!(t, protected, seen)
     end
-    return false
-end
-
-function _free_if_owned!(t, keep...)
-    isnothing(t) && return nothing
-    _tensor_is_device(t) || return nothing
-    for k in keep
-        _may_alias_tensor(t, k) && return nothing
-    end
-    _free_temp_gpu_tensor!(t)
     return nothing
 end
 
-function _collect_tensor_data!(seen::IdDict{Any, Nothing}, t)
-    if t isa TensorMap
-        seen[t.data] = nothing
-    elseif t isa AbstractBlockTensorMap
-        for b in BlockTensorKit.nonzero_values(t)
-            _collect_tensor_data!(seen, b)
-        end
-    end
-    return seen
-end
-
-function _collect_mps_data!(seen::IdDict{Any, Nothing}, ψ::InfiniteMPS)
+function _collect_assigned_mps_tensors!(out::Vector{Any}, ψ::InfiniteMPS)
     for vec in (ψ.AL, ψ.AR, ψ.C, ψ.AC)
         data = parent(vec)
         for i in eachindex(data)
-            isassigned(data, i) && _collect_tensor_data!(seen, data[i])
+            isassigned(data, i) && push!(out, data[i])
         end
     end
-    return seen
+    return out
 end
-function _collect_mps_data!(seen::IdDict{Any, Nothing}, ψ::MultilineMPS)
-    foreach(row -> _collect_mps_data!(seen, row), parent(ψ))
-    return seen
-end
-
-function _free_tensor_dedup_gpu!(t, seen::IdDict{Any, Nothing})
-    if t isa TensorMap
-        _is_device_storage(typeof(t.data)) || return nothing
-        haskey(seen, t.data) && return nothing
-        seen[t.data] = nothing
-        _free_temp_gpu_tensor!(t)
-    elseif t isa AbstractBlockTensorMap
-        for b in BlockTensorKit.nonzero_values(t)
-            _free_tensor_dedup_gpu!(b, seen)
-        end
-    end
-    return nothing
+function _collect_assigned_mps_tensors!(out::Vector{Any}, ψ::MultilineMPS)
+    foreach(row -> _collect_assigned_mps_tensors!(out, row), parent(ψ))
+    return out
 end
 
-function _free_tensor_array_dedup!(arr, seen::IdDict{Any, Nothing})
+function _free_assigned_tensor_array!(arr, protected::Tuple, seen::IdDict{Any, Nothing})
     for i in eachindex(arr)
         isassigned(arr, i) || continue
-        _free_tensor_dedup_gpu!(arr[i], seen)
+        t = arr[i]
+        u = _unwrap_alias_tensor(t)
+        if (u isa TensorMap || u isa AbstractBlockTensorMap) &&
+                _is_device_storage(TensorKit.storagetype(u))
+            _free_non_aliasing_gpu_tensor_dedup!(t, protected, seen)
+        end
     end
     return nothing
 end
 
 function _free_expand_buffers!(AL′, AR′, keep_ψ = nothing)
+    isnothing(keep_ψ) || _is_device_storage(TensorKit.storagetype(keep_ψ)) || return nothing
+    protected = Any[]
+    isnothing(keep_ψ) || _collect_assigned_mps_tensors!(protected, keep_ψ)
     seen = IdDict{Any, Nothing}()
-    isnothing(keep_ψ) || _collect_mps_data!(seen, keep_ψ)
-    _free_tensor_array_dedup!(parent(AL′), seen)
-    _free_tensor_array_dedup!(parent(AR′), seen)
+    prot = (protected,)
+    _free_assigned_tensor_array!(parent(AL′), prot, seen)
+    _free_assigned_tensor_array!(parent(AR′), prot, seen)
     return nothing
 end
 
 function _free_owned_mps!(ψ::Union{InfiniteMPS, MultilineMPS}, keep_ψs...)
     _is_device_storage(TensorKit.storagetype(ψ)) || return nothing
-    seen = IdDict{Any, Nothing}()
+    protected = Any[]
     for k in keep_ψs
-        isnothing(k) || _collect_mps_data!(seen, k)
+        isnothing(k) || _collect_assigned_mps_tensors!(protected, k)
     end
+    seen = IdDict{Any, Nothing}()
+    prot = (protected,)
     if ψ isa InfiniteMPS
         for vec in (ψ.AL, ψ.AR, ψ.C, ψ.AC)
-            _free_tensor_array_dedup!(parent(vec), seen)
+            _free_assigned_tensor_array!(parent(vec), prot, seen)
         end
     else
         for row in parent(ψ), vec in (row.AL, row.AR, row.C, row.AC)
-            _free_tensor_array_dedup!(parent(vec), seen)
+            _free_assigned_tensor_array!(parent(vec), prot, seen)
         end
     end
     return nothing
@@ -218,48 +208,18 @@ _clear_env_dev_caches!(envs::MultipleEnvironments) =
 _clear_env_dev_caches!(envs::LazyLincoCache) =
     foreach(_clear_env_dev_caches!, envs.envs)
 
-function _collect_env_data!(seen::IdDict{Any, Nothing}, envs::InfiniteEnvironments)
-    for Gs in (envs.GLs, envs.GRs)
-        data = parent(Gs)
-        for i in eachindex(data)
-            isassigned(data, i) && _collect_tensor_data!(seen, data[i])
-        end
-    end
-    return seen
-end
-
-function _release_unshared_envs!(work_envs, caller_envs)
-    isnothing(caller_envs) && return _release_changebonds_envs!(work_envs)
-    if work_envs isa InfiniteEnvironments && caller_envs isa InfiniteEnvironments
-        _clear_env_dev_caches!(work_envs)
-        seen = IdDict{Any, Nothing}()
-        _collect_env_data!(seen, caller_envs)
-        for Gs in (work_envs.GLs, work_envs.GRs)
-            data = parent(Gs)
-            for i in eachindex(data)
-                isassigned(data, i) || continue
-                _free_tensor_dedup_gpu!(data[i], seen)
-            end
-            empty!(data)
-        end
-        if !isnothing(work_envs.scratch.halves)
-            foreach(_release_allocator!, work_envs.scratch.halves)
-            work_envs.scratch.halves = nothing
-        end
-        return nothing
-    end
-    return _release_changebonds_envs!(work_envs)
-end
-
-# Shallow-clone `InfiniteEnvironments` backed by `MemoryStorage` (where `update_slot!` only
-# rebinds vector entries and never mutates tensors in place), avoiding a full GPU tensor
-# `deepcopy`. For `DiskStorage` and `HostEnvStorage` (whose backing lives off-device), clear
-# refetchable device caches and `deepcopy` so each object owns its backing storage cleanly.
+# Clone `envs` with independent slot tensors so non-mutating two-pass sweeps (`SVD3SExpand`,
+# `SketchedExpand`) never share slot tensors with the caller (even when `MemoryStorage`
+# updates slots in place or frees replaced slots). Avoids copying `EnvironmentScratch` for
+# `MemoryStorage` `InfiniteEnvironments`; for `DiskStorage` and `HostEnvStorage`, clears
+# refetchable device caches and `deepcopy`s so each object owns its backing storage cleanly.
+# Prefer `changebonds!` to avoid this copy.
 function _clone_envs_for_sweep(envs)
     if envs isa InfiniteEnvironments && envs.storage isa MemoryStorage
+        V = eltype(envs.GLs)
         return InfiniteEnvironments(
-            PeriodicVector(copy(parent(envs.GLs))),
-            PeriodicVector(copy(parent(envs.GRs))),
+            PeriodicVector(V[copy(g) for g in parent(envs.GLs)]),
+            PeriodicVector(V[copy(g) for g in parent(envs.GRs)]),
             MemoryStorage(),
             EnvironmentScratch()
         )
@@ -301,10 +261,14 @@ function _finish_changebonds_envs(
             return _empty_envs_like(envs)
         end
     elseif envs_policy === :reuse_inplace && !isnothing(envs)
+        envs isa LazyLincoCache && throw(ArgumentError(
+            "`envs_policy = :reuse_inplace` is not supported for `LazyLincoCache` because " *
+            "`recalculate!` is not defined for it; use `envs_policy = :build` or `:none`."
+        ))
         _release_changebonds_envs!(envs)
         return isnothing(backend) ?
-            recalculate!(envs, newψ, H, newψ) :
-            recalculate!(envs, newψ, H, newψ; backend)
+            recalculate!(envs, newψ, H, newψ, DefaultAlgorithm()) :
+            recalculate!(envs, newψ, H, newψ, DefaultAlgorithm(); backend)
     else
         isnothing(envs) || _clear_env_dev_caches!(envs)
         storage = environment_storage(envs)
@@ -326,6 +290,7 @@ function _expand!(ψ::InfiniteMPS, AL′::PeriodicVector, AR′::PeriodicVector)
         old_C = ψ.C[i]
         al_cat = nothing
         al′ = nothing
+        al_pad = nothing
         ar_tail = nothing
         ar_cat = nothing
         ar′ = nothing
@@ -342,7 +307,10 @@ function _expand!(ψ::InfiniteMPS, AL′::PeriodicVector, AR′::PeriodicVector)
             al_pad = absorb!(zerovector!(similar(al′, al_space)), al′)
             new_AL = _transpose_front(al_pad)
             ψ.AL[i] = new_AL
-            _free_if_owned!(al_pad, new_AL, old_AL, AL′[i], al′)
+            _free_temps_gpu!((al_pad, al′, al_cat), (new_AL, old_AL, AL′[i]))
+            al_pad = nothing
+            al′ = nothing
+            al_cat = nothing
 
             # update AR: add vectors, make room for new vectors:
             # AR -> [AR 0; expansion 0]
@@ -364,12 +332,10 @@ function _expand!(ψ::InfiniteMPS, AL′::PeriodicVector, AR′::PeriodicVector)
             # update AC: recalculate
             ψ.AC[i] = new_AL * new_C
         finally
-            _free_if_owned!(c1, old_C, new_C)
-            _free_if_owned!(ar′, old_AR, AR′[i + 1], new_AR, ar_cat, ar_tail)
-            _free_if_owned!(ar_cat, old_AR, AR′[i + 1], new_AR, ar_tail)
-            _free_if_owned!(ar_tail, old_AR, AR′[i + 1], new_AR)
-            _free_if_owned!(al′, old_AL, AL′[i], new_AL, al_cat)
-            _free_if_owned!(al_cat, old_AL, AL′[i], new_AL)
+            _free_temps_gpu!(
+                (al_pad, c1, ar′, ar_cat, ar_tail, al′, al_cat),
+                (old_AL, old_AR, old_C, AL′[i], AR′[i + 1], new_AL, new_AR, new_C)
+            )
         end
     end
     return normalize!(ψ)

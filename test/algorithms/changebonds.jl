@@ -616,6 +616,8 @@ end
     end
 end
 
+struct _M12BoomTrunc <: MPSKit.TruncationStrategy end
+
 @testset "M12 envs_policy and infinite changebonds!" begin
     function _check_envs_match(ψ, H, envs, ref; atol = 1.0e-12)
         for i in 1:length(ψ)
@@ -636,12 +638,36 @@ end
         @test_throws ArgumentError changebonds(ψ₀, H, alg, envs₀; envs_policy = :bogus)
         @test_throws ArgumentError changebonds!(copy(ψ₀), H, alg, deepcopy(envs₀); envs_policy = :bogus)
 
-        # :build (default for 4-arg changebonds) leaves caller envs untouched
+        # :build (default for 4-arg changebonds) leaves caller ψ and envs untouched (slot & tensor identity)
+        gl_snap = copy.(parent(envs₀.GLs))
+        gr_snap = copy.(parent(envs₀.GRs))
+        gl_ids = copy(parent(envs₀.GLs))
+        gr_ids = copy(parent(envs₀.GRs))
+        al_ids = copy(parent(ψ₀.AL))
         ψ_b, envs_b = changebonds(ψ₀, H, alg, envs₀)
         @test envs_b !== envs₀
+        for i in 1:L
+            @test envs₀.GLs[i] === gl_ids[i] && envs₀.GLs[i] == gl_snap[i]
+            @test envs₀.GRs[i] === gr_ids[i] && envs₀.GRs[i] == gr_snap[i]
+            @test ψ₀.AL[i] === al_ids[i]
+        end
         @test sum(expectation_value(ψ₀, H, envs₀)) ≈ E₀ atol = 1.0e-12
         ref_envs = environments(ψ_b, H, ψ_b; storage = MPSKit.MemoryStorage())
         _check_envs_match(ψ_b, H, envs_b, ref_envs)
+
+        # explicit 4-arg changebonds with :reuse_inplace reuses envs in place, leaves ψ untouched
+        envs_ri = deepcopy(envs₀)
+        ψ_ri, envs_ri_out = changebonds(ψ₀, H, alg, envs_ri; envs_policy = :reuse_inplace)
+        @test ψ_ri !== ψ₀ && envs_ri_out === envs_ri
+        @test abs(dot(ψ_ri, ψ_b)) ≈ 1 atol = 1.0e-12
+        _check_envs_match(ψ_ri, H, envs_ri_out, ref_envs)
+
+        # explicit changebonds! with :build mutates ψ in place, leaves caller envs untouched
+        ψ_ib = copy(ψ₀)
+        ψ_ib_out, envs_ib = changebonds!(ψ_ib, H, alg, envs₀; envs_policy = :build)
+        @test ψ_ib_out === ψ_ib && envs_ib !== envs₀
+        @test sum(expectation_value(ψ₀, H, envs₀)) ≈ E₀ atol = 1.0e-12
+        _check_envs_match(ψ_ib, H, envs_ib, ref_envs)
 
         # 3-arg changebonds (no envs) matches :build
         ψ_3, envs_3 = changebonds(ψ₀, H, alg)
@@ -653,6 +679,7 @@ end
         @test envs_n !== envs₀
         @test typeof(envs_n) === typeof(envs₀)
         @test isempty(envs_n.GLs) && isempty(envs_n.GRs)
+        @test !MPSKit.issamespace(envs_n, ψ_n, H, ψ_n)
         @test sum(expectation_value(ψ₀, H, envs₀)) ≈ E₀ atol = 1.0e-12
         @test abs(dot(ψ_n, ψ_b)) ≈ 1 atol = 1.0e-12
         recalculate!(envs_n, ψ_n, H, ψ_n)
@@ -674,6 +701,7 @@ end
         @test ψ_inr === ψ_in
         @test envs_inr === envs_in
         @test isempty(envs_in.GLs) && isempty(envs_in.GRs)
+        @test !MPSKit.issamespace(envs_in, ψ_in, H, ψ_in)
         recalculate!(envs_in, ψ_in, H, ψ_in)
         _check_envs_match(ψ_in, H, envs_in, ref_envs)
     end
@@ -759,13 +787,23 @@ end
         envs_in = deepcopy(envs₀)
         changebonds!(ψ_in, H, alg, envs_in; envs_policy = :none)
         @test isempty(envs_in.GLs) && isempty(envs_in.GRs)
+        @test !MPSKit.issamespace(envs_in, ψ_in, H, ψ_in)
     end
 
-    @testset "SVD3SExpand & SketchedExpand shallow-clone & changebonds!" begin
+    @testset "SVD3SExpand & SketchedExpand env isolation & changebonds!" begin
         H = repeat(transverse_field_ising(; g = 1.5), 2)
         ψ₀ = InfiniteMPS(fill(ℂ^2, 2), fill(ℂ^4, 2))
         envs₀ = environments(ψ₀, H, ψ₀; storage = MPSKit.MemoryStorage())
         E₀ = sum(expectation_value(ψ₀, H, envs₀))
+
+        # _clone_envs_for_sweep must never share slot tensors with the caller
+        cloned = MPSKit._clone_envs_for_sweep(envs₀)
+        for i in 1:length(ψ₀)
+            @test !MPSKit._tensor_aliases_data(cloned.GLs[i], envs₀.GLs[i])
+            @test !MPSKit._tensor_aliases_data(cloned.GRs[i], envs₀.GRs[i])
+        end
+        empty_clone = MPSKit._clone_envs_for_sweep(MPSKit._empty_envs_like(envs₀))
+        @test typeof(empty_clone) === typeof(envs₀) && isempty(empty_clone.GLs)
 
         for (alg, kw) in (
                 (SVD3SExpand(; add_rank = 2, oversampling = 1), NamedTuple()),
@@ -786,8 +824,16 @@ end
             @test abs(dot(ψ_i, ψ_b)) ≈ 1 atol = 1.0e-10
             @test sum(expectation_value(ψ_i, H, envs_i)) ≈ sum(expectation_value(ψ_i, H)) atol = 1.0e-8
 
+            # changebonds! with envs_policy = :build leaves caller's envs untouched
+            ψ_ib = copy(ψ₀)
+            ψ_ibr, envs_ibr = changebonds!(ψ_ib, H, alg, envs₀; envs_policy = :build, kw...)
+            @test ψ_ibr === ψ_ib && envs_ibr !== envs₀
+            @test sum(expectation_value(ψ₀, H, envs₀)) ≈ E₀ atol = 1.0e-12
+            @test sum(expectation_value(ψ_ib, H, envs_ibr)) ≈ sum(expectation_value(ψ_ib, H)) atol = 1.0e-8
+
             ψ_n, envs_n = changebonds(ψ₀, H, alg, envs₀; envs_policy = :none, kw...)
             @test isempty(envs_n.GLs) && isempty(envs_n.GRs) && envs_n !== envs₀
+            @test !MPSKit.issamespace(envs_n, ψ_n, H, ψ_n)
             @test sum(expectation_value(ψ₀, H, envs₀)) ≈ E₀ atol = 1.0e-12
         end
     end
@@ -815,8 +861,76 @@ end
             @test sum(expectation_value(ψ_i, H, envs_i)) ≈ sum(expectation_value(ψ_i, H)) atol = 1.0e-10
         end
 
-        # 3-arg UnionAlg
-        ψ_3, envs_3 = changebonds(ψ₀, H, SvdCut(; trunc = truncrank(3)) & OptimalExpand(; trunc = truncrank(2)))
-        @test sum(expectation_value(ψ_3, H, envs_3)) ≈ sum(expectation_value(ψ_3, H)) atol = 1.0e-10
+        # 3-arg UnionAlg (both orderings) and :none / :reuse_inplace policies
+        for alg in (
+                SvdCut(; trunc = truncrank(3)) & OptimalExpand(; trunc = truncrank(2)),
+                OptimalExpand(; trunc = truncrank(3)) & SvdCut(; trunc = truncrank(5)),
+            )
+            ψ_3, envs_3 = changebonds(ψ₀, H, alg)
+            @test sum(expectation_value(ψ_3, H, envs_3)) ≈ sum(expectation_value(ψ_3, H)) atol = 1.0e-10
+        end
+        ψ_un, envs_un = changebonds(ψ₀, H, OptimalExpand(; trunc = truncrank(3)) & SvdCut(; trunc = truncrank(5)), envs₀; envs_policy = :none)
+        @test isempty(envs_un.GLs) && envs_un !== envs₀ && sum(expectation_value(ψ₀, H, envs₀)) ≈ E₀ atol = 1.0e-12
+        envs_uri = deepcopy(envs₀)
+        ψ_uri, envs_uri_out = changebonds(ψ₀, H, SVD3SExpand(; add_rank = 2) & SvdCut(; trunc = truncrank(5)), envs_uri; envs_policy = :reuse_inplace)
+        @test envs_uri_out === envs_uri && ψ_uri !== ψ₀
+        @test sum(expectation_value(ψ_uri, H, envs_uri_out)) ≈ sum(expectation_value(ψ_uri, H)) atol = 1.0e-8
+    end
+
+    @testset "HostEnvStorage, DiskStorage, LazyLincoCache & exception safety" begin
+        H = repeat(transverse_field_ising(; g = 1.5), 2)
+        ψ₀ = InfiniteMPS(fill(ℂ^2, 2), fill(ℂ^4, 2))
+        alg = OptimalExpand(; trunc = truncrank(2))
+
+        for (sname, storage) in (
+                ("DiskStorage", MPSKit.DiskStorage()),
+                ("HostEnvStorage", MPSKit.HostEnvStorage(MPSKit.MemoryStorage())),
+            )
+            envs₀ = environments(ψ₀, H, ψ₀; storage)
+            E₀ = sum(expectation_value(ψ₀, H, envs₀))
+            ψ_b, envs_b = changebonds(ψ₀, H, alg, envs₀)
+            @test envs_b !== envs₀
+            storage isa MPSKit.DiskStorage && @test envs_b.storage !== envs₀.storage
+            @test sum(expectation_value(ψ₀, H, envs₀)) ≈ E₀ atol = 1.0e-12
+            @test sum(expectation_value(ψ_b, H, envs_b)) ≈ sum(expectation_value(ψ_b, H)) atol = 1.0e-10
+
+            ψ_i = copy(ψ₀)
+            envs_i = environments(ψ_i, H, ψ_i; storage = MPSKit.owned_storage(storage))
+            changebonds!(ψ_i, H, alg, envs_i)
+            @test sum(expectation_value(ψ_i, H, envs_i)) ≈ sum(expectation_value(ψ_i, H)) atol = 1.0e-10
+
+            ψ_n = copy(ψ₀)
+            envs_n = environments(ψ_n, H, ψ_n; storage = MPSKit.owned_storage(storage))
+            changebonds!(ψ_n, H, alg, envs_n; envs_policy = :none)
+            @test isempty(envs_n.GLs) && !MPSKit.issamespace(envs_n, ψ_n, H, ψ_n)
+            recalculate!(envs_n, ψ_n, H, ψ_n)
+            @test sum(expectation_value(ψ_n, H, envs_n)) ≈ sum(expectation_value(ψ_n, H)) atol = 1.0e-10
+        end
+
+        # LazyLincoCache rejects :reuse_inplace BEFORE releasing envs
+        H_lc = MPSKit.LinearCombination((H,), (1.0,))
+        envs_lc = MPSKit.LazyLincoCache(
+            H_lc, (environments(ψ₀, H, ψ₀; storage = MPSKit.MemoryStorage()),)
+        )
+        @test_throws ArgumentError MPSKit._finish_changebonds_envs(ψ₀, H_lc, envs_lc, :reuse_inplace)
+        @test !isempty(envs_lc.envs[1].GLs)
+
+        # Exception safety: OptimalExpand keeps envs intact if expansion throws
+        envs_ok = environments(ψ₀, H, ψ₀; storage = MPSKit.MemoryStorage())
+        E_ok = sum(expectation_value(ψ₀, H, envs_ok))
+        @test_throws Exception changebonds!(copy(ψ₀), H, OptimalExpand(; trunc = _M12BoomTrunc()), envs_ok)
+        @test !isempty(envs_ok.GLs) && sum(expectation_value(ψ₀, H, envs_ok)) ≈ E_ok atol = 1.0e-12
+
+        # Exception safety: 1-site VUMPSSvdCut releases envs cleanly on throw (basic guarantee)
+        H1 = transverse_field_ising(; g = 1.5)
+        ψ1 = InfiniteMPS([ℂ^2], [ℂ^3])
+        envs1 = environments(ψ1, H1, ψ1; storage = MPSKit.MemoryStorage())
+        @test_throws Exception changebonds!(copy(ψ1), H1, VUMPSSvdCut(; trunc = _M12BoomTrunc()), envs1)
+        @test isempty(envs1.GLs) && !MPSKit.issamespace(envs1, ψ1, H1, ψ1)
+
+        # :none returned envs throws when queried via leftenv (DivideError or ArgumentError)
+        envs_empty = environments(ψ₀, H, ψ₀; storage = MPSKit.MemoryStorage())
+        changebonds!(copy(ψ₀), H, alg, envs_empty; envs_policy = :none)
+        @test_throws Union{ArgumentError, DivideError} leftenv(envs_empty, 1, ψ₀)
     end
 end

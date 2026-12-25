@@ -207,16 +207,13 @@ function galerkin_expand!(site, direction, ψ, O, alg_expand::OptimalExpand, env
             AC´ = _transpose_front(AC´_raw)
         end
         ϵ = _galerkin_complement_norm(AC´, ψ.AL[site]; backend, allocator)
-        _free_if_owned!(AC´, AC2, AC´_raw)
-        _free_if_owned!(AC´_raw, AC2)
+        _free_temps_gpu!((AC´, AC´_raw), (AC2,))
         AC´ = nothing
         AC´_raw = nothing
         expand_from_projection!(site, direction, ψ, AC2, alg_expand)
         return ϵ
     finally
-        _free_if_owned!(AC´, AC2, AC´_raw)
-        _free_if_owned!(AC´_raw, AC2)
-        _free_if_owned!(AC2)
+        _free_temps_gpu!((AC´, AC´_raw, AC2), ())
     end
 end
 

@@ -173,3 +173,77 @@ end
         @test peak_inplace ≤ peak_build
     end
 end
+
+@testset "M12 GPU multi-alg, HostEnvStorage & device-MemoryStorage non-mutation" begin
+    T = ComplexF32
+    Random.seed!(2027)
+    P = ℂ^2
+    X = TensorMap(T[0 1; 1 0], P ← P)
+    Z = TensorMap(T[1 0; 0 -1], P ← P)
+    H_f32 = InfiniteMPOHamiltonian(
+        PeriodicVector([P, P]),
+        (1,) => T(1.5) * X, (2,) => T(1.5) * X,
+        (1, 2) => -one(T) * (Z ⊗ Z), (2, 3) => -one(T) * (Z ⊗ Z),
+    )
+    H = adapt(CuArray{T}, H_f32)
+    ψ_cpu = InfiniteMPS(rand, T, fill(P, 2), fill(ℂ^6, 2))
+    ψ₀ = adapt(CuArray{T}, ψ_cpu)
+    envs₀ = environments(ψ₀, H, ψ₀; storage = MemoryStorage())
+    E₀ = real(sum(expectation_value(ψ₀, H, envs₀)))
+
+    # SvdCut, RandExpand, UnionAlg on GPU (exercises _free_temps_gpu! & _free_non_aliasing_gpu_tensor!)
+    for alg in (
+            SvdCut(; trunc = truncrank(4)),
+            RandExpand(; trunc = truncrank(2)),
+            OptimalExpand(; trunc = truncrank(2)) & SvdCut(; trunc = truncrank(6)),
+        )
+        ψ_b, envs_b = changebonds(ψ₀, H, alg, envs₀)
+        @test real(sum(expectation_value(ψ₀, H, envs₀))) ≈ E₀ rtol = 1.0e-4
+        @test real(sum(expectation_value(ψ_b, H, envs_b))) ≈
+            real(sum(expectation_value(ψ_b, H))) rtol = 1.0e-4
+        release_environments!(envs_b)
+
+        ψ_i = copy(ψ₀)
+        envs_i = environments(ψ_i, H, ψ_i; storage = MemoryStorage())
+        changebonds!(ψ_i, H, alg, envs_i)
+        @test real(sum(expectation_value(ψ_i, H, envs_i))) ≈
+            real(sum(expectation_value(ψ_i, H))) rtol = 1.0e-4
+        release_environments!(envs_i)
+    end
+
+    # Regression test (mk-env-slots semantics): 4-arg non-mutating SVD3SExpand & SketchedExpand
+    # on device MemoryStorage must NOT overwrite or free caller's envs₀ slots.
+    gl_ref = [adapt(Array, envs₀.GLs[i]) for i in 1:2]
+    gr_ref = [adapt(Array, envs₀.GRs[i]) for i in 1:2]
+    for (alg, kw) in (
+            (SVD3SExpand(; add_rank = 2, oversampling = 1, noisefactor = 1.0e-4), NamedTuple()),
+            (SketchedExpand(; trunc = truncrank(2)), (; style = :three_s, noisefactor = 1.0e-4)),
+        )
+        ψ_b, envs_b = changebonds(ψ₀, H, alg, envs₀; kw...)
+        @test real(sum(expectation_value(ψ₀, H, envs₀))) ≈ E₀ rtol = 1.0e-4
+        for i in 1:2
+            @test adapt(Array, envs₀.GLs[i]) ≈ gl_ref[i] rtol = 1.0e-5
+            @test adapt(Array, envs₀.GRs[i]) ≈ gr_ref[i] rtol = 1.0e-5
+        end
+        @test real(sum(expectation_value(ψ_b, H, envs_b))) ≈
+            real(sum(expectation_value(ψ_b, H))) rtol = 1.0e-3
+        release_environments!(envs_b)
+
+        ψ_i = copy(ψ₀)
+        envs_i = environments(ψ_i, H, ψ_i; storage = MemoryStorage())
+        changebonds!(ψ_i, H, alg, envs_i; kw...)
+        @test real(sum(expectation_value(ψ_i, H, envs_i))) ≈
+            real(sum(expectation_value(ψ_i, H))) rtol = 1.0e-3
+        release_environments!(envs_i)
+    end
+    release_environments!(envs₀)
+
+    # HostEnvStorage on GPU
+    envs_h = environments(ψ₀, H, ψ₀; storage = HostEnvStorage(MemoryStorage()))
+    ψ_hi = copy(ψ₀)
+    changebonds!(ψ_hi, H, OptimalExpand(; trunc = truncrank(2)), envs_h)
+    @test real(sum(expectation_value(ψ_hi, H, envs_h))) ≈
+        real(sum(expectation_value(ψ_hi, H))) rtol = 1.0e-4
+    release_environments!(envs_h)
+    _settle_gpu!()
+end

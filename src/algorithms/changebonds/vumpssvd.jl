@@ -38,8 +38,9 @@ function _vumpssvd_1(
         mutate_envs_inplace::Bool, invalidate_on_none::Bool
     )
     # the unitcell==1 case is unique, because there you have a self-consistency condition.
-    # `envs` is never read here — only its storage is preserved. Release (when mutating in
-    # place) or clear its refetchable device caches before allocating the 2-site environments.
+    # `envs` is never read here — only its storage is preserved. Release early when mutating
+    # in place so the old 1-site `envs` does not coexist with the 2-site `nenvs` (basic
+    # exception guarantee: on throw, `envs` is cleanly released and must be recalculated).
     storage = environment_storage(envs)
     if mutate_envs_inplace
         _release_changebonds_envs!(envs)
@@ -91,6 +92,7 @@ function _vumpssvd_n(
     caller_state = state
     cur_envs = envs
     owns_cur_envs = false
+    envs_mutated = false
     try
         for loc in 1:L
             AC2 = nothing
@@ -101,7 +103,9 @@ function _vumpssvd_n(
             V = nothing
             AC = nothing
             QAC = nothing
+            RAC = nothing
             QC = nothing
+            RC = nothing
             dom_map = nothing
             AL2 = nothing
             new_state = nothing
@@ -119,8 +123,8 @@ function _vumpssvd_n(
                 @plansor AC[-1 -2; -3] := S[-1; 1] * V[1; -3 -2]
 
                 # find AL2 from AC and C as in vumps paper
-                QAC, _ = qr_compact(AC; alg = _resolve_orth_alg(Defaults.alg_orth(), AC))
-                QC, _ = qr_compact(nC2; alg = _resolve_orth_alg(Defaults.alg_orth(), nC2))
+                QAC, RAC = qr_compact(AC; alg = _resolve_orth_alg(Defaults.alg_orth(), AC))
+                QC, RC = qr_compact(nC2; alg = _resolve_orth_alg(Defaults.alg_orth(), nC2))
                 dom_map = isometry(domain(QC), domain(QAC))
 
                 @plansor AL2[-1 -2; -3] := QAC[-1 -2; 1] * conj(dom_map[2; 1]) * conj(QC[-3; 2])
@@ -131,11 +135,13 @@ function _vumpssvd_n(
                 copied[loc + 1] = AL2
                 new_state = InfiniteMPS(copied; alg.alg_gauge.tol, alg.alg_gauge.maxiter)
             finally
-                seen = IdDict{Any, Nothing}()
-                isnothing(new_state) || _collect_mps_data!(seen, new_state)
-                _collect_mps_data!(seen, state)
-                for t in (AL2, dom_map, QC, QAC, AC, V, S, AL1, nC2, nAC2, AC2)
-                    isnothing(t) || _free_tensor_dedup_gpu!(t, seen)
+                if _is_device_storage(TensorKit.storagetype(state))
+                    protected = _collect_assigned_mps_tensors!(Any[], state)
+                    isnothing(new_state) || _collect_assigned_mps_tensors!(protected, new_state)
+                    seen = IdDict{Any, Nothing}()
+                    for t in (AL2, dom_map, RC, QC, RAC, QAC, AC, V, S, AL1, nC2, nAC2, AC2)
+                        isnothing(t) || _free_non_aliasing_gpu_tensor_dedup!(t, (protected,), seen)
+                    end
                 end
             end
 
@@ -145,6 +151,7 @@ function _vumpssvd_n(
 
             if loc < L
                 if owns_cur_envs || mutate_envs_inplace
+                    cur_envs === envs && (envs_mutated = true)
                     cur_envs = _finish_changebonds_envs(
                         state, H, cur_envs, :reuse_inplace; alg.backend
                     )
@@ -173,8 +180,10 @@ function _vumpssvd_n(
         end
         return state, cur_envs
     catch
-        owns_cur_envs && _release_changebonds_envs!(cur_envs)
         state !== caller_state && _free_owned_mps!(state, caller_state)
+        if owns_cur_envs || (envs_mutated && cur_envs === envs)
+            _release_changebonds_envs!(cur_envs)
+        end
         rethrow()
     end
 end

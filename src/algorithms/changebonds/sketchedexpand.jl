@@ -188,18 +188,10 @@ function changebond!(
         ψ.AC[site + 1] = (nc, nar)
         return ψ
     finally
-        _free_if_owned!(nar_cat, nar, right, ARtt, ar_re)
-        _free_if_owned!(nal_pad, nal, nc, left)
-        _free_if_owned!(ar_re, nar, right)
-        _free_if_owned!(Y_tail, Y, ar_re, right)
-        _free_if_owned!(Y, ar_re, right)
-        _free_if_owned!(GL)
-        _free_if_owned!(R_q)
-        _free_if_owned!(Q)
-        _free_if_owned!(Ω, Q)
-        _free_if_owned!(ARtt, right, nar)
-        _free_if_owned!(C_al, left, nal, nc)
-        _free_if_owned!(AL, left, nal, nc)
+        _free_temps_gpu!(
+            (nar_cat, nal_pad, ar_re, Y_tail, Y, GL, R_q, Q, Ω, ARtt, C_al, AL),
+            (left, right, nal, nc, nar)
+        )
     end
 end
 function changebond!(
@@ -270,20 +262,10 @@ function changebond!(
         ψ.AC[site - 1] = (AL_exp, nc)
         return ψ
     finally
-        _free_if_owned!(Qr2, Qr2_front, nc)
-        _free_if_owned!(nc_pad, nc, Qr2, Qr2_front)
-        _free_if_owned!(right_tail, right, nc, Qr2, Qr2_front)
-        _free_if_owned!(Q, AL_exp, left)
-        _free_if_owned!(Y, Q, left)
-        _free_if_owned!(GR)
-        _free_if_owned!(Qr, Qr_o)
-        _free_if_owned!(Qr_o)
-        _free_if_owned!(L_q)
-        _free_if_owned!(Q_proj, Qr_o, L_q)
-        _free_if_owned!(Ω_raw)
-        _free_if_owned!(ARtt, rt_cp, right)
-        _free_if_owned!(L_ar, right)
-        _free_if_owned!(rt_cp, right)
+        _free_temps_gpu!(
+            (Qr2, nc_pad, right_tail, Q, Y, GR, Qr, Qr_o, L_q, Q_proj, Ω_raw, ARtt, L_ar, rt_cp),
+            (left, right, nc, Qr2_front, AL_exp)
+        )
     end
 end
 
@@ -311,7 +293,6 @@ function _sketch_left_2site(i::Int, ψ::InfiniteMPS, H::InfiniteMPOHamiltonian, 
     ARtt = nothing
     Ω_raw = nothing
     Q_proj = nothing
-    R_q = nothing
     Qr_o = nothing
     L_q = nothing
     Qr = nothing
@@ -339,18 +320,10 @@ function _sketch_left_2site(i::Int, ψ::InfiniteMPS, H::InfiniteMPOHamiltonian, 
         res = _sketched_orth(B, Vℓ, Vk, alg, :left)
         return res
     finally
-        _free_if_owned!(Y, res, AL_src)
-        _free_if_owned!(GR, res)
-        _free_if_owned!(Qr, Qr_o, res)
-        _free_if_owned!(Qr_o, res)
-        _free_if_owned!(L_q, res)
-        _free_if_owned!(Q_proj, Qr_o, L_q, res)
-        _free_if_owned!(Ω_raw, res)
-        _free_if_owned!(ARtt, rt_cp, right, res)
-        _free_if_owned!(L_ar, right, res)
-        _free_if_owned!(rt_cp, right, res)
-        _free_if_owned!(C_al, AL_src, res)
-        _free_if_owned!(AL, AL_src, res)
+        _free_temps_gpu!(
+            (Y, GR, Qr, Qr_o, L_q, Q_proj, Ω_raw, ARtt, L_ar, rt_cp, C_al, AL),
+            (res, AL_src, right)
+        )
     end
 end
 
@@ -389,17 +362,10 @@ function _sketch_right_2site(i::Int, ψ::InfiniteMPS, H::InfiniteMPOHamiltonian,
         res = _sketched_orth(B, Vℓ, Vk, alg, :right)
         return res
     finally
-        _free_if_owned!(Y_tail, Y, res, AR_src)
-        _free_if_owned!(Y, res, AR_src)
-        _free_if_owned!(GL, res)
-        _free_if_owned!(R_q, res)
-        _free_if_owned!(Q, res)
-        _free_if_owned!(Ω, Q, res)
-        _free_if_owned!(ARtt, rt_cp, AR_src, res)
-        _free_if_owned!(L_ar, AR_src, res)
-        _free_if_owned!(rt_cp, AR_src, res)
-        _free_if_owned!(C_al, left, res)
-        _free_if_owned!(AL, left, res)
+        _free_temps_gpu!(
+            (Y_tail, Y, GL, R_q, Q, Ω, ARtt, L_ar, rt_cp, C_al, AL),
+            (res, left, AR_src)
+        )
     end
 end
 
@@ -428,18 +394,13 @@ function _sketch_left_3s(i::Int, ψ::InfiniteMPS, H::InfiniteMPOHamiltonian, alg
         mpo_ac = MPO_AC_Hamiltonian(leftenv(envs, i, ψ), H[i], combiner, alg.backend, allocator)
         Y0 = mpo_ac * AL_src
         Y = Y0 * Ω
-        _free_if_owned!(Y0, Y, AL_src)
+        _free_non_aliasing_gpu_tensor!(Y0, Y, AL_src)
         Y0 = nothing
         B = project_complement!(Y, AL)
         res = _sketched_orth(B, Vℓ, Vk, alg, :left)
         return res
     finally
-        _free_if_owned!(Y, res, AL_src)
-        _free_if_owned!(Y0, Y, res, AL_src)
-        _free_if_owned!(Ω, res)
-        _free_if_owned!(combiner_raw, res)
-        _free_if_owned!(C_al, AL_src, res)
-        _free_if_owned!(AL, AL_src, res)
+        _free_temps_gpu!((Y, Y0, Ω, combiner_raw, C_al, AL), (res, AL_src))
     end
 end
 
@@ -473,23 +434,17 @@ function _sketch_right_3s(i::Int, ψ::InfiniteMPS, H::InfiniteMPOHamiltonian, al
         Y_raw = mpo_ac * AR_src
         Y_full = _transpose_tail(Y_raw)
         Y = adjoint(Ω_raw) * Y_full
-        _free_if_owned!(Y_full, Y, Y_raw, AR_src)
-        _free_if_owned!(Y_raw, Y, AR_src)
+        _free_temps_gpu!((Y_full, Y_raw), (Y, AR_src))
         Y_full = nothing
         Y_raw = nothing
         B = project_complement_right!(Y, ARtt)
         res = _sketched_orth(B, Vℓ, Vk, alg, :right)
         return res
     finally
-        _free_if_owned!(Y, res, AR_src)
-        _free_if_owned!(Y_full, Y, Y_raw, res, AR_src)
-        _free_if_owned!(Y_raw, Y, res, AR_src)
-        _free_if_owned!(Ω_raw, res)
-        _free_if_owned!(combiner_t, combiner, res)
-        _free_if_owned!(combiner, res)
-        _free_if_owned!(ARtt, rt_cp, AR_src, res)
-        _free_if_owned!(L_ar, AR_src, res)
-        _free_if_owned!(rt_cp, AR_src, res)
+        _free_temps_gpu!(
+            (Y, Y_full, Y_raw, Ω_raw, combiner_t, combiner, ARtt, L_ar, rt_cp),
+            (res, AR_src)
+        )
     end
 end
 
@@ -500,8 +455,7 @@ function _sketched_expand!(
         alg_gauge = Defaults.alg_gauge(; dynamic_tols = false),
         wrap::Bool = true,
         envs_policy::Symbol = :reuse_inplace,
-        invalidate_on_none::Bool = true,
-        shared_caller_envs = nothing
+        invalidate_on_none::Bool = true
     )
     style in (:three_s, :two_site) || throw(ArgumentError("Unknown SketchedExpand style $style (expected :three_s or :two_site)"))
     allocator = default_allocator(ψ, SerialScheduler())
@@ -514,7 +468,7 @@ function _sketched_expand!(
     return _two_pass_expand!(
         ψ, H, envs, propose_left, propose_right;
         noisefactor, alg_gauge, wrap, wrap_sweeps = wrap && style === :three_s,
-        alg.backend, allocator, envs_policy, invalidate_on_none, shared_caller_envs
+        alg.backend, allocator, envs_policy, invalidate_on_none
     )
 end
 
@@ -547,17 +501,15 @@ function changebonds(
             envs_policy = :reuse_inplace, invalidate_on_none = true, kwargs...
         )
     end
-    shared = (envs isa InfiniteEnvironments && envs.storage isa MemoryStorage) ? envs : nothing
     work_envs = _clone_envs_for_sweep(envs)
     inner_policy = envs_policy === :none ? :none : :reuse_inplace
     return try
         _sketched_expand!(
             copy(ψ), H, alg, work_envs;
-            envs_policy = inner_policy, invalidate_on_none = true,
-            shared_caller_envs = shared, kwargs...
+            envs_policy = inner_policy, invalidate_on_none = true, kwargs...
         )
     catch
-        _release_unshared_envs!(work_envs, shared)
+        _release_changebonds_envs!(work_envs)
         rethrow()
     end
 end
@@ -580,5 +532,15 @@ function changebonds!(
         ψ::InfiniteMPS, H::InfiniteMPOHamiltonian, alg::SketchedExpand, envs;
         envs_policy::Symbol = :reuse_inplace, kwargs...
     )
+    _validate_envs_policy(envs_policy)
+    if envs_policy === :build
+        work_envs = _clone_envs_for_sweep(envs)
+        return try
+            _sketched_expand!(ψ, H, alg, work_envs; envs_policy = :reuse_inplace, invalidate_on_none = true, kwargs...)
+        catch
+            _release_changebonds_envs!(work_envs)
+            rethrow()
+        end
+    end
     return _sketched_expand!(ψ, H, alg, envs; envs_policy, invalidate_on_none = true, kwargs...)
 end

@@ -79,15 +79,10 @@ function _optimal_expand_bond(ψ, H, envs, bond_idx, AL_i, AR_ip1, alg::OptimalE
         ar_new = Vᴴ * VR
         return al_new, ar_new
     finally
-        _free_if_owned!(Vᴴ, AL_i, AR_ip1, al_new, ar_new)
-        _free_if_owned!(U, AL_i, AR_ip1, al_new, ar_new, Vᴴ)
-        _free_if_owned!(S, AL_i, AR_ip1, al_new, ar_new, Vᴴ, U)
-        _free_if_owned!(intermediate, AL_i, AR_ip1, al_new, ar_new, Vᴴ, U, S)
-        _free_if_owned!(tmp, AL_i, AR_ip1, al_new, ar_new, Vᴴ, U, S, intermediate)
-        _free_if_owned!(VR, AL_i, AR_ip1, al_new, ar_new, Vᴴ, U, S, intermediate, tmp)
-        _free_if_owned!(AR_tail, AL_i, AR_ip1, al_new, ar_new, Vᴴ, U, S, intermediate, tmp, VR)
-        _free_if_owned!(VL, AL_i, AR_ip1, al_new, ar_new, Vᴴ, U, S, intermediate, tmp, VR, AR_tail)
-        _free_if_owned!(AC2, AL_i, AR_ip1, al_new, ar_new, Vᴴ, U, S, intermediate, tmp, VR, AR_tail, VL)
+        _free_temps_gpu!(
+            (Vᴴ, U, S, intermediate, tmp, VR, AR_tail, VL, AC2),
+            (AL_i, AR_ip1, al_new, ar_new)
+        )
     end
 end
 
@@ -288,7 +283,7 @@ function changebond!(
     return try
         expand_from_projection!(site, Val(:right), ψ, AC2, alg; normalize)
     finally
-        _free_if_owned!(AC2)
+        _free_non_aliasing_gpu_tensor!(AC2)
     end
 end
 function changebond!(
@@ -302,7 +297,7 @@ function changebond!(
     return try
         expand_from_projection!(site, Val(:left), ψ, AC2, alg; normalize)
     finally
-        _free_if_owned!(AC2)
+        _free_non_aliasing_gpu_tensor!(AC2)
     end
 end
 
@@ -361,18 +356,10 @@ function expand_from_projection!(
         ψ.AC[site + 1] = (nc, nar)
         return ψ
     finally
-        _free_if_owned!(nar_cat, nar, right, right_tail_view, ar_re)
-        _free_if_owned!(right_tail_view, right, nar)
-        _free_if_owned!(nal_pad, nal, nc, left)
-        _free_if_owned!(ar_re, nar, right)
-        _free_if_owned!(Vᴴ, ar_re, nar)
-        _free_if_owned!(S, Vᴴ)
-        _free_if_owned!(U, Vᴴ, S)
-        _free_if_owned!(g2, U, S, Vᴴ, tmp)
-        _free_if_owned!(tmp, AC2, NL)
-        _free_if_owned!(NR, right, right_tail)
-        _free_if_owned!(right_tail, right)
-        _free_if_owned!(NL, left)
+        _free_temps_gpu!(
+            (nar_cat, right_tail_view, nal_pad, ar_re, Vᴴ, S, U, g2, tmp, NR, right_tail, NL),
+            (left, right, AC2, nal, nc, nar)
+        )
     end
 end
 function expand_from_projection!(
@@ -423,18 +410,10 @@ function expand_from_projection!(
         ψ.AC[site - 1] = (AL_exp, nc)
         return ψ
     finally
-        _free_if_owned!(Qr, Qr_front, nc)
-        _free_if_owned!(nc_pad, nc, Qr, Qr_front)
-        _free_if_owned!(right_tail, right, nc, Qr, Qr_front)
-        _free_if_owned!(Q, AL_exp, left)
-        _free_if_owned!(Vᴴ, Q)
-        _free_if_owned!(S, Vᴴ)
-        _free_if_owned!(U, Q, Vᴴ, S)
-        _free_if_owned!(g2, U, S, Vᴴ, tmp)
-        _free_if_owned!(tmp, AC2, NL)
-        _free_if_owned!(NR, right, right_tail_cp)
-        _free_if_owned!(right_tail_cp, right)
-        _free_if_owned!(NL, left)
+        _free_temps_gpu!(
+            (Qr, nc_pad, right_tail, Q, Vᴴ, S, U, g2, tmp, NR, right_tail_cp, NL),
+            (left, right, AC2, nc, Qr_front, AL_exp)
+        )
     end
 end
 

@@ -373,10 +373,12 @@ changebonds
 For infinite and multiline states on a GPU, prefer the in-place `changebonds!` (default
 `envs_policy = :reuse_inplace`), which releases the old-bond-dimension environments before
 rebuilding the new ones, or pass `envs_policy = :none` to skip the trailing rebuild when the
-caller immediately recomputes environments (e.g. `find_groundstate(ψ, H, VUMPS())`). The
-non-mutating 4-argument `changebonds` keeps the caller's `envs` intact (`envs_policy = :build`),
-which requires holding both the old and new environments simultaneously unless `:reuse_inplace`
-or `:none` is passed.
+caller immediately recomputes environments (e.g. `find_groundstate(ψ, H, VUMPS())` without
+passing `envs`, or calling `recalculate!(envs, ψ, H, ψ)` first). The non-mutating 4-argument
+`changebonds` keeps the caller's `envs` intact (`envs_policy = :build`), which requires holding
+both the old and new environments simultaneously (and copies input environment slot tensors for
+two-pass methods [`SVD3SExpand`](@ref) and infinite [`SketchedExpand`](@ref) to preserve caller
+isolation) unless `:reuse_inplace` or `:none` is passed.
 
 All of these are controlled by a `trunc`, and the weight they discard is measured the same way as the `truncation_errors` of an [`AlgorithmInfo`](@ref).
 `changebonds` does not report it, since every algorithm has its own interpretation of the discarded singular values.

@@ -65,11 +65,10 @@ function changebonds!(ψ::InfiniteMPS, alg::RandExpand)
                 AL′[i] = al_new
                 AR′[i + 1] = ar_new
             finally
-                _free_if_owned!(XR, AL_i, AR_ip1, al_new, ar_new)
-                _free_if_owned!(XL, AL_i, AR_ip1, al_new, ar_new, XR)
-                _free_if_owned!(VR, AL_i, AR_ip1, al_new, ar_new, XR, XL)
-                _free_if_owned!(AR_tail, AL_i, AR_ip1, al_new, ar_new, XR, XL, VR)
-                _free_if_owned!(VL, AL_i, AR_ip1, al_new, ar_new, XR, XL, VR, AR_tail)
+                _free_temps_gpu!(
+                    (XR, XL, VR, AR_tail, VL),
+                    (AL_i, AR_ip1, al_new, ar_new)
+                )
             end
         end
 
@@ -176,19 +175,10 @@ function changebond!(
         ψ.AC[site + 1] = (nc, nar)
         return ψ
     finally
-        _free_if_owned!(nar_cat, nar, right, right_tail_view, ar_re)
-        _free_if_owned!(right_tail_view, right, nar)
-        _free_if_owned!(nal_pad, nal, nc, left)
-        _free_if_owned!(ar_re, nar, right)
-        _free_if_owned!(Vᴴ, ar_re, nar)
-        _free_if_owned!(S, Vᴴ)
-        _free_if_owned!(U, Vᴴ, S)
-        _free_if_owned!(g2, U, S, Vᴴ, tmp)
-        _free_if_owned!(tmp, ac2, NL)
-        _free_if_owned!(ac2)
-        _free_if_owned!(NR, right, right_tail)
-        _free_if_owned!(right_tail, right)
-        _free_if_owned!(NL, left)
+        _free_temps_gpu!(
+            (nar_cat, right_tail_view, nal_pad, ar_re, Vᴴ, S, U, g2, tmp, ac2, NR, right_tail, NL),
+            (left, right, nal, nc, nar)
+        )
     end
 end
 function changebond!(
@@ -244,19 +234,10 @@ function changebond!(
         ψ.AC[site - 1] = (AL_exp, nc)
         return ψ
     finally
-        _free_if_owned!(Qr, Qr_front, nc)
-        _free_if_owned!(rt_exp, nc, Qr, Qr_front)
-        _free_if_owned!(right_tail, right, nc, Qr, Qr_front)
-        _free_if_owned!(Q, AL_exp, left)
-        _free_if_owned!(Vᴴ, Q)
-        _free_if_owned!(S, Vᴴ)
-        _free_if_owned!(U, Q, Vᴴ, S)
-        _free_if_owned!(g2, U, S, Vᴴ, tmp)
-        _free_if_owned!(tmp, ac2, NL)
-        _free_if_owned!(ac2)
-        _free_if_owned!(NR, right, right_tail_cp)
-        _free_if_owned!(right_tail_cp, right)
-        _free_if_owned!(NL, left)
+        _free_temps_gpu!(
+            (Qr, rt_exp, right_tail, Q, Vᴴ, S, U, g2, tmp, ac2, NR, right_tail_cp, NL),
+            (left, right, nc, Qr_front, AL_exp)
+        )
     end
 end
 

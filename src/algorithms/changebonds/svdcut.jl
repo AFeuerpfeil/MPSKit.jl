@@ -126,58 +126,71 @@ function changebonds(ψ::InfiniteMPS, alg::SvdCut)
     copied = copy.(ψ.AL)
     ncr = ψ.C[1]
     owns_ncr = false
+    C₀ = nothing
+    newψ = nothing
+    try
+        for i in 1:length(ψ)
+            U = nothing
+            S_new = nothing
+            Vᴴ = nothing
+            old_left = nothing
+            old_right = nothing
+            old_right_t = nothing
+            new_left = nothing
+            new_right = nothing
+            prod_right = nothing
+            try
+                U, S_new, Vᴴ = svd_trunc(ψ.C[i]; trunc = alg.trunc, alg = alg.alg_svd)
+                old_ncr = ncr
+                was_owned = owns_ncr
+                ncr = S_new
+                owns_ncr = true
+                was_owned && _free_non_aliasing_gpu_tensor!(old_ncr, ψ.C[1], ncr)
 
-    for i in 1:length(ψ)
-        U = nothing
-        S_new = nothing
-        Vᴴ = nothing
-        old_left = nothing
-        old_right = nothing
-        old_right_t = nothing
-        new_left = nothing
-        new_right = nothing
-        prod_right = nothing
-        try
-            U, S_new, Vᴴ = svd_trunc(ψ.C[i]; trunc = alg.trunc, alg = alg.alg_svd)
-            old_ncr = ncr
-            was_owned = owns_ncr
-            ncr = S_new
-            owns_ncr = true
-            was_owned && _free_if_owned!(old_ncr, ψ.C[1], ncr)
+                old_left = copied[i]
+                new_left = old_left * U
+                copied[i] = new_left
 
-            old_left = copied[i]
-            new_left = old_left * U
-            copied[i] = new_left
+                old_right = copied[i + 1]
+                old_right_t = _transpose_tail(old_right)
+                prod_right = U' * old_right_t
+                new_right = _transpose_front(prod_right)
+                copied[i + 1] = new_right
+            finally
+                keep_l = copied[i]
+                keep_r = copied[i + 1]
+                _free_temps_gpu!(
+                    (prod_right, old_right_t, old_right, old_left, Vᴴ, U),
+                    (keep_l, keep_r, ncr, ψ.C[1])
+                )
+            end
+        end
 
-            old_right = copied[i + 1]
-            old_right_t = _transpose_tail(old_right)
-            prod_right = U' * old_right_t
-            new_right = _transpose_front(prod_right)
-            copied[i + 1] = new_right
-        finally
-            keep_l = copied[i]
-            keep_r = copied[i + 1]
-            _free_if_owned!(prod_right, keep_l, keep_r, old_right)
-            _free_if_owned!(old_right_t, old_right, keep_l, keep_r)
-            _free_if_owned!(old_right, keep_l, keep_r)
-            _free_if_owned!(old_left, keep_l, keep_r, old_right)
-            _free_if_owned!(Vᴴ, keep_l, keep_r, ncr)
-            _free_if_owned!(U, keep_l, keep_r, ncr, Vᴴ)
+        # make sure everything is full rank:
+        makefullrank!(copied)
+
+        # if the bond dimension is not changed, we can keep the same center, otherwise recompute
+        newψ = if space(ncr, 1) != space(copied[1], 1)
+            InfiniteMPS(copied)
+        else
+            C₀ = ncr isa TensorMap ? ncr : TensorMap(ncr)
+            InfiniteMPS(copied, C₀)
+        end
+        return normalize!(newψ)
+    finally
+        if _is_device_storage(TensorKit.storagetype(ψ))
+            protected = _collect_assigned_mps_tensors!(Any[], ψ)
+            isnothing(newψ) || _collect_assigned_mps_tensors!(protected, newψ)
+            seen = IdDict{Any, Nothing}()
+            _free_assigned_tensor_array!(parent(copied), (protected,), seen)
+            if owns_ncr
+                _free_non_aliasing_gpu_tensor_dedup!(ncr, (protected,), seen)
+            end
+            if !isnothing(C₀) && C₀ !== ncr
+                _free_non_aliasing_gpu_tensor_dedup!(C₀, (protected,), seen)
+            end
         end
     end
-
-    # make sure everything is full rank:
-    makefullrank!(copied)
-
-    # if the bond dimension is not changed, we can keep the same center, otherwise recompute
-    newψ = if space(ncr, 1) != space(copied[1], 1)
-        InfiniteMPS(copied)
-    else
-        C₀ = ncr isa TensorMap ? ncr : TensorMap(ncr)
-        InfiniteMPS(copied, C₀)
-    end
-    owns_ncr && _free_if_owned!(ncr, newψ.C...)
-    return normalize!(newψ)
 end
 
 function changebonds(ψ::AbstractFiniteMPS, H, alg::SvdCut, envs = nothing)

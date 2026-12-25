@@ -40,9 +40,12 @@ function changebonds(
     )
     _validate_envs_policy(envs_policy)
     if !_changebonds_uses_envs(alg.alg2)
+        if envs_policy === :reuse_inplace
+            state1, envs = changebonds!(copy(state), H, alg.alg1, envs; envs_policy = :none)
+            return changebonds(state1, H, alg.alg2, envs; envs_policy = :reuse_inplace)
+        end
         state1, envs1 = changebonds(state, H, alg.alg1, envs; envs_policy = :none)
-        next_envs = envs_policy === :reuse_inplace ? envs : envs1
-        return changebonds(state1, H, alg.alg2, next_envs; envs_policy)
+        return changebonds(state1, H, alg.alg2, envs1; envs_policy)
     end
     p1 = envs_policy === :reuse_inplace ? :reuse_inplace : :build
     state1, envs1 = changebonds(state, H, alg.alg1, envs; envs_policy = p1)
