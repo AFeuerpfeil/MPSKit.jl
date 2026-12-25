@@ -141,87 +141,10 @@ function prepare_operator!!(H::JordanMPO_AC_Hamiltonian{O1, O2, O3}) where {O1, 
     )
 end
 
-# --- begin m9 eager-free helpers: also defined in eager_free.jl (m9); dedupe at merge ---
-@inline function _arrays_may_alias(a::DenseArray, b::DenseArray)::Bool
-    a === b && return true
-    (isempty(a) || isempty(b)) && return false
-    pa = UInt(pointer(a))
-    pb = UInt(pointer(b))
-    ea = pa + UInt(length(a)) * UInt(sizeof(eltype(a)))
-    eb = pb + UInt(length(b)) * UInt(sizeof(eltype(b)))
-    return (pa < eb) & (pb < ea)
-end
-@inline function _arrays_may_alias(a::AbstractArray, b::AbstractArray)::Bool
-    a === b && return true
-    pa = parent(a)
-    pb = parent(b)
-    (pa === a && pb === b) && return true
-    return _arrays_may_alias(pa, pb)
-end
+# also defined in eager_free.jl (m9); dedupe at merge
+_free_prepared!(op, keep...) = nothing
 
-@inline _eager_free_leaves(t::BlockTensorMap) = parent(t)
-@inline _eager_free_leaves(t::SparseBlockTensorMap) = nonzero_values(t)
-
-@inline _may_alias_tensor(container, target)::Bool = container === target ? true : true
-@inline _may_alias_tensor(::Nothing, ::Any)::Bool = false
-@inline _may_alias_tensor(::Missing, ::Any)::Bool = false
-@inline _may_alias_tensor(::Number, ::Any)::Bool = false
-@inline _may_alias_tensor(::Symbol, ::Any)::Bool = false
-@inline _may_alias_tensor(a::AbstractArray{<:Number}, target::TensorMap)::Bool =
-    _arrays_may_alias(a, target.data)
-@inline function _may_alias_tensor(a::AbstractArray{<:Number}, target::AbstractBlockTensorMap)::Bool
-    for b in _eager_free_leaves(target)
-        _may_alias_tensor(a, b) && return true
-    end
-    return false
-end
-@inline _may_alias_tensor(t::TensorMap, target::TensorMap)::Bool =
-    t === target || _arrays_may_alias(t.data, target.data)
-@inline function _may_alias_tensor(t::TensorMap, target::AbstractBlockTensorMap)::Bool
-    for b in _eager_free_leaves(target)
-        _may_alias_tensor(t, b) && return true
-    end
-    return false
-end
-@inline _may_alias_tensor(t::TensorKit.AdjointTensorMap, target)::Bool =
-    _may_alias_tensor(parent(t), target)
-@inline function _may_alias_tensor(t::BlockTensorMap, target)::Bool
-    for b in parent(t)
-        _may_alias_tensor(b, target) && return true
-    end
-    return false
-end
-@inline function _may_alias_tensor(t::SparseBlockTensorMap, target)::Bool
-    for b in nonzero_values(t)
-        _may_alias_tensor(b, target) && return true
-    end
-    return false
-end
-@inline function _may_alias_tensor(t::Tuple, target)::Bool
-    for x in t
-        _may_alias_tensor(x, target) && return true
-    end
-    return false
-end
-@inline function _may_alias_tensor(v::AbstractVector, target)::Bool
-    for i in eachindex(v)
-        if isassigned(v, i)
-            _may_alias_tensor(@inbounds(v[i]), target) && return true
-        end
-    end
-    return false
-end
-@inline _may_alias_tensor(s::DiagonalTensorMap, target)::Bool = _may_alias_tensor(s.data, target)
-@inline _may_alias_tensor(t::TensorMap, target::DiagonalTensorMap)::Bool = _may_alias_tensor(t, target.data)
-@inline _may_alias_tensor(s::DiagonalTensorMap, target::DiagonalTensorMap)::Bool =
-    s === target || _may_alias_tensor(s.data, target.data)
-@inline _may_alias_tensor(t::TensorMap, target::AbstractArray{<:Number})::Bool =
-    _arrays_may_alias(t.data, target)
-@inline _may_alias_tensor(a::AbstractArray{<:Number}, target::AbstractArray{<:Number})::Bool =
-    _arrays_may_alias(a, target)
-@inline _may_alias_tensor(::AbstractBlockTensorMap, ::DiagonalTensorMap)::Bool = false
-
-@inline function _free_scratch_output!(t, allocator)
+@inline function _free_jordan_boundary_tmp!(t, allocator)
     _is_device_storage(storagetype(t)) || return nothing
     if allocator isa DefaultAllocator
         _free_temp_gpu_tensor!(t)
@@ -231,44 +154,32 @@ end
     return nothing
 end
 
-_free_prepared!(op, keep...) = nothing
-
-function _free_prepared_precomputed!(op, free_lr::Bool, keep...)
-    _is_device_storage(storagetype(op.leftenv_fused)) || return nothing
-    lf, rf = op.leftenv_fused, op.rightenv_fused
-    l, r = op.leftenv, op.rightenv
-    (_may_alias_tensor(l, lf) || _may_alias_tensor(r, lf) || _may_alias_tensor(keep, lf)) ||
-        _free_temp_gpu_tensor!(lf)
-    (_may_alias_tensor(l, rf) || _may_alias_tensor(r, rf) ||
-        _may_alias_tensor(lf, rf) || _may_alias_tensor(keep, rf)) ||
-        _free_temp_gpu_tensor!(rf)
-    if free_lr
-        (_may_alias_tensor(r, l) || _may_alias_tensor(keep, l)) || _free_temp_gpu_tensor!(l)
-        _may_alias_tensor(keep, r) || _free_temp_gpu_tensor!(r)
-    end
-    return nothing
-end
-# --- end m9 eager-free helpers: also defined in eager_free.jl (m9); dedupe at merge ---
-
 # Release exclusively owned device tensors built for a one-shot `JordanMPO_AC_Hamiltonian`
 # (`B`, `C`, `_C_perm`, and the prepared bulk `PrecomputedACDerivative` `A`).
 # Never frees `D` (owned by the MPO), `I`/`E`/`GL_I`/`GR_E` (slices of `envs`), or anything
 # aliasing `keep...` (including `H.A.rightenv` when Rank-6 reuses `only(GR)` from `envs.GRs`).
-# No-op on CPU.
+# Uses the canonical freed-safe `_free_non_aliasing_gpu_tensor!` / `_any_aliases_data` from
+# `src/utility/allocator.jl`. No-op on CPU.
 function _free_prepared!(H::JordanMPO_AC_Hamiltonian, keep...)
-    env_slices = (H.D, H.I, H.E, H.GL_I, H.GR_E, keep...)
+    protected = (H.D, H.I, H.E, H.GL_I, H.GR_E, keep...)
     if !ismissing(H.A) && H.A isa PrecomputedDerivative
-        _free_prepared_precomputed!(H.A, true, env_slices)
+        lf, rf = H.A.leftenv_fused, H.A.rightenv_fused
+        l, r = H.A.leftenv, H.A.rightenv
+        if _is_device_storage(storagetype(lf))
+            _free_non_aliasing_gpu_tensor!(lf, l, r, protected...)
+            _free_non_aliasing_gpu_tensor!(rf, l, r, lf, protected...)
+            _free_non_aliasing_gpu_tensor!(l, r, protected...)
+            _free_non_aliasing_gpu_tensor!(r, protected...)
+        end
     end
     if !ismissing(H._C_perm) && _is_device_storage(storagetype(H._C_perm))
-        (_may_alias_tensor(H.C, H._C_perm) || _may_alias_tensor(env_slices, H._C_perm)) ||
-            _free_temp_gpu_tensor!(H._C_perm)
+        _free_non_aliasing_gpu_tensor!(H._C_perm, H.C, protected...)
     end
     if !ismissing(H.C) && _is_device_storage(storagetype(H.C))
-        _may_alias_tensor(env_slices, H.C) || _free_temp_gpu_tensor!(H.C)
+        _free_non_aliasing_gpu_tensor!(H.C, protected...)
     end
     if !ismissing(H.B) && _is_device_storage(storagetype(H.B))
-        _may_alias_tensor(env_slices, H.B) || _free_temp_gpu_tensor!(H.B)
+        _free_non_aliasing_gpu_tensor!(H.B, protected...)
     end
     return nothing
 end
@@ -606,9 +517,9 @@ function _jordan_apply_bosonic(H::JordanMPO_AC_Hamiltonian, x::MPSTensor, out)
         return y
     finally
         # `xL`, `xR`, `xLR` are exclusively owned boundary-applied temporaries when distinct from `x`.
-        (xLR === xL || xLR === x) || _free_scratch_output!(xLR, allocator)
-        xL === x || _free_scratch_output!(xL, allocator)
-        xR === x || _free_scratch_output!(xR, allocator)
+        (xLR === xL || xLR === x) || _free_jordan_boundary_tmp!(xLR, allocator)
+        xL === x || _free_jordan_boundary_tmp!(xL, allocator)
+        xR === x || _free_jordan_boundary_tmp!(xR, allocator)
     end
 end
 
@@ -633,9 +544,9 @@ function _jordan_apply_planar(H::JordanMPO_AC_Hamiltonian, x::MPSTensor, out)
         ismissing(B) || _jordan_ac_B_planar!(y, xR, B, backend, allocator)
         return y
     finally
-        (xLR === xL || xLR === x) || _free_scratch_output!(xLR, allocator)
-        xL === x || _free_scratch_output!(xL, allocator)
-        xR === x || _free_scratch_output!(xR, allocator)
+        (xLR === xL || xLR === x) || _free_jordan_boundary_tmp!(xLR, allocator)
+        xL === x || _free_jordan_boundary_tmp!(xL, allocator)
+        xR === x || _free_jordan_boundary_tmp!(xR, allocator)
     end
 end
 
@@ -765,9 +676,9 @@ function _jordan_apply_bosonic(H::JordanMPO_AC2_Hamiltonian, x::MPOTensor, out)
         return y
     finally
         # `xL`, `xR`, `xLR` are exclusively owned boundary-applied temporaries when distinct from `x`.
-        (xLR === xL || xLR === x) || _free_scratch_output!(xLR, allocator)
-        xL === x || _free_scratch_output!(xL, allocator)
-        xR === x || _free_scratch_output!(xR, allocator)
+        (xLR === xL || xLR === x) || _free_jordan_boundary_tmp!(xLR, allocator)
+        xL === x || _free_jordan_boundary_tmp!(xL, allocator)
+        xR === x || _free_jordan_boundary_tmp!(xR, allocator)
     end
 end
 
@@ -796,9 +707,9 @@ function _jordan_apply_planar(H::JordanMPO_AC2_Hamiltonian, x::MPOTensor, out)
         ismissing(EE) || _jordan_ac2_EE_planar!(y, xR, EE, backend, allocator)
         return y
     finally
-        (xLR === xL || xLR === x) || _free_scratch_output!(xLR, allocator)
-        xL === x || _free_scratch_output!(xL, allocator)
-        xR === x || _free_scratch_output!(xR, allocator)
+        (xLR === xL || xLR === x) || _free_jordan_boundary_tmp!(xLR, allocator)
+        xL === x || _free_jordan_boundary_tmp!(xL, allocator)
+        xR === x || _free_jordan_boundary_tmp!(xR, allocator)
     end
 end
 
