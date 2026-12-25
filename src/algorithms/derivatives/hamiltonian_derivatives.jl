@@ -141,9 +141,6 @@ function prepare_operator!!(H::JordanMPO_AC_Hamiltonian{O1, O2, O3}) where {O1, 
     )
 end
 
-# also defined in eager_free.jl (m9); dedupe at merge
-_free_prepared!(op, keep...) = nothing
-
 @inline function _free_jordan_boundary_tmp!(t, allocator)
     _is_device_storage(storagetype(t)) || return nothing
     if allocator isa DefaultAllocator
@@ -157,32 +154,27 @@ end
 # Release exclusively owned device tensors built for a one-shot `JordanMPO_AC_Hamiltonian`
 # (`B`, `C`, `_C_perm`, and the prepared bulk `PrecomputedACDerivative` `A`).
 # Never frees `D` (owned by the MPO), `I`/`E`/`GL_I`/`GR_E` (slices of `envs`), or anything
-# aliasing `keep...` (including `H.A.rightenv` when Rank-6 reuses `only(GR)` from `envs.GRs`).
-# Uses the canonical freed-safe `_free_non_aliasing_gpu_tensor!` / `_any_aliases_data` from
-# `src/utility/allocator.jl`. No-op on CPU.
-function _free_prepared!(H::JordanMPO_AC_Hamiltonian, keep...)
+# aliasing `keep...` (including `H.A.rightenv` when Rank-6 reuses `only(GR)` from `envs.GRs`,
+# or `leftenv`/`rightenv` when `free_lr == false`, e.g. `HostEnvStorage` in VUMPS).
+# Uses the canonical freed-safe helpers from `src/utility/eager_free.jl` / `allocator.jl`.
+# No-op on CPU.
+function _free_prepared!(H::JordanMPO_AC_Hamiltonian, free_lr::Bool, keep...)
     protected = (H.D, H.I, H.E, H.GL_I, H.GR_E, keep...)
     if !ismissing(H.A) && H.A isa PrecomputedDerivative
-        lf, rf = H.A.leftenv_fused, H.A.rightenv_fused
-        l, r = H.A.leftenv, H.A.rightenv
-        if _is_device_storage(storagetype(lf))
-            _free_non_aliasing_gpu_tensor!(lf, l, r, protected...)
-            _free_non_aliasing_gpu_tensor!(rf, l, r, lf, protected...)
-            _free_non_aliasing_gpu_tensor!(l, r, protected...)
-            _free_non_aliasing_gpu_tensor!(r, protected...)
-        end
+        _free_prepared_precomputed!(H.A, free_lr, protected...)
     end
-    if !ismissing(H._C_perm) && _is_device_storage(storagetype(H._C_perm))
-        _free_non_aliasing_gpu_tensor!(H._C_perm, H.C, protected...)
+    if !ismissing(H._C_perm) && _is_device_tensor(H._C_perm)
+        _free_gpu_if_unaliased!(H._C_perm, H.C, protected...)
     end
-    if !ismissing(H.C) && _is_device_storage(storagetype(H.C))
-        _free_non_aliasing_gpu_tensor!(H.C, protected...)
+    if !ismissing(H.C) && _is_device_tensor(H.C)
+        _free_gpu_if_unaliased!(H.C, protected...)
     end
-    if !ismissing(H.B) && _is_device_storage(storagetype(H.B))
-        _free_non_aliasing_gpu_tensor!(H.B, protected...)
+    if !ismissing(H.B) && _is_device_tensor(H.B)
+        _free_gpu_if_unaliased!(H.B, protected...)
     end
     return nothing
 end
+_free_prepared!(H::JordanMPO_AC_Hamiltonian, keep...) = _free_prepared!(H, false, keep...)
 
 
 # Two site derivative

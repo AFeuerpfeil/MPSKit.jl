@@ -101,3 +101,12 @@ end
         @test_throws ArgumentError _prepare_vram_fraction()
     end
 end
+
+@testset "No method ambiguities in _free_prepared! and _may_alias_conservative" begin
+    ambs = Test.detect_ambiguities(MPSKit)
+    relevant = filter(ambs) do (m1, m2)
+        m1.name in (:_free_prepared!, :_may_alias_conservative) ||
+            m2.name in (:_free_prepared!, :_may_alias_conservative)
+    end
+    @test isempty(relevant)
+end

@@ -258,6 +258,11 @@ function PrecomputedDerivative{T, S, M, N₁, N₂, N₃, N₄, B, A}(
         leftenv, rightenv, backend, allocator
     )
 end
+
+function _free_prepared!(op::PrecomputedDerivative, free_lr::Bool, keep...)
+    return _free_prepared_precomputed!(op, free_lr, keep...)
+end
+_free_prepared!(op::PrecomputedDerivative, keep...) = _free_prepared!(op, false, keep...)
 function PrecomputedDerivative(L::AbstractTensorMap, R::AbstractTensorMap, backend, allocator)
     return precomputed_type(typeof(L), typeof(R), typeof(backend), typeof(allocator))(L, R, backend, allocator)
 end
