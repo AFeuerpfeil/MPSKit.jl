@@ -1,7 +1,7 @@
 @doc """
     changebonds(ψ::AbstractMPS, H, alg, [envs]; envs_policy = :build, kwargs...) -> ψ′, envs′
     changebonds(ψ::AbstractMPS, alg) -> ψ′
-    changebonds!(ψ::AbstractMPS, H, alg, [envs]; envs_policy = :reuse_inplace, kwargs...) -> ψ, envs′
+    changebonds!(ψ::AbstractMPS, H, alg, envs; envs_policy = :reuse_inplace, kwargs...) -> ψ, envs′
 
 Change the bond dimension of `ψ` using the algorithm `alg`, and return the new `ψ` and the new `envs`.
 For `InfiniteMPS` and `MultilineMPS`, `changebonds` with an explicit `envs` leaves both `ψ` and
@@ -271,9 +271,14 @@ function _finish_changebonds_envs(
     elseif envs_policy === :reuse_inplace && !isnothing(envs)
         _check_reuse_inplace_supported(envs)
         _release_changebonds_envs!(envs)
-        return isnothing(backend) ?
-            recalculate!(envs, newψ, H, newψ, DefaultAlgorithm()) :
-            recalculate!(envs, newψ, H, newψ, DefaultAlgorithm(); backend)
+        return try
+            isnothing(backend) ?
+                recalculate!(envs, newψ, H, newψ, DefaultAlgorithm()) :
+                recalculate!(envs, newψ, H, newψ, DefaultAlgorithm(); backend)
+        catch
+            _release_changebonds_envs!(envs)
+            rethrow()
+        end
     else
         isnothing(envs) || _clear_env_dev_caches!(envs)
         storage = environment_storage(envs)

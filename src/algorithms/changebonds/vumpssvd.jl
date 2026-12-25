@@ -43,6 +43,7 @@ function _vumpssvd_1(
     # exception guarantee: on throw, `envs` is cleanly released and must be recalculated).
     storage = environment_storage(envs)
     if mutate_envs_inplace
+        envs_policy === :reuse_inplace && _check_reuse_inplace_supported(envs)
         _release_changebonds_envs!(envs)
     else
         isnothing(envs) || _clear_env_dev_caches!(envs)
@@ -198,12 +199,16 @@ function changebonds(state::InfiniteMPS, H, alg::VUMPSSvdCut; envs_policy::Symbo
         )
     end
     tmp_envs = environments(state, H, state; storage = MemoryStorage(), alg.backend)
-    inner_policy = envs_policy === :build ? :reuse_inplace : envs_policy
+    inner_policy = envs_policy === :build ?
+        (tmp_envs isa LazyLincoCache ? :build : :reuse_inplace) : envs_policy
+    mutate_tmp = (inner_policy !== :build)
     return try
-        _vumpssvd_n(
+        new_state, envs′ = _vumpssvd_n(
             state, H, alg, tmp_envs, inner_policy;
-            mutate_envs_inplace = true, invalidate_on_none = true
+            mutate_envs_inplace = mutate_tmp, invalidate_on_none = true
         )
+        envs′ !== tmp_envs && _release_changebonds_envs!(tmp_envs)
+        new_state, envs′
     catch
         _release_changebonds_envs!(tmp_envs)
         rethrow()

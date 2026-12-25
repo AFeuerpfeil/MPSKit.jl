@@ -617,6 +617,7 @@ end
 end
 
 struct _M12BoomTrunc <: MPSKit.TruncationStrategy end
+struct _M12BoomBackend <: MPSKit.AbstractBackend end
 
 @testset "M12 envs_policy and infinite changebonds!" begin
     function _check_envs_match(ψ, H, envs, ref; atol = 1.0e-12)
@@ -810,9 +811,14 @@ struct _M12BoomTrunc <: MPSKit.TruncationStrategy end
                 (SketchedExpand(; trunc = truncrank(2)), (; style = :three_s)),
                 (SketchedExpand(; trunc = truncrank(2)), (; style = :two_site)),
             )
+            gl_ids = copy(parent(envs₀.GLs))
+            gr_ids = copy(parent(envs₀.GRs))
             Random.seed!(940)
             ψ_b, envs_b = changebonds(ψ₀, H, alg, envs₀; kw...)
             @test envs_b !== envs₀
+            for i in 1:length(ψ₀)
+                @test envs₀.GLs[i] === gl_ids[i] && envs₀.GRs[i] === gr_ids[i]
+            end
             @test sum(expectation_value(ψ₀, H, envs₀)) ≈ E₀ atol = 1.0e-12
             @test sum(expectation_value(ψ_b, H, envs_b)) ≈ sum(expectation_value(ψ_b, H)) atol = 1.0e-8
 
@@ -931,6 +937,24 @@ struct _M12BoomTrunc <: MPSKit.TruncationStrategy end
             recalculate!(envs_n, ψ_n, H, ψ_n)
             @test sum(expectation_value(ψ_n, H, envs_n)) ≈ sum(expectation_value(ψ_n, H)) atol = 1.0e-10
         end
+
+        # SVD3SExpand & SketchedExpand with DiskStorage and HostEnvStorage
+        for storage in (MPSKit.DiskStorage(), MPSKit.HostEnvStorage(MPSKit.MemoryStorage()))
+            for alg2 in (SVD3SExpand(; add_rank = 2), SketchedExpand(; trunc = truncrank(2)))
+                es = environments(ψ₀, H, ψ₀; storage = MPSKit.owned_storage(storage))
+                Es = sum(expectation_value(ψ₀, H, es))
+                ψs, es_b = changebonds(ψ₀, H, alg2, es)
+                @test es_b !== es && sum(expectation_value(ψ₀, H, es)) ≈ Es atol = 1.0e-12
+                @test sum(expectation_value(ψs, H, es_b)) ≈ sum(expectation_value(ψs, H)) atol = 1.0e-8
+            end
+        end
+
+        # Exception safety: mid-solve throw inside _finish_changebonds_envs leaves envs released
+        envs_mid = environments(ψ₀, H, ψ₀; storage = MPSKit.MemoryStorage())
+        @test_throws Exception MPSKit._finish_changebonds_envs(
+            ψ₀, H, envs_mid, :reuse_inplace; backend = _M12BoomBackend()
+        )
+        @test isempty(envs_mid.GLs) && !MPSKit.issamespace(envs_mid, ψ₀, H, ψ₀)
 
         # LazyLincoCache rejects :reuse_inplace BEFORE releasing envs
         H_lc = MPSKit.LinearCombination((H,), (1.0,))

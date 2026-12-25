@@ -161,7 +161,7 @@ function changebonds(ψ::InfiniteMPS, alg::SvdCut)
                 keep_r = copied[i + 1]
                 _free_temps_gpu!(
                     (prod_right, old_right_t, old_right, old_left, Vᴴ, U),
-                    (keep_l, keep_r, ncr, ψ.C[1])
+                    (keep_l, keep_r, ncr, ψ.C[1], ψ.C[i])
                 )
             end
         end
@@ -209,6 +209,7 @@ function changebonds!(
         envs_policy::Symbol = :reuse_inplace
     )
     _validate_envs_policy(envs_policy)
+    envs_policy === :reuse_inplace && _check_reuse_inplace_supported(envs)
     newψ = changebonds(ψ, alg)
     _assign_mps_tensors!(ψ, newψ)
     envs = _finish_changebonds_envs(ψ, H, envs, envs_policy; invalidate_on_none = true)

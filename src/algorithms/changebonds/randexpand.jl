@@ -100,6 +100,7 @@ end
 
 function changebonds!(ψ, H, alg::RandExpand, envs; envs_policy::Symbol = :reuse_inplace)
     _validate_envs_policy(envs_policy)
+    envs_policy === :reuse_inplace && _check_reuse_inplace_supported(envs)
     ψ = changebonds!(ψ, alg)
     envs = _finish_changebonds_envs(ψ, H, envs, envs_policy; invalidate_on_none = true)
     return ψ, envs

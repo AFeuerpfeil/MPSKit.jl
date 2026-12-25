@@ -50,7 +50,8 @@ function changebonds(
     end
     p1 = envs_policy === :reuse_inplace ? :reuse_inplace : :build
     state1, envs1 = changebonds(state, H, alg.alg1, envs; envs_policy = p1)
-    p2 = envs_policy === :build ? :reuse_inplace : envs_policy
+    p2 = envs_policy === :build ?
+        (envs1 isa LazyLincoCache ? :build : :reuse_inplace) : envs_policy
     return try
         state2, envs2 = changebonds(state1, H, alg.alg2, envs1; envs_policy = p2)
         envs1 !== envs && envs1 !== envs2 && _release_changebonds_envs!(envs1)
@@ -70,9 +71,12 @@ function changebonds(
         return changebonds(state1, H, alg.alg2; envs_policy)
     end
     tmp_envs = algorithm_environments(state, H, state)
-    inner_policy = envs_policy === :build ? :reuse_inplace : envs_policy
+    inner_policy = envs_policy === :build ?
+        (tmp_envs isa LazyLincoCache ? :build : :reuse_inplace) : envs_policy
     return try
-        changebonds!(copy(state), H, alg, tmp_envs; envs_policy = inner_policy)
+        new_state, envs′ = changebonds!(copy(state), H, alg, tmp_envs; envs_policy = inner_policy)
+        envs′ !== tmp_envs && _release_changebonds_envs!(tmp_envs)
+        new_state, envs′
     catch
         _release_changebonds_envs!(tmp_envs)
         rethrow()
