@@ -69,10 +69,22 @@ end
 # Avoid leaking derived `view`/`reshape` `DataRef`s when initializing GPU `TensorMap`s:
 # `blocks(a)` creates two derived `CuArray` wrappers per block (`view` + `reshape`), pinning
 # the entire underlying `Managed` buffer until GC and defeating deterministic `_free_temp_qp_xs!`.
+# Preserve exact per-block semantics (so callers passing shape/block-aware `dfun` remain valid)
+# while explicitly releasing both derived wrappers after each block finishes.
 function MPSKit.fill_data!(a::TensorMap{<:Any, <:Any, <:Any, <:Any, <:CuVector}, dfun)
     d = a.data
     isempty(d) && return a
-    map!(x -> dfun(typeof(x)), d, d)
+    for (sz, r) in values(TensorKit.blockstructure(space(a)))
+        isempty(r) && continue
+        v1 = view(d, r)
+        v2 = reshape(v1, sz)
+        try
+            map!(x -> dfun(typeof(x)), v2, v2)
+        finally
+            _safe_unsafe_free!(v2)
+            _safe_unsafe_free!(v1)
+        end
+    end
     return a
 end
 # Free the variational `Xs` buffers of an OWNED `CuVector`-backed `QP` deterministically.
