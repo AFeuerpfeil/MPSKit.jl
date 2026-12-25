@@ -51,7 +51,6 @@ default_allocator(::Type, ::Scheduler) = DefaultAllocator()
     _is_device_storage(storagetype(x)) ? SerialScheduler() : scheduler
 @inline _release_allocator!(alloc) = nothing
 @inline _free_temp_gpu_tensor!(x) = nothing
-<<<<<<< HEAD
 @inline _is_freed(x) = false
 const _WrappedArray = Union{
     SubArray, Base.ReshapedArray, Base.ReinterpretArray, PermutedDimsArray,
