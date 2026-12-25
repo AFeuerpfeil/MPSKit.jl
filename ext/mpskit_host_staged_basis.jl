@@ -32,6 +32,11 @@ end
 # laid out contiguously from `first_vec`'s byte offset, so we build a single refcounted
 # `CuArray{T, 1}(copy(first_vec.data), (total,); first_vec.maxsize, first_vec.offset)`
 # (matching `GPUArrays.derive` in `CUDACore/src/array.jl`; zero-copy, GC-safe).
+# Refcount semantics: the returned `CuVector` ALWAYS holds its own independent `copy(first_vec.data)`
+# `DataRef` (even for 1-site QPs where `length(first_vec) == total`), incrementing `rc.count[]` by 1.
+# Consumers (e.g. `CUDA.unsafe_free!(f)` or GC finalization of `f`) safely decrement `rc.count[]`
+# without prematurely freeing `qp.Xs`, and conversely `_free_temp_qp_xs!(qp)` only releases the
+# site views' `DataRef`s so a live `flatstorage` span remains valid until it is itself released.
 function MPSKit._qp_wrap_contiguous_flat(
         first_vec::CuVector{T, M}, total::Int, Xs
     ) where {T, M}
@@ -50,16 +55,67 @@ function MPSKit._qp_wrap_contiguous_flat(
     return nothing
 end
 
+# Explicit ownership registry for contiguous GPU QP packs created by `_qp_pack_contiguous_xs`.
+# Maps each owned pack's mutable `CUDA.DataRef.rc` (`GPUArrays.RefCounted`) weakly (`WeakKeyDict`)
+# so entries vanish automatically when GC collects the pack without leaking memory.
+# Guarded by `_OWNED_QP_PACKS_LOCK` for thread-safe registration/unregistration.
+# Borrowed views (`StridedBasis` columns, `HostStagedBasis` stage-ring slots, `HostStagedBasis.proto`)
+# are never registered (or are explicitly unregistered), so `_free_temp_qp_xs!` never infers
+# ownership from buffer geometry alone.
+const _OWNED_QP_PACKS_LOCK = ReentrantLock()
+const _OWNED_QP_PACKS = WeakKeyDict{Any, Nothing}()
+
+function _register_owned_qp_rc!(rc)
+    @lock _OWNED_QP_PACKS_LOCK begin
+        _OWNED_QP_PACKS[rc] = nothing
+    end
+    return nothing
+end
+
+function _unregister_owned_qp_rc!(rc)::Bool
+    return @lock _OWNED_QP_PACKS_LOCK begin
+        if haskey(_OWNED_QP_PACKS, rc)
+            delete!(_OWNED_QP_PACKS, rc)
+            true
+        else
+            false
+        end
+    end
+end
+
+function _unregister_qp_pack_ownership!(v)
+    qp = v isa GPUKrylovQPVec ? v.qp : v
+    qp isa MPSKit.QP || return nothing
+    @inbounds for x in qp.Xs
+        x isa TensorMap || continue
+        d = x.data
+        if d isa CuVector && !isempty(d) && !d.data.freed
+            _unregister_owned_qp_rc!(d.data.rc)
+        end
+    end
+    return nothing
+end
+
 # GPU-safe zero-copy contiguous slicing of a `CuVector`: `CuArray{T, 1}(copy(buf.data), ...)`
 # increments the `DataRef` refcount and computes byte offset `buf.offset + (off - 1) * sizeof(T)`.
 function MPSKit._qp_slice_buf_owned(buf::CuVector{T, M}, ::Nothing, off::Int, n::Int) where {T, M}
     n == 0 && return CuVector{T, M}(undef, 0)
     return CuArray{T, 1}(copy(buf.data), (n,); buf.maxsize, offset = buf.offset + (off - 1) * sizeof(T))
 end
+
+function MPSKit._qp_register_owned_pack!(buf::CuVector)
+    if !isempty(buf) && !buf.data.freed
+        _register_owned_qp_rc!(buf.data.rc)
+    end
+    return nothing
+end
+
 # Release `buf`'s own `DataRef` handle after slicing (non-empty `buf` only; empty `buf` has no
 # live per-site views sharing its ref, and `total == 0` callers may still inspect length(buf) == 0).
 # Each non-empty site view holds its own `copy(buf.data)` refcount, so the underlying CUDA
 # `Managed` buffer remains alive until all site views (and any `flatstorage` span) are freed.
+# Note: after this call, the second return value `buf` of `_qp_pack_contiguous_xs` is already
+# released (`buf.data.freed == true`) on GPU and must not be dereferenced by callers.
 function MPSKit._qp_release_pack_buf!(buf::CuVector)
     isempty(buf) || _safe_unsafe_free!(buf)
     return nothing
@@ -68,33 +124,44 @@ end
 # Avoid leaking derived `view`/`reshape` `DataRef`s when initializing GPU `TensorMap`s:
 # `blocks(a)` creates two derived `CuArray` wrappers per block (`view` + `reshape`), pinning
 # the entire underlying `Managed` buffer until GC and defeating deterministic `_free_temp_qp_xs!`.
-# Preserve exact per-block semantics (so callers passing shape/block-aware `dfun` remain valid)
+# Preserve exact per-block element-wise initialization order matching the generic CPU path
 # while explicitly releasing both derived wrappers after each block finishes.
 function MPSKit._fill_data_storage!(d::CuVector, a::TensorMap, dfun)
     isempty(d) && return a
     for (sz, r) in values(TensorKit.blockstructure(space(a)))
         isempty(r) && continue
         v1 = view(d, r)
-        v2 = reshape(v1, sz)
+        v2 = nothing
         try
+            v2 = reshape(v1, sz)
             map!(x -> dfun(typeof(x)), v2, v2)
         finally
-            _safe_unsafe_free!(v2)
-            _safe_unsafe_free!(v1)
+            if v2 !== nothing && v2.data !== v1.data && v2.data !== d.data
+                _safe_unsafe_free!(v2)
+            end
+            if v1.data !== d.data
+                _safe_unsafe_free!(v1)
+            end
         end
     end
     return a
 end
 # Free the variational `Xs` buffers of an OWNED `CuVector`-backed `QP` deterministically.
-# - If `qp.Xs` is an owned contiguous pack (all non-empty sites share the same `DataRef.rc`
-#   and `Managed` object, first non-empty site has `offset == 0`, sites are contiguous in site
-#   order, and `total_bytes == maxsize`), release every site's own `DataRef` once via
-#   `_safe_unsafe_free!`. If an external `flatstorage` span still holds a `copy(data)` ref,
-#   `RefCounted.release` merely decrements the refcount and does NOT free the underlying
-#   `Managed` buffer — no use-after-free.
-# - If `qp.Xs` is NOT an owned contiguous pack (e.g. `StridedBasis` column views where
-#   `first.offset > 0` or `total_bytes < maxsize`, or mixed buffers), fall back to per-site
-#   `MPSKit._free_temp_gpu_tensor!`, which skips all derived views.
+# - Ownership is tracked explicitly via `_OWNED_QP_PACKS` (populated by `_qp_pack_contiguous_xs`
+#   and unregistered when a QP is borrowed into `HostStagedBasis` as `proto` or a stage-ring slot;
+#   `wrapflat` views into `StridedBasis` matrices are never registered).
+# - If all non-empty sites share a single `DataRef.rc` and match contiguous pack geometry
+#   (`first.offset == 0`, contiguous in site order, `total_bytes == maxsize`) AND that `rc` is
+#   registered in `_OWNED_QP_PACKS`, unregister `rc` and release every non-empty site's own
+#   `DataRef` once via `_safe_unsafe_free!`. If an external `flatstorage` span still holds a
+#   `copy(data)` ref, `RefCounted.release` merely decrements the refcount and does NOT free the
+#   underlying `Managed` buffer — no use-after-free.
+# - If all non-empty sites share ONE `rc` that is NOT registered (e.g. a `StridedBasis` column
+#   view, including `maxdim == 1`, a `HostStagedBasis` stage-ring slot, or `HostStagedBasis.proto`),
+#   do nothing so foreign/borrowed buffers are never poisoned.
+# - If sites have independent per-site buffers (e.g. manually constructed unpacked QPs, mixed
+#   buffers, or non-`TensorMap` eltype), fall back to per-site `MPSKit._free_temp_gpu_tensor!`,
+#   which keeps the `_is_derived_cu_vec` guard.
 # - Completely idempotent: already-freed `DataRef`s are skipped without throwing or double-freeing.
 # - If a packed QP already has some freed sites and some unfreed sites (partial free), refuse to
 #   touch the remaining sites so we never silently misclassify a partial pack.
@@ -102,7 +169,12 @@ function MPSKit._free_temp_qp_xs!(qp::MPSKit.QP)
     Xs = qp.Xs
     isempty(Xs) && return nothing
     T1 = eltype(Xs)
-    T1 <: TensorMap || return nothing
+    if !(T1 <: TensorMap)
+        @inbounds for x in Xs
+            MPSKit._free_temp_gpu_tensor!(x)
+        end
+        return nothing
+    end
     T = eltype(first(Xs).data)
     first(Xs).data isa CuVector || return nothing
     esz = sizeof(T)
@@ -111,17 +183,22 @@ function MPSKit._free_temp_qp_xs!(qp::MPSKit.QP)
     first_maxsize = 0
     expected_off = 0
     total_bytes = 0
-    is_owned_pack = true
+    is_contiguous_pack = true
+    all_same_rc = true
     has_nonempty = false
     has_freed = false
     @inbounds for x in Xs
         d = x.data
-        d isa CuVector{T} || (is_owned_pack = false; break)
+        if !(d isa CuVector{T})
+            is_contiguous_pack = false
+            all_same_rc = false
+            break
+        end
         n = length(d)
         n == 0 && continue
         if d.data.freed
             has_freed = true
-            is_owned_pack = false
+            is_contiguous_pack = false
             break
         end
         nbytes = n * esz
@@ -131,31 +208,41 @@ function MPSKit._free_temp_qp_xs!(qp::MPSKit.QP)
             first_st = d.data[]
             first_maxsize = d.maxsize
             if d.offset != 0 || d.maxsize <= 0
-                is_owned_pack = false
-                break
+                is_contiguous_pack = false
             end
             expected_off = nbytes
             total_bytes = nbytes
         else
-            if d.data.rc !== first_rc || d.data[] !== first_st ||
-                    d.maxsize != first_maxsize || d.offset != expected_off
-                is_owned_pack = false
+            if d.data.rc !== first_rc
+                all_same_rc = false
+                is_contiguous_pack = false
                 break
             end
-            expected_off += nbytes
-            total_bytes += nbytes
+            if is_contiguous_pack
+                if d.data[] !== first_st || d.maxsize != first_maxsize || d.offset != expected_off
+                    is_contiguous_pack = false
+                else
+                    expected_off += nbytes
+                    total_bytes += nbytes
+                end
+            end
         end
     end
     has_freed && return nothing
-    if is_owned_pack && has_nonempty && total_bytes == first_maxsize
-        @inbounds for x in Xs
-            d = x.data
-            (isempty(d) || d.data.freed) && continue
-            _safe_unsafe_free!(d)
+    has_nonempty || return nothing
+    if all_same_rc
+        if is_contiguous_pack && total_bytes == first_maxsize && _unregister_owned_qp_rc!(first_rc)
+            @inbounds for x in Xs
+                d = x.data
+                (isempty(d) || d.data.freed) && continue
+                _safe_unsafe_free!(d)
+            end
         end
+        # Either freed above as an owned pack, or an unregistered shared buffer (e.g. StridedBasis
+        # column, HostStagedBasis slot/proto): never touch unregistered shared buffers.
         return nothing
     end
-    # Fallback for unpacked or non-owned QPs (skips derived views such as StridedBasis columns).
+    # Fallback for unpacked/mixed QPs with independent per-site buffers (skips derived views).
     @inbounds for x in Xs
         d = x.data
         (isempty(d) || (d isa CuVector && d.data.freed)) && continue
@@ -395,6 +482,13 @@ function _construct_host_staged_basis(
     scratch_vec = _alloc_pinned_buf(S, max(n, 1))
     pool_slots = max(spec.pool_slots, 2)
     stage_ring = T[_hs_alloc_owned(v) for _ in 1:pool_slots]
+    # Unregister `v` (stored as `b.proto`) and every `stage_ring` slot from `_OWNED_QP_PACKS`
+    # so accidental `_free_temp_qp_xs!(b[i])` / `_free_temp_qp_xs!(b.proto)` never poisons
+    # HostStagedBasis-owned device buffers.
+    _unregister_qp_pack_ownership!(v)
+    for s in stage_ring
+        _unregister_qp_pack_ownership!(s)
+    end
     stage_events = CUDA.CuEvent[CUDA.CuEvent(CUDA.EVENT_DISABLE_TIMING) for _ in 1:pool_slots]
     d2h_event = CUDA.CuEvent(CUDA.EVENT_DISABLE_TIMING)
     hbuf = Vector{S}(undef, maxdim)
@@ -509,7 +603,9 @@ function _ensure_hs_pool_slots!(b::HostStagedBasis{T}, min_slots::Int) where {T}
     cur = length(b.stage_ring)
     cur >= min_slots && return b
     for _ in (cur + 1):min_slots
-        push!(b.stage_ring, _hs_alloc_owned(b.proto))
+        slot = _hs_alloc_owned(b.proto)
+        _unregister_qp_pack_ownership!(slot)
+        push!(b.stage_ring, slot)
         push!(b.stage_events, CUDA.CuEvent(CUDA.EVENT_DISABLE_TIMING))
     end
     return b

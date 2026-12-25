@@ -51,6 +51,7 @@ default_allocator(::Type, ::Scheduler) = DefaultAllocator()
     _is_device_storage(storagetype(x)) ? SerialScheduler() : scheduler
 @inline _release_allocator!(alloc) = nothing
 @inline _free_temp_gpu_tensor!(x) = nothing
+<<<<<<< HEAD
 @inline _is_freed(x) = false
 const _WrappedArray = Union{
     SubArray, Base.ReshapedArray, Base.ReinterpretArray, PermutedDimsArray,
@@ -195,6 +196,26 @@ objects within a single call. No-op on CPU tensors (returns immediately without 
     return _free_non_aliasing_gpu_tensor_dedup!(t, protected, IdDict{Any, Nothing}())
 end
 
+"""
+    _free_temp_qp_xs!(qp)
+
+Deterministically release the device storage backing the variational `qp.Xs` tensors of an
+owned GPU quasiparticle state (`LeftGaugedQP` / `RightGaugedQP`). On CPU this is a zero-cost
+no-op.
+
+# Contract & Ownership
+- **Invalidated aliases**: any external reference to a site tensor `X = qp.Xs[i]` or its
+  `X.data` buffer becomes invalid once `_free_temp_qp_xs!(qp)` returns; do not read or write
+  `qp` or any aliased `qp.Xs[i]` afterward.
+- **Ground-state tensors untouched**: `qp.left_gs`, `qp.right_gs`, and `qp.VLs` / `qp.VRs`
+  are never modified or freed.
+- **Explicit ownership**: only contiguous GPU packs registered by MPSKit's packing path
+  (`_qp_pack_contiguous_xs`) are freed as a pack. Borrowed views into foreign buffers
+  (including `KrylovKit.StridedBasis` column views, `HostStagedBasis` staging-ring slots, and
+  `HostStagedBasis.proto`) are never freed.
+- **Thread safety**: not thread-safe when called concurrently on the same `qp` instance.
+  Idempotent on sequential repeated calls.
+"""
 @inline _free_temp_qp_xs!(qp) = nothing
 @inline _scale_tensor!(dst, src, α) = scale!(dst, src, α)
 @inline _add_tensor!(dst, src, α) = add!(dst, src, α)
