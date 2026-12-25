@@ -25,8 +25,8 @@ using Random
     Ws = map(1:2) do _
         W = SparseBlockTensorMap(zeros(ComplexF64, V_sum ⊗ P ← P ⊗ V_sum))
         idP = id(ComplexF64, P)
-        W[1, 1, 1, 1] = insertrightunit(insertleftunit(idP, 1), 4)
-        W[3, 1, 1, 3] = insertrightunit(insertleftunit(idP, 1), 4)
+        W[1, 1, 1, 1] = MPSKit.add_util_leg(idP)
+        W[3, 1, 1, 3] = MPSKit.add_util_leg(idP)
         D_t = randn(rng, ComplexF64, V_triv ⊗ P ← P ⊗ V_triv)
         W[1, 1, 1, 3] = 0.05 * (D_t + D_t')
         W[1, 1, 1, 2] = 0.02 * randn(rng, ComplexF64, V_triv ⊗ P ← P ⊗ V_mid)
@@ -66,8 +66,8 @@ using Random
     Ws2 = map(1:2) do _
         W = SparseBlockTensorMap(zeros(ComplexF64, V_sum2 ⊗ P ← P ⊗ V_sum2))
         idP = id(ComplexF64, P)
-        W[1, 1, 1, 1] = insertrightunit(insertleftunit(idP, 1), 4)
-        W[4, 1, 1, 4] = insertrightunit(insertleftunit(idP, 1), 4)
+        W[1, 1, 1, 1] = MPSKit.add_util_leg(idP)
+        W[4, 1, 1, 4] = MPSKit.add_util_leg(idP)
         D_t = randn(rng, ComplexF64, V_triv ⊗ P ← P ⊗ V_triv)
         W[1, 1, 1, 4] = 0.05 * (D_t + D_t')
         for b in 2:3
