@@ -1,11 +1,55 @@
 @doc """
-    changebonds(ψ::AbstractMPS, H, alg, envs) -> ψ′, envs′
+    changebonds(ψ::AbstractMPS, H, alg, [envs]; envs_policy = :build, kwargs...) -> ψ′, envs′
     changebonds(ψ::AbstractMPS, alg) -> ψ′
+    changebonds!(ψ::AbstractMPS, H, alg, envs; envs_policy = :reuse_inplace, kwargs...) -> ψ, envs′
 
 Change the bond dimension of `ψ` using the algorithm `alg`, and return the new `ψ` and the new `envs`.
-For AbstractInfiniteMPS, changebonds returns new environments without modifying the one provided.
-changedbonds! can modify both the provided state and environments, depending on the algorithm.
-For FiniteMPS, changebonds also modifies the environments.
+For `InfiniteMPS` and `MultilineMPS`, `changebonds` with an explicit `envs` leaves both `ψ` and
+`envs` unmodified (with the default `envs_policy = :build`). Because keeping the caller's `envs`
+alive forces the old and new environments to be resident simultaneously during the rebuild,
+**GPU users should prefer `changebonds!`** (or pass `envs_policy = :reuse_inplace` / `:none`),
+which releases the old environments before allocating the new ones.
+
+`changebonds!` modifies both the provided state and environments in place where supported.
+For `FiniteMPS`, `changebonds` also modifies the provided environments.
+
+# Environment policy (`envs_policy`, infinite / multiline states)
+
+* `:build` (default for 4-arg `changebonds`): leave the caller's `envs` untouched and construct
+  a fresh environment object for `ψ′` in `environment_storage(envs)`. Any refetchable
+  `HostEnvStorage` device caches on the caller's `envs` are cleared first.
+* `:reuse_inplace` (default for `changebonds!`, and used internally by 3-arg `changebonds` when
+  no `envs` is supplied): release the old environment buffers via `MPSKit.release_environments!`
+  and recalculate `envs` in place for `ψ′`, avoiding double environment residency. The passed
+  `envs` is invalidated for the old state `ψ`.
+* `:none`: skip the trailing environment rebuild altogether. For `changebonds!`, the passed
+  `envs` is released (emptied) and returned; for `changebonds`, the caller's `envs` is left
+  untouched and a fresh empty environment container of the same type and storage is returned
+  (or `nothing` if `envs === nothing`). The returned environments satisfy
+  `!issamespace(envs′, ψ′, H, ψ′)` and **must** be recalculated with
+  `recalculate!(envs′, ψ′, H, ψ′)` before passing them to routines that evaluate
+  `calc_galerkin` before rebuilding (currently `VUMPS`, `IDMRG`/`IDMRG2`, and `VOMPS` at
+  iteration 0) or before calling `expectation_value`; alternatively discard them (e.g. call
+  `find_groundstate(ψ′, H, alg)` without `envs`).
+
+For two-pass algorithms ([`SVD3SExpand`](@ref) and infinite [`SketchedExpand`](@ref)),
+non-mutating 4-argument `changebonds` (and `changebonds!` with `envs_policy = :build`) copies
+the input environment slot tensors so the caller's environments share no tensors with the
+sweep; prefer `changebonds!` with `:reuse_inplace` or `:none` on GPU to avoid this copy.
+
+# Exception safety (`changebonds!`)
+
+* Single-step methods ([`OptimalExpand`](@ref), [`SvdCut`](@ref), [`RandExpand`](@ref))
+  perform all fallible expansion work before releasing `envs`, leaving `envs` valid if
+  expansion throws; if the trailing `recalculate!` fails, `envs` is left cleanly released
+  (`!issamespace`).
+* [`VUMPSSvdCut`](@ref) (1-site and multi-site past site 1) and two-pass methods
+  ([`SVD3SExpand`](@ref), infinite [`SketchedExpand`](@ref)) provide a **basic (weak)**
+  exception guarantee to preserve single-environment VRAM: 1-site `VUMPSSvdCut` releases
+  `envs` before allocating its temporary 2-site environments, and multi-site/two-pass sweeps
+  update `envs` incrementally. On any exception after `envs` is touched, `envs` is cleanly
+  released via `MPSKit.release_environments!` (never left silently mismatched) and must be
+  recalculated before reuse.
 
 See also: [`SvdCut`](@ref), [`RandExpand`](@ref), [`VUMPSSvdCut`](@ref), [`OptimalExpand`](@ref)
 
@@ -55,30 +99,254 @@ See also [`changebonds`](@ref), [`changebonds!`](@ref).
 function changebond end
 function changebond! end
 
+const _ENVS_POLICIES = (:build, :reuse_inplace, :none)
+
+@inline function _validate_envs_policy(policy::Symbol)
+    policy in _ENVS_POLICIES || throw(ArgumentError(
+        "Unknown `envs_policy` $(repr(policy)); expected one of :build, :reuse_inplace, or :none."
+    ))
+    return policy
+end
+
+# GPU eager-free helpers delegating all alias and freed-buffer checks to the canonical
+# helpers in `src/utility/allocator.jl`. Zero-alloc no-op on CPU via `_has_device_storage`.
+# Callers MUST pass only live (not yet freed) tensors in `protected`.
+@inline function _free_temps_gpu!(temps::Tuple, protected::Tuple = ())
+    _has_device_storage(temps) || return nothing
+    seen = IdDict{Any, Nothing}()
+    for t in temps
+        isnothing(t) || _free_non_aliasing_gpu_tensor_dedup!(t, protected, seen)
+    end
+    return nothing
+end
+
+function _collect_assigned_mps_tensors!(out::Vector{Any}, ψ::InfiniteMPS)
+    for vec in (ψ.AL, ψ.AR, ψ.C, ψ.AC)
+        data = parent(vec)
+        for i in eachindex(data)
+            isassigned(data, i) && push!(out, data[i])
+        end
+    end
+    return out
+end
+function _collect_assigned_mps_tensors!(out::Vector{Any}, ψ::MultilineMPS)
+    foreach(row -> _collect_assigned_mps_tensors!(out, row), parent(ψ))
+    return out
+end
+
+function _free_assigned_tensor_array!(arr, protected::Tuple, seen::IdDict{Any, Nothing})
+    for i in eachindex(arr)
+        isassigned(arr, i) || continue
+        t = arr[i]
+        u = _unwrap_alias_tensor(t)
+        if (u isa TensorMap || u isa AbstractBlockTensorMap) &&
+                _is_device_storage(TensorKit.storagetype(u))
+            _free_non_aliasing_gpu_tensor_dedup!(t, protected, seen)
+        end
+    end
+    return nothing
+end
+
+function _free_expand_buffers!(AL′, AR′, keep_ψ = nothing)
+    isnothing(keep_ψ) || _is_device_storage(TensorKit.storagetype(keep_ψ)) || return nothing
+    protected = Any[]
+    isnothing(keep_ψ) || _collect_assigned_mps_tensors!(protected, keep_ψ)
+    seen = IdDict{Any, Nothing}()
+    prot = (protected,)
+    _free_assigned_tensor_array!(parent(AL′), prot, seen)
+    _free_assigned_tensor_array!(parent(AR′), prot, seen)
+    return nothing
+end
+
+function _free_owned_mps!(ψ::Union{InfiniteMPS, MultilineMPS}, keep_ψs...)
+    _is_device_storage(TensorKit.storagetype(ψ)) || return nothing
+    protected = Any[]
+    for k in keep_ψs
+        isnothing(k) || _collect_assigned_mps_tensors!(protected, k)
+    end
+    seen = IdDict{Any, Nothing}()
+    prot = (protected,)
+    if ψ isa InfiniteMPS
+        for vec in (ψ.AL, ψ.AR, ψ.C, ψ.AC)
+            _free_assigned_tensor_array!(parent(vec), prot, seen)
+        end
+    else
+        for row in parent(ψ), vec in (row.AL, row.AR, row.C, row.AC)
+            _free_assigned_tensor_array!(parent(vec), prot, seen)
+        end
+    end
+    return nothing
+end
+
+function _assign_mps_tensors!(dst::InfiniteMPS, src::InfiniteMPS)
+    dst.AL .= src.AL
+    dst.AR .= src.AR
+    dst.C .= src.C
+    dst.AC .= src.AC
+    return dst
+end
+function _assign_mps_tensors!(dst::MultilineMPS, src::MultilineMPS)
+    for (d, s) in zip(parent(dst), parent(src))
+        _assign_mps_tensors!(d, s)
+    end
+    return dst
+end
+
+# Environment release, cache clearing, and policy dispatch helpers.
+@inline _release_changebonds_envs!(envs) = release_environments!(envs)
+
+_clear_env_dev_caches!(envs) = nothing
+function _clear_env_dev_caches!(envs::InfiniteEnvironments)
+    envs.storage isa HostEnvStorage &&
+        _clear_host_env_dev_caches!(tensor_slots(envs.GLs, envs.GRs))
+    return nothing
+end
+_clear_env_dev_caches!(envs::MultilineEnvironments) =
+    foreach(_clear_env_dev_caches!, parent(envs))
+_clear_env_dev_caches!(envs::MultipleEnvironments) =
+    foreach(_clear_env_dev_caches!, envs.envs)
+_clear_env_dev_caches!(envs::LazyLincoCache) =
+    foreach(_clear_env_dev_caches!, envs.envs)
+
+# Clone `envs` with independent slot tensors so non-mutating two-pass sweeps (`SVD3SExpand`,
+# `SketchedExpand`) never share slot tensors with the caller (even when `MemoryStorage`
+# updates slots in place or frees replaced slots). Avoids copying `EnvironmentScratch` for
+# `MemoryStorage` `InfiniteEnvironments`; for `DiskStorage` and `HostEnvStorage`, clears
+# refetchable device caches and `deepcopy`s so each object owns its backing storage cleanly.
+# Prefer `changebonds!` to avoid this copy.
+function _clone_envs_for_sweep(envs)
+    if envs isa InfiniteEnvironments && envs.storage isa MemoryStorage
+        V = eltype(envs.GLs)
+        return InfiniteEnvironments(
+            PeriodicVector(V[copy(g) for g in parent(envs.GLs)]),
+            PeriodicVector(V[copy(g) for g in parent(envs.GRs)]),
+            MemoryStorage(),
+            EnvironmentScratch()
+        )
+    end
+    _clear_env_dev_caches!(envs)
+    return deepcopy(envs)
+end
+
+_empty_envs_like(::Nothing) = nothing
+function _empty_envs_like(envs::InfiniteEnvironments)
+    V = eltype(envs.GLs)
+    return InfiniteEnvironments(
+        PeriodicVector(V[]), PeriodicVector(V[]),
+        owned_storage(envs.storage), EnvironmentScratch()
+    )
+end
+function _empty_envs_like(envs::MultilineEnvironments)
+    return Multiline(PeriodicVector(map(_empty_envs_like, parent(envs))))
+end
+function _empty_envs_like(envs::MultipleEnvironments)
+    return MultipleEnvironments(map(_empty_envs_like, envs.envs))
+end
+function _empty_envs_like(envs::LazyLincoCache)
+    return LazyLincoCache(envs.operator, map(_empty_envs_like, envs.envs))
+end
+
+@inline function _check_reuse_inplace_supported(envs)
+    envs isa LazyLincoCache && throw(ArgumentError(
+        "`envs_policy = :reuse_inplace` is not supported for `LazyLincoCache` because " *
+        "`recalculate!` is not defined for it; use `envs_policy = :build` or `:none`."
+    ))
+    return nothing
+end
+
+function _finish_changebonds_envs(
+        newψ, H, envs, envs_policy::Symbol;
+        backend = nothing, invalidate_on_none::Bool = false
+    )
+    _validate_envs_policy(envs_policy)
+    if envs_policy === :none
+        isnothing(envs) && return nothing
+        if invalidate_on_none
+            _release_changebonds_envs!(envs)
+            return envs
+        else
+            _clear_env_dev_caches!(envs)
+            return _empty_envs_like(envs)
+        end
+    elseif envs_policy === :reuse_inplace && !isnothing(envs)
+        _check_reuse_inplace_supported(envs)
+        _release_changebonds_envs!(envs)
+        return try
+            isnothing(backend) ?
+                recalculate!(envs, newψ, H, newψ, DefaultAlgorithm()) :
+                recalculate!(envs, newψ, H, newψ, DefaultAlgorithm(); backend)
+        catch
+            _release_changebonds_envs!(envs)
+            rethrow()
+        end
+    else
+        isnothing(envs) || _clear_env_dev_caches!(envs)
+        storage = environment_storage(envs)
+        return isnothing(backend) ?
+            environments(newψ, H, newψ; storage) :
+            environments(newψ, H, newψ; backend, storage)
+    end
+end
+
+# Query whether `alg` inspects the passed `envs` (used by `UnionAlg` to skip intermediate
+# environment builds before algorithms like `SvdCut` or `RandExpand`).
+_changebonds_uses_envs(::Algorithm) = true
+
 _expand(ψ, AL′, AR′) = _expand!(copy(ψ), AL′, AR′)
 function _expand!(ψ::InfiniteMPS, AL′::PeriodicVector, AR′::PeriodicVector)
     for i in 1:length(ψ)
-        # update AL: add vectors, make room for new vectors:
-        # AL -> [AL expansion; 0 0]
-        al′ = _transpose_tail(catdomain(ψ.AL[i], AL′[i]))
-        al_space = (codomain(al′)[1] ⊕ _lastspace(AL′[i - 1])') ← domain(al′)
-        ψ.AL[i] = _transpose_front(absorb!(zerovector!(similar(al′, al_space)), al′))
+        old_AL = ψ.AL[i]
+        old_AR = ψ.AR[i + 1]
+        old_C = ψ.C[i]
+        al_cat = nothing
+        al′ = nothing
+        al_pad = nothing
+        ar_tail = nothing
+        ar_cat = nothing
+        ar′ = nothing
+        c1 = nothing
+        new_AL = nothing
+        new_AR = nothing
+        new_C = nothing
+        try
+            # update AL: add vectors, make room for new vectors:
+            # AL -> [AL expansion; 0 0]
+            al_cat = catdomain(old_AL, AL′[i])
+            al′ = _transpose_tail(al_cat)
+            al_space = (codomain(al′)[1] ⊕ _lastspace(AL′[i - 1])') ← domain(al′)
+            al_pad = absorb!(zerovector!(similar(al′, al_space)), al′)
+            new_AL = _transpose_front(al_pad)
+            ψ.AL[i] = new_AL
+            _free_temps_gpu!((al_pad, al′, al_cat), (new_AL, old_AL, AL′[i]))
+            al_pad = nothing
+            al′ = nothing
+            al_cat = nothing
 
-        # update AR: add vectors, make room for new vectors:
-        # AR -> [AR 0; expansion 0]
-        ar′ = _transpose_front(catcodomain(_transpose_tail(ψ.AR[i + 1]), AR′[i + 1]))
-        ar_space = codomain(ar′) ← (domain(ar′)[1] ⊕ _firstspace(AR′[i + 2]))
-        ψ.AR[i + 1] = absorb!(zerovector!(similar(ar′, ar_space)), ar′)
+            # update AR: add vectors, make room for new vectors:
+            # AR -> [AR 0; expansion 0]
+            ar_tail = _transpose_tail(old_AR)
+            ar_cat = catcodomain(ar_tail, AR′[i + 1])
+            ar′ = _transpose_front(ar_cat)
+            ar_space = codomain(ar′) ← (domain(ar′)[1] ⊕ _firstspace(AR′[i + 2]))
+            new_AR = absorb!(zerovector!(similar(ar′, ar_space)), ar′)
+            ψ.AR[i + 1] = new_AR
 
-        # update C: add vectors, make room for new vectors:
-        # C -> [C 0; 0 expansion]
-        c_dom = codomain(ψ.C[i]) ← (domain(ψ.C[i])[1] ⊕ _firstspace(AR′[i + 1]))
-        ψ.C[i] = absorb!(zerovector!(similar(ψ.C[i], c_dom)), ψ.C[i])
-        c_cod = (codomain(ψ.C[i])[1] ⊕ _lastspace(AL′[i])') ← domain(ψ.C[i])
-        ψ.C[i] = absorb!(zerovector!(similar(ψ.C[i], c_cod)), ψ.C[i])
+            # update C: add vectors, make room for new vectors:
+            # C -> [C 0; 0 expansion]
+            c_dom = codomain(old_C) ← (domain(old_C)[1] ⊕ _firstspace(AR′[i + 1]))
+            c1 = absorb!(zerovector!(similar(old_C, c_dom)), old_C)
+            c_cod = (codomain(c1)[1] ⊕ _lastspace(AL′[i])') ← domain(c1)
+            new_C = absorb!(zerovector!(similar(c1, c_cod)), c1)
+            ψ.C[i] = new_C
 
-        # update AC: recalculate
-        ψ.AC[i] = ψ.AL[i] * ψ.C[i]
+            # update AC: recalculate
+            ψ.AC[i] = new_AL * new_C
+        finally
+            _free_temps_gpu!(
+                (al_pad, c1, ar′, ar_cat, ar_tail, al′, al_cat),
+                (old_AL, old_AR, old_C, AL′[i], AR′[i + 1], new_AL, new_AR, new_C)
+            )
+        end
     end
     return normalize!(ψ)
 end

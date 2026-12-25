@@ -24,7 +24,10 @@ for e.g. TDVP).
     converges. `truncrank` and `truncspace` are the strategies with a robust meaning here.
 
 !!! note
-    [`changebonds!`](@ref) is only defined for `FiniteMPS`, and modifies both the state and its environment.
+    [`changebonds!`](@ref) is defined for both `FiniteMPS` and infinite/multiline MPS
+    (`InfiniteMPS`, `InfiniteMultilineMPS`), and modifies both the state and its environment in
+    place. On GPU, prefer `changebonds!` (or `envs_policy = :none`) to avoid holding both the
+    old- and new-bond-dimension environments in memory simultaneously.
 
 # Fields
 
@@ -45,77 +48,226 @@ Used as the `algorithm` argument of [`changebonds`](@ref) and [`changebonds!`](@
     backend::B = Defaults.backend()
 end
 
-# Simple wrapper to convert between diffrent type of InifniteMPS.
-function changebonds(
-        ψ::InfiniteMPS, operator::InfiniteMPO, alg::OptimalExpand, envs = environments(ψ, operator, ψ; storage = MemoryStorage(), alg.backend)
-    )
-    ψ′, envs′ = changebonds(
-        convert(MultilineMPS, ψ), convert(MultilineMPO, operator), alg, Multiline([envs])
-    )
-    return convert(InfiniteMPS, ψ′), only(parent(envs′))
+function _optimal_expand_bond(ψ, H, envs, bond_idx, AL_i, AR_ip1, alg::OptimalExpand, allocator)
+    AC2 = nothing
+    VL = nothing
+    AR_tail = nothing
+    VR = nothing
+    tmp = nothing
+    intermediate = nothing
+    U = nothing
+    S = nothing
+    Vᴴ = nothing
+    al_new = nothing
+    ar_new = nothing
+    try
+        # determine optimal expansion spaces around bond_idx
+        AC2 = AC2_projection(bond_idx, ψ, H, ψ, envs; kind = :ACAR, alg.backend, allocator)
+
+        # Use the nullspaces and SVD decomposition to determine the optimal expansion space
+        VL = left_null(AL_i)
+        AR_tail = _transpose_tail(AR_ip1; copy = true)
+        VR = right_null!(AR_tail)
+        tmp = adjoint(VL) * AC2
+        intermediate = tmp * adjoint(VR)
+        nrm = norm(intermediate)
+        # skip empty-content bonds; normalizing zero would NaN the SVD
+        nrm > eps(real(scalartype(intermediate)))^(3 / 4) && scale!(intermediate, inv(nrm))
+        U, S, Vᴴ = svd_trunc!(intermediate; trunc = alg.trunc, alg = alg.alg_svd)
+
+        al_new = VL * U
+        ar_new = Vᴴ * VR
+        return al_new, ar_new
+    finally
+        _free_temps_gpu!(
+            (Vᴴ, U, S, intermediate, tmp, VR, AR_tail, VL, AC2),
+            (AL_i, AR_ip1, al_new, ar_new)
+        )
+    end
 end
 
-function changebonds(
-        ψ::InfiniteMPS, H::InfiniteMPOHamiltonian, alg::OptimalExpand,
-        envs = environments(ψ, H, ψ; storage = MemoryStorage(), alg.backend)
+function _optimal_expand_infinite!(
+        ψ::InfiniteMPS, H::InfiniteMPOHamiltonian, alg::OptimalExpand, envs,
+        envs_policy::Symbol; invalidate_on_none::Bool
     )
+    _validate_envs_policy(envs_policy)
     allocator = default_allocator(ψ, SerialScheduler())
     T = eltype(ψ.AL)
     AL′ = similar(ψ.AL)
     AR′ = similar(ψ.AR, tensormaptype(spacetype(T), 1, numind(T) - 1, storagetype(T)))
-    for i in 1:length(ψ)
-        # determine optimal expansion spaces around bond i
-        AC2 = AC2_projection(i, ψ, H, ψ, envs; kind = :ACAR, alg.backend, allocator)
-
-        # Use the nullspaces and SVD decomposition to determine the optimal expansion space
-        VL = left_null(ψ.AL[i])
-        VR = right_null!(_transpose_tail(ψ.AR[i + 1]; copy = true))
-        intermediate = adjoint(VL) * AC2 * adjoint(VR)
-        nrm = norm(intermediate)
-        # skip empty-content bonds; normalizing zero would NaN the SVD
-        nrm > eps(real(scalartype(intermediate)))^(3 / 4) && scale!(intermediate, inv(nrm))
-        U, _, Vᴴ = svd_trunc!(intermediate; trunc = alg.trunc, alg = alg.alg_svd)
-
-        AL′[i] = VL * U
-        AR′[i + 1] = Vᴴ * VR
+    try
+        for i in 1:length(ψ)
+            AL′[i], AR′[i + 1] = _optimal_expand_bond(
+                ψ, H, envs, i, ψ.AL[i], ψ.AR[i + 1], alg, allocator
+            )
+        end
+        _expand!(ψ, AL′, AR′)
+    finally
+        _free_expand_buffers!(AL′, AR′, ψ)
     end
-
-    newψ = _expand(ψ, AL′, AR′)
-    envs = environments(newψ, H, newψ; alg.backend, storage = environment_storage(envs))
-    return newψ, envs
+    envs′ = _finish_changebonds_envs(ψ, H, envs, envs_policy; alg.backend, invalidate_on_none)
+    return ψ, envs′
 end
 
-function changebonds(
-        ψ::InfiniteMultilineMPS, H, alg::OptimalExpand, envs = environments(ψ, H, ψ; storage = MemoryStorage(), alg.backend)
+function _optimal_expand_infinite!(
+        ψ::InfiniteMultilineMPS, H, alg::OptimalExpand, envs,
+        envs_policy::Symbol; invalidate_on_none::Bool
     )
+    _validate_envs_policy(envs_policy)
     allocator = default_allocator(ψ, SerialScheduler())
     TL = eltype(ψ.AL)
     AL′ = PeriodicMatrix{TL}(undef, size(ψ.AL))
     TR = tensormaptype(spacetype(TL), 1, numind(TL) - 1, storagetype(TL))
     AR′ = PeriodicMatrix{TR}(undef, size(ψ.AR))
-
-    # determine optimal expansion spaces around bond i
-    for i in 1:size(ψ, 1), j in 1:width(ψ)
-        AC2 = AC2_projection(
-            CartesianIndex(i - 1, j), ψ, H, ψ, envs;
-            kind = :ACAR, alg.backend, allocator
-        )
-
-        # Use the nullspaces and SVD decomposition to determine the optimal expansion space
-        VL = left_null(ψ.AL[i, j])
-        VR = right_null!(_transpose_tail(ψ.AR[i, j + 1]; copy = true))
-        intermediate = adjoint(VL) * AC2 * adjoint(VR)
-        nrm = norm(intermediate)
-        nrm > eps(real(scalartype(intermediate)))^(3 / 4) && scale!(intermediate, inv(nrm))
-        U, _, Vᴴ = svd_trunc!(intermediate; trunc = alg.trunc, alg = alg.alg_svd)
-
-        AL′[i, j] = VL * U
-        AR′[i, j + 1] = Vᴴ * VR
+    try
+        for i in 1:size(ψ, 1), j in 1:width(ψ)
+            AL′[i, j], AR′[i, j + 1] = _optimal_expand_bond(
+                ψ, H, envs, CartesianIndex(i - 1, j), ψ.AL[i, j], ψ.AR[i, j + 1], alg, allocator
+            )
+        end
+        _expand!(ψ, AL′, AR′)
+    finally
+        _free_expand_buffers!(AL′, AR′, ψ)
     end
+    envs′ = _finish_changebonds_envs(ψ, H, envs, envs_policy; alg.backend, invalidate_on_none)
+    return ψ, envs′
+end
 
-    newψ = _expand(ψ, AL′, AR′)
-    envs = environments(newψ, H, newψ; alg.backend, storage = environment_storage(envs))
-    return newψ, envs
+# Simple wrappers to convert between different types of InfiniteMPS.
+function changebonds(
+        ψ::InfiniteMPS, operator::InfiniteMPO, alg::OptimalExpand;
+        envs_policy::Symbol = :build
+    )
+    _validate_envs_policy(envs_policy)
+    tmp_envs = environments(ψ, operator, ψ; storage = MemoryStorage(), alg.backend)
+    inner_policy = envs_policy === :build ? :reuse_inplace : envs_policy
+    return try
+        changebonds!(copy(ψ), operator, alg, tmp_envs; envs_policy = inner_policy)
+    catch
+        _release_changebonds_envs!(tmp_envs)
+        rethrow()
+    end
+end
+function changebonds(
+        ψ::InfiniteMPS, operator::InfiniteMPO, alg::OptimalExpand, envs;
+        envs_policy::Symbol = :build
+    )
+    ψ′, envs′ = changebonds(
+        convert(MultilineMPS, ψ), convert(MultilineMPO, operator), alg, Multiline([envs]);
+        envs_policy
+    )
+    return convert(InfiniteMPS, ψ′), only(parent(envs′))
+end
+function changebonds!(
+        ψ::InfiniteMPS, operator::InfiniteMPO, alg::OptimalExpand;
+        envs_policy::Symbol = :reuse_inplace
+    )
+    _validate_envs_policy(envs_policy)
+    tmp_envs = environments(ψ, operator, ψ; storage = MemoryStorage(), alg.backend)
+    return try
+        changebonds!(ψ, operator, alg, tmp_envs; envs_policy)
+    catch
+        _release_changebonds_envs!(tmp_envs)
+        rethrow()
+    end
+end
+function changebonds!(
+        ψ::InfiniteMPS, operator::InfiniteMPO, alg::OptimalExpand, envs;
+        envs_policy::Symbol = :reuse_inplace
+    )
+    ψ′, envs′ = changebonds!(
+        convert(MultilineMPS, ψ), convert(MultilineMPO, operator), alg, Multiline([envs]);
+        envs_policy
+    )
+    return convert(InfiniteMPS, ψ′), only(parent(envs′))
+end
+
+function changebonds(
+        ψ::InfiniteMPS, H::InfiniteMPOHamiltonian, alg::OptimalExpand;
+        envs_policy::Symbol = :build
+    )
+    _validate_envs_policy(envs_policy)
+    tmp_envs = environments(ψ, H, ψ; storage = MemoryStorage(), alg.backend)
+    inner_policy = envs_policy === :build ? :reuse_inplace : envs_policy
+    return try
+        _optimal_expand_infinite!(copy(ψ), H, alg, tmp_envs, inner_policy; invalidate_on_none = true)
+    catch
+        _release_changebonds_envs!(tmp_envs)
+        rethrow()
+    end
+end
+function changebonds(
+        ψ::InfiniteMPS, H::InfiniteMPOHamiltonian, alg::OptimalExpand, envs;
+        envs_policy::Symbol = :build
+    )
+    return _optimal_expand_infinite!(
+        copy(ψ), H, alg, envs, envs_policy; invalidate_on_none = false
+    )
+end
+function changebonds!(
+        ψ::InfiniteMPS, H::InfiniteMPOHamiltonian, alg::OptimalExpand;
+        envs_policy::Symbol = :reuse_inplace
+    )
+    _validate_envs_policy(envs_policy)
+    tmp_envs = environments(ψ, H, ψ; storage = MemoryStorage(), alg.backend)
+    return try
+        _optimal_expand_infinite!(ψ, H, alg, tmp_envs, envs_policy; invalidate_on_none = true)
+    catch
+        _release_changebonds_envs!(tmp_envs)
+        rethrow()
+    end
+end
+function changebonds!(
+        ψ::InfiniteMPS, H::InfiniteMPOHamiltonian, alg::OptimalExpand, envs;
+        envs_policy::Symbol = :reuse_inplace
+    )
+    return _optimal_expand_infinite!(
+        ψ, H, alg, envs, envs_policy; invalidate_on_none = true
+    )
+end
+
+function changebonds(
+        ψ::InfiniteMultilineMPS, H, alg::OptimalExpand;
+        envs_policy::Symbol = :build
+    )
+    _validate_envs_policy(envs_policy)
+    tmp_envs = environments(ψ, H, ψ; storage = MemoryStorage(), alg.backend)
+    inner_policy = envs_policy === :build ? :reuse_inplace : envs_policy
+    return try
+        _optimal_expand_infinite!(copy(ψ), H, alg, tmp_envs, inner_policy; invalidate_on_none = true)
+    catch
+        _release_changebonds_envs!(tmp_envs)
+        rethrow()
+    end
+end
+function changebonds(
+        ψ::InfiniteMultilineMPS, H, alg::OptimalExpand, envs;
+        envs_policy::Symbol = :build
+    )
+    return _optimal_expand_infinite!(
+        copy(ψ), H, alg, envs, envs_policy; invalidate_on_none = false
+    )
+end
+function changebonds!(
+        ψ::InfiniteMultilineMPS, H, alg::OptimalExpand;
+        envs_policy::Symbol = :reuse_inplace
+    )
+    _validate_envs_policy(envs_policy)
+    tmp_envs = environments(ψ, H, ψ; storage = MemoryStorage(), alg.backend)
+    return try
+        _optimal_expand_infinite!(ψ, H, alg, tmp_envs, envs_policy; invalidate_on_none = true)
+    catch
+        _release_changebonds_envs!(tmp_envs)
+        rethrow()
+    end
+end
+function changebonds!(
+        ψ::InfiniteMultilineMPS, H, alg::OptimalExpand, envs;
+        envs_policy::Symbol = :reuse_inplace
+    )
+    return _optimal_expand_infinite!(
+        ψ, H, alg, envs, envs_policy; invalidate_on_none = true
+    )
 end
 
 # Finite system
@@ -128,7 +280,11 @@ function changebond!(
     )
     # two-site update from the projected effective Hamiltonian
     AC2 = AC2_projection(site, ψ, H, ψ, envs; alg.backend, allocator)
-    return expand_from_projection!(site, Val(:right), ψ, AC2, alg; normalize)
+    return try
+        expand_from_projection!(site, Val(:right), ψ, AC2, alg; normalize)
+    finally
+        _free_non_aliasing_gpu_tensor!(AC2)
+    end
 end
 function changebond!(
         site::Int, ::Val{:left}, ψ::AbstractFiniteMPS, H, alg::OptimalExpand, envs;
@@ -138,7 +294,11 @@ function changebond!(
     )
     # two-site update from the projected effective Hamiltonian
     AC2 = AC2_projection(site - 1, ψ, H, ψ, envs; alg.backend, allocator)
-    return expand_from_projection!(site, Val(:left), ψ, AC2, alg; normalize)
+    return try
+        expand_from_projection!(site, Val(:left), ψ, AC2, alg; normalize)
+    finally
+        _free_non_aliasing_gpu_tensor!(AC2)
+    end
 end
 
 """
@@ -152,56 +312,109 @@ function expand_from_projection!(
     )
     left = ψ.AC[site]
     right = ψ.AR[site + 1]
-    NL = left_null(left)
-    NR = right_null!(_transpose_tail(right; copy = true))
+    NL = nothing
+    right_tail = nothing
+    NR = nothing
+    tmp = nothing
+    g2 = nothing
+    U = nothing
+    S = nothing
+    Vᴴ = nothing
+    ar_re = nothing
+    nal_pad = nothing
+    right_tail_view = nothing
+    nar_cat = nothing
+    nal = nothing
+    nc = nothing
+    nar = nothing
+    try
+        NL = left_null(left)
+        right_tail = _transpose_tail(right; copy = true)
+        NR = right_null!(right_tail)
 
-    # select the dominant directions in the complement of the current state
-    g2 = adjoint(NL) * AC2 * adjoint(NR)
-    nrm = norm(g2)
-    # nothing to expand here; normalizing a zero g2 would NaN the SVD
-    nrm ≤ eps(real(scalartype(g2)))^(3 / 4) && return ψ
-    _, _, Vᴴ = svd_trunc!(scale!(g2, inv(nrm)); trunc = alg.trunc, alg = alg.alg_svd)
+        # select the dominant directions in the complement of the current state
+        tmp = adjoint(NL) * AC2
+        g2 = tmp * adjoint(NR)
+        nrm = norm(g2)
+        # nothing to expand here; normalizing a zero g2 would NaN the SVD
+        nrm ≤ eps(real(scalartype(g2)))^(3 / 4) && return ψ
+        U, S, Vᴴ = svd_trunc!(scale!(g2, inv(nrm)); trunc = alg.trunc, alg = alg.alg_svd)
 
-    # optimal vectors at site+1
-    ar_re = Vᴴ * NR
-    # embed `left` into the enlarged domain (zero weight in the new directions), leaving the state
-    # unchanged
-    nal_space = codomain(left) ← (only(domain(left)) ⊕ space(Vᴴ, 1))
-    nal, nc, _ = left_gauge(absorb!(zerovector!(similar(left, nal_space)), left))
-    nar = _transpose_front(catcodomain(_transpose_tail(right), ar_re))
+        # optimal vectors at site+1
+        ar_re = Vᴴ * NR
+        # embed `left` into the enlarged domain (zero weight in the new directions), leaving the state
+        # unchanged
+        nal_space = codomain(left) ← (only(domain(left)) ⊕ space(Vᴴ, 1))
+        nal_pad = absorb!(zerovector!(similar(left, nal_space)), left)
+        nal, nc, _ = left_gauge(nal_pad)
+        right_tail_view = _transpose_tail(right)
+        nar_cat = catcodomain(right_tail_view, ar_re)
+        nar = _transpose_front(nar_cat)
 
-    normalize && normalize!(nc)
-    ψ.AC[site] = (nal, nc)
-    ψ.AC[site + 1] = (nc, nar)
-    return ψ
+        normalize && normalize!(nc)
+        ψ.AC[site] = (nal, nc)
+        ψ.AC[site + 1] = (nc, nar)
+        return ψ
+    finally
+        _free_temps_gpu!(
+            (nar_cat, right_tail_view, nal_pad, ar_re, Vᴴ, S, U, g2, tmp, NR, right_tail, NL),
+            (left, right, AC2, nal, nc, nar)
+        )
+    end
 end
 function expand_from_projection!(
         site::Int, ::Val{:left}, ψ::AbstractFiniteMPS, AC2, alg::OptimalExpand; normalize::Bool = true
     )
     left = ψ.AL[site - 1]
     right = ψ.AC[site]
-    NL = left_null(left)
-    NR = right_null!(_transpose_tail(right; copy = true))
+    NL = nothing
+    right_tail_cp = nothing
+    NR = nothing
+    tmp = nothing
+    g2 = nothing
+    U = nothing
+    S = nothing
+    Vᴴ = nothing
+    Q = nothing
+    right_tail = nothing
+    nc_pad = nothing
+    nc = nothing
+    Qr = nothing
+    Qr_front = nothing
+    AL_exp = nothing
+    try
+        NL = left_null(left)
+        right_tail_cp = _transpose_tail(right; copy = true)
+        NR = right_null!(right_tail_cp)
 
-    # select the dominant directions in the complement of the current state
-    g2 = adjoint(NL) * AC2 * adjoint(NR)
-    nrm = norm(g2)
-    nrm ≤ eps(real(scalartype(g2)))^(3 / 4) && return ψ
-    U, _, _ = svd_trunc!(scale!(g2, inv(nrm)); trunc = alg.trunc, alg = alg.alg_svd)
+        # select the dominant directions in the complement of the current state
+        tmp = adjoint(NL) * AC2
+        g2 = tmp * adjoint(NR)
+        nrm = norm(g2)
+        nrm ≤ eps(real(scalartype(g2)))^(3 / 4) && return ψ
+        U, S, Vᴴ = svd_trunc!(scale!(g2, inv(nrm)); trunc = alg.trunc, alg = alg.alg_svd)
 
-    # optimal vectors at site-1
-    Q = NL * U
-    right_tail = _transpose_tail(right)
-    # embed `_transpose_tail(right)` into the enlarged codomain (zero weight in the new
-    # directions), leaving the state unchanged
-    nc_space = (codomain(right_tail)[1] ⊕ _lastspace(Q)') ← domain(right_tail)
-    nc, Qr = lq_compact!(absorb!(zerovector!(similar(right_tail, nc_space)), right_tail))
-    AL_exp = catdomain(left, Q)
+        # optimal vectors at site-1
+        Q = NL * U
+        right_tail = _transpose_tail(right)
+        # embed `_transpose_tail(right)` into the enlarged codomain (zero weight in the new
+        # directions), leaving the state unchanged
+        nc_space = (codomain(right_tail)[1] ⊕ _lastspace(Q)') ← domain(right_tail)
+        nc_pad = absorb!(zerovector!(similar(right_tail, nc_space)), right_tail)
+        nc, Qr = lq_compact!(nc_pad)
+        Qr_front = _transpose_front(Qr)
+        AL_exp = catdomain(left, Q)
 
-    normalize && normalize!(nc)
-    ψ.AC[site] = (nc, _transpose_front(Qr))
-    ψ.AC[site - 1] = (AL_exp, nc)
-    return ψ
+        normalize && normalize!(nc)
+        ψ.AC[site] = (nc, Qr_front)
+        ψ.AC[site - 1] = (AL_exp, nc)
+        return ψ
+    finally
+        _free_temps_gpu!(
+            (Qr, nc_pad, right_tail, Q, Vᴴ, S, U, g2, tmp, NR, right_tail_cp, NL),
+            (left, right, AC2, nc, Qr_front, AL_exp)
+        )
+    end
 end
 
 changebonds(ψ::AbstractFiniteMPS, H, alg::OptimalExpand, envs = environments(ψ, H, ψ; storage = MemoryStorage())) =
@@ -210,6 +423,7 @@ changebonds(ψ::AbstractFiniteMPS, H, alg::OptimalExpand, envs = environments(ψ
 function changebonds!(ψ::AbstractFiniteMPS, H, alg::OptimalExpand, envs = environments(ψ, H, ψ; storage = MemoryStorage()))
     for i in 1:(length(ψ) - 1)
         changebond!(i, Val(:right), ψ, H, alg, envs)
+        release_outdated_halves!(envs, ψ, Val(:right), i)
     end
     compact_environments!(envs)
     return ψ, envs

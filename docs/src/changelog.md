@@ -79,6 +79,21 @@ When releasing a new version, move the "Unreleased" changes to a new version sec
   or explicit `basis = KrylovKit.OrthonormalBasisSpec()`. Note that `StridedBasisSpec` allocates one
   contiguous `(n, krylovdim + 1)` buffer per solve (and note the KrylovKit `rmul!` lazy scratch
   buffer fix in `kk-k2-release-hook`); see `docs/src/man/environments.md` for details.
+- `changebonds!` methods for `InfiniteMPS` and `MultilineMPS` with `OptimalExpand`, `SvdCut`,
+  `RandExpand`, `VUMPSSvdCut`, `SVD3SExpand`, `SketchedExpand`, and `UnionAlg`, plus the
+  `envs_policy` keyword (`:build`, `:reuse_inplace`, `:none`) across all infinite/multiline
+  `changebonds` and `changebonds!` algorithms to eliminate double-environment residency during
+  bond-dimension changes (M12). Non-mutating 4-argument `changebonds` keeps
+  `envs_policy = :build` (leaving caller environments untouched, copying slot tensors for
+  two-pass sweeps so no tensors are shared with the caller) while clearing refetchable
+  `HostEnvStorage` device caches before rebuilding; 3-argument `changebonds` reuses its
+  temporary environments in place; `changebonds!` defaults to `envs_policy = :reuse_inplace`
+  (releasing old environments before recalculating in place); and `envs_policy = :none` skips
+  the trailing rebuild (returning an empty container requiring `recalculate!` before use).
+- Eager GPU freeing of per-site temporaries and expansion buffers (`AC2`, nullspaces, SVD
+  factors, `AL′`/`AR′`, `_expand!` intermediates, two-pass sweep proposals, and `galerkin_expand!`
+  temporaries), plus `release_outdated_halves!` calls inside finite `OptimalExpand` and
+  `SketchedExpand` `changebonds!` sweeps.
 
 ### Changed
 

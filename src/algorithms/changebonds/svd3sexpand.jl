@@ -130,9 +130,14 @@ function _select_directions(B, alg::SVD3SExpand, side::Symbol)
     nrm = norm(B)
     nrm <= eps(real(scalartype(B)))^(3 / 4) && return nothing
     trunc = truncrank(alg.add_rank) & trunctol(; atol = alg.svd_atol, rtol = alg.svd_rtol)
-    U, _, Vᴴ, _ = svd_trunc!(B; trunc, alg = _resolve_svd_alg(alg.alg_svd, B))
+    U, S, Vᴴ, _ = svd_trunc!(B; trunc, alg = _resolve_svd_alg(alg.alg_svd, B))
     Q = side === :left ? U : Vᴴ
-    dim(side === :left ? domain(Q) : codomain(Q)) == 0 && return nothing
+    other = side === :left ? Vᴴ : U
+    _free_temps_gpu!((other, S), (Q,))
+    if dim(side === :left ? domain(Q) : codomain(Q)) == 0
+        _free_non_aliasing_gpu_tensor!(Q)
+        return nothing
+    end
     return Q
 end
 
@@ -141,48 +146,92 @@ function _svd3s_left(i::Int, ψ::InfiniteMPS, H::InfiniteMPOHamiltonian, alg::SV
     compL = fuse(codomain(AL)) ⊖ only(domain(AL))
     dim(compL) == 0 && return nothing
     T = promote_type(scalartype(ψ), scalartype(H[i]))
-    combiner = _get_combiner(T, right_virtualspace(AL), right_virtualspace(H[i]))'
+    S = TensorKit.similarstoragetype(storagetype(AL), T)
+    combiner_raw = _get_combiner(S, right_virtualspace(AL), right_virtualspace(H[i]))
+    combiner = combiner_raw'
     Vpert = only(only(domain(combiner)))
     Vavail = infimum(compL, Vpert)
     dim(Vavail) == 0 && return nothing
-    mpo_ac = MPO_AC_Hamiltonian(leftenv(envs, i, ψ), H[i], combiner, alg.backend, allocator)
-    Y = mpo_ac * AC
-    Ω = range_sketch(T, Vpert, Vavail, alg)
-    isnothing(Ω) || (Y = Y * Ω)
-    # the neighbouring tensors are padded with noise, so `AL` is only approximately isometric
-    AL_iso, _, _ = left_gauge(AL)
-    return _select_directions(project_complement!(Y, AL_iso), alg, :left)
+    Y0 = nothing
+    Y = nothing
+    Ω = nothing
+    AL_iso = nothing
+    C_iso = nothing
+    Q = nothing
+    try
+        mpo_ac = MPO_AC_Hamiltonian(leftenv(envs, i, ψ), H[i], combiner, alg.backend, allocator)
+        Y0 = mpo_ac * AC
+        Ω = range_sketch(S, Vpert, Vavail, alg)
+        if isnothing(Ω)
+            Y = Y0
+        else
+            Y = Y0 * Ω
+            _free_non_aliasing_gpu_tensor!(Y0, Y, AC, AL)
+            Y0 = nothing
+        end
+        # the neighbouring tensors are padded with noise, so `AL` is only approximately isometric
+        AL_iso, C_iso, _ = left_gauge(AL)
+        Q = _select_directions(project_complement!(Y, AL_iso), alg, :left)
+        return Q
+    finally
+        _free_temps_gpu!((C_iso, AL_iso, Y, Y0, Ω, combiner_raw), (Q, AC, AL))
+    end
 end
 
 function _svd3s_right(i::Int, ψ::InfiniteMPS, H::InfiniteMPOHamiltonian, alg::SVD3SExpand, envs, AC, allocator)
-    ARtt = _transpose_tail(ψ.AR[i])
+    AR = ψ.AR[i]
+    ARtt = _transpose_tail(AR)
     compR = fuse(domain(ARtt)) ⊖ only(codomain(ARtt))
-    dim(compR) == 0 && return nothing
+    if dim(compR) == 0
+        _free_non_aliasing_gpu_tensor!(ARtt, AR)
+        return nothing
+    end
     T = promote_type(scalartype(ψ), scalartype(H[i]))
-    combiner = _get_combiner(T, left_virtualspace(ψ.AR[i]), left_virtualspace(H[i]))
+    S = TensorKit.similarstoragetype(storagetype(AR), T)
+    combiner = _get_combiner(S, left_virtualspace(AR), left_virtualspace(H[i]))
     Vpert = only(only(codomain(combiner)))
     Vavail = infimum(compR, Vpert)
-    dim(Vavail) == 0 && return nothing
-    mpo_ac = MPO_AC_Hamiltonian(_transpose_front(combiner), H[i], rightenv(envs, i, ψ), alg.backend, allocator)
-    Y = _transpose_tail(mpo_ac * AC)
-    # the same sketch as on the left, applied from the other side
-    Ω = range_sketch(T, Vpert, Vavail, alg)
-    isnothing(Ω) || (Y = adjoint(Ω) * Y)
-    _, AR_iso = right_orth(ARtt; alg = _resolve_orth_alg(Defaults.alg_orth(), ARtt))
-    return _select_directions(project_complement_right!(Y, AR_iso), alg, :right)
+    if dim(Vavail) == 0
+        _free_non_aliasing_gpu_tensor!(ARtt, AR)
+        return nothing
+    end
+    combiner_t = nothing
+    Y_raw = nothing
+    Y0 = nothing
+    Y = nothing
+    Ω = nothing
+    L_iso = nothing
+    AR_iso = nothing
+    Q = nothing
+    try
+        combiner_t = _transpose_front(combiner)
+        mpo_ac = MPO_AC_Hamiltonian(combiner_t, H[i], rightenv(envs, i, ψ), alg.backend, allocator)
+        Y_raw = mpo_ac * AC
+        Y0 = _transpose_tail(Y_raw)
+        # the same sketch as on the left, applied from the other side
+        Ω = range_sketch(S, Vpert, Vavail, alg)
+        if isnothing(Ω)
+            Y = Y0
+        else
+            Y = adjoint(Ω) * Y0
+            _free_temps_gpu!((Y0, Y_raw), (Y, AC, AR))
+            Y0 = nothing
+            Y_raw = nothing
+        end
+        L_iso, AR_iso = right_orth(ARtt; alg = _resolve_orth_alg(Defaults.alg_orth(), ARtt))
+        Q = _select_directions(project_complement_right!(Y, AR_iso), alg, :right)
+        return Q
+    finally
+        _free_temps_gpu!(
+            (AR_iso, L_iso, Y, Y0, Y_raw, Ω, combiner_t, combiner, ARtt),
+            (Q, AC, AR)
+        )
+    end
 end
 
-function changebonds(
-        ψ::InfiniteMPS, H::InfiniteMPOHamiltonian, alg::SVD3SExpand,
-        envs = environments(ψ, H, ψ; storage = MemoryStorage(), alg.backend); kwargs...
-    )
-    # the sweeps update the environments, so they work on a copy of those of the caller
-    return changebonds!(copy(ψ), H, alg, deepcopy(envs); kwargs...)
-end
-
-function changebonds!(
-        ψ::InfiniteMPS, H::InfiniteMPOHamiltonian, alg::SVD3SExpand,
-        envs = environments(ψ, H, ψ; storage = MemoryStorage(), alg.backend)
+function _svd3s_expand!(
+        ψ::InfiniteMPS, H::InfiniteMPOHamiltonian, alg::SVD3SExpand, envs;
+        envs_policy::Symbol = :reuse_inplace, invalidate_on_none::Bool = true
     )
     allocator = default_allocator(ψ, SerialScheduler())
     propose_left(i, envs, AC) = _svd3s_left(i, ψ, H, alg, envs, AC[i], allocator)
@@ -191,6 +240,81 @@ function changebonds!(
     return _two_pass_expand!(
         ψ, H, envs, propose_left, propose_right;
         make_work = ψ -> copy.(ψ.AC), alg.noisefactor, alg.alg_gauge, alg.wrap,
-        alg.backend, allocator
+        alg.backend, allocator, envs_policy, invalidate_on_none
     )
+end
+
+function changebonds(
+        ψ::InfiniteMPS, H::InfiniteMPOHamiltonian, alg::SVD3SExpand;
+        envs_policy::Symbol = :build
+    )
+    _validate_envs_policy(envs_policy)
+    tmp_envs = environments(ψ, H, ψ; storage = MemoryStorage(), alg.backend)
+    inner_policy = envs_policy === :build ? :reuse_inplace : envs_policy
+    return try
+        _svd3s_expand!(
+            copy(ψ), H, alg, tmp_envs;
+            envs_policy = inner_policy, invalidate_on_none = true
+        )
+    catch
+        _release_changebonds_envs!(tmp_envs)
+        rethrow()
+    end
+end
+
+function changebonds(
+        ψ::InfiniteMPS, H::InfiniteMPOHamiltonian, alg::SVD3SExpand, envs;
+        envs_policy::Symbol = :build
+    )
+    _validate_envs_policy(envs_policy)
+    if envs_policy === :reuse_inplace
+        return _svd3s_expand!(
+            copy(ψ), H, alg, envs;
+            envs_policy = :reuse_inplace, invalidate_on_none = true
+        )
+    end
+    # Clone with independent slot tensors so the two-pass sweep cannot mutate or free the
+    # caller's environment tensors. Prefer `changebonds!` on GPU to avoid this copy.
+    work_envs = _clone_envs_for_sweep(envs)
+    inner_policy = envs_policy === :none ? :none : :reuse_inplace
+    return try
+        _svd3s_expand!(
+            copy(ψ), H, alg, work_envs;
+            envs_policy = inner_policy, invalidate_on_none = true
+        )
+    catch
+        _release_changebonds_envs!(work_envs)
+        rethrow()
+    end
+end
+
+function changebonds!(
+        ψ::InfiniteMPS, H::InfiniteMPOHamiltonian, alg::SVD3SExpand;
+        envs_policy::Symbol = :reuse_inplace
+    )
+    _validate_envs_policy(envs_policy)
+    tmp_envs = environments(ψ, H, ψ; storage = MemoryStorage(), alg.backend)
+    return try
+        _svd3s_expand!(ψ, H, alg, tmp_envs; envs_policy, invalidate_on_none = true)
+    catch
+        _release_changebonds_envs!(tmp_envs)
+        rethrow()
+    end
+end
+
+function changebonds!(
+        ψ::InfiniteMPS, H::InfiniteMPOHamiltonian, alg::SVD3SExpand, envs;
+        envs_policy::Symbol = :reuse_inplace
+    )
+    _validate_envs_policy(envs_policy)
+    if envs_policy === :build
+        work_envs = _clone_envs_for_sweep(envs)
+        return try
+            _svd3s_expand!(ψ, H, alg, work_envs; envs_policy = :reuse_inplace, invalidate_on_none = true)
+        catch
+            _release_changebonds_envs!(work_envs)
+            rethrow()
+        end
+    end
+    return _svd3s_expand!(ψ, H, alg, envs; envs_policy, invalidate_on_none = true)
 end
