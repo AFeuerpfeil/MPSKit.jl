@@ -74,7 +74,7 @@ end
 
 function memory_environments(envs::InfiniteEnvironments)
     envs.storage isa DiskStorage || return envs
-    heap(Gs) = PeriodicVector([copy(Gs[i]) for i in eachindex(Gs)])
+    heap(Gs) = PeriodicVector(eltype(Gs)[copy(Gs[i]) for i in eachindex(Gs)])
     return InfiniteEnvironments(heap(envs.GLs), heap(envs.GRs), MemoryStorage(), EnvironmentScratch())
 end
 

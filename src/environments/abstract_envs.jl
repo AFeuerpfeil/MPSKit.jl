@@ -54,6 +54,40 @@ a safe no-op.
 """
 release_environments!(envs) = nothing
 
+"""
+    issamespace(envs, below, operator, above) -> Bool
+
+Return whether `envs` matches the virtual bond spaces of `(below, operator, above)`.
+Generic fallback returns `true`; concrete environment types (e.g. `InfiniteEnvironments`,
+`MultilineEnvironments`, and `MultipleEnvironments`) check all stored slots/rows/summands.
+"""
+issamespace(envs, args...) = true
+
+# `MultilineEnvironments` (`Multiline{<:AbstractMPSEnvironments}`) is defined in `multiline_envs.jl`
+# (owned by `mk-env-slots`), and `MultipleEnvironments` is defined after `abstract_envs.jl` in
+# `multiple_envs.jl` (also owned by `mk-env-slots`). Dispatching `Multiline` and `LazySum` here
+# avoids touching those files and keeps `issamespace` accurate for both.
+function issamespace(
+        envs::Multiline{<:AbstractMPSEnvironments},
+        below::MultilineMPS, operator::MultilineMPO, above::MultilineMPS
+    )
+    rows = size(above, 1)
+    rows == size(operator, 1) == size(below, 1) == size(envs, 1) || return false
+    return all(1:rows) do row
+        issamespace(envs[row], below[row + 1], operator[row], above[row])
+    end
+end
+function issamespace(
+        envs::AbstractMPSEnvironments, below, operator::LazySum, above = below
+    )
+    hasproperty(envs, :envs) || return true
+    subenvs = getfield(envs, :envs)
+    length(subenvs) == length(operator.ops) || return false
+    return all(zip(subenvs, operator.ops)) do (se, subO)
+        issamespace(se, below, subO, above)
+    end
+end
+
 # Locking
 # -------
 Base.lock(f::Function, envs::AbstractMPSEnvironments) = lock(f, envs.lock)

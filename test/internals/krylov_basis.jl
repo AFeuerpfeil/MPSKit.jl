@@ -189,6 +189,17 @@ using Random
         MPSKit.recalculate!(envs_rel, ψ_inf, H_ham, ψ_inf)
         @test MPSKit.issamespace(envs_rel, ψ_inf, H_ham, ψ_inf)
         @test leftenv(envs_rel, 1, ψ_inf) isa MPSKit.GenericMPSTensor
+        @test MPSKit.issamespace(nothing, ψ_inf, H_ham, ψ_inf) === true
+        empty_mpo_envs = MPSKit.InfiniteEnvironments(
+            PeriodicVector(eltype(envs_rel.GLs)[]),
+            PeriodicVector(eltype(envs_rel.GRs)[]),
+            DiskStorage(),
+            MPSKit.EnvironmentScratch(),
+        )
+        mem_empty = MPSKit.memory_environments(empty_mpo_envs)
+        @test eltype(mem_empty.GLs) === eltype(envs_rel.GLs)
+        @test eltype(mem_empty.GRs) === eltype(envs_rel.GRs)
+        @test isempty(parent(mem_empty.GLs)) && isempty(parent(mem_empty.GRs))
 
         # `_precision_integrator` clamps default tol even when a custom basis spec is attached
         t32 = randn(ComplexF32, ℂ^2 ← ℂ^2)
