@@ -224,7 +224,25 @@ function _checkin_reduce_scratch!(key::Tuple{UInt, UInt}, sc::_KrylovReduceScrat
     return nothing
 end
 
+@inline function MPSKit._device_free_vram_bytes(::Type{<:CuArray})
+    CUDA.functional() || return nothing
+    try
+        return Int(CUDA.available_memory())
+    catch
+        return nothing
+    end
+end
+
+function _reclaim_krylov_weights_cache!()::Nothing
+    @lock _KRYLOV_WEIGHTS_LOCK begin
+        empty!(_KRYLOV_WEIGHTS_CACHE)
+        _KRYLOV_WEIGHTS_TICK[] = 0
+    end
+    return nothing
+end
+
 function _reclaim_reduce_scratch!()::Nothing
+    _reclaim_krylov_weights_cache!()
     CUDA.functional() && _is_gemm_capturing() && return nothing
     entries = @lock _KRYLOV_REDUCE_LOCK begin
         out = Tuple{Tuple{UInt, UInt}, _KrylovReduceScratch}[]

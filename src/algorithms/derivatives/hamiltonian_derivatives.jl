@@ -98,7 +98,19 @@ function AC_hamiltonian(
     GR = rightenv(envs, site, below; backend, allocator)
     W = operator[site]
     H_AC = JordanMPO_AC_Hamiltonian(GL, W, GR; samestate = below === above, fold = prepare, backend, allocator)
-    return prepare ? prepare_operator!!(H_AC) : H_AC
+    return prepare ? _prepare_jordan_ac(H_AC) : H_AC
+end
+
+function _prepare_jordan_ac(H::JordanMPO_AC_Hamiltonian{O1, O2, O3}) where {O1, O2, O3}
+    if !ismissing(H.A) && !_should_prepare_device(H.A)
+        # Skip materializing the ~4v prepared continuing bulk environment when it exceeds
+        # the device VRAM budget; keep the folded boundary terms and pre-permuted `C`.
+        C_perm = ismissing(H._C_perm) ? _prepermute_jordan(H.C, ((3, 4), (1, 2)), H.backend, H.allocator) : H._C_perm
+        return JordanMPO_AC_Hamiltonian{O1, O2, O3, typeof(H.backend), typeof(H.allocator)}(
+            H.D, H.I, H.E, H.C, H.B, H.A, H.GL_I, H.GR_E, C_perm, H.backend, H.allocator
+        )
+    end
+    return prepare_operator!!(H)
 end
 
 """
@@ -128,6 +140,44 @@ function prepare_operator!!(H::JordanMPO_AC_Hamiltonian{O1, O2, O3}) where {O1, 
         H.D, H.I, H.E, H.C, H.B, A, H.GL_I, H.GR_E, C_perm, H.backend, H.allocator
     )
 end
+
+@inline function _free_jordan_boundary_tmp!(t, allocator)
+    _is_device_storage(storagetype(t)) || return nothing
+    if allocator isa DefaultAllocator
+        _free_temp_gpu_tensor!(t)
+    else
+        TensorOperations.tensorfree!(t, allocator)
+    end
+    return nothing
+end
+
+# Release exclusively owned device tensors built for a one-shot `JordanMPO_AC_Hamiltonian`
+# (`B`, `C`, `_C_perm`, and the prepared bulk `PrecomputedACDerivative` `A`).
+# Never frees `D` (owned by the MPO), `I`/`E`/`GL_I`/`GR_E` (slices of `envs`), or anything
+# aliasing `keep...` (including `H.A.rightenv` when Rank-6 reuses `only(GR)` from `envs.GRs`,
+# or `leftenv`/`rightenv` when `free_lr == false`, e.g. `HostEnvStorage` in VUMPS).
+# WARNING: Never call `_free_prepared!` on a `JordanMPO_AC_Hamiltonian` assembled from
+# cached `FiniteEnvironments` prepared halves (`PreparedHalves`), as those halves are
+# shared across sweeps and owned by the environment cache, not by `H`.
+# Uses the canonical freed-safe helpers from `src/utility/eager_free.jl` / `allocator.jl`.
+# No-op on CPU.
+function _free_prepared!(H::JordanMPO_AC_Hamiltonian, free_lr::Bool, keep...)
+    protected = (H.D, H.I, H.E, H.GL_I, H.GR_E, keep...)
+    if !ismissing(H.A) && H.A isa PrecomputedDerivative
+        _free_prepared_precomputed!(H.A, free_lr, protected...)
+    end
+    if !ismissing(H._C_perm) && _is_device_tensor(H._C_perm)
+        _free_gpu_if_unaliased!(H._C_perm, H.C, protected...)
+    end
+    if !ismissing(H.C) && _is_device_tensor(H.C)
+        _free_gpu_if_unaliased!(H.C, protected...)
+    end
+    if !ismissing(H.B) && _is_device_tensor(H.B)
+        _free_gpu_if_unaliased!(H.B, protected...)
+    end
+    return nothing
+end
+_free_prepared!(H::JordanMPO_AC_Hamiltonian, keep...) = _free_prepared!(H, false, keep...)
 
 
 # Two site derivative
@@ -230,7 +280,19 @@ function AC2_hamiltonian(
     GR = rightenv(envs, site + 1, below; backend, allocator)
     W1, W2 = operator[site], operator[site + 1]
     H_AC2 = JordanMPO_AC2_Hamiltonian(GL, W1, W2, GR; samestate = below === above, fold = prepare, backend, allocator)
-    return prepare ? prepare_operator!!(H_AC2) : H_AC2
+    return prepare ? _prepare_jordan_ac2(H_AC2) : H_AC2
+end
+
+function _prepare_jordan_ac2(H::JordanMPO_AC2_Hamiltonian{O1, O2, O3, O4}) where {O1, O2, O3, O4}
+    if !ismissing(H.AA) && !_should_prepare_device(H.AA)
+        CA_perm = ismissing(H._CA_perm) ? _prepermute_jordan(H.CA, ((4, 6, 5), (1, 3, 2)), H.backend, H.allocator) : H._CA_perm
+        AB_perm = ismissing(H._AB_perm) ? _prepermute_jordan(H.AB, ((4, 5, 6), (1, 2, 3)), H.backend, H.allocator) : H._AB_perm
+        return JordanMPO_AC2_Hamiltonian{O1, O2, O3, O4, typeof(H.backend), typeof(H.allocator)}(
+            H.II, H.IC, H.ID, H.CB, H.CA, H.AB, H.AA, H.BE, H.DE, H.EE, H.GL_I, H.GR_E,
+            CA_perm, AB_perm, H.backend, H.allocator
+        )
+    end
+    return prepare_operator!!(H)
 end
 
 for f in (:C_hamiltonian, :AC_hamiltonian, :AC2_hamiltonian)
@@ -429,22 +491,31 @@ function _jordan_apply_bosonic(H::JordanMPO_AC_Hamiltonian, x::MPSTensor, out)
     GL_I, GR_E, A = H.GL_I, H.GR_E, H.A
     D, E, I, C_perm, C, B = H.D, H.E, H.I, H._C_perm, H.C, H.B
     xL = ismissing(GL_I) ? x : _apply_left_boundary_bosonic(GL_I, x, backend, allocator)
-    xR = ismissing(GR_E) ? x : _apply_right_boundary_bosonic(x, GR_E, backend, allocator)
-    y = ismissing(A) ? _zero_output(x, xL, xR, out) : _apply_bulk(A, x, out)
+    xR = x
+    xLR = xL
+    try
+        xR = ismissing(GR_E) ? x : _apply_right_boundary_bosonic(x, GR_E, backend, allocator)
+        y = ismissing(A) ? _zero_output(x, xL, xR, out) : _apply_bulk(A, x, out)
 
-    if !ismissing(D)
-        xLR = ismissing(GR_E) ? xL : _apply_right_boundary_bosonic(xL, GR_E, backend, allocator)
-        _jordan_ac_D_bosonic!(y, xLR, D, backend, allocator)
+        if !ismissing(D)
+            xLR = ismissing(GR_E) ? xL : _apply_right_boundary_bosonic(xL, GR_E, backend, allocator)
+            _jordan_ac_D_bosonic!(y, xLR, D, backend, allocator)
+        end
+        ismissing(E) || _jordan_ac_E_bosonic!(y, xR, E, backend, allocator)
+        ismissing(I) || _jordan_ac_I_bosonic!(y, xL, I, backend, allocator)
+        if !ismissing(C_perm)
+            _jordan_ac_C_perm!(y, xL, C_perm, backend, allocator)
+        elseif !ismissing(C)
+            _jordan_ac_C_bosonic!(y, xL, C, backend, allocator)
+        end
+        ismissing(B) || _jordan_ac_B_bosonic!(y, xR, B, backend, allocator)
+        return y
+    finally
+        # `xL`, `xR`, `xLR` are exclusively owned boundary-applied temporaries when distinct from `x`.
+        (xLR === xL || xLR === x) || _free_jordan_boundary_tmp!(xLR, allocator)
+        xL === x || _free_jordan_boundary_tmp!(xL, allocator)
+        xR === x || _free_jordan_boundary_tmp!(xR, allocator)
     end
-    ismissing(E) || _jordan_ac_E_bosonic!(y, xR, E, backend, allocator)
-    ismissing(I) || _jordan_ac_I_bosonic!(y, xL, I, backend, allocator)
-    if !ismissing(C_perm)
-        _jordan_ac_C_perm!(y, xL, C_perm, backend, allocator)
-    elseif !ismissing(C)
-        _jordan_ac_C_bosonic!(y, xL, C, backend, allocator)
-    end
-    ismissing(B) || _jordan_ac_B_bosonic!(y, xR, B, backend, allocator)
-    return y
 end
 
 function _jordan_apply_planar(H::JordanMPO_AC_Hamiltonian, x::MPSTensor, out)
@@ -452,18 +523,26 @@ function _jordan_apply_planar(H::JordanMPO_AC_Hamiltonian, x::MPSTensor, out)
     GL_I, GR_E, A = H.GL_I, H.GR_E, H.A
     D, E, I, C, B = H.D, H.E, H.I, H.C, H.B
     xL = ismissing(GL_I) ? x : _apply_left_boundary_planar(GL_I, x, backend, allocator)
-    xR = ismissing(GR_E) ? x : _apply_right_boundary_planar(x, GR_E, backend, allocator)
-    y = ismissing(A) ? _zero_output(x, xL, xR, out) : _apply_bulk(A, x, out)
+    xR = x
+    xLR = xL
+    try
+        xR = ismissing(GR_E) ? x : _apply_right_boundary_planar(x, GR_E, backend, allocator)
+        y = ismissing(A) ? _zero_output(x, xL, xR, out) : _apply_bulk(A, x, out)
 
-    if !ismissing(D)
-        xLR = ismissing(GR_E) ? xL : _apply_right_boundary_planar(xL, GR_E, backend, allocator)
-        _jordan_ac_D_planar!(y, xLR, D, backend, allocator)
+        if !ismissing(D)
+            xLR = ismissing(GR_E) ? xL : _apply_right_boundary_planar(xL, GR_E, backend, allocator)
+            _jordan_ac_D_planar!(y, xLR, D, backend, allocator)
+        end
+        ismissing(E) || _jordan_ac_E_planar!(y, xR, E, backend, allocator)
+        ismissing(I) || _jordan_ac_I_planar!(y, xL, I, backend, allocator)
+        ismissing(C) || _jordan_ac_C_planar!(y, xL, C, backend, allocator)
+        ismissing(B) || _jordan_ac_B_planar!(y, xR, B, backend, allocator)
+        return y
+    finally
+        (xLR === xL || xLR === x) || _free_jordan_boundary_tmp!(xLR, allocator)
+        xL === x || _free_jordan_boundary_tmp!(xL, allocator)
+        xR === x || _free_jordan_boundary_tmp!(xR, allocator)
     end
-    ismissing(E) || _jordan_ac_E_planar!(y, xR, E, backend, allocator)
-    ismissing(I) || _jordan_ac_I_planar!(y, xL, I, backend, allocator)
-    ismissing(C) || _jordan_ac_C_planar!(y, xL, C, backend, allocator)
-    ismissing(B) || _jordan_ac_B_planar!(y, xR, B, backend, allocator)
-    return y
 end
 
 (H::JordanMPO_AC2_Hamiltonian)(x::MPOTensor) = _jordan_apply(H, x, nothing)
@@ -564,29 +643,38 @@ function _jordan_apply_bosonic(H::JordanMPO_AC2_Hamiltonian, x::MPOTensor, out)
     CA_perm, CA, AB_perm, AB = H._CA_perm, H.CA, H._AB_perm, H.AB
     BE, DE, EE = H.BE, H.DE, H.EE
     xL = ismissing(GL_I) ? x : _apply_left_boundary_bosonic(GL_I, x, backend, allocator)
-    xR = ismissing(GR_E) ? x : _apply_right_boundary_bosonic(x, GR_E, backend, allocator)
-    y = ismissing(AA) ? _zero_output(x, xL, xR, out) : _apply_bulk(AA, x, out)
-    need_xLR = !ismissing(ID) || !ismissing(CB) || !ismissing(DE)
-    xLR = (!need_xLR || ismissing(GR_E)) ? xL : _apply_right_boundary_bosonic(xL, GR_E, backend, allocator)
+    xR = x
+    xLR = xL
+    try
+        xR = ismissing(GR_E) ? x : _apply_right_boundary_bosonic(x, GR_E, backend, allocator)
+        y = ismissing(AA) ? _zero_output(x, xL, xR, out) : _apply_bulk(AA, x, out)
+        need_xLR = !ismissing(ID) || !ismissing(CB) || !ismissing(DE)
+        xLR = (!need_xLR || ismissing(GR_E)) ? xL : _apply_right_boundary_bosonic(xL, GR_E, backend, allocator)
 
-    ismissing(II) || _jordan_ac2_II_bosonic!(y, xL, II, backend, allocator)
-    ismissing(IC) || _jordan_ac2_IC_bosonic!(y, xL, IC, backend, allocator)
-    ismissing(ID) || _jordan_ac2_ID_bosonic!(y, xLR, ID, backend, allocator)
-    ismissing(CB) || _jordan_ac2_CB_bosonic!(y, xLR, CB, backend, allocator)
-    if !ismissing(CA_perm)
-        _jordan_ac2_CA_perm!(y, xL, CA_perm, backend, allocator)
-    elseif !ismissing(CA)
-        _jordan_ac2_CA_bosonic!(y, xL, CA, backend, allocator)
+        ismissing(II) || _jordan_ac2_II_bosonic!(y, xL, II, backend, allocator)
+        ismissing(IC) || _jordan_ac2_IC_bosonic!(y, xL, IC, backend, allocator)
+        ismissing(ID) || _jordan_ac2_ID_bosonic!(y, xLR, ID, backend, allocator)
+        ismissing(CB) || _jordan_ac2_CB_bosonic!(y, xLR, CB, backend, allocator)
+        if !ismissing(CA_perm)
+            _jordan_ac2_CA_perm!(y, xL, CA_perm, backend, allocator)
+        elseif !ismissing(CA)
+            _jordan_ac2_CA_bosonic!(y, xL, CA, backend, allocator)
+        end
+        if !ismissing(AB_perm)
+            _jordan_ac2_AB_perm!(y, xR, AB_perm, backend, allocator)
+        elseif !ismissing(AB)
+            _jordan_ac2_AB_bosonic!(y, xR, AB, backend, allocator)
+        end
+        ismissing(BE) || _jordan_ac2_BE_bosonic!(y, xR, BE, backend, allocator)
+        ismissing(DE) || _jordan_ac2_DE_bosonic!(y, xLR, DE, backend, allocator)
+        ismissing(EE) || _jordan_ac2_EE_bosonic!(y, xR, EE, backend, allocator)
+        return y
+    finally
+        # `xL`, `xR`, `xLR` are exclusively owned boundary-applied temporaries when distinct from `x`.
+        (xLR === xL || xLR === x) || _free_jordan_boundary_tmp!(xLR, allocator)
+        xL === x || _free_jordan_boundary_tmp!(xL, allocator)
+        xR === x || _free_jordan_boundary_tmp!(xR, allocator)
     end
-    if !ismissing(AB_perm)
-        _jordan_ac2_AB_perm!(y, xR, AB_perm, backend, allocator)
-    elseif !ismissing(AB)
-        _jordan_ac2_AB_bosonic!(y, xR, AB, backend, allocator)
-    end
-    ismissing(BE) || _jordan_ac2_BE_bosonic!(y, xR, BE, backend, allocator)
-    ismissing(DE) || _jordan_ac2_DE_bosonic!(y, xLR, DE, backend, allocator)
-    ismissing(EE) || _jordan_ac2_EE_bosonic!(y, xR, EE, backend, allocator)
-    return y
 end
 
 function _jordan_apply_planar(H::JordanMPO_AC2_Hamiltonian, x::MPOTensor, out)
@@ -595,21 +683,29 @@ function _jordan_apply_planar(H::JordanMPO_AC2_Hamiltonian, x::MPOTensor, out)
     II, IC, ID, CB = H.II, H.IC, H.ID, H.CB
     CA, AB, BE, DE, EE = H.CA, H.AB, H.BE, H.DE, H.EE
     xL = ismissing(GL_I) ? x : _apply_left_boundary_planar(GL_I, x, backend, allocator)
-    xR = ismissing(GR_E) ? x : _apply_right_boundary_planar(x, GR_E, backend, allocator)
-    y = ismissing(AA) ? _zero_output(x, xL, xR, out) : _apply_bulk(AA, x, out)
-    need_xLR = !ismissing(ID) || !ismissing(CB) || !ismissing(DE)
-    xLR = (!need_xLR || ismissing(GR_E)) ? xL : _apply_right_boundary_planar(xL, GR_E, backend, allocator)
+    xR = x
+    xLR = xL
+    try
+        xR = ismissing(GR_E) ? x : _apply_right_boundary_planar(x, GR_E, backend, allocator)
+        y = ismissing(AA) ? _zero_output(x, xL, xR, out) : _apply_bulk(AA, x, out)
+        need_xLR = !ismissing(ID) || !ismissing(CB) || !ismissing(DE)
+        xLR = (!need_xLR || ismissing(GR_E)) ? xL : _apply_right_boundary_planar(xL, GR_E, backend, allocator)
 
-    ismissing(II) || _jordan_ac2_II_planar!(y, xL, II, backend, allocator)
-    ismissing(IC) || _jordan_ac2_IC_planar!(y, xL, IC, backend, allocator)
-    ismissing(ID) || _jordan_ac2_ID_planar!(y, xLR, ID, backend, allocator)
-    ismissing(CB) || _jordan_ac2_CB_planar!(y, xLR, CB, backend, allocator)
-    ismissing(CA) || _jordan_ac2_CA_planar!(y, xL, CA, backend, allocator)
-    ismissing(AB) || _jordan_ac2_AB_planar!(y, xR, AB, backend, allocator)
-    ismissing(BE) || _jordan_ac2_BE_planar!(y, xR, BE, backend, allocator)
-    ismissing(DE) || _jordan_ac2_DE_planar!(y, xLR, DE, backend, allocator)
-    ismissing(EE) || _jordan_ac2_EE_planar!(y, xR, EE, backend, allocator)
-    return y
+        ismissing(II) || _jordan_ac2_II_planar!(y, xL, II, backend, allocator)
+        ismissing(IC) || _jordan_ac2_IC_planar!(y, xL, IC, backend, allocator)
+        ismissing(ID) || _jordan_ac2_ID_planar!(y, xLR, ID, backend, allocator)
+        ismissing(CB) || _jordan_ac2_CB_planar!(y, xLR, CB, backend, allocator)
+        ismissing(CA) || _jordan_ac2_CA_planar!(y, xL, CA, backend, allocator)
+        ismissing(AB) || _jordan_ac2_AB_planar!(y, xR, AB, backend, allocator)
+        ismissing(BE) || _jordan_ac2_BE_planar!(y, xR, BE, backend, allocator)
+        ismissing(DE) || _jordan_ac2_DE_planar!(y, xLR, DE, backend, allocator)
+        ismissing(EE) || _jordan_ac2_EE_planar!(y, xR, EE, backend, allocator)
+        return y
+    finally
+        (xLR === xL || xLR === x) || _free_jordan_boundary_tmp!(xLR, allocator)
+        xL === x || _free_jordan_boundary_tmp!(xL, allocator)
+        xR === x || _free_jordan_boundary_tmp!(xR, allocator)
+    end
 end
 
 

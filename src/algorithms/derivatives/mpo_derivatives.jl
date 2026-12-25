@@ -55,7 +55,7 @@ function AC_hamiltonian(
     GL = leftenv(envs, site, below; backend, allocator)
     GR = rightenv(envs, site, below; backend, allocator)
     H_AC = MPO_AC_Hamiltonian(GL, O, GR, backend, allocator)
-    return prepare ? prepare_operator!!(H_AC) : H_AC
+    return (prepare && _should_prepare_device(H_AC)) ? prepare_operator!!(H_AC) : H_AC
 end
 function AC2_hamiltonian(
         site::Int, below, operator, above, envs; prepare::Bool = true,
@@ -67,7 +67,7 @@ function AC2_hamiltonian(
     GL = leftenv(envs, site, below; backend, allocator)
     GR = rightenv(envs, site + 1, below; backend, allocator)
     H_AC2 = MPO_AC2_Hamiltonian(GL, O1, O2, GR, backend, allocator)
-    return prepare ? prepare_operator!!(H_AC2) : H_AC2
+    return (prepare && _should_prepare_device(H_AC2)) ? prepare_operator!!(H_AC2) : H_AC2
 end
 
 # Properties
@@ -258,6 +258,11 @@ function PrecomputedDerivative{T, S, M, N₁, N₂, N₃, N₄, B, A}(
         leftenv, rightenv, backend, allocator
     )
 end
+
+function _free_prepared!(op::PrecomputedDerivative, free_lr::Bool, keep...)
+    return _free_prepared_precomputed!(op, free_lr, keep...)
+end
+_free_prepared!(op::PrecomputedDerivative, keep...) = _free_prepared!(op, false, keep...)
 function PrecomputedDerivative(L::AbstractTensorMap, R::AbstractTensorMap, backend, allocator)
     return precomputed_type(typeof(L), typeof(R), typeof(backend), typeof(allocator))(L, R, backend, allocator)
 end
@@ -323,31 +328,173 @@ Base.@assume_effects :foldable function prepared_operator_type(
 end
 
 function prepare_operator!!(H::MPO_C_Hamiltonian{<:MPSTensor, <:MPSTensor})
-    leftenv = _transpose_tail(H.leftenv isa TensorMap ? H.leftenv : TensorMap(H.leftenv))
-    rightenv = H.rightenv isa TensorMap ? H.rightenv : TensorMap(H.rightenv)
+    leftenv_src = if H.leftenv isa TensorMap
+        H.leftenv
+    elseif H.leftenv isa AbstractBlockTensorMap && length(H.leftenv) == 1 &&
+            (!BlockTensorKit.issparse(H.leftenv) || BlockTensorKit.nonzero_length(H.leftenv) == 1)
+        only(H.leftenv)
+    else
+        TensorMap(H.leftenv)
+    end
+    rightenv = if H.rightenv isa TensorMap
+        H.rightenv
+    elseif H.rightenv isa AbstractBlockTensorMap && length(H.rightenv) == 1 &&
+            (!BlockTensorKit.issparse(H.rightenv) || BlockTensorKit.nonzero_length(H.rightenv) == 1)
+        only(H.rightenv)
+    else
+        TensorMap(H.rightenv)
+    end
+    leftenv = _transpose_tail(leftenv_src)
     return prepared_operator_type(typeof(H))(leftenv, rightenv, H.backend, H.allocator)
 end
 
-# Only the repartitioned result of `prepare_operator!!`'s environment-operator contraction is
-# kept, so the contraction itself and its dense copy are taken from the allocator and freed here.
-@inline function _fuse_env(t::TensorMap, N₁::Int, N₂::Int, backend, allocator)
-    return repartition(fuse_legs(t, N₁, N₂), 2, 2; copy = true, backend, allocator)
+# Device-aware policy for skipping `prepare_operator!!` when the prepared environment
+# would exceed a fraction of free device VRAM (configurable via `ENV["MPSKIT_PREPARE_VRAM_FRACTION"]`).
+# Default `0.25`: skip preparing if estimated single prepared env (~4v) > 25% of free VRAM.
+# Set `MPSKIT_PREPARE_VRAM_FRACTION=0` to always skip prepare on device, or `>= 1` (or `Inf`) to always prepare.
+const _DEFAULT_PREPARE_VRAM_FRACTION = 0.25
+
+@inline _device_free_vram_bytes(::Type) = nothing
+
+function _prepare_vram_fraction()::Float64
+    raw = get(ENV, "MPSKIT_PREPARE_VRAM_FRACTION", "")
+    isempty(raw) && return _DEFAULT_PREPARE_VRAM_FRACTION
+    val = tryparse(Float64, strip(raw))
+    if val === nothing || isnan(val) || val < 0.0
+        throw(ArgumentError("invalid MPSKIT_PREPARE_VRAM_FRACTION=$(repr(raw)), expected a non-negative Float64"))
+    end
+    return val
 end
-@inline function _fuse_env(t::AbstractBlockTensorMap, N₁::Int, N₂::Int, backend, allocator)
+
+@inline function _tensor_storage_bytes(t::TensorMap)::Int
+    return length(t.data) * sizeof(eltype(t.data))
+end
+@inline function _tensor_storage_bytes(t::AbstractBlockTensorMap)::Int
+    total = 0
+    for b in BlockTensorKit.nonzero_values(t)
+        total += _tensor_storage_bytes(b)
+    end
+    return total
+end
+@inline _tensor_storage_bytes(::Any) = 0
+
+@inline function _estimated_prepared_env_bytes(H::MPO_AC_Hamiltonian)::Int
+    # Prepared left env GL_O has size ~ d^2 * v (for physical dim d = dim(O, 2) == dim(O, 3)).
+    O = only(H.operators)
+    O isa AbstractTensorMap || return 0
+    d_phys = dim(space(O, 2))
+    return _tensor_storage_bytes(H.leftenv) * d_phys * d_phys
+end
+@inline function _estimated_prepared_env_bytes(H::MPO_AC2_Hamiltonian)::Int
+    O1, O2 = H.operators
+    (O1 isa AbstractTensorMap && O2 isa AbstractTensorMap) || return 0
+    d1 = dim(space(O1, 2))
+    d2 = dim(space(O2, 2))
+    return _tensor_storage_bytes(H.leftenv) * d1 * d1 + _tensor_storage_bytes(H.rightenv) * d2 * d2
+end
+@inline _estimated_prepared_env_bytes(::MPO_C_Hamiltonian)::Int = 0
+
+@inline function _should_prepare_device(H::MPODerivativeOperator)::Bool
+    M = TensorKit.storagetype(H.leftenv)
+    _is_device_storage(M) || return true
+    frac = _prepare_vram_fraction()
+    frac == 0.0 && return false
+    isinf(frac) && return true
+    free_bytes = _device_free_vram_bytes(M)
+    isnothing(free_bytes) && return true
+    est = _estimated_prepared_env_bytes(H)
+    return est <= frac * free_bytes
+end
+
+# Only the repartitioned result of `prepare_operator!!`'s environment-operator contraction is
+# kept, so the contraction itself and any intermediate dense copy are taken from the allocator
+# and freed eagerly inside `try/finally` as soon as the successor tensor exists.
+# When `free_src` is true, `t` itself is freed via `tensorfree!(t, allocator)` as soon as it
+# is no longer needed (avoiding holding `t`, `tdense`, and `env` concurrently).
+@inline function _repartition_fused_env(
+        t::TensorMap, N₁::Int, N₂::Int, backend, allocator; free_src::Bool = false
+    )
+    fused = fuse_legs(t, N₁, N₂)
+    # If `repartition` can share storage without copying (e.g. Trivial sector contiguous layout),
+    # we can only share if `t` is NOT being freed; when `t` comes from a scratch allocator we must
+    # own a fresh heap-backed TensorMap, so allocate destination and free `t` immediately after.
+    if !free_src
+        return repartition(fused, 2, 2; copy = true, backend, allocator)
+    end
+    try
+        return repartition(fused, 2, 2; copy = true, backend, allocator)
+    finally
+        TensorOperations.tensorfree!(t, allocator)
+    end
+end
+
+@inline function _fuse_env(
+        t::TensorMap, N₁::Int, N₂::Int, backend, allocator; free_src::Bool = false
+    )
+    return _repartition_fused_env(t, N₁, N₂, backend, allocator; free_src)
+end
+
+@inline function _fuse_env(
+        t::AbstractBlockTensorMap, N₁::Int, N₂::Int, backend, allocator; free_src::Bool = false
+    )
+    # Single-block fast path: when `t` has exactly 1 block (e.g. SumSpace [1, D, 1] after
+    # slicing GL[2:(end-1)] and W.A), avoid allocating a redundant `tdense` copy (~4v) by
+    # repartitioning that block directly!
+    if length(t) == 1
+        if BlockTensorKit.issparse(t) && BlockTensorKit.nonzero_length(t) == 0
+            # All-zero single-block sparse tensor: materialize zeroed dense TensorMap directly
+            # in the repartitioned target space without an intermediate `tdense`.
+            try
+                TT = TensorKit.tensormaptype(spacetype(t), numout(t), numin(t), storagetype(t))
+                S = spacetype(t)
+                Nout, Nin = numout(t), numin(t)
+                V = ProductSpace{S, Nout}(BlockTensorKit.oplus.(codomain(t).spaces)) ←
+                    ProductSpace{S, Nin}(BlockTensorKit.oplus.(domain(t).spaces))
+                # Build fused + repartitioned target space directly (zero tensor)
+                t_dummy = TensorOperations.tensoralloc(TT, V, Val(true), allocator)
+                try
+                    zerovector!(t_dummy)
+                    return repartition(fuse_legs(t_dummy, N₁, N₂), 2, 2; copy = true, backend, allocator)
+                finally
+                    TensorOperations.tensorfree!(t_dummy, allocator)
+                end
+            finally
+                free_src && TensorOperations.tensorfree!(t, allocator)
+            end
+        end
+        blk = only(t)
+        try
+            return repartition(fuse_legs(blk, N₁, N₂), 2, 2; copy = true, backend, allocator)
+        finally
+            free_src && TensorOperations.tensorfree!(t, allocator)
+        end
+    end
+
     TT = TensorKit.tensormaptype(spacetype(t), numout(t), numin(t), storagetype(t))
     S = spacetype(t)
     Nout, Nin = numout(t), numin(t)
     V = ProductSpace{S, Nout}(BlockTensorKit.oplus.(codomain(t).spaces)) ←
         ProductSpace{S, Nin}(BlockTensorKit.oplus.(domain(t).spaces))
 
-    tdense = TensorOperations.tensoralloc(TT, V, Val(true), allocator)
-    BlockTensorKit.issparse(t) && zerovector!(tdense)
-    BlockTensorKit._copy_subblocks!(tdense, t)
+    tdense = nothing
+    try
+        tdense = TensorOperations.tensoralloc(TT, V, Val(true), allocator)
+        BlockTensorKit.issparse(t) && zerovector!(tdense)
+        BlockTensorKit._copy_subblocks!(tdense, t)
+    catch
+        isnothing(tdense) || TensorOperations.tensorfree!(tdense, allocator)
+        free_src && TensorOperations.tensorfree!(t, allocator)
+        rethrow()
+    end
+    # Free `t` BEFORE allocating the repartitioned `env` so `t`, `tdense`, and `env`
+    # are NEVER live concurrently (reduces 12v peak to 8v for multi-block tensors).
+    free_src && TensorOperations.tensorfree!(t, allocator)
 
-    env = repartition(fuse_legs(tdense, N₁, N₂), 2, 2; copy = true, backend, allocator)
-    TensorOperations.tensorfree!(tdense, allocator)
-
-    return env
+    try
+        return repartition(fuse_legs(tdense, N₁, N₂), 2, 2; copy = true, backend, allocator)
+    finally
+        TensorOperations.tensorfree!(tdense, allocator)
+    end
 end
 
 # The prepared left and right environments of a `PrecomputedDerivative` of an `N`-site window:
@@ -355,45 +502,119 @@ end
 # into its own side.
 function prepare_operator_left(::Val, GL, O, backend, allocator)
     cp = allocator_checkpoint!(allocator)
+    try
+        # Single-block fast path: when both GL and O are 1-block AbstractBlockTensorMaps
+        # (e.g. Jordan middle channel [1, D, 1]), contract their underlying TensorMap blocks
+        # directly so GL_O is already a TensorMap and `_fuse_env` skips `tdense` entirely.
+        if GL isa AbstractBlockTensorMap && O isa AbstractBlockTensorMap &&
+                length(GL) == 1 && length(O) == 1 &&
+                (!BlockTensorKit.issparse(GL) || BlockTensorKit.nonzero_length(GL) == 1) &&
+                (!BlockTensorKit.issparse(O) || BlockTensorKit.nonzero_length(O) == 1)
+            GL_blk = only(GL)
+            O_blk = only(O)
+            TC = TensorOperations.promote_contract(scalartype(GL_blk), scalartype(O_blk))
+            GL_O = TensorOperations.tensoralloc_contract(
+                TC,
+                GL_blk, ((1, 3), (2,)), false,
+                O_blk, ((1,), (2, 3, 4)), false,
+                ((1, 3, 5), (2, 4)), Val(true), allocator
+            )
+            freed = false
+            try
+                @plansor backend = backend allocator = allocator begin
+                    GL_O[-1 -2 -3; -4 -5] = GL_blk[-1 1; -4] * O_blk[1 -2; -5 -3]
+                end
+                freed = true
+                return _fuse_env(GL_O, 1, 2, backend, allocator; free_src = true)
+            catch
+                freed || TensorOperations.tensorfree!(GL_O, allocator)
+                rethrow()
+            end
+        end
 
-    TC = TensorOperations.promote_contract(scalartype(GL), scalartype(O))
-    GL_O = TensorOperations.tensoralloc_contract(
-        TC,
-        GL, ((1, 3), (2,)), false,
-        O, ((1,), (2, 3, 4)), false,
-        ((1, 3, 5), (2, 4)), Val(true), allocator
-    )
-    @plansor backend = backend allocator = allocator begin
-        GL_O[-1 -2 -3; -4 -5] = GL[-1 1; -4] * O[1 -2; -5 -3]
+        TC = TensorOperations.promote_contract(scalartype(GL), scalartype(O))
+        GL_O = TensorOperations.tensoralloc_contract(
+            TC,
+            GL, ((1, 3), (2,)), false,
+            O, ((1,), (2, 3, 4)), false,
+            ((1, 3, 5), (2, 4)), Val(true), allocator
+        )
+        freed = false
+        try
+            @plansor backend = backend allocator = allocator begin
+                GL_O[-1 -2 -3; -4 -5] = GL[-1 1; -4] * O[1 -2; -5 -3]
+            end
+            freed = true
+            return _fuse_env(GL_O, 1, 2, backend, allocator; free_src = true)
+        catch
+            freed || TensorOperations.tensorfree!(GL_O, allocator)
+            rethrow()
+        end
+    finally
+        allocator_reset!(allocator, cp)
     end
-    leftenv = _fuse_env(GL_O, 1, 2, backend, allocator)
-
-    TensorOperations.tensorfree!(GL_O, allocator)
-    allocator_reset!(allocator, cp)
-
-    return leftenv
 end
 
-prepare_operator_right(::Val{1}, GR, O, backend, allocator) = GR isa TensorMap ? GR : TensorMap(GR)
+function prepare_operator_right(::Val{1}, GR, O, backend, allocator)
+    GR isa TensorMap && return GR
+    # Single-block fast path (Rank-6): avoid densifying a 1-block BlockTensorMap / SparseBlockTensorMap
+    # via `TensorMap(GR)` (which allocates a fresh v-sized copy); reuse `only(GR)` directly when populated.
+    if GR isa AbstractBlockTensorMap && length(GR) == 1 &&
+            (!BlockTensorKit.issparse(GR) || BlockTensorKit.nonzero_length(GR) == 1)
+        return only(GR)
+    end
+    return TensorMap(GR)
+end
 function prepare_operator_right(::Val{2}, GR, O, backend, allocator)
     cp = allocator_checkpoint!(allocator)
+    try
+        if GR isa AbstractBlockTensorMap && O isa AbstractBlockTensorMap &&
+                length(GR) == 1 && length(O) == 1 &&
+                (!BlockTensorKit.issparse(GR) || BlockTensorKit.nonzero_length(GR) == 1) &&
+                (!BlockTensorKit.issparse(O) || BlockTensorKit.nonzero_length(O) == 1)
+            GR_blk = only(GR)
+            O_blk = only(O)
+            TC = TensorOperations.promote_contract(scalartype(O_blk), scalartype(GR_blk))
+            O_GR = TensorOperations.tensoralloc_contract(
+                TC,
+                O_blk, ((1, 2, 3), (4,)), false,
+                GR_blk, ((2,), (1, 3)), false,
+                ((4, 3), (5, 2, 1)), Val(true), allocator
+            )
+            freed = false
+            try
+                @plansor backend = backend allocator = allocator begin
+                    O_GR[-1 -2; -4 -5 -3] = O_blk[-3 -5; -2 1] * GR_blk[-1 1; -4]
+                end
+                freed = true
+                return _fuse_env(O_GR, 2, 1, backend, allocator; free_src = true)
+            catch
+                freed || TensorOperations.tensorfree!(O_GR, allocator)
+                rethrow()
+            end
+        end
 
-    TC = TensorOperations.promote_contract(scalartype(O), scalartype(GR))
-    O_GR = TensorOperations.tensoralloc_contract(
-        TC,
-        O, ((1, 2, 3), (4,)), false,
-        GR, ((2,), (1, 3)), false,
-        ((4, 3), (5, 2, 1)), Val(true), allocator
-    )
-    @plansor backend = backend allocator = allocator begin
-        O_GR[-1 -2; -4 -5 -3] = O[-3 -5; -2 1] * GR[-1 1; -4]
+        TC = TensorOperations.promote_contract(scalartype(O), scalartype(GR))
+        O_GR = TensorOperations.tensoralloc_contract(
+            TC,
+            O, ((1, 2, 3), (4,)), false,
+            GR, ((2,), (1, 3)), false,
+            ((4, 3), (5, 2, 1)), Val(true), allocator
+        )
+        freed = false
+        try
+            @plansor backend = backend allocator = allocator begin
+                O_GR[-1 -2; -4 -5 -3] = O[-3 -5; -2 1] * GR[-1 1; -4]
+            end
+            freed = true
+            return _fuse_env(O_GR, 2, 1, backend, allocator; free_src = true)
+        catch
+            freed || TensorOperations.tensorfree!(O_GR, allocator)
+            rethrow()
+        end
+    finally
+        allocator_reset!(allocator, cp)
     end
-    rightenv = _fuse_env(O_GR, 2, 1, backend, allocator)
-
-    TensorOperations.tensorfree!(O_GR, allocator)
-    allocator_reset!(allocator, cp)
-
-    return rightenv
 end
 
 function prepare_operator!!(H::MPO_AC_Hamiltonian{<:MPSTensor, <:MPOTensor, <:MPSTensor})

@@ -1,0 +1,227 @@
+println("
+----------------------------------------------
+|   GPU prepare_operator peak benchmark test |
+----------------------------------------------
+")
+
+using .TestSetup
+using Test
+using MPSKit
+using TensorKit
+using BlockTensorKit
+using KrylovKit
+using CUDA
+using cuTENSOR
+using Adapt
+using LinearAlgebra
+using Random
+using Printf
+
+function _pp_reset_pool_high!()::Bool
+    cc = CUDA.CUDACore
+    try
+        pool = cc.default_memory_pool(CUDA.device())
+        val = Ref{UInt64}(0)
+        cc.cuMemPoolSetAttribute(pool, cc.CU_MEMPOOL_ATTR_USED_MEM_HIGH, val)
+        return true
+    catch e
+        @warn "Failed to reset CU_MEMPOOL_ATTR_USED_MEM_HIGH" exception = e
+        return false
+    end
+end
+
+function _pp_get_pool_high()::Int64
+    cc = CUDA.CUDACore
+    try
+        pool = cc.default_memory_pool(CUDA.device())
+        val = Ref{UInt64}(0)
+        cc.cuMemPoolGetAttribute(pool, cc.CU_MEMPOOL_ATTR_USED_MEM_HIGH, val)
+        return Int64(val[])
+    catch
+        return Int64(-1)
+    end
+end
+
+function _pp_get_pool_curr()::Int64
+    cc = CUDA.CUDACore
+    try
+        pool = cc.default_memory_pool(CUDA.device())
+        val = Ref{UInt64}(0)
+        cc.cuMemPoolGetAttribute(pool, cc.CU_MEMPOOL_ATTR_USED_MEM_CURRENT, val)
+        return Int64(val[])
+    catch
+        return Int64(CUDA.used_memory())
+    end
+end
+
+function _pp_make_sumspace_u1(; D::Int = 64, chi::Int = 128, L::Int = 2, T = ComplexF64, n_mid_blocks::Int = 1)
+    P = U1Space(0 => 1, 1 => 1)
+    sec_dims = Dict(
+        U1Irrep(-2) => max(1, chi ÷ 16),
+        U1Irrep(-1) => max(1, chi ÷ 5),
+        U1Irrep(0)  => max(1, chi ÷ 3),
+        U1Irrep(1)  => max(1, chi ÷ 5),
+        U1Irrep(2)  => max(1, chi ÷ 16),
+    )
+    V = U1Space(sec_dims)
+    V_triv = U1Space(0 => 1)
+    mid_spaces = map(1:n_mid_blocks) do _
+        Db = D ÷ n_mid_blocks
+        d1 = max(1, Db ÷ 4)
+        d0 = max(1, Db - 2 * d1)
+        U1Space(-1 => d1, 0 => d0, 1 => d1)
+    end
+    V_sum = SumSpace(V_triv, mid_spaces..., V_triv)
+    nb = length(V_sum)
+
+    rng = Random.MersenneTwister(42)
+    Ws = map(1:L) do _
+        W = MPSKit.JordanMPOTensor{T}(undef, V_sum ⊗ P ← P ⊗ V_sum)
+        h_loc = randn(rng, T, P ← P)
+        W[1, 1, 1, nb] = MPSKit.add_util_leg(0.05 * (h_loc + h_loc'))
+        for b in 2:(nb - 1)
+            Vm = V_sum[b]
+            W[1, 1, 1, b] = 0.02 * randn(rng, T, V_triv ⊗ P ← P ⊗ Vm)
+            W[b, 1, 1, nb] = 0.02 * randn(rng, T, Vm ⊗ P ← P ⊗ V_triv)
+            for b2 in 2:(nb - 1)
+                Vm2 = V_sum[b2]
+                W[b, 1, 1, b2] = (0.01 / sqrt(D)) * randn(rng, T, Vm ⊗ P ← P ⊗ Vm2)
+            end
+        end
+        W
+    end
+    H_cpu = InfiniteMPOHamiltonian(Ws)
+    ψ_cpu = InfiniteMPS(randn, T, fill(P, L), fill(V, L))
+    return ψ_cpu, H_cpu
+end
+
+function _pp_run_case(tag::String; D::Int, chi::Int, n_mid_blocks::Int = 1)
+    @printf("\n=== [%s] D=%d chi=%d n_mid_blocks=%d ===\n", tag, D, chi, n_mid_blocks); flush(stdout)
+    ψ_cpu, H_cpu = _pp_make_sumspace_u1(; D, chi, L = 2, n_mid_blocks)
+    envs_cpu = environments(ψ_cpu, H_cpu, ψ_cpu; krylovdim = 8)
+    GL2 = envs_cpu.GLs[1][2:(end - 1)]
+    v_bytes = sum(length(b.data) * sizeof(eltype(b.data)) for b in BlockTensorKit.nonzero_values(GL2))
+    @printf("v = %.3f MiB (nblocks=%d)\n", v_bytes / 1024^2, length(GL2)); flush(stdout)
+
+    alg_eig = Arnoldi(; tol = 1e-8, maxiter = 10, krylovdim = 8, eager = true)
+    Hac_cpu = MPSKit.AC_hamiltonian(1, ψ_cpu, H_cpu, ψ_cpu, envs_cpu; prepare = true)
+    y_cpu = Hac_cpu(ψ_cpu.AC[1])
+    val_cpu, _ = MPSKit.fixedpoint(Hac_cpu, ψ_cpu.AC[1], :SR, alg_eig)
+
+    ψ_gpu = Adapt.adapt(CuArray, ψ_cpu)
+    H_gpu = Adapt.adapt(CuArray, H_cpu)
+    envs_gpu = Adapt.adapt(CuArray, envs_cpu)
+    alloc = MPSKit.default_allocator(ψ_gpu, MPSKit.SerialScheduler())
+
+    # Warmup + parity
+    Ht = MPSKit.AC_hamiltonian(1, ψ_gpu, H_gpu, ψ_gpu, envs_gpu; prepare = true, allocator = alloc)
+    yt = Ht(ψ_gpu.AC[1])
+    Hf = MPSKit.AC_hamiltonian(1, ψ_gpu, H_gpu, ψ_gpu, envs_gpu; prepare = false, allocator = alloc)
+    yf = Hf(ψ_gpu.AC[1])
+    CUDA.synchronize()
+    rel_pu = norm(Adapt.adapt(Array, yt) - Adapt.adapt(Array, yf)) / norm(Adapt.adapt(Array, yf))
+    rel_cpu = norm(Adapt.adapt(Array, yt) - y_cpu) / norm(y_cpu)
+    @printf("Parity: GPU(prep vs unprep)=%.3e, GPU vs CPU=%.3e\n", rel_pu, rel_cpu); flush(stdout)
+    @test rel_pu < 1e-11
+    @test rel_cpu < 1e-11
+    Ht = nothing; Hf = nothing; yt = nothing; yf = nothing
+
+    for prep in (true, false)
+        GC.gc(true); MPSKit.reclaim_gpu_caches!(); CUDA.reclaim()
+        CUDA.synchronize()
+        base_p = _pp_get_pool_curr()
+        _pp_reset_pool_high!()
+        t_prep = @elapsed begin
+            Hac = MPSKit.AC_hamiltonian(1, ψ_gpu, H_gpu, ψ_gpu, envs_gpu; prepare = prep, allocator = alloc)
+            CUDA.synchronize()
+        end
+        hwm_p = _pp_get_pool_high()
+        live_p = _pp_get_pool_curr()
+
+        t_mv = @elapsed begin
+            y = Hac(ψ_gpu.AC[1])
+            for _ in 1:9
+                y = Hac(ψ_gpu.AC[1])
+            end
+            CUDA.synchronize()
+        end
+        Hac = nothing; y = nothing
+
+        GC.gc(true); MPSKit.reclaim_gpu_caches!(); CUDA.reclaim()
+        CUDA.synchronize()
+        base_e = _pp_get_pool_curr()
+        _pp_reset_pool_high!()
+        val_gpu = zero(ComplexF64)
+        t_full = @elapsed begin
+            Hac2 = MPSKit.AC_hamiltonian(1, ψ_gpu, H_gpu, ψ_gpu, envs_gpu; prepare = prep, allocator = alloc)
+            val_gpu, _ = MPSKit.fixedpoint(Hac2, ψ_gpu.AC[1], :SR, alg_eig, alloc)
+            CUDA.synchronize()
+        end
+        hwm_e = _pp_get_pool_high()
+        live_e = _pp_get_pool_curr()
+        rel_E = abs(val_gpu - val_cpu) / max(1.0, abs(val_cpu))
+        @printf("  prepare=%-5s | prep: %7.2f ms, HWM=%6.2fv, live=%6.2fv | mv: %6.2f ms/mv | prep+eig: %7.2f ms, HWM=%6.2fv, live=%6.2fv, |dE|=%.2e\n",
+            string(prep),
+            t_prep * 1000, (hwm_p - base_p) / v_bytes, (live_p - base_p) / v_bytes,
+            t_mv * 100,
+            t_full * 1000, (hwm_e - base_e) / v_bytes, (live_e - base_e) / v_bytes, rel_E); flush(stdout)
+        @test rel_E < 1e-7
+    end
+
+    # AC2_hamiltonian(prepare=true) HWM
+    GC.gc(true); MPSKit.reclaim_gpu_caches!(); CUDA.reclaim()
+    CUDA.synchronize()
+    base_2 = _pp_get_pool_curr()
+    _pp_reset_pool_high!()
+    t_ac2 = @elapsed begin
+        Hac2 = MPSKit.AC2_hamiltonian(1, ψ_gpu, H_gpu, ψ_gpu, envs_gpu; prepare = true, allocator = alloc)
+        CUDA.synchronize()
+    end
+    hwm_2 = _pp_get_pool_high()
+    live_2 = _pp_get_pool_curr()
+    @printf("  AC2 prepare=true | prep: %7.2f ms, HWM=%6.2fv, live=%6.2fv\n",
+        t_ac2 * 1000, (hwm_2 - base_2) / v_bytes, (live_2 - base_2) / v_bytes); flush(stdout)
+end
+
+@testset "GPU prepare_operator peak, VRAM policy & reclaim" begin
+    println("GPU: ", CUDA.name(CUDA.device()), " total=", round(CUDA.total_memory() / 1024^3, digits = 1), " GiB")
+    tag = get(ENV, "PP_TAG", "AFTER")
+    _pp_run_case(tag; D = 64, chi = 128, n_mid_blocks = 1)
+    _pp_run_case(tag; D = 64, chi = 128, n_mid_blocks = 2)
+    _pp_run_case(tag; D = 128, chi = 256, n_mid_blocks = 1)
+
+    ext = Base.get_extension(MPSKit, :MPSKitCUDAExt)
+    if isdefined(ext, :_reclaim_krylov_weights_cache!)
+        ext._reclaim_krylov_weights_cache!()
+        @test isempty(ext._KRYLOV_WEIGHTS_CACHE)
+        MPSKit.reclaim_gpu_caches!()
+        @test isempty(ext._KRYLOV_WEIGHTS_CACHE)
+    end
+
+    if isdefined(MPSKit, :_should_prepare_device)
+        ψ_c, H_c = _pp_make_sumspace_u1(; D = 64, chi = 128, L = 2, n_mid_blocks = 1)
+        envs_c = environments(ψ_c, H_c, ψ_c; krylovdim = 8)
+        ψ_g = Adapt.adapt(CuArray, ψ_c)
+        H_g = Adapt.adapt(CuArray, H_c)
+        envs_g = Adapt.adapt(CuArray, envs_c)
+        alloc_g = MPSKit.default_allocator(ψ_g, MPSKit.SerialScheduler())
+        y_skip = nothing
+        withenv("MPSKIT_PREPARE_VRAM_FRACTION" => "0") do
+            H_skip = MPSKit.AC_hamiltonian(1, ψ_g, H_g, ψ_g, envs_g; prepare = true, allocator = alloc_g)
+            @test !(H_skip.A isa MPSKit.PrecomputedDerivative)
+            y_skip = H_skip(ψ_g.AC[1])
+            CUDA.synchronize()
+            @test isfinite(real(norm(y_skip)))
+        end
+        H_prep = MPSKit.AC_hamiltonian(1, ψ_g, H_g, ψ_g, envs_g; prepare = true, allocator = alloc_g)
+        @test H_prep.A isa MPSKit.PrecomputedDerivative
+        y_prep = H_prep(ψ_g.AC[1])
+        CUDA.synchronize()
+        rel_skip = norm(Adapt.adapt(Array, y_skip) - Adapt.adapt(Array, y_prep)) /
+            norm(Adapt.adapt(Array, y_prep))
+        @test rel_skip < 1e-11
+        MPSKit._free_prepared!(H_prep, false, envs_g.GLs, envs_g.GRs)
+        @test isfinite(norm(Adapt.adapt(Array, envs_g.GRs[1])))
+        @test isfinite(norm(Adapt.adapt(Array, envs_g.GLs[1])))
+    end
+end
