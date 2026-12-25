@@ -126,7 +126,7 @@ function _vumpssvd_n(
                 # find AL2 from AC and C as in vumps paper
                 QAC, RAC = qr_compact(AC; alg = _resolve_orth_alg(Defaults.alg_orth(), AC))
                 QC, RC = qr_compact(nC2; alg = _resolve_orth_alg(Defaults.alg_orth(), nC2))
-                dom_map = isometry(domain(QC), domain(QAC))
+                dom_map = isometry(storagetype(QC), domain(QC), domain(QAC))
 
                 @plansor AL2[-1 -2; -3] := QAC[-1 -2; 1] * conj(dom_map[2; 1]) * conj(QC[-3; 2])
 

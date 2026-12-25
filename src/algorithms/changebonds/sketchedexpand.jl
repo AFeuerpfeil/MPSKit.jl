@@ -158,7 +158,7 @@ function changebond!(
         # random sketch of the left complement, folded into the left environment
         Vℓ, Vk = sketch_space(comp, alg)
         (dim(Vℓ) == 0 || dim(Vk) == 0) && return ψ
-        Ω = randisometry(scalartype(left), codomain(AL) ← Vℓ)
+        Ω = randisometry(storagetype(left), codomain(AL) ← Vℓ)
         Q, R_q = qr_compact!(project_complement!(Ω, AL))
         GL = leftenv(envs, site, ψ; alg.backend, allocator) *
             TransferMatrix(left, H[site], Q; alg.backend, allocator)
@@ -230,7 +230,7 @@ function changebond!(
         # random sketch of the right complement, folded into the right environment
         Vℓ, Vk = sketch_space(comp, alg)
         (dim(Vℓ) == 0 || dim(Vk) == 0) && return ψ
-        Ω_raw = randisometry(scalartype(right), domain(ARtt) ← Vℓ)
+        Ω_raw = randisometry(storagetype(right), domain(ARtt) ← Vℓ)
         Q_proj = project_complement_right!(adjoint(Ω_raw), ARtt)
         L_q, Qr_o = lq_compact!(Q_proj)
         Qr = _transpose_front(Qr_o)
@@ -309,7 +309,7 @@ function _sketch_left_2site(i::Int, ψ::InfiniteMPS, H::InfiniteMPOHamiltonian, 
         dim(V_avail) == 0 && return nothing
         Vℓ, Vk = sketch_space(V_avail, alg)
         (dim(Vℓ) == 0 || dim(Vk) == 0) && return nothing
-        Ω_raw = randisometry(scalartype(right), domain(ARtt) ← Vℓ)
+        Ω_raw = randisometry(storagetype(right), domain(ARtt) ← Vℓ)
         Q_proj = project_complement_right!(adjoint(Ω_raw), ARtt)
         L_q, Qr_o = lq_compact!(Q_proj)
         Qr = _transpose_front(Qr_o)
@@ -352,7 +352,7 @@ function _sketch_right_2site(i::Int, ψ::InfiniteMPS, H::InfiniteMPOHamiltonian,
         dim(V_avail) == 0 && return nothing
         Vℓ, Vk = sketch_space(V_avail, alg)
         (dim(Vℓ) == 0 || dim(Vk) == 0) && return nothing
-        Ω = randisometry(scalartype(left), codomain(AL) ← Vℓ)
+        Ω = randisometry(storagetype(left), codomain(AL) ← Vℓ)
         Q, R_q = qr_compact!(project_complement!(Ω, AL))
         GL = leftenv(envs, i - 1, ψ) * TransferMatrix(left, H[i - 1], Q; alg.backend, allocator)
         Hac = MPO_AC_Hamiltonian(GL, H[i], rightenv(envs, i, ψ), alg.backend, allocator)
@@ -383,14 +383,15 @@ function _sketch_left_3s(i::Int, ψ::InfiniteMPS, H::InfiniteMPOHamiltonian, alg
         compL = fuse(codomain(AL)) ⊖ only(domain(AL))
         dim(compL) == 0 && return nothing
         T = promote_type(scalartype(ψ), scalartype(H[i]))
-        combiner_raw = _get_combiner(T, right_virtualspace(AL_src), right_virtualspace(H[i]))
+        S = TensorKit.similarstoragetype(storagetype(AL_src), T)
+        combiner_raw = _get_combiner(S, right_virtualspace(AL_src), right_virtualspace(H[i]))
         combiner = combiner_raw'
         Vpert = only(only(domain(combiner)))
         V_avail = infimum(compL, Vpert)
         dim(V_avail) == 0 && return nothing
         Vℓ, Vk = sketch_space(V_avail, alg)
         (dim(Vℓ) == 0 || dim(Vk) == 0) && return nothing
-        Ω = randisometry(T, Vpert ← Vℓ)
+        Ω = randisometry(S, Vpert ← Vℓ)
         mpo_ac = MPO_AC_Hamiltonian(leftenv(envs, i, ψ), H[i], combiner, alg.backend, allocator)
         Y0 = mpo_ac * AL_src
         Y = Y0 * Ω
@@ -422,13 +423,14 @@ function _sketch_right_3s(i::Int, ψ::InfiniteMPS, H::InfiniteMPOHamiltonian, al
         compR = fuse(domain(ARtt)) ⊖ only(codomain(ARtt))
         dim(compR) == 0 && return nothing
         T = promote_type(scalartype(ψ), scalartype(H[i]))
-        combiner = _get_combiner(T, left_virtualspace(AR_src), left_virtualspace(H[i]))
+        S = TensorKit.similarstoragetype(storagetype(AR_src), T)
+        combiner = _get_combiner(S, left_virtualspace(AR_src), left_virtualspace(H[i]))
         Vpert = only(only(codomain(combiner)))
         V_avail = infimum(compR, Vpert)
         dim(V_avail) == 0 && return nothing
         Vℓ, Vk = sketch_space(V_avail, alg)
         (dim(Vℓ) == 0 || dim(Vk) == 0) && return nothing
-        Ω_raw = randisometry(T, Vpert ← Vℓ)
+        Ω_raw = randisometry(S, Vpert ← Vℓ)
         combiner_t = _transpose_front(combiner)
         mpo_ac = MPO_AC_Hamiltonian(combiner_t, H[i], rightenv(envs, i, ψ), alg.backend, allocator)
         Y_raw = mpo_ac * AR_src

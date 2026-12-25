@@ -102,8 +102,8 @@ end
         ew2 = environments(ψw, H, ψw; storage = MemoryStorage())
         changebonds!(ψw, H, alg, ew2)
         release_environments!(ew2)
-        ew3 = environments(adapt(CuArray{T}, ψ_cpu), H, adapt(CuArray{T}, ψ_cpu); storage = MemoryStorage())
         ψw3 = adapt(CuArray{T}, ψ_cpu)
+        ew3 = environments(ψw3, H, ψw3; storage = MemoryStorage())
         changebonds!(ψw3, H, alg, ew3; envs_policy = :none)
         release_environments!(ew3)
     end

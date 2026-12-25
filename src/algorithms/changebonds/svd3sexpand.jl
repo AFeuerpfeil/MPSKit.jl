@@ -146,7 +146,8 @@ function _svd3s_left(i::Int, ψ::InfiniteMPS, H::InfiniteMPOHamiltonian, alg::SV
     compL = fuse(codomain(AL)) ⊖ only(domain(AL))
     dim(compL) == 0 && return nothing
     T = promote_type(scalartype(ψ), scalartype(H[i]))
-    combiner_raw = _get_combiner(T, right_virtualspace(AL), right_virtualspace(H[i]))
+    S = TensorKit.similarstoragetype(storagetype(AL), T)
+    combiner_raw = _get_combiner(S, right_virtualspace(AL), right_virtualspace(H[i]))
     combiner = combiner_raw'
     Vpert = only(only(domain(combiner)))
     Vavail = infimum(compL, Vpert)
@@ -160,7 +161,7 @@ function _svd3s_left(i::Int, ψ::InfiniteMPS, H::InfiniteMPOHamiltonian, alg::SV
     try
         mpo_ac = MPO_AC_Hamiltonian(leftenv(envs, i, ψ), H[i], combiner, alg.backend, allocator)
         Y0 = mpo_ac * AC
-        Ω = range_sketch(T, Vpert, Vavail, alg)
+        Ω = range_sketch(S, Vpert, Vavail, alg)
         if isnothing(Ω)
             Y = Y0
         else
@@ -186,7 +187,8 @@ function _svd3s_right(i::Int, ψ::InfiniteMPS, H::InfiniteMPOHamiltonian, alg::S
         return nothing
     end
     T = promote_type(scalartype(ψ), scalartype(H[i]))
-    combiner = _get_combiner(T, left_virtualspace(AR), left_virtualspace(H[i]))
+    S = TensorKit.similarstoragetype(storagetype(AR), T)
+    combiner = _get_combiner(S, left_virtualspace(AR), left_virtualspace(H[i]))
     Vpert = only(only(codomain(combiner)))
     Vavail = infimum(compR, Vpert)
     if dim(Vavail) == 0
@@ -207,7 +209,7 @@ function _svd3s_right(i::Int, ψ::InfiniteMPS, H::InfiniteMPOHamiltonian, alg::S
         Y_raw = mpo_ac * AC
         Y0 = _transpose_tail(Y_raw)
         # the same sketch as on the left, applied from the other side
-        Ω = range_sketch(T, Vpert, Vavail, alg)
+        Ω = range_sketch(S, Vpert, Vavail, alg)
         if isnothing(Ω)
             Y = Y0
         else

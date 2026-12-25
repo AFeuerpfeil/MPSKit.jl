@@ -58,9 +58,9 @@ function changebonds!(ψ::InfiniteMPS, alg::RandExpand)
                 V = sample_space(infimum(right_virtualspace(VL), space(VR, 1)), alg.trunc)
 
                 # obtain (orthogonal) directions as isometries in that direction
-                XL = randisometry(scalartype(VL), right_virtualspace(VL) ← V)
+                XL = randisometry(storagetype(VL), right_virtualspace(VL) ← V)
                 al_new = VL * XL
-                XR = randisometry(scalartype(VR), space(VR, 1) ← V)
+                XR = randisometry(storagetype(VR), space(VR, 1) ← V)
                 ar_new = XR' * VR
                 AL′[i] = al_new
                 AR′[i + 1] = ar_new
