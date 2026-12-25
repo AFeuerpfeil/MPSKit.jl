@@ -11,6 +11,7 @@ using MPSKit: AC_hamiltonian, AC2_hamiltonian, C_hamiltonian,
     prepare_operator_left, prepare_operator_right, _fuse_env,
     _should_prepare_device, _prepare_vram_fraction, _estimated_prepared_env_bytes
 using TensorKit
+using TensorOperations: DefaultBackend, DefaultAllocator
 using BlockTensorKit
 using Random
 
