@@ -47,6 +47,70 @@ using Random
         alg_lin_cg = MPSKit.Defaults.alg_linsolve(Float64; isposdef = true, dynamic_tols = false, basis = spec)
         @test alg_lin_cg isa CG
 
+        # Defaults.alg_environments defers krylovdim & basis when omitted, and forwards when set (M10, M6)
+        alg_env_def = MPSKit.Defaults.alg_environments(Float64; dynamic_tols = false)
+        @test !haskey(alg_env_def.kwargs, :basis)
+        @test !haskey(alg_env_def.kwargs, :krylovdim)
+        alg_env_explicit = MPSKit.Defaults.alg_environments(
+            Float64; dynamic_tols = false, krylovdim = 12, basis = spec
+        )
+        @test alg_env_explicit.kwargs[:krylovdim] == 12
+        @test alg_env_explicit.kwargs[:basis] === spec
+        alg_env_dyn = MPSKit.Defaults.alg_environments(Float64; krylovdim = 12, basis = spec)
+        @test alg_env_dyn.alg.kwargs[:krylovdim] == 12
+        @test alg_env_dyn.alg.kwargs[:basis] === spec
+
+        # HostStagedBasisSpec default pool_slots is 2 (single-vector live getindex bound)
+        @test HostStagedBasisSpec().pool_slots == 2
+
+        # M10: `basis` and `krylovdim` forward through `environment_alg` for all 3 methods
+        H_ham = transverse_field_ising(; g = 1.5)
+        ψ_inf = InfiniteMPS(ℂ^2, ℂ^4)
+        alg_ham = MPSKit.environment_alg(ψ_inf, H_ham, ψ_inf; tol = 1e-10, krylovdim = 7, basis = spec)
+        @test alg_ham isa GMRES
+        @test alg_ham.krylovdim == 7
+        @test alg_ham.basis === spec
+
+        O_mpo = convert(InfiniteMPO, classical_ising())
+        ψ_mpo = InfiniteMPS([ℂ^2], [ℂ^4])
+        alg_mpo = MPSKit.environment_alg(ψ_mpo, O_mpo, ψ_mpo; tol = 1e-10, krylovdim = 9, basis = spec)
+        @test alg_mpo isa Arnoldi
+        @test alg_mpo.krylovdim == 9
+        @test alg_mpo.basis === spec
+
+        qp_inf = LeftGaugedQP(rand, ψ_mpo, ψ_mpo)
+        alg_qp = MPSKit.environment_alg(qp_inf, O_mpo, qp_inf; tol = 1e-10, krylovdim = 11, basis = spec)
+        @test alg_qp isa GMRES
+        @test alg_qp.krylovdim == 11
+        @test alg_qp.basis === spec
+
+        # Precedence: explicit basis > MPSKIT_KRYLOV_BASIS_STORAGE > default (CPU stays Orthonormal)
+        alg_env_def_cpu = resolve_environment_solver(alg_env_def, ψ_inf, H_ham, ψ_inf; storage = MemoryStorage())
+        @test alg_env_def_cpu.basis isa KrylovKit.OrthonormalBasisSpec
+        @test alg_env_def_cpu.krylovdim <= MPSKit.Defaults.krylovdim
+
+        # Device basis env-var validation & preference parsing
+        for (raw, expected) in (("strided", :strided), (" STRIDED ", :strided), ("orthonormal", :orthonormal), (" Orthonormal ", :orthonormal))
+            withenv("MPSKIT_DEVICE_KRYLOV_BASIS" => raw) do
+                @test MPSKit.Defaults.device_krylov_basis_kind() === expected
+            end
+        end
+        withenv("MPSKIT_DEVICE_KRYLOV_BASIS" => "invalid") do
+            @test_throws ArgumentError MPSKit.Defaults.device_krylov_basis_kind()
+        end
+        @test_throws ArgumentError MPSKit.Defaults.set_device_krylov_basis!(:bogus)
+
+        # M12: `release_environments!` empties slots, makes `issamespace` false, is idempotent,
+        # and `recalculate!` cleanly repopulates the released environments.
+        envs_rel = environments(ψ_inf, H_ham, ψ_inf; storage = MemoryStorage())
+        @test MPSKit.issamespace(envs_rel, ψ_inf, H_ham, ψ_inf)
+        MPSKit.release_environments!(envs_rel)
+        @test isempty(parent(envs_rel.GLs)) && isempty(parent(envs_rel.GRs))
+        @test !MPSKit.issamespace(envs_rel, ψ_inf, H_ham, ψ_inf)
+        MPSKit.release_environments!(envs_rel) # idempotent
+        MPSKit.recalculate!(envs_rel, ψ_inf, H_ham, ψ_inf)
+        @test MPSKit.issamespace(envs_rel, ψ_inf, H_ham, ψ_inf)
+
         # `_precision_integrator` clamps default tol even when a custom basis spec is attached
         t32 = randn(ComplexF32, ℂ^2 ← ℂ^2)
         base_int = MPSKit.Defaults.alg_expsolve(; ishermitian = true)

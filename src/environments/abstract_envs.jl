@@ -44,6 +44,16 @@ in between sweeps, when no effective Hamiltonian is in use.
 """
 compact_environments!(envs; kwargs...) = false
 
+"""
+    release_environments!(envs) -> Nothing
+
+Release device memory and cached buffers owned by `envs` and mark it invalid for reuse without
+recalculation (M12). On CPU, clears slot references where supported (e.g. `InfiniteEnvironments`)
+and releases scratch allocators. Calling `release_environments!` on an already released object is
+a safe no-op.
+"""
+release_environments!(envs) = nothing
+
 # Locking
 # -------
 Base.lock(f::Function, envs::AbstractMPSEnvironments) = lock(f, envs.lock)
@@ -118,34 +128,58 @@ allocate_GBR(bra::QP, mpo::AbstractMPO, ket::QP, i::Int) =
 
 # Environment algorithms
 # ----------------------
+@inline function _default_env_krylovdim(below, above)
+    return (_state_uses_device_storage(below) || _state_uses_device_storage(above)) ?
+        Defaults.device_krylovdim : Defaults.krylovdim
+end
+@inline function _default_env_basis(below, above)
+    if _state_uses_device_storage(below)
+        return _device_default_basis_spec(TensorKit.storagetype(below))
+    elseif _state_uses_device_storage(above)
+        return _device_default_basis_spec(TensorKit.storagetype(above))
+    else
+        return KrylovKit.OrthonormalBasisSpec()
+    end
+end
+
 """
     environment_alg(below, operator, above; kwargs...)
 
 Determine an appropriate algorithm for computing the environments, based on the given `kwargs...`.
+Defaults to `KrylovKit.OrthonormalBasisSpec()` and `Defaults.krylovdim` (`30`) on CPU, and
+`KrylovKit.StridedBasisSpec()` (unless opted out via `MPSKIT_DEVICE_KRYLOV_BASIS=orthonormal` /
+[`Defaults.set_device_krylov_basis!`](@ref MPSKit.Defaults.set_device_krylov_basis!)) and
+`Defaults.device_krylovdim` (`10`) on device-backed states.
 """
 function environment_alg(
-        ::Union{InfiniteMPS, MultilineMPS}, ::Union{InfiniteMPO, MultilineMPO},
-        ::Union{InfiniteMPS, MultilineMPS};
-        tol = Defaults.tol, maxiter = Defaults.maxiter, krylovdim = Defaults.krylovdim,
-        verbosity = Defaults.VERBOSE_NONE, eager = true
+        below::Union{InfiniteMPS, MultilineMPS}, ::Union{InfiniteMPO, MultilineMPO},
+        above::Union{InfiniteMPS, MultilineMPS};
+        tol = Defaults.tol, maxiter = Defaults.maxiter,
+        krylovdim = _default_env_krylovdim(below, above),
+        verbosity = Defaults.VERBOSE_NONE, eager = true,
+        basis = _default_env_basis(below, above), kwargs...
     )
-    return Arnoldi(; tol, maxiter, krylovdim, verbosity, eager)
+    return Arnoldi(; tol, maxiter, krylovdim, verbosity, eager, basis)
 end
 function environment_alg(
         below, ::InfiniteMPOHamiltonian, above;
-        tol = Defaults.tol, maxiter = Defaults.maxiter, krylovdim = Defaults.krylovdim,
-        verbosity = Defaults.VERBOSE_NONE, kwargs...
+        tol = Defaults.tol, maxiter = Defaults.maxiter,
+        krylovdim = _default_env_krylovdim(below, above),
+        verbosity = Defaults.VERBOSE_NONE,
+        basis = _default_env_basis(below, above), kwargs...
     )
     max_krylovdim = ceil(Int, dim(left_virtualspace(above, 1)) * dim(left_virtualspace(below, 1)))
-    return GMRES(; tol, maxiter, krylovdim = min(max_krylovdim, krylovdim), verbosity)
+    return GMRES(; tol, maxiter, krylovdim = min(max_krylovdim, krylovdim), verbosity, basis)
 end
 function environment_alg(
-        ::Union{InfiniteQP, MultilineQP}, ::Union{InfiniteMPO, MultilineMPO},
-        ::Union{InfiniteQP, MultilineQP};
-        tol = Defaults.tol, maxiter = Defaults.maxiter, krylovdim = Defaults.krylovdim,
-        verbosity = Defaults.VERBOSE_NONE, kwargs...
+        below::Union{InfiniteQP, MultilineQP}, ::Union{InfiniteMPO, MultilineMPO},
+        above::Union{InfiniteQP, MultilineQP};
+        tol = Defaults.tol, maxiter = Defaults.maxiter,
+        krylovdim = _default_env_krylovdim(below, above),
+        verbosity = Defaults.VERBOSE_NONE,
+        basis = _default_env_basis(below, above), kwargs...
     )
-    return GMRES(; tol, maxiter, krylovdim, verbosity)
+    return GMRES(; tol, maxiter, krylovdim, verbosity, basis)
 end
 
 """
@@ -153,11 +187,16 @@ end
 
 Resolve an environment algorithm `alg` into a concrete iterative solver for the given problem.
 `DefaultAlgorithm`/`DynamicTol` configuration wrappers are translated via [`environment_alg`](@ref).
-When [`Defaults.krylov_basis_storage`](@ref MPSKit.Defaults.krylov_basis_storage) is enabled
-(opt-in; default `false`), `storage` is a non-default [`EnvironmentStorage`](@ref) (`DiskStorage`
-with `!storage.failed`, or `HostEnvStorage`), and the resolved solver uses the default
-`KrylovKit.OrthonormalBasisSpec`, a storage-driven basis specification (`MmapBasisSpec` or
-`HostStagedBasisSpec`) is attached; any explicit user basis specification is always preserved.
+
+Basis precedence (highest to lowest):
+1. Explicit `basis` passed via `alg_environments(; basis = ...)`, `environments(...; basis = ...)`,
+   or a non-default basis on a concrete solver (e.g. `GMRES(; basis = StridedBasisSpec())`).
+2. Storage-driven basis (`MmapBasisSpec` for `DiskStorage` with `!storage.failed`, or
+   `HostStagedBasisSpec` for `HostEnvStorage` on device states) when
+   [`Defaults.krylov_basis_storage`](@ref MPSKit.Defaults.krylov_basis_storage) is enabled
+   (opt-in; default `false`).
+3. Device/CPU default (`KrylovKit.StridedBasisSpec()` on device-backed states unless opted out via
+   `MPSKIT_DEVICE_KRYLOV_BASIS=orthonormal`, and `KrylovKit.OrthonormalBasisSpec()` on CPU).
 """
 function resolve_environment_solver(
         alg, below, operator, above; storage::EnvironmentStorage = MemoryStorage()
@@ -168,8 +207,12 @@ function resolve_environment_solver(
         alg::DefaultAlgorithm, below, operator, above;
         storage::EnvironmentStorage = MemoryStorage()
     )
+    explicit_basis = haskey(alg.kwargs, :basis)
     resolved = environment_alg(below, operator, above; alg.kwargs...)
-    return _attach_storage_basis(resolved, storage, below, operator, above)
+    return _attach_storage_basis(
+        resolved, storage, below, operator, above;
+        explicit_basis, allow_strided_override = !explicit_basis
+    )
 end
 function resolve_environment_solver(
         alg::DynamicTol, below, operator, above;

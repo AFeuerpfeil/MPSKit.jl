@@ -32,6 +32,7 @@ const eigs_tolfactor = 1.0e-3
 const gauge_tolfactor = 1.0e-6
 const envs_tolfactor = 1.0e-4
 const krylovdim = 30
+const device_krylovdim = 10
 
 """
     default_tol(T = Defaults.eltype) -> Float64
@@ -123,15 +124,31 @@ end
 
 """
     alg_environments(T = eltype; tol = default_tol(T), maxiter = maxiter, verbosity = 0,
-                     krylovdim = krylovdim, eager = true, dynamic_tols = dynamic_tols,
-                     tol_min = default_tol_min(T), tol_max = tol_max, tol_factor = envs_tolfactor)
+                     krylovdim = nothing, eager = true, dynamic_tols = dynamic_tols,
+                     tol_min = default_tol_min(T), tol_max = tol_max, tol_factor = envs_tolfactor,
+                     basis = nothing)
 
 Default solver configuration for infinite and quasiparticle environment solves.
 
+When `krylovdim` is omitted (`nothing`), [`MPSKit.environment_alg`](@ref) picks
+[`Defaults.krylovdim`](@ref) (`30`) on CPU and [`Defaults.device_krylovdim`](@ref) (`10`) on
+device-backed (e.g. `CuArray`) states to bound VRAM usage (`(krylovdim + 1)v` per solve).
+When `basis` is omitted (`nothing`), [`MPSKit.resolve_environment_solver`](@ref) selects
+`KrylovKit.OrthonormalBasisSpec()` on CPU (bit-identical default), or `KrylovKit.StridedBasisSpec()`
+on device-backed states (opt out via `MPSKIT_DEVICE_KRYLOV_BASIS=orthonormal`,
+[`set_device_krylov_basis!`](@ref), or an explicit `basis = KrylovKit.OrthonormalBasisSpec()`).
+
+!!! note "Basis precedence"
+    In [`MPSKit.resolve_environment_solver`](@ref), an explicit `basis` passed via
+    `alg_environments(; basis = ...)`, `environments(...; basis = ...)`, or a concrete solver
+    (e.g. `GMRES(; basis = ...)`) always takes precedence over `MPSKIT_KRYLOV_BASIS_STORAGE`
+    and the device default (`StridedBasisSpec()`).
+
 !!! note "GPU VRAM usage"
-    With the default `krylovdim = 30`, the Krylov subspace basis kept on GPU scales linearly
-    with `krylovdim` and can consume substantial VRAM at large bond dimensions. Pass an explicit
-    smaller `krylovdim` to lower peak VRAM. To offload the Krylov basis to pinned host memory
+    With `krylovdim = 10` on GPU, the device-resident `StridedBasis` allocates one contiguous
+    `(n, krylovdim + 1)` buffer reused across GMRES restarts. Pass an explicit smaller
+    `krylovdim` (via `alg_environments(; krylovdim = K)` so `VUMPS` rebuilds also honor `K`) to
+    lower peak VRAM further. To offload the Krylov basis to pinned host memory
     ([`HostStagedBasisSpec`](@ref MPSKit.HostStagedBasisSpec)), both the toggle
     (`MPSKIT_KRYLOV_BASIS_STORAGE=1` / [`set_krylov_basis_storage!`](@ref)) **and** environments
     built with `storage = HostEnvStorage(...)` are required; the default `DiskStorage` selects
@@ -139,11 +156,14 @@ Default solver configuration for infinite and quasiparticle environment solves.
 """
 function alg_environments(
         ::Type{T} = eltype;
-        tol = default_tol(T), maxiter = maxiter, verbosity = 0, krylovdim = krylovdim, eager = true,
+        tol = default_tol(T), maxiter = maxiter, verbosity = 0, krylovdim = nothing, eager = true,
         dynamic_tols = dynamic_tols, tol_min = default_tol_min(T), tol_max = tol_max,
-        tol_factor = envs_tolfactor
+        tol_factor = envs_tolfactor, basis = nothing
     ) where {T <: Number}
-    alg = DefaultAlgorithm(; tol, maxiter, verbosity, eager, krylovdim)
+    kw = (; tol, maxiter, verbosity, eager)
+    isnothing(krylovdim) || (kw = (; kw..., krylovdim))
+    isnothing(basis) || (kw = (; kw..., basis))
+    alg = DefaultAlgorithm(; kw...)
     return dynamic_tols ? DynamicTol(alg, tol_min, max(tol_max, tol_min), tol_factor) : alg
 end
 
@@ -222,6 +242,7 @@ end
 const ENVDIR_PREFERENCE = Ref{Union{Nothing, String}}(nothing)
 const ENV_STORAGE_PREFERENCE = Ref{Union{Nothing, String}}(nothing)
 const KRYLOV_BASIS_STORAGE_PREFERENCE = Ref{Union{Nothing, Bool}}(nothing)
+const DEVICE_KRYLOV_BASIS_PREFERENCE = Ref{Union{Nothing, String}}(nothing)
 function cached_preference(cache::Ref{Union{Nothing, String}}, key::String, default::String)
     value = cache[]
     value === nothing || return value
@@ -394,6 +415,45 @@ function set_krylov_basis_storage!(enabled::Bool)
     @set_preferences!("krylov_basis_storage" => enabled)
     KRYLOV_BASIS_STORAGE_PREFERENCE[] = enabled
     return enabled
+end
+
+"""
+    device_krylov_basis_kind() -> Symbol
+
+The default Krylov basis used by [`MPSKit.environment_alg`](@ref) for device-backed (e.g.
+`CuArray`) states when no explicit `basis` keyword is passed: `:strided` (the default,
+`KrylovKit.StridedBasisSpec()`) or `:orthonormal` (`KrylovKit.OrthonormalBasisSpec()`).
+
+Controlled by the `MPSKIT_DEVICE_KRYLOV_BASIS` environment variable (takes precedence) or
+the `"device_krylov_basis"` preference via [`set_device_krylov_basis!`](@ref).
+"""
+function device_krylov_basis_kind()::Symbol
+    kind = get(ENV, "MPSKIT_DEVICE_KRYLOV_BASIS", "")
+    isempty(kind) &&
+        (kind = cached_preference(DEVICE_KRYLOV_BASIS_PREFERENCE, "device_krylov_basis", "strided"))
+    kind = lowercase(strip(kind))
+    kind in ("strided", "orthonormal") ||
+        throw(ArgumentError("invalid device Krylov basis `$kind`, expected `strided` or `orthonormal`"))
+    return Symbol(kind)
+end
+
+"""
+    set_device_krylov_basis!(kind::Union{Symbol, AbstractString}) -> Symbol
+
+Set the default Krylov basis for device-backed environment solves to `:strided` or
+`:orthonormal`, see [`device_krylov_basis_kind`](@ref).
+
+This setting is stored in a `LocalPreferences.toml` file next to the active `Project.toml`, and
+takes effect immediately. The environment variable `MPSKIT_DEVICE_KRYLOV_BASIS` takes precedence
+over it.
+"""
+function set_device_krylov_basis!(kind::Union{Symbol, AbstractString})
+    k = lowercase(strip(String(kind)))
+    k in ("strided", "orthonormal") ||
+        throw(ArgumentError("invalid device Krylov basis `$k`, expected `strided` or `orthonormal`"))
+    @set_preferences!("device_krylov_basis" => k)
+    DEVICE_KRYLOV_BASIS_PREFERENCE[] = k
+    return Symbol(k)
 end
 
 const graph_capture = Ref(false)

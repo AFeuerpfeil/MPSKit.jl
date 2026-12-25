@@ -49,7 +49,7 @@ Used as the `algorithm` argument of [`find_groundstate`](@ref) and [`leading_bou
     "algorithm used for the eigenvalue solvers"
     alg_eigsolve = Defaults.alg_eigsolve()
 
-    "algorithm used for the MPS environments (on GPU, VRAM scales with `krylovdim = 30`; pass a smaller `krylovdim`, or use `storage = HostEnvStorage(...)` together with `MPSKIT_KRYLOV_BASIS_STORAGE=1` / [`Defaults.set_krylov_basis_storage!`](@ref MPSKit.Defaults.set_krylov_basis_storage!)—the default `DiskStorage` selects `MmapBasisSpec`, which falls back to `OrthonormalBasisSpec` on device vectors)"
+    "algorithm used for the MPS environments (defaults to `krylovdim = 30` and `OrthonormalBasisSpec()` on CPU, and `krylovdim = 10` and `StridedBasisSpec()` on device-backed states; opt out via `MPSKIT_DEVICE_KRYLOV_BASIS=orthonormal` / [`Defaults.set_device_krylov_basis!`](@ref MPSKit.Defaults.set_device_krylov_basis!). Pass `alg_environments = Defaults.alg_environments(; krylovdim = K, basis = B)` so VUMPS rebuilds honor your choice. For pinned-host basis offloading, use `storage = HostEnvStorage(...)` together with `MPSKIT_KRYLOV_BASIS_STORAGE=1` / [`Defaults.set_krylov_basis_storage!`](@ref MPSKit.Defaults.set_krylov_basis_storage!)—the default `DiskStorage` selects `MmapBasisSpec`, which falls back to `OrthonormalBasisSpec` on device vectors)"
     alg_environments = Defaults.alg_environments()
 
     "callback function applied after each iteration, of signature `finalize(iter, ψ, H, envs) -> ψ, envs`"

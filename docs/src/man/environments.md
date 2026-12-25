@@ -65,6 +65,33 @@ recalculate!(cache,different_state)
 leftenv(cache,3,different_state)
 ```
 
+## Environment solver defaults and `basis` precedence
+
+`Defaults.alg_environments` accepts both `krylovdim` and `basis` keywords (defaulting to `nothing`
+so `environment_alg` picks the device-appropriate default at solve time):
+
+- **CPU states**: `krylovdim = Defaults.krylovdim` (`30`) and `basis = KrylovKit.OrthonormalBasisSpec()`
+  (bit-identical default).
+- **Device-backed (`CuArray`) states**: `krylovdim = Defaults.device_krylovdim` (`10`) and
+  `basis = KrylovKit.StridedBasisSpec()` (single contiguous device buffer reused across GMRES
+  restarts; opt out with `MPSKIT_DEVICE_KRYLOV_BASIS=orthonormal`,
+  `MPSKit.Defaults.set_device_krylov_basis!(:orthonormal)`, or an explicit
+  `basis = KrylovKit.OrthonormalBasisSpec()`). For non-flat / `BlockTensorMap` vectors where
+  `KrylovKit.flatstorage(v) === nothing`, `StridedBasisSpec` automatically falls back to
+  `OrthonormalBasis`.
+
+`MPSKit.resolve_environment_solver` enforces the precedence:
+
+1. Explicit `basis` passed via `alg_environments(; basis = ...)`, `environments(...; basis = ...)`,
+   or a non-default basis on a concrete solver (e.g. `GMRES(; basis = StridedBasisSpec())`).
+2. Storage-driven basis (`MmapBasisSpec` / `HostStagedBasisSpec`) when
+   `MPSKIT_KRYLOV_BASIS_STORAGE=1` (opt-in; default `false`).
+3. Device/CPU default (`StridedBasisSpec()` on device, `OrthonormalBasisSpec()` on CPU).
+
+When calling `find_groundstate` with `VUMPS`, pass `alg_environments = Defaults.alg_environments(; krylovdim = K, basis = B)`
+so that every `recalculate!` rebuild inside VUMPS honors `K` and `B`. Passing `krylovdim` or `basis`
+only to `environments(...; krylovdim = K, basis = B)` affects that initial call only.
+
 ## Storage-driven Krylov bases
 
 For large environment solves, MPSKit provides two `KrylovKit.AbstractBasisSpec` implementations
@@ -79,13 +106,14 @@ on GPU → `HostStagedBasisSpec`, `MemoryStorage` → `OrthonormalBasisSpec`):
   `fallback = true`) allocation fails with `SystemError` / `Base.IOError` (with a one-time warning
   per directory). Copying or `deepcopy`ing a live `MmapBasis` under fallback returns a
   type-preserving heap-backed `MmapBasis` (and `basistransform!` falls back to a heap-backed buffer).
-- `MPSKit.HostStagedBasisSpec(; threshold = Defaults.environment_threshold, pool_slots = 8, fallback = true)`:
+- `MPSKit.HostStagedBasisSpec(; threshold = Defaults.environment_threshold, pool_slots = 2, fallback = true)`:
   stores GPU Krylov basis columns for `TensorMap{<:CuVector}` / `GPUKrylovVec` in pinned host
   memory (`HostMemory`) with async device↔host transfers synchronized by `CuEvent` and a
-  deterministic round-robin device staging ring of `pool_slots` slots (default `8`; a vector
-  returned by `getindex` remains valid until `pool_slots - 1` subsequent `getindex` calls, and
-  `push!(b, ::KrylovKit.Block)` automatically grows the ring to at least `2 * length(blk) + 2`
-  slots for block solvers). It falls back to `KrylovKit.OrthonormalBasisSpec()` on CPU vectors or
+  deterministic round-robin device staging ring of `pool_slots` slots (default `2`, matching the
+  peak live `getindex` count of single-vector `GMRES`/`Arnoldi`/`Lanczos`/`GKL`/`GolubYe`
+  recurrences; a vector returned by `getindex` remains valid until `pool_slots - 1` subsequent
+  `getindex` calls, and `push!(b, ::KrylovKit.Block)` automatically grows the ring to at least
+  `2 * length(blk) + 2` slots for block solvers). It falls back to `KrylovKit.OrthonormalBasisSpec()` on CPU vectors or
   when `MPSKitCUDAExt` is not loaded, for types other than `TensorMap{<:CuVector}` /
   `GPUKrylovVec`, for unsupported scalar or non-Euclidean inner products, during active CUDA graph
   capture, when `nbytes < threshold`, or on pinned-host allocation failure when `fallback = true`.

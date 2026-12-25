@@ -189,20 +189,76 @@ using Random
         @test sum(Array(mat)) == 0.0
     end
 
-    @testset "HostEnvStorage → HostStagedBasisSpec on GPU InfiniteMPS (opt-in)" begin
+    @testset "HostEnvStorage → HostStagedBasisSpec & device defaults on GPU InfiniteMPS" begin
         H_cpu = transverse_field_ising(; g = 1.5)
         ψ_cpu = InfiniteMPS(ℂ^2, ℂ^4)
         ψ_gpu = Adapt.adapt(CuArray, ψ_cpu)
         H_gpu = Adapt.adapt(CuArray, H_cpu)
         alg_def = MPSKit.Defaults.alg_environments()
-        withenv("MPSKIT_KRYLOV_BASIS_STORAGE" => "0") do
-            s_off = resolve_environment_solver(alg_def, ψ_gpu, H_gpu, ψ_gpu; storage = HostEnvStorage())
-            @test s_off.basis isa KrylovKit.OrthonormalBasisSpec
+
+        # K2-default & M6: device-backed env solves default to StridedBasisSpec() and krylovdim = 10
+        withenv("MPSKIT_KRYLOV_BASIS_STORAGE" => "0", "MPSKIT_DEVICE_KRYLOV_BASIS" => nothing) do
+            prev_dev_pref = MPSKit.Defaults.DEVICE_KRYLOV_BASIS_PREFERENCE[]
+            MPSKit.Defaults.DEVICE_KRYLOV_BASIS_PREFERENCE[] = "strided"
+            try
+                s_def_mem = resolve_environment_solver(alg_def, ψ_gpu, H_gpu, ψ_gpu; storage = MemoryStorage())
+                @test s_def_mem.basis isa KrylovKit.StridedBasisSpec
+                @test s_def_mem.krylovdim <= MPSKit.Defaults.device_krylovdim
+
+                s_def_hs = resolve_environment_solver(alg_def, ψ_gpu, H_gpu, ψ_gpu; storage = HostEnvStorage())
+                @test s_def_hs.basis isa KrylovKit.StridedBasisSpec
+                @test s_def_hs.krylovdim <= MPSKit.Defaults.device_krylovdim
+
+                # Explicit basis = OrthonormalBasisSpec() overrides device default
+                s_exp_ortho = resolve_environment_solver(
+                    MPSKit.Defaults.alg_environments(; basis = KrylovKit.OrthonormalBasisSpec(), krylovdim = 7),
+                    ψ_gpu, H_gpu, ψ_gpu; storage = MemoryStorage(),
+                )
+                @test s_exp_ortho.basis isa KrylovKit.OrthonormalBasisSpec
+                @test s_exp_ortho.krylovdim == 7
+
+                # Opt-out via MPSKIT_DEVICE_KRYLOV_BASIS=orthonormal
+                withenv("MPSKIT_DEVICE_KRYLOV_BASIS" => "orthonormal") do
+                    s_optout = resolve_environment_solver(alg_def, ψ_gpu, H_gpu, ψ_gpu; storage = MemoryStorage())
+                    @test s_optout.basis isa KrylovKit.OrthonormalBasisSpec
+                end
+
+                # Energy parity: default StridedBasisSpec vs explicit OrthonormalBasisSpec (tol < 1e-10)
+                H_f64 = Adapt.adapt(CuArray, transverse_field_ising(ComplexF64; g = 1.5))
+                ψ_f64 = Adapt.adapt(CuArray, InfiniteMPS(randn, ComplexF64, [ℂ^2], [ℂ^6]))
+                envs_strided = environments(ψ_f64, H_f64, ψ_f64; storage = MemoryStorage(), tol = 1.0e-12)
+                envs_ortho = environments(
+                    ψ_f64, H_f64, ψ_f64;
+                    storage = MemoryStorage(), tol = 1.0e-12,
+                    basis = KrylovKit.OrthonormalBasisSpec(),
+                )
+                E_strided = real(sum(expectation_value(ψ_f64, H_f64, envs_strided)))
+                E_ortho = real(sum(expectation_value(ψ_f64, H_f64, envs_ortho)))
+                @test isapprox(E_strided, E_ortho; atol = 1.0e-10, rtol = 1.0e-10)
+            finally
+                MPSKit.Defaults.DEVICE_KRYLOV_BASIS_PREFERENCE[] = prev_dev_pref
+            end
         end
-        withenv("MPSKIT_KRYLOV_BASIS_STORAGE" => "1") do
+
+        # MPSKIT_KRYLOV_BASIS_STORAGE=1 with HostEnvStorage upgrades implicit device default to HostStagedBasisSpec,
+        # while explicit basis=StridedBasisSpec() or OrthonormalBasisSpec() is preserved.
+        withenv("MPSKIT_KRYLOV_BASIS_STORAGE" => "1", "MPSKIT_DEVICE_KRYLOV_BASIS" => nothing) do
             s_gpu = resolve_environment_solver(alg_def, ψ_gpu, H_gpu, ψ_gpu; storage = HostEnvStorage())
             @test s_gpu.basis isa HostStagedBasisSpec
             @test s_gpu.basis.threshold == MPSKit.Defaults.environment_threshold
+            @test s_gpu.basis.pool_slots == 2
+
+            s_exp_strided = resolve_environment_solver(
+                MPSKit.Defaults.alg_environments(; basis = KrylovKit.StridedBasisSpec()),
+                ψ_gpu, H_gpu, ψ_gpu; storage = HostEnvStorage(),
+            )
+            @test s_exp_strided.basis isa KrylovKit.StridedBasisSpec
+
+            s_exp_ortho = resolve_environment_solver(
+                MPSKit.Defaults.alg_environments(; basis = KrylovKit.OrthonormalBasisSpec()),
+                ψ_gpu, H_gpu, ψ_gpu; storage = HostEnvStorage(),
+            )
+            @test s_exp_ortho.basis isa KrylovKit.OrthonormalBasisSpec
         end
     end
 

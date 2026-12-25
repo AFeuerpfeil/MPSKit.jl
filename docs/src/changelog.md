@@ -38,6 +38,32 @@ When releasing a new version, move the "Unreleased" changes to a new version sec
   `MPSKit.Defaults.set_krylov_basis_storage!`.
 - `basis` keyword argument on `MPSKit.Defaults.alg_linsolve`, forwarded to `GMRES` (short-recurrence
   `CG` ignores it).
+- `basis` keyword argument on `MPSKit.Defaults.alg_environments` and all `MPSKit.environment_alg`
+  methods (M10), plus `MPSKit.Defaults.device_krylov_basis_kind`,
+  `MPSKit.Defaults.set_device_krylov_basis!`, and `MPSKit.Defaults.device_krylovdim` (`10`) for
+  device-backed environment solves.
+- `MPSKit.release_environments!(envs)` API (M12) to eagerly release device memory,
+  `HostEnvStorage` caches, `DiskStorage` mmap buffers, and scratch allocators owned by `envs` and
+  mark it invalid for reuse without recalculation. `recalculate!` on `InfiniteEnvironments` and
+  `MultilineEnvironments` (serialized on device-backed states) now calls `release_environments!` on
+  mismatched spaces before allocating new tensors (avoiding 2× live environment VRAM during
+  bond-dimension growth).
+- `_env_scheduler` now forces `SerialScheduler()` for all device-backed states (including
+  `MemoryStorage`, not only `HostEnvStorage`) so `recalculate!` never runs left and right solves
+  concurrently with two scratch allocators and two Krylov bases live at once.
+- `FiniteEnvironments` `leftenv`/`rightenv` eagerly free replaced GPU `MemoryStorage` slots via
+  `_free_temp_gpu_tensor!` after invalidating halves and checking that no other slot or cached half
+  source aliases the tensor.
+- Changed default `pool_slots` on `MPSKit.HostStagedBasisSpec` from `8` to `2` (sufficient for all
+  single-vector KrylovKit recurrences; `push!(b, ::KrylovKit.Block)` already grows the ring to
+  `>= 2 * length(blk) + 2` slots for block solvers).
+- Device-backed `environment_alg` defaults to `KrylovKit.StridedBasisSpec()` and
+  `krylovdim = Defaults.device_krylovdim` (`10`), reducing default VRAM footprint on GPU while
+  keeping CPU defaults bit-identical (`OrthonormalBasisSpec()`, `krylovdim = 30`). Opt out with
+  `MPSKIT_DEVICE_KRYLOV_BASIS=orthonormal`, `MPSKit.Defaults.set_device_krylov_basis!(:orthonormal)`,
+  or explicit `basis = KrylovKit.OrthonormalBasisSpec()`. Note that `StridedBasisSpec` allocates one
+  contiguous `(n, krylovdim + 1)` buffer per solve (and note the KrylovKit `rmul!` lazy scratch
+  buffer fix in `kk-k2-release-hook`); see `docs/src/man/environments.md` for details.
 
 ### Changed
 

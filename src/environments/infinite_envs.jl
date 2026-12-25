@@ -27,6 +27,48 @@ function compact_environments!(envs::InfiniteEnvironments; kwargs...)
     return compact!(envs.storage, tensor_slots(envs.GLs, envs.GRs); kwargs...)
 end
 
+function _free_env_tensor_dedup!(t, seen::IdDict{Any, Nothing})
+    if t isa TensorMap
+        haskey(seen, t.data) && return nothing
+        seen[t.data] = nothing
+        _free_temp_gpu_tensor!(t)
+    elseif t isa AbstractBlockTensorMap
+        for b in nonzero_values(t)
+            _free_env_tensor_dedup!(b, seen)
+        end
+    else
+        _free_temp_gpu_tensor!(t)
+    end
+    return nothing
+end
+
+function _free_env_slot_data!(GLs, GRs)
+    # Deduplicate underlying data buffers before freeing so shared backing buffers
+    # (if any) are never double-freed.
+    seen = IdDict{Any, Nothing}()
+    for Gs in (GLs, GRs)
+        data = parent(Gs)
+        for i in eachindex(data)
+            isassigned(data, i) || continue
+            _free_env_tensor_dedup!(data[i], seen)
+        end
+        empty!(data)
+    end
+    return nothing
+end
+
+function release_environments!(envs::InfiniteEnvironments)
+    slots = tensor_slots(envs.GLs, envs.GRs)
+    _clear_host_env_dev_caches!(slots)
+    _free_env_slot_data!(envs.GLs, envs.GRs)
+    _reset_disk_storage!(envs.storage)
+    if !isnothing(envs.scratch.halves)
+        foreach(_release_allocator!, envs.scratch.halves)
+        envs.scratch.halves = nothing
+    end
+    return nothing
+end
+
 function memory_environments(envs::InfiniteEnvironments)
     envs.storage isa DiskStorage || return envs
     heap(Gs) = PeriodicVector([copy(Gs[i]) for i in eachindex(Gs)])
@@ -72,7 +114,9 @@ function issamespace(
         below::InfiniteMPS, operator::Union{InfiniteMPO, InfiniteMPOHamiltonian}, above::InfiniteMPS
     )
     L = check_length(below, operator, above)
+    (length(envs.GLs) == L && length(envs.GRs) == L) || return false
     for i in 1:L
+        isassigned(parent(envs.GLs), i) && isassigned(parent(envs.GRs), i) || return false
         space(envs.GLs[i]) ==
             (
             left_virtualspace(below, i) ⊗ left_virtualspace(operator, i)' ←
@@ -110,13 +154,14 @@ function recalculate!(
     )
     alg = resolve_environment_solver(alg, below, operator, above; storage = envs.storage)
     if !issamespace(envs, below, operator, above)
-        # TODO: in-place initialization?
-        _clear_host_env_dev_caches!(tensor_slots(envs.GLs, envs.GRs))
+        # Release old slots (and HostEnvStorage caches) before allocating new tensors so
+        # we never hold 2× environment memory during a bond-dimension change (M12).
+        # `release_environments!` empties `GLs`/`GRs`, leaving `envs` cleanly invalid
+        # (`issamespace == false`) if `initialize_environments` throws.
+        release_environments!(envs)
         GLs, GRs = initialize_environments(below, operator, above; storage = envs.storage)
-        for i in eachindex(GLs)
-            envs.GLs[i] = GLs[i]
-            envs.GRs[i] = GRs[i]
-        end
+        append!(parent(envs.GLs), parent(GLs))
+        append!(parent(envs.GRs), parent(GRs))
     end
 
     backend = (backend isa DefaultBackend && !isempty(below.AL)) ?
@@ -180,8 +225,19 @@ function compute_leftenvs!(
     try
         # compute eigenvector
         T = TransferMatrix(above.AL, operator, below.AL; backend, allocator)
-        λ, GL = fixedpoint(flip(T), getslot(envs.storage, envs.GLs, 1, below), :LM, alg, allocator)
-        setslot!(envs.storage, envs.GLs, 1, GL)
+        is_dev = _is_device_storage(TensorKit.storagetype(below))
+        GL_init = getslot(envs.storage, envs.GLs, 1, below)
+        λ, GL, info = fixedpoint(flip(T), GL_init, :LM, alg, allocator)
+        try
+            setslot!(envs.storage, envs.GLs, 1, GL)
+        finally
+            if is_dev && !isnothing(info) && hasproperty(info, :residual)
+                res = info.residual
+                if !_tensor_aliases_data(res, GL) && !_tensor_aliases_data(res, GL_init)
+                    _free_temp_gpu_tensor!(res)
+                end
+            end
+        end
         # push through unitcell
         for i in 2:length(operator)
             Tᵢ = TransferMatrix(above.AL[i - 1], operator[i - 1], below.AL[i - 1]; backend, allocator)
@@ -204,8 +260,19 @@ function compute_rightenvs!(
     try
         # compute eigenvector
         T = TransferMatrix(above.AR, operator, below.AR; backend, allocator)
-        λ, GR = fixedpoint(T, getslot(envs.storage, envs.GRs, lastindex(envs.GRs), below), :LM, alg, allocator)
-        setslot!(envs.storage, envs.GRs, lastindex(envs.GRs), GR)
+        is_dev = _is_device_storage(TensorKit.storagetype(below))
+        GR_init = getslot(envs.storage, envs.GRs, lastindex(envs.GRs), below)
+        λ, GR, info = fixedpoint(T, GR_init, :LM, alg, allocator)
+        try
+            setslot!(envs.storage, envs.GRs, lastindex(envs.GRs), GR)
+        finally
+            if is_dev && !isnothing(info) && hasproperty(info, :residual)
+                res = info.residual
+                if !_tensor_aliases_data(res, GR) && !_tensor_aliases_data(res, GR_init)
+                    _free_temp_gpu_tensor!(res)
+                end
+            end
+        end
         # push through unitcell
         for i in reverse(1:(length(operator) - 1))
             Tᵢ = TransferMatrix(above.AR[i + 1], operator[i + 1], below.AR[i + 1]; backend, allocator)
@@ -293,6 +360,43 @@ function _diagonal_entries(operator::InfiniteMPOHamiltonian, i::Int)
     return map(identity, diag), λ
 end
 
+@inline function _tensor_aliases_data(a, b)::Bool
+    a === b && return true
+    if a isa TensorMap && b isa TensorMap
+        return a.data === b.data || (
+            !isempty(a.data) && !isempty(b.data) &&
+                pointer(a.data) == pointer(b.data)
+        )
+    end
+    return false
+end
+
+@inline function _free_env_solver_temps!(x, convhist, prev, target)
+    if !_tensor_aliases_data(x, prev) && !_tensor_aliases_data(x, target)
+        _free_temp_gpu_tensor!(x)
+    end
+    res = convhist.residual
+    if !_tensor_aliases_data(res, x) && !_tensor_aliases_data(res, prev) &&
+            !_tensor_aliases_data(res, target)
+        _free_temp_gpu_tensor!(res)
+    end
+    return nothing
+end
+
+# Safety guard for `_free_temp_gpu_tensor!` on `prev`/`x`/`res` in `compute_leftenvs!`/`compute_rightenvs!`:
+# - On CPU, `_free_temp_gpu_tensor!` is a no-op.
+# - On GPU, `with_scratch_copy` copies `GL1_init[i]` / `GRend_init[i]` into an owned `prev` and
+#   frees `prev` only if `prev !== t`.
+# - `x` and `convhist.residual` are freed only when their data does not alias `prev` or `target`.
+# - Note: `KrylovKit.StridedBasis` allocates its `(n, krylovdim + 1)` buffer once per solve
+#   inside `allocate_basis`. Because `InfiniteMPOHamiltonian` levels are solved with a single
+#   `linsolve_scratch` call per level (levels often have different MPO virtual bond spaces, e.g.
+#   `[1, D, 1]`), and `KrylovKit` does not expose a reusable-buffer `allocate_basis` hook yet,
+#   buffer reuse across sites/levels is left to the KrylovKit release-hook follow-up
+#   (`kk-k2-release-hook`). At very large `χ, D`, opt out with `MPSKIT_DEVICE_KRYLOV_BASIS=orthonormal`
+#   or explicit `basis = KrylovKit.OrthonormalBasisSpec()` if one contiguous `(K + 1)v` allocation
+#   causes pool fragmentation.
+
 function compute_leftenvs!(
         envs::InfiniteEnvironments,
         below::InfiniteMPS, operator::InfiniteMPOHamiltonian, above::InfiniteMPS,
@@ -332,7 +436,11 @@ function compute_leftenvs!(
                 if is_id # identity matrices; do the hacky renormalization
                     T = regularize(TransferMatrix(above.AL, below.AL; backend, allocator = level_allocator), ρ_left, ρ_right)
                     x, convhist = linsolve_scratch(flip(T), GL1[i], prev, alg, 1, -1, level_allocator)
-                    copy!(GL1[i], x)
+                    try
+                        copy!(GL1[i], x)
+                    finally
+                        is_dev && _free_env_solver_temps!(x, convhist, prev, GL1[i])
+                    end
                     envs.storage isa HostEnvStorage && setslot!(envs.storage, GLs, 1, GL1)
                     convhist.converged == 0 &&
                         @warn "GL$i failed to converge: normres = $(convhist.normres)"
@@ -352,7 +460,11 @@ function compute_leftenvs!(
                         diag, λ = _diagonal_entries(operator, i)
                         T = TransferMatrix(above.AL, diag, below.AL; backend, allocator = level_allocator)
                         x, convhist = linsolve_scratch(flip(T), GL1[i], prev, alg, 1, -λ, level_allocator)
-                        copy!(GL1[i], x)
+                        try
+                            copy!(GL1[i], x)
+                        finally
+                            is_dev && _free_env_solver_temps!(x, convhist, prev, GL1[i])
+                        end
                         envs.storage isa HostEnvStorage && setslot!(envs.storage, GLs, 1, GL1)
                         convhist.converged == 0 &&
                             @warn "GL$i failed to converge: normres = $(convhist.normres)"
@@ -448,7 +560,11 @@ function compute_rightenvs!(
                     # subtract fixpoints
                     T = regularize(TransferMatrix(above.AR, below.AR; backend, allocator = level_allocator), ρ_left, ρ_right)
                     x, convhist = linsolve_scratch(T, GRend[i], prev, alg, 1, -1, level_allocator)
-                    copy!(GRend[i], x)
+                    try
+                        copy!(GRend[i], x)
+                    finally
+                        is_dev && _free_env_solver_temps!(x, convhist, prev, GRend[i])
+                    end
                     envs.storage isa HostEnvStorage && setslot!(envs.storage, GRs, lastindex(GRs), GRend)
                     convhist.converged == 0 &&
                         @warn "GR$i failed to converge: normres = $(convhist.normres)"
@@ -467,7 +583,11 @@ function compute_rightenvs!(
                         diag, λ = _diagonal_entries(operator, i)
                         T = TransferMatrix(above.AR, diag, below.AR; backend, allocator = level_allocator)
                         x, convhist = linsolve_scratch(T, GRend[i], prev, alg, 1, -λ, level_allocator)
-                        copy!(GRend[i], x)
+                        try
+                            copy!(GRend[i], x)
+                        finally
+                            is_dev && _free_env_solver_temps!(x, convhist, prev, GRend[i])
+                        end
                         envs.storage isa HostEnvStorage && setslot!(envs.storage, GRs, lastindex(GRs), GRend)
                         convhist.converged == 0 &&
                             @warn "GR$i failed to converge: normres = $(convhist.normres)"

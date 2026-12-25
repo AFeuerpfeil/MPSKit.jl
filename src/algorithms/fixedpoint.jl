@@ -119,8 +119,16 @@ function linsolve_scratch(A, b, x₀, alg, a₀, a₁, scratch::BufferAllocator)
     end
 end
 
-# `f(t′)` for a temporary copy `t′` of `t`, which lives in `allocator` if that is a buffer
-with_scratch_copy(f, t, allocator) = f(copy(t))
+# `f(t′)` for a temporary copy `t′` of `t`, which lives in `allocator` if that is a buffer.
+# On device storage without a `BufferAllocator`, eagerly free the owned copy on return.
+function with_scratch_copy(f, t, allocator)
+    t′ = copy(t)
+    return try
+        f(t′)
+    finally
+        t′ !== t && _free_temp_gpu_tensor!(t′)
+    end
+end
 function with_scratch_copy(f, t::TensorMap, allocator::BufferAllocator)
     cp = allocator_checkpoint!(allocator)
     try

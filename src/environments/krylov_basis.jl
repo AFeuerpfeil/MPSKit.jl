@@ -46,7 +46,7 @@ function MmapBasisSpec(;
 end
 
 """
-    HostStagedBasisSpec(; threshold = Defaults.environment_threshold, pool_slots = 8, fallback = true)
+    HostStagedBasisSpec(; threshold = Defaults.environment_threshold, pool_slots = 2, fallback = true)
         <: KrylovKit.AbstractBasisSpec
 
 Krylov basis specification that stores GPU Krylov basis vectors (`TensorMap{<:CuVector}` or
@@ -56,10 +56,11 @@ On CPU vectors (or when `MPSKitCUDAExt` is not loaded), `KrylovKit.allocate_basi
 `OrthonormalBasisSpec()`. In `MPSKitCUDAExt`, `allocate_basis(::HostStagedBasisSpec, v, maxdim)`
 returns a `HostStagedBasis <: KrylovKit.Basis{typeof(v)}` using pinned host storage, async
 device↔host copies with `CuEvent` synchronization, a deterministic round-robin device staging ring
-of `pool_slots` slots (default `8`; a vector returned by `getindex` remains valid until
-`pool_slots - 1` subsequent `getindex` calls, and `push!(b, ::KrylovKit.Block)` automatically grows
-the ring to `>= 2 * length(blk) + 2` slots for block solvers), and `Float64`-accumulated
-reductions for `Float32`/`ComplexF32` vectors.
+of `pool_slots` slots (default `2`, matching the peak live `getindex` count of single-vector
+`GMRES`/`Arnoldi`/`Lanczos`/`GKL`/`GolubYe` recurrences; a vector returned by `getindex` remains
+valid until `pool_slots - 1` subsequent `getindex` calls, and `push!(b, ::KrylovKit.Block)`
+automatically grows the ring to `>= 2 * length(blk) + 2` slots for block solvers), and
+`Float64`-accumulated reductions for `Float32`/`ComplexF32` vectors.
 """
 struct HostStagedBasisSpec <: KrylovKit.AbstractBasisSpec
     threshold::Int
@@ -68,7 +69,7 @@ struct HostStagedBasisSpec <: KrylovKit.AbstractBasisSpec
 end
 function HostStagedBasisSpec(;
         threshold::Integer = Defaults.environment_threshold,
-        pool_slots::Integer = 8,
+        pool_slots::Integer = 2,
         fallback::Bool = true,
     )
     threshold >= 0 || throw(ArgumentError("threshold must be non-negative, got $threshold"))
@@ -601,6 +602,10 @@ catch
     false
 end
 
+# Default Krylov basis for device-backed environment solves (`ext/MPSKitCUDAExt.jl` overrides
+# for `Type{<:CuArray}` to select `KrylovKit.StridedBasisSpec()` unless opted out).
+@inline _device_default_basis_spec(::Type) = KrylovKit.OrthonormalBasisSpec()
+
 _storage_basis_spec(::MemoryStorage, below, operator, above) = KrylovKit.OrthonormalBasisSpec()
 function _storage_basis_spec(storage::DiskStorage, below, operator, above)
     Defaults.krylov_basis_storage() || return KrylovKit.OrthonormalBasisSpec()
@@ -618,11 +623,26 @@ function _storage_basis_spec(storage::HostEnvStorage, below, operator, above)
     return _storage_basis_spec(storage.backing, below, operator, above)
 end
 
-function _attach_storage_basis(alg, storage::EnvironmentStorage, below, operator, above)
+function _attach_storage_basis(
+        alg, storage::EnvironmentStorage, below, operator, above;
+        explicit_basis::Bool = false, allow_strided_override::Bool = false
+    )
+    explicit_basis && return alg
     Defaults.krylov_basis_storage() || return alg
     hasproperty(alg, :basis) || return alg
-    alg.basis isa KrylovKit.OrthonormalBasisSpec || return alg
+    # Only replace the default `OrthonormalBasisSpec`, or the implicit device default
+    # (`StridedBasisSpec` chosen by `environment_alg` when `allow_strided_override = true`).
+    # Any explicit user basis (via `alg_environments(; basis = ...)`, `environments(...; basis = ...)`,
+    # or a concrete solver like `GMRES(; basis = StridedBasisSpec())`) is always preserved.
+    is_replaceable = alg.basis isa KrylovKit.OrthonormalBasisSpec ||
+        (allow_strided_override && alg.basis isa KrylovKit.StridedBasisSpec)
+    is_replaceable || return alg
     spec = _storage_basis_spec(storage, below, operator, above)
     spec isa KrylovKit.OrthonormalBasisSpec && return alg
     return Accessors.@set alg.basis = spec
 end
+
+# Guard against aliasing/premature free: `_free_temp_gpu_tensor!` is a no-op on CPU tensors
+# and non-TensorMap values (e.g. `Nothing`). In `compute_leftenvs!`/`compute_rightenvs!`,
+# `prev`, `x`, and `convhist.residual` are only freed when strictly distinct (`!==`) from
+# stored environment slots; see `infinite_envs.jl`.
