@@ -93,7 +93,7 @@ using Random
         for (raw, expected) in (
                 ("strided", :strided), (" STRIDED ", :strided),
                 ("orthonormal", :orthonormal), (" Orthonormal ", :orthonormal),
-                ("   ", :strided),
+                ("   ", :orthonormal),
             )
             withenv("MPSKIT_DEVICE_KRYLOV_BASIS" => raw) do
                 @test MPSKit.Defaults.device_krylov_basis_kind() === expected

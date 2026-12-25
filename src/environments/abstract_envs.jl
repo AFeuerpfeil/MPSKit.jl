@@ -180,10 +180,10 @@ end
     environment_alg(below, operator, above; kwargs...)
 
 Determine an appropriate algorithm for computing the environments, based on the given `kwargs...`.
-Defaults to `KrylovKit.OrthonormalBasisSpec()` and `Defaults.krylovdim` (`30`) on CPU, and
-`KrylovKit.StridedBasisSpec()` (unless opted out via `MPSKIT_DEVICE_KRYLOV_BASIS=orthonormal` /
-[`Defaults.set_device_krylov_basis!`](@ref MPSKit.Defaults.set_device_krylov_basis!)) and
-`Defaults.device_krylovdim` (`10`) on device-backed states.
+Defaults to `KrylovKit.OrthonormalBasisSpec()` on both CPU and device-backed states (opt in to
+`KrylovKit.StridedBasisSpec()` on device-backed states via `MPSKIT_DEVICE_KRYLOV_BASIS=strided` /
+[`Defaults.set_device_krylov_basis!`](@ref MPSKit.Defaults.set_device_krylov_basis!)), with
+`Defaults.krylovdim` (`30`) on CPU and `Defaults.device_krylovdim` (`10`) on device-backed states.
 """
 function environment_alg(
         below::Union{InfiniteMPS, MultilineMPS}, ::Union{InfiniteMPO, MultilineMPO},
@@ -229,8 +229,9 @@ Basis precedence (highest to lowest):
    `HostStagedBasisSpec` for `HostEnvStorage` on device states) when
    [`Defaults.krylov_basis_storage`](@ref MPSKit.Defaults.krylov_basis_storage) is enabled
    (opt-in; default `false`).
-3. Device/CPU default (`KrylovKit.StridedBasisSpec()` on device-backed states unless opted out via
-   `MPSKIT_DEVICE_KRYLOV_BASIS=orthonormal`, and `KrylovKit.OrthonormalBasisSpec()` on CPU).
+3. Device/CPU default (`KrylovKit.OrthonormalBasisSpec()` by default on both CPU and device-backed
+   states; `KrylovKit.StridedBasisSpec()` on device-backed states when opted in via
+   `MPSKIT_DEVICE_KRYLOV_BASIS=strided`).
 """
 function resolve_environment_solver(
         alg, below, operator, above; storage::EnvironmentStorage = MemoryStorage()

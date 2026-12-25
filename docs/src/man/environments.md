@@ -73,10 +73,11 @@ so `environment_alg` picks the device-appropriate default at solve time):
 - **CPU states**: `krylovdim = Defaults.krylovdim` (`30`) and `basis = KrylovKit.OrthonormalBasisSpec()`
   (bit-identical default).
 - **Device-backed (`CuArray`) states**: `krylovdim = Defaults.device_krylovdim` (`10`) and
-  `basis = KrylovKit.StridedBasisSpec()` (single contiguous device buffer reused across GMRES
-  restarts; opt out with `MPSKIT_DEVICE_KRYLOV_BASIS=orthonormal`,
-  `MPSKit.Defaults.set_device_krylov_basis!(:orthonormal)`, or an explicit
-  `basis = KrylovKit.OrthonormalBasisSpec()`). For non-flat / `BlockTensorMap` vectors where
+  `basis = KrylovKit.OrthonormalBasisSpec()` by default (until KrylovKit `StridedBasis` VRAM fixes
+  land). Opt in to `KrylovKit.StridedBasisSpec()` (single contiguous device buffer reused across
+  GMRES restarts) with `MPSKIT_DEVICE_KRYLOV_BASIS=strided`,
+  `MPSKit.Defaults.set_device_krylov_basis!(:strided)`, or an explicit
+  `basis = KrylovKit.StridedBasisSpec()`. For non-flat / `BlockTensorMap` vectors where
   `KrylovKit.flatstorage(v) === nothing`, `StridedBasisSpec` automatically falls back to
   `OrthonormalBasis`.
 
@@ -86,7 +87,8 @@ so `environment_alg` picks the device-appropriate default at solve time):
    or a non-default basis on a concrete solver (e.g. `GMRES(; basis = StridedBasisSpec())`).
 2. Storage-driven basis (`MmapBasisSpec` / `HostStagedBasisSpec`) when
    `MPSKIT_KRYLOV_BASIS_STORAGE=1` (opt-in; default `false`).
-3. Device/CPU default (`StridedBasisSpec()` on device, `OrthonormalBasisSpec()` on CPU).
+3. Device/CPU default (`OrthonormalBasisSpec()` by default on both CPU and device;
+   `StridedBasisSpec()` on device when `MPSKIT_DEVICE_KRYLOV_BASIS=strided`).
 
 When calling `find_groundstate` with `VUMPS`, pass `alg_environments = Defaults.alg_environments(; krylovdim = K, basis = B)`
 so that every `recalculate!` rebuild inside VUMPS honors `K` and `B`. Passing `krylovdim` or `basis`

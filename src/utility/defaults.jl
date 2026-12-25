@@ -134,15 +134,15 @@ When `krylovdim` is omitted (`nothing`), [`MPSKit.environment_alg`](@ref) picks
 [`Defaults.krylovdim`](@ref) (`30`) on CPU and [`Defaults.device_krylovdim`](@ref) (`10`) on
 device-backed (e.g. `CuArray`) states to bound VRAM usage (`(krylovdim + 1)v` per solve).
 When `basis` is omitted (`nothing`), [`MPSKit.resolve_environment_solver`](@ref) selects
-`KrylovKit.OrthonormalBasisSpec()` on CPU (bit-identical default), or `KrylovKit.StridedBasisSpec()`
-on device-backed states (opt out via `MPSKIT_DEVICE_KRYLOV_BASIS=orthonormal`,
-[`set_device_krylov_basis!`](@ref), or an explicit `basis = KrylovKit.OrthonormalBasisSpec()`).
+`KrylovKit.OrthonormalBasisSpec()` on both CPU and device-backed states by default. Opt in to
+`KrylovKit.StridedBasisSpec()` on device-backed states via `MPSKIT_DEVICE_KRYLOV_BASIS=strided`,
+[`set_device_krylov_basis!`](@ref), or an explicit `basis = KrylovKit.StridedBasisSpec()`.
 
 !!! note "Basis precedence"
     In [`MPSKit.resolve_environment_solver`](@ref), an explicit `basis` passed via
     `alg_environments(; basis = ...)`, `environments(...; basis = ...)`,
     `recalculate!(...; basis = ...)`, or a concrete solver (e.g. `GMRES(; basis = ...)`) always
-    takes precedence over `MPSKIT_KRYLOV_BASIS_STORAGE` and the device default (`StridedBasisSpec()`).
+    takes precedence over `MPSKIT_KRYLOV_BASIS_STORAGE` and the device default (`OrthonormalBasisSpec()`).
 
 !!! note "GPU VRAM usage"
     With `krylovdim = 10` on GPU, the device-resident `StridedBasis` allocates one contiguous
@@ -422,8 +422,8 @@ end
     device_krylov_basis_kind() -> Symbol
 
 The default Krylov basis used by [`MPSKit.environment_alg`](@ref) for device-backed (e.g.
-`CuArray`) states when no explicit `basis` keyword is passed: `:strided` (the default,
-`KrylovKit.StridedBasisSpec()`) or `:orthonormal` (`KrylovKit.OrthonormalBasisSpec()`).
+`CuArray`) states when no explicit `basis` keyword is passed: `:orthonormal` (the default,
+`KrylovKit.OrthonormalBasisSpec()`) or `:strided` (opt-in, `KrylovKit.StridedBasisSpec()`).
 
 Controlled by the `MPSKIT_DEVICE_KRYLOV_BASIS` environment variable (takes precedence) or
 the `"device_krylov_basis"` preference via [`set_device_krylov_basis!`](@ref).
@@ -431,7 +431,7 @@ the `"device_krylov_basis"` preference via [`set_device_krylov_basis!`](@ref).
 function device_krylov_basis_kind()::Symbol
     kind = strip(get(ENV, "MPSKIT_DEVICE_KRYLOV_BASIS", ""))
     isempty(kind) &&
-        (kind = cached_preference(DEVICE_KRYLOV_BASIS_PREFERENCE, "device_krylov_basis", "strided"))
+        (kind = cached_preference(DEVICE_KRYLOV_BASIS_PREFERENCE, "device_krylov_basis", "orthonormal"))
     kind = lowercase(strip(kind))
     kind in ("strided", "orthonormal") ||
         throw(ArgumentError("invalid device Krylov basis `$kind`, expected `strided` or `orthonormal`"))

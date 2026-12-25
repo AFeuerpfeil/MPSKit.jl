@@ -72,13 +72,12 @@ When releasing a new version, move the "Unreleased" changes to a new version sec
 - Changed default `pool_slots` on `MPSKit.HostStagedBasisSpec` from `8` to `2` (sufficient for all
   single-vector KrylovKit recurrences; `push!(b, ::KrylovKit.Block)` already grows the ring to
   `>= 2 * length(blk) + 2` slots for block solvers).
-- Device-backed `environment_alg` defaults to `KrylovKit.StridedBasisSpec()` and
-  `krylovdim = Defaults.device_krylovdim` (`10`), reducing default VRAM footprint on GPU while
-  keeping CPU defaults bit-identical (`OrthonormalBasisSpec()`, `krylovdim = 30`). Opt out with
-  `MPSKIT_DEVICE_KRYLOV_BASIS=orthonormal`, `MPSKit.Defaults.set_device_krylov_basis!(:orthonormal)`,
-  or explicit `basis = KrylovKit.OrthonormalBasisSpec()`. Note that `StridedBasisSpec` allocates one
-  contiguous `(n, krylovdim + 1)` buffer per solve (and note the KrylovKit `rmul!` lazy scratch
-  buffer fix in `kk-k2-release-hook`); see `docs/src/man/environments.md` for details.
+- Device-backed `environment_alg` defaults to `krylovdim = Defaults.device_krylovdim` (`10`) and
+  `KrylovKit.OrthonormalBasisSpec()` (temporary default until KrylovKit `StridedBasis` VRAM fixes
+  land), reducing default VRAM footprint on GPU while keeping CPU defaults bit-identical
+  (`OrthonormalBasisSpec()`, `krylovdim = 30`). Opt in to `KrylovKit.StridedBasisSpec()` with
+  `MPSKIT_DEVICE_KRYLOV_BASIS=strided`, `MPSKit.Defaults.set_device_krylov_basis!(:strided)`,
+  or explicit `basis = KrylovKit.StridedBasisSpec()`; see `docs/src/man/environments.md` for details.
 - `changebonds!` methods for `InfiniteMPS` and `MultilineMPS` with `OptimalExpand`, `SvdCut`,
   `RandExpand`, `VUMPSSvdCut`, `SVD3SExpand`, `SketchedExpand`, and `UnionAlg`, plus the
   `envs_policy` keyword (`:build`, `:reuse_inplace`, `:none`) across all infinite/multiline

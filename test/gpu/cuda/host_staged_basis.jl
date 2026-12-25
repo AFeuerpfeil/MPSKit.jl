@@ -196,41 +196,45 @@ using Random
         H_gpu = Adapt.adapt(CuArray, H_cpu)
         alg_def = MPSKit.Defaults.alg_environments()
 
-        # K2-default & M6: device-backed env solves default to StridedBasisSpec() and krylovdim = 10
+        # K2-default & M6: device-backed env solves default to OrthonormalBasisSpec() and krylovdim = 10
+        # (StridedBasisSpec is explicit opt-in via basis= or MPSKIT_DEVICE_KRYLOV_BASIS=strided).
         withenv("MPSKIT_KRYLOV_BASIS_STORAGE" => "0", "MPSKIT_DEVICE_KRYLOV_BASIS" => nothing) do
             prev_dev_pref = MPSKit.Defaults.DEVICE_KRYLOV_BASIS_PREFERENCE[]
-            MPSKit.Defaults.DEVICE_KRYLOV_BASIS_PREFERENCE[] = "strided"
+            MPSKit.Defaults.DEVICE_KRYLOV_BASIS_PREFERENCE[] = nothing
             try
                 s_def_mem = resolve_environment_solver(alg_def, ψ_gpu, H_gpu, ψ_gpu; storage = MemoryStorage())
-                @test s_def_mem.basis isa KrylovKit.StridedBasisSpec
+                @test s_def_mem.basis isa KrylovKit.OrthonormalBasisSpec
                 @test s_def_mem.krylovdim <= MPSKit.Defaults.device_krylovdim
 
                 s_def_hs = resolve_environment_solver(alg_def, ψ_gpu, H_gpu, ψ_gpu; storage = HostEnvStorage())
-                @test s_def_hs.basis isa KrylovKit.StridedBasisSpec
+                @test s_def_hs.basis isa KrylovKit.OrthonormalBasisSpec
                 @test s_def_hs.krylovdim <= MPSKit.Defaults.device_krylovdim
 
-                # Explicit basis = OrthonormalBasisSpec() overrides device default
-                s_exp_ortho = resolve_environment_solver(
-                    MPSKit.Defaults.alg_environments(; basis = KrylovKit.OrthonormalBasisSpec(), krylovdim = 7),
+                # Explicit basis = StridedBasisSpec() overrides device default
+                s_exp_strided = resolve_environment_solver(
+                    MPSKit.Defaults.alg_environments(; basis = KrylovKit.StridedBasisSpec(), krylovdim = 7),
                     ψ_gpu, H_gpu, ψ_gpu; storage = MemoryStorage(),
                 )
-                @test s_exp_ortho.basis isa KrylovKit.OrthonormalBasisSpec
-                @test s_exp_ortho.krylovdim == 7
+                @test s_exp_strided.basis isa KrylovKit.StridedBasisSpec
+                @test s_exp_strided.krylovdim == 7
 
-                # Opt-out via MPSKIT_DEVICE_KRYLOV_BASIS=orthonormal
-                withenv("MPSKIT_DEVICE_KRYLOV_BASIS" => "orthonormal") do
-                    s_optout = resolve_environment_solver(alg_def, ψ_gpu, H_gpu, ψ_gpu; storage = MemoryStorage())
-                    @test s_optout.basis isa KrylovKit.OrthonormalBasisSpec
+                # Opt-in via MPSKIT_DEVICE_KRYLOV_BASIS=strided
+                withenv("MPSKIT_DEVICE_KRYLOV_BASIS" => "strided") do
+                    s_optin = resolve_environment_solver(alg_def, ψ_gpu, H_gpu, ψ_gpu; storage = MemoryStorage())
+                    @test s_optin.basis isa KrylovKit.StridedBasisSpec
                 end
 
-                # Energy parity: default StridedBasisSpec vs explicit OrthonormalBasisSpec (tol < 1e-10)
+                # Energy parity: explicit StridedBasisSpec vs default OrthonormalBasisSpec (tol < 1e-10)
                 H_f64 = Adapt.adapt(CuArray, transverse_field_ising(ComplexF64; g = 1.5))
                 ψ_f64 = Adapt.adapt(CuArray, InfiniteMPS(randn, ComplexF64, [ℂ^2], [ℂ^6]))
-                envs_strided = environments(ψ_f64, H_f64, ψ_f64; storage = MemoryStorage(), tol = 1.0e-12)
+                envs_strided = environments(
+                    ψ_f64, H_f64, ψ_f64;
+                    storage = MemoryStorage(), tol = 1.0e-12,
+                    basis = KrylovKit.StridedBasisSpec(),
+                )
                 envs_ortho = environments(
                     ψ_f64, H_f64, ψ_f64;
                     storage = MemoryStorage(), tol = 1.0e-12,
-                    basis = KrylovKit.OrthonormalBasisSpec(),
                 )
                 E_strided = real(sum(expectation_value(ψ_f64, H_f64, envs_strided)))
                 E_ortho = real(sum(expectation_value(ψ_f64, H_f64, envs_ortho)))
