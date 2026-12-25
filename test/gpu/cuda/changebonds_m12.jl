@@ -46,7 +46,7 @@ function _read_pool_high_water()::Int64
     attr = _pool_high_water_attr()
     if !isnothing(attr)
         pool = CUDA.memory_pool(CUDA.device())
-        return Int64(CUDA.attribute(pool, attr))
+        return Int64(CUDA.attribute(UInt64, pool, attr))
     end
     used = CUDA.used_memory()
     return ismissing(used) ? Int64(0) : Int64(used)
