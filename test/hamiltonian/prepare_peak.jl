@@ -78,16 +78,17 @@ end
         envs = environments(ψ, H, ψ; krylovdim = 8)
 
         GL_b = envs.GLs[1][2:(end - 1)]
-        GR_b = envs.GRs[1][2:(end - 1)]
+        GR_b1 = envs.GRs[1][2:(end - 1)]
+        GR_b2 = envs.GRs[2][2:(end - 1)]
         O1 = H[1].A
         O2 = H[2].A
 
         L_fast = prepare_operator_left(Val(1), GL_b, O1, DefaultBackend(), DefaultAllocator())
         L_ref = _pp_dense_prepare_left_ref(GL_b, O1)
-        R1_fast = prepare_operator_right(Val(1), GR_b, O1, DefaultBackend(), DefaultAllocator())
-        R1_ref = TensorMap(GR_b)
-        R2_fast = prepare_operator_right(Val(2), GR_b, O2, DefaultBackend(), DefaultAllocator())
-        R2_ref = _pp_dense_prepare_right_val2_ref(GR_b, O2)
+        R1_fast = prepare_operator_right(Val(1), GR_b1, O1, DefaultBackend(), DefaultAllocator())
+        R1_ref = TensorMap(GR_b1)
+        R2_fast = prepare_operator_right(Val(2), GR_b2, O2, DefaultBackend(), DefaultAllocator())
+        R2_ref = _pp_dense_prepare_right_val2_ref(GR_b2, O2)
 
         @test L_fast.data == L_ref.data
         @test R1_fast.data == R1_ref.data
