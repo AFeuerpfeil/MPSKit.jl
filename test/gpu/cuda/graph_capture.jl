@@ -11,6 +11,18 @@ using MPSKit
 
 const CuVecF32 = CuVector{Float32, CUDA.DeviceMemory}
 
+const _FAKE_FREE_CALLS = Ref(0)
+mutable struct _FakeLivePlan
+    handle::Ptr{Cvoid}
+    workspace::CuVector{UInt8, CUDA.DeviceMemory}
+end
+function CUDA.unsafe_free!(p::_FakeLivePlan)
+    _FAKE_FREE_CALLS[] += 1
+    p.handle = C_NULL
+    CUDA.unsafe_free!(p.workspace)
+    return nothing
+end
+
 struct _CustomTestGPUBackend <: TensorOperations.AbstractBackend end
 function MPSKit._mat_mul!(C, A, B, α, β, ::_CustomTestGPUBackend)
     return MPSKit._mat_mul!(C, A, B, α, β, MPSKit.cached_cutensor_backend())
@@ -314,7 +326,7 @@ end
         MPSKit.release!(cb_probe)
         @test ext_cuda.cache_stats(cb_probe).workspace_bytes == 0
 
-        # Choose a tight budget: either ~1.5x one plan (if nonzero) or a small byte cap (1024 B)
+        # Choose a tight budget: smaller than two plans when nonzero, else a tiny cap (1024 B)
         budget = probe_ws > 0 ? max(1, (probe_ws ÷ 2) + 1) : 1024
         cb_b = MPSKit.cached_cutensor_backend(; max_entries = 64, max_workspace_bytes = budget, shared = false)
         try
@@ -324,6 +336,9 @@ end
                 tracked = @lock cb_b.cache.lock sum(e.workspace_bytes for e in values(cb_b.cache.plans); init = 0)
                 @test st.workspace_bytes == tracked
                 @test st.workspace_bytes <= budget
+            end
+            if probe_ws > 0
+                @test ext_cuda.cache_stats(cb_b).evictions >= 1
             end
 
             # Verify env var MPSKIT_CUTENSOR_CACHE_BYTES override is respected for new caches
@@ -353,7 +368,7 @@ end
             @lock c_pin.lock begin
                 c_pin.plans[:__pinned_test__] = ext_cuda._CuTensorPlanEntry(
                     fake_ctx, ext_cuda._gemm_stream_id(fake_st), fake_plan, 4096,
-                    UInt64(0), 0, false, true, WeakRef(fake_st),
+                    UInt64(0), 0, false, false, true, WeakRef(fake_st),
                 )
                 c_pin.workspace_bytes += 4096
             end
@@ -368,12 +383,11 @@ end
             end
             CUDA.unsafe_free!(fake_plan.workspace)
 
-            # In-use entries must never be evicted by LRU byte-budget trimming while executing,
-            # and deferred reclaim waits until `_release_cutensor_plan_entry!` drops `in_use` to 0.
+            # B1/B3: In-use entries must never be evicted by LRU byte-budget trimming OR non-pinned reclaim
             fake_plan_use = (handle = C_NULL, workspace = CUDA.zeros(UInt8, 4096))
             in_use_entry = ext_cuda._CuTensorPlanEntry(
                 fake_ctx, ext_cuda._gemm_stream_id(fake_st), fake_plan_use, 4096,
-                UInt64(0), 1, false, false, nothing,
+                UInt64(0), 1, false, false, false, nothing,
             )
             @lock c_pin.lock begin
                 c_pin.plans[:__in_use_test__] = in_use_entry
@@ -381,15 +395,102 @@ end
             end
             ext_cuda._set_cutensor_cache_bytes!(c_pin, 0)
             @test haskey(c_pin.plans, :__in_use_test__)
-            # Releasing decrements `in_use` to 0, after which budget trimming evicts & frees it
+            ext_cuda._reclaim_cutensor_cache!(c_pin, false)
+            @test haskey(c_pin.plans, :__in_use_test__)
+            @test !in_use_entry.evicted
+            # Release drops `in_use` to 0; non-pinned reclaim now evicts & frees it
             ext_cuda._release_cutensor_plan_entry!(c_pin, in_use_entry)
-            ext_cuda._set_cutensor_cache_bytes!(c_pin, 0)
+            ext_cuda._reclaim_cutensor_cache!(c_pin, false)
             @test !haskey(c_pin.plans, :__in_use_test__)
             @test ext_cuda.cache_stats(cb_b).workspace_bytes == 0
 
-            # Also verify a realistic rank-3 transfer-style contraction sequence respects a tiny cap
-            # and triggers evictions without freeing any active plan.
-            cb_tm = MPSKit.cached_cutensor_backend(; max_entries = 64, max_workspace_bytes = 1 << 20, shared = false)
+            # N4: Deferred forced reclaim (`include_pinned = true`) on an `in_use` entry:
+            # removed from `c.plans`, NOT freed until `_release_cutensor_plan_entry!`, freed after.
+            ws_def = CUDA.zeros(UInt8, 4096)
+            fake_plan_def = (handle = C_NULL, workspace = ws_def)
+            def_entry = ext_cuda._CuTensorPlanEntry(
+                fake_ctx, ext_cuda._gemm_stream_id(fake_st), fake_plan_def, 4096,
+                UInt64(0), 1, false, false, true, WeakRef(fake_st),
+            )
+            @lock c_pin.lock begin
+                c_pin.plans[:__deferred_test__] = def_entry
+                c_pin.workspace_bytes += 4096
+            end
+            ext_cuda._reclaim_cutensor_cache!(c_pin, true)
+            @test !haskey(c_pin.plans, :__deferred_test__)
+            @test def_entry.evicted
+            @test def_entry.allow_free_pinned
+            @test def_entry.in_use == 1
+            # Workspace must still be alive before release
+            @test length(Array(ws_def)) == 4096
+            ext_cuda._release_cutensor_plan_entry!(c_pin, def_entry)
+            @test ext_cuda.cache_stats(cb_b).workspace_bytes == 0
+
+            # B1: Release during active capture defers freeing onto `c.retired` and drains later.
+            ws_cap = CUDA.zeros(UInt8, 4096)
+            fake_plan_cap = (handle = C_NULL, workspace = ws_cap)
+            cap_entry = ext_cuda._CuTensorPlanEntry(
+                fake_ctx, ext_cuda._gemm_stream_id(fake_st), fake_plan_cap, 4096,
+                UInt64(0), 1, true, false, false, nothing,
+            )
+            cap_stream = CUDA.CuStream(; flags = CUDA.STREAM_NON_BLOCKING)
+            try
+                CUDA.stream!(cap_stream) do
+                    g_tmp = ext_cuda._cuda_capture(cap_stream, CUDA.STREAM_CAPTURE_MODE_RELAXED) do
+                        ext_cuda._release_cutensor_plan_entry!(c_pin, cap_entry)
+                    end
+                    g_tmp !== nothing && finalize(g_tmp)
+                end
+            finally
+                CUDA.synchronize(cap_stream)
+            end
+            @test length(@lock c_pin.lock length(c_pin.retired)) == 1
+            ext_cuda._drain_retired_cutensor_entries!(c_pin)
+            @test @lock c_pin.lock isempty(c_pin.retired)
+
+            # B2: Verify `_free_cutensor_plan_handle!` does NOT double-free `plan.workspace`
+            # when `handle != C_NULL` (it delegates to `CUDA.unsafe_free!(plan)` once).
+            fake_live_plan = _FakeLivePlan(Ptr{Cvoid}(1), CUDA.zeros(UInt8, 128))
+            _FAKE_FREE_CALLS[] = 0
+            ext_cuda._free_cutensor_plan_handle!(fake_live_plan)
+            @test _FAKE_FREE_CALLS[] == 1
+
+            # B2: Uncached overflow plan (max_workspace_bytes = 0) is freed deterministically via
+            # temporary entry in `_with_cutensor_plan` without double-freeing workspace.
+            cb_zero = MPSKit.cached_cutensor_backend(; max_entries = 64, max_workspace_bytes = 0, shared = false)
+            try
+                _run_distinct_contract!(cb_zero, 1)
+                st_z = ext_cuda.cache_stats(cb_zero)
+                @test st_z.size == 0
+                @test st_z.workspace_bytes == 0
+                @test isempty(cb_zero.cache.retired)
+            finally
+                MPSKit.release!(cb_zero)
+            end
+
+            # Also verify a realistic rank-3 transfer-style contraction sequence respects a tight cap
+            # and actually triggers LRU evictions (not just uncached bypass).
+            cb_tm_probe = MPSKit.cached_cutensor_backend(; max_entries = 64, max_workspace_bytes = 256 << 20, shared = false)
+            tm_ws_sizes = Int[]
+            try
+                for d_b in (32, 40, 48, 56, 64, 72)
+                    A_tm = CUDA.randn(ComplexF32, d_b, 2, d_b)
+                    B_tm = CUDA.randn(ComplexF32, d_b, 2, d_b)
+                    C_tm = CUDA.zeros(ComplexF32, d_b, d_b)
+                    before_ws = ext_cuda.cache_stats(cb_tm_probe).workspace_bytes
+                    TensorOperations.tensorcontract!(
+                        C_tm, A_tm, ((1,), (2, 3)), false, B_tm, ((2, 3), (1,)), true, ((1, 2), ()),
+                        1.0f0 + 0.0f0im, 0.0f0 + 0.0f0im, cb_tm_probe, TensorOperations.DefaultAllocator()
+                    )
+                    push!(tm_ws_sizes, ext_cuda.cache_stats(cb_tm_probe).workspace_bytes - before_ws)
+                end
+            finally
+                MPSKit.release!(cb_tm_probe)
+            end
+            tm_max_ws = maximum(tm_ws_sizes)
+            tm_total_ws = sum(tm_ws_sizes)
+            tm_budget = tm_max_ws > 0 ? max(tm_max_ws, min(1 << 20, tm_total_ws - 1)) : (1 << 20)
+            cb_tm = MPSKit.cached_cutensor_backend(; max_entries = 64, max_workspace_bytes = tm_budget, shared = false)
             try
                 for d_b in (32, 40, 48, 56, 64, 72)
                     A_tm = CUDA.randn(ComplexF32, d_b, 2, d_b)
@@ -400,7 +501,10 @@ end
                         1.0f0 + 0.0f0im, 0.0f0 + 0.0f0im, cb_tm, TensorOperations.DefaultAllocator()
                     )
                     st_tm = ext_cuda.cache_stats(cb_tm)
-                    @test st_tm.workspace_bytes <= (1 << 20)
+                    @test st_tm.workspace_bytes <= tm_budget
+                end
+                if tm_total_ws > tm_budget
+                    @test ext_cuda.cache_stats(cb_tm).evictions >= 1
                 end
             finally
                 MPSKit.release!(cb_tm)

@@ -234,8 +234,8 @@ function _qp_setindex!(
     X = v.Xs[idx]
     backend_eff = backend isa DefaultBackend ? _with_cached_cutensor(backend, X) : backend
     expected_V = space(B, 1) ← (space(B, 3)' ⊗ space(VR, 1))
-    if space(X) == expected_V &&
-            promote_type(scalartype(VR), scalartype(B)) <: scalartype(X)
+    space(X) == expected_V || throw(SpaceMismatch("RightGaugedQP[$idx] space $(space(X)) does not match expected $expected_V"))
+    if promote_type(scalartype(VR), scalartype(B)) <: scalartype(X)
         if BraidingStyle(sectortype(B)) isa Bosonic
             @tensor backend = backend_eff allocator = allocator X[-1; -2 -3] = B[-1 1; -2 2] * conj(VR[-3; 2 1])
         else

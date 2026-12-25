@@ -129,7 +129,7 @@ end
 end
 
 const _CUTENSOR_DEFAULT_MAX_WORKSPACE_BYTES = 256 * 1024 * 1024
-const _CUTENSOR_MAX_WORKSPACE_BYTES_OVERRIDE = Ref{Int}(-1)
+const _CUTENSOR_MAX_WORKSPACE_BYTES_OVERRIDE = Threads.Atomic{Int}(-1)
 
 function _parse_cutensor_cache_bytes(raw::AbstractString)::Union{Nothing, Int}
     parsed = tryparse(Int, strip(raw))
@@ -166,15 +166,21 @@ mutable struct _CuTensorPlanEntry
     last_used::UInt64
     in_use::Int
     evicted::Bool
+    allow_free_pinned::Bool
     pinned_for_graph::Bool
     pinned_stream::Union{Nothing, WeakRef}
 end
 
-# Guard against freeing a plan's workspace before async stream work completes:
-# if a cached entry is marked `in_use` it will never be evicted by LRU trimming;
-# if reclaimed while `in_use`, `_reclaim_cutensor_cache!` defers `_free_cutensor_entries!`
-# until the last active caller exits `_release_cutensor_plan_entry!`, which synchronizes
-# the entry's stream/context before destroying the plan and freeing its workspace.
+# Lifetime and stream-ordering invariants:
+# - An entry with `in_use > 0` or `_is_entry_pinned(e)` is never evicted by LRU trimming or
+#   non-pinned reclaim (`include_pinned = false`).
+# - Forced reclaim (`include_pinned = true`) may remove an `in_use > 0` entry from `c.plans`,
+#   marking `e.evicted = true` and `e.allow_free_pinned = true`; it is freed only when the last
+#   active caller exits `_release_cutensor_plan_entry!`.
+# - If freeing is deferred because the caller's stream is capturing, the entry is pushed onto
+#   `c.retired` and drained on the next non-capturing acquire, reclaim, or cap update.
+# - `_free_cutensor_entries!` synchronizes the entry's stream (or context when `allow_pinned`
+#   or cross-stream) before destroying the plan handle and freeing its workspace.
 
 @inline function _is_entry_pinned(e::_CuTensorPlanEntry)::Bool
     e.pinned_for_graph || return false
@@ -188,6 +194,7 @@ end
 
 mutable struct CuTensorPlanCache
     const plans::Dict{Any, _CuTensorPlanEntry}
+    const retired::Vector{_CuTensorPlanEntry}
     const lock::ReentrantLock
     max_entries::Int
     max_workspace_bytes::Int
@@ -216,7 +223,7 @@ function CuTensorPlanCache(
     max_workspace_bytes >= 0 ||
         throw(ArgumentError("cuTENSOR cache max_workspace_bytes must be >= 0, got $max_workspace_bytes"))
     c = CuTensorPlanCache(
-        Dict{Any, _CuTensorPlanEntry}(), ReentrantLock(),
+        Dict{Any, _CuTensorPlanEntry}(), _CuTensorPlanEntry[], ReentrantLock(),
         max_entries, max_workspace_bytes, 0, UInt64(0), 0, 0, 0,
     )
     return _register_cutensor_cache!(c)
@@ -265,10 +272,14 @@ end
 function _free_cutensor_plan_handle!(plan)::Nothing
     # NOTE: caller MUST have synchronized every stream/context that used `plan`
     # (see `_free_cutensor_entries!`) and verified `in_use == 0` before freeing.
-    if hasproperty(plan, :workspace) && plan.workspace isa CuArray
+    # For real `cuTENSOR.CuTensorPlan` (`handle != C_NULL`), `CUDA.unsafe_free!(plan)` already
+    # frees `plan.workspace` and destroys the handle — do NOT double-free `plan.workspace`.
+    # Only synthetic/test plans with `handle == C_NULL` free `plan.workspace` explicitly here.
+    if plan.handle != C_NULL
+        CUDA.unsafe_free!(plan)
+    elseif hasproperty(plan, :workspace) && plan.workspace isa CuArray
         _safe_unsafe_free!(plan.workspace)
     end
-    plan.handle != C_NULL && CUDA.unsafe_free!(plan)
     return nothing
 end
 
@@ -329,10 +340,53 @@ function _free_cutensor_entries!(
     return nothing
 end
 
+function _drain_retired_cutensor_entries!(c::CuTensorPlanCache)::Nothing
+    (CUDA.functional() && _is_cut_capturing()) && return nothing
+    pending = lock(c.lock) do
+        isempty(c.retired) && return _CuTensorPlanEntry[]
+        out = copy(c.retired)
+        empty!(c.retired)
+        return out
+    end
+    isempty(pending) && return nothing
+    unpinned = _CuTensorPlanEntry[]
+    pinned_ok = _CuTensorPlanEntry[]
+    for e in pending
+        if e.allow_free_pinned
+            push!(pinned_ok, e)
+        else
+            push!(unpinned, e)
+        end
+    end
+    isempty(unpinned) || _free_cutensor_entries!(unpinned; allow_pinned = false)
+    isempty(pinned_ok) || _free_cutensor_entries!(pinned_ok; allow_pinned = true)
+    return nothing
+end
+
+function _retire_or_free_cutensor_entry!(
+        c::CuTensorPlanCache, entry::_CuTensorPlanEntry;
+        allow_pinned::Bool = false, fresh_duplicate::Bool = false,
+    )::Nothing
+    if !allow_pinned && _is_entry_pinned(entry)
+        return nothing
+    end
+    if !CUDA.functional() || _is_cut_capturing()
+        lock(c.lock) do
+            push!(c.retired, entry)
+        end
+        return nothing
+    end
+    _free_cutensor_entries!(_CuTensorPlanEntry[entry]; allow_pinned, fresh_duplicate)
+    return nothing
+end
+
 function _set_cutensor_cache_cap!(c::CuTensorPlanCache, cap::Int)::Nothing
     cap >= 1 || throw(ArgumentError("cuTENSOR cache cap must be >= 1, got $cap"))
     capturing = CUDA.functional() && _is_cut_capturing()
-    capturing || _drain_retired_streams!()
+    if !capturing
+        _drain_retired_streams!()
+        _drain_retired_cutensor_entries!(c)
+    end
     victims = lock(c.lock) do
         c.max_entries = cap
         capturing ? _CuTensorPlanEntry[] : _evict_lru_locked!(c, cap, c.max_workspace_bytes)
@@ -344,7 +398,10 @@ end
 function _set_cutensor_cache_bytes!(c::CuTensorPlanCache, max_bytes::Int)::Nothing
     max_bytes >= 0 || throw(ArgumentError("cuTENSOR cache max_workspace_bytes must be >= 0, got $max_bytes"))
     capturing = CUDA.functional() && _is_cut_capturing()
-    capturing || _drain_retired_streams!()
+    if !capturing
+        _drain_retired_streams!()
+        _drain_retired_cutensor_entries!(c)
+    end
     victims = lock(c.lock) do
         c.max_workspace_bytes = max_bytes
         capturing ? _CuTensorPlanEntry[] : _evict_lru_locked!(c, c.max_entries, max_bytes)
@@ -399,6 +456,7 @@ function _acquire_cutensor_plan_entry!(creator::F, c::CuTensorPlanCache, key, ct
     hit_res !== nothing && return hit_res
     capturing && throw(ErrorException(_CUTENSOR_CAP_MISS_MSG))
     _drain_retired_streams!()
+    _drain_retired_cutensor_entries!(c)
     new_plan = _alloc_on_helper_stream(creator, ctx)
     new_ws_bytes = _cutensor_plan_workspace_bytes(new_plan)
     entry, plan, victims, is_dup = lock(c.lock) do
@@ -408,7 +466,7 @@ function _acquire_cutensor_plan_entry!(creator::F, c::CuTensorPlanCache, key, ct
             existing.in_use += 1
             c.hits += 1
             discard = _CuTensorPlanEntry[
-                _CuTensorPlanEntry(ctx, stream_id, new_plan, new_ws_bytes, UInt64(0), 0, true, false, nothing),
+                _CuTensorPlanEntry(ctx, stream_id, new_plan, new_ws_bytes, UInt64(0), 0, true, false, false, nothing),
             ]
             return (existing, existing.plan, discard, true)
         end
@@ -422,20 +480,22 @@ function _acquire_cutensor_plan_entry!(creator::F, c::CuTensorPlanCache, key, ct
         end
         target_entries = cap > 0 ? max(0, cap - 1) : 0
         # If this single plan exceeds the entire byte budget (or max_entries == 0), return it
-        # uncached without evicting live entries (caller keeps `plan` alive; GC frees it safely
-        # via CUDA stream-ordered pool release).
+        # uncached without evicting live entries. Wrap in a temporary entry so `_release_cutensor_plan_entry!`
+        # frees it deterministically after synchronizing the enqueue stream.
         if cap == 0 || (max_b >= 0 && new_ws_bytes > max_b)
-            return (nothing, new_plan, nothing, false)
+            tmp = _CuTensorPlanEntry(ctx, stream_id, new_plan, new_ws_bytes, UInt64(0), 1, true, false, false, nothing)
+            return (tmp, new_plan, nothing, false)
         end
         target_bytes = max_b - new_ws_bytes
         ev = (length(c.plans) > target_entries || c.workspace_bytes > target_bytes) ?
             _evict_lru_locked!(c, target_entries, target_bytes) : nothing
         # Ensure `new_plan` fits; if pinned or in-use entries fill the budget, return it uncached.
         if length(c.plans) > target_entries || c.workspace_bytes > target_bytes
-            return (nothing, new_plan, ev, false)
+            tmp = _CuTensorPlanEntry(ctx, stream_id, new_plan, new_ws_bytes, UInt64(0), 1, true, false, false, nothing)
+            return (tmp, new_plan, ev, false)
         end
         e = _CuTensorPlanEntry(
-            ctx, stream_id, new_plan, new_ws_bytes, (c.tick += UInt64(1)), 1, false, false, nothing,
+            ctx, stream_id, new_plan, new_ws_bytes, (c.tick += UInt64(1)), 1, false, false, false, nothing,
         )
         c.plans[key] = e
         c.workspace_bytes += new_ws_bytes
@@ -447,11 +507,11 @@ end
 
 function _release_cutensor_plan_entry!(c::CuTensorPlanCache, entry::Union{Nothing, _CuTensorPlanEntry})::Nothing
     entry === nothing && return nothing
-    should_free = lock(c.lock) do
+    should_free, allow_pinned = lock(c.lock) do
         entry.in_use = max(0, entry.in_use - 1)
-        entry.evicted && entry.in_use == 0
+        (entry.evicted && entry.in_use == 0, entry.allow_free_pinned)
     end
-    should_free && _free_cutensor_entries!(_CuTensorPlanEntry[entry]; allow_pinned = true)
+    should_free && _retire_or_free_cutensor_entry!(c, entry; allow_pinned)
     return nothing
 end
 
@@ -500,20 +560,28 @@ function _unpin_mpskit_graph_stream!(stream::CUDA.CuStream)::Nothing
 end
 
 function _reclaim_cutensor_cache!(c::CuTensorPlanCache, include_pinned::Bool)::Nothing
-    lock(() -> isempty(c.plans), c.lock) && return nothing
+    has_work = lock(() -> !isempty(c.plans) || !isempty(c.retired), c.lock)
+    has_work || return nothing
     CUDA.functional() && _is_cut_capturing() && return nothing
     _drain_retired_streams!()
+    _drain_retired_cutensor_entries!(c)
     entries = lock(c.lock) do
         _prune_dead_cutensor_locked!(c)
         out = _CuTensorPlanEntry[]
         for (k, e) in collect(c.plans)
-            if include_pinned || !_is_entry_pinned(e)
+            if include_pinned
+                delete!(c.plans, k)
+                e.evicted = true
+                e.allow_free_pinned = true
+                c.workspace_bytes = max(0, c.workspace_bytes - e.workspace_bytes)
+                # Active callers free it deterministically when `_release_cutensor_plan_entry!`
+                # drops `in_use` to 0 (or retire it if capturing at release time).
+                e.in_use == 0 && push!(out, e)
+            elseif !_is_entry_pinned(e) && e.in_use == 0
                 delete!(c.plans, k)
                 e.evicted = true
                 c.workspace_bytes = max(0, c.workspace_bytes - e.workspace_bytes)
-                # Only free immediately when no caller currently holds the entry checked out;
-                # active callers free it when `_release_cutensor_plan_entry!` drops `in_use` to 0.
-                e.in_use == 0 && push!(out, e)
+                push!(out, e)
             end
         end
         out
