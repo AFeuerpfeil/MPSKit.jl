@@ -2,135 +2,160 @@
 # On CPU (`_is_device_storage(...) == false`), callers guard on `_is_device_storage` so
 # these helpers are never invoked and CPU execution stays bit-identical with zero overhead.
 
-@inline function _arrays_may_alias(a::DenseArray, b::DenseArray)::Bool
-    a === b && return true
-    (isempty(a) || isempty(b)) && return false
-    pa = UInt(pointer(a))
-    pb = UInt(pointer(b))
-    ea = pa + UInt(length(a)) * UInt(sizeof(eltype(a)))
-    eb = pb + UInt(length(b)) * UInt(sizeof(eltype(b)))
-    return (pa < eb) & (pb < ea)
-end
-@inline function _arrays_may_alias(a::AbstractArray, b::AbstractArray)::Bool
-    a === b && return true
-    pa = parent(a)
-    pb = parent(b)
-    (pa === a && pb === b) && return true
-    return _arrays_may_alias(pa, pb)
+# Recursively and conservatively check whether `container` may retain a reference to or
+# alias any backing storage belonging to `target`.
+#
+# - Delegates TensorMap / numeric-array leaf checks to the canonical freed-safe
+#   `_tensor_aliases_data` in `src/utility/allocator.jl` (never dereferencing freed CuArrays
+#   and never scalar-indexing numeric arrays).
+# - Unwraps `AdjointTensorMap` and `DiagonalTensorMap`.
+# - Recurses into `Tuple`, `KrylovKit.ConvergenceInfo`, `KrylovKit.Block`,
+#   `AbstractBlockTensorMap` (via `nonzero_values`, never `parent()` on undef blocks),
+#   and non-numeric `AbstractArray`s (checking `isassigned`).
+# - Returns `false` for `Nothing`, `Missing`, `Number`, and `Symbol`.
+# - Returns `true` conservatively for all unknown container/target types so we never free a
+#   GPU tensor that could still be reachable through an opaque wrapper.
+#
+# Single-method entry point (no multi-argument dispatch zoo -> zero method ambiguities).
+function _may_alias_conservative(container, target)::Bool
+    container === target && return true
+    (isnothing(container) || ismissing(container) || container isa Number || container isa Symbol) &&
+        return false
+    (isnothing(target) || ismissing(target) || target isa Number || target isa Symbol) &&
+        return false
+
+    # Unwrap transparent wrappers on either side.
+    if container isa TensorKit.AdjointTensorMap
+        return _may_alias_conservative(parent(container), target)
+    elseif container isa DiagonalTensorMap
+        return _may_alias_conservative(container.data, target)
+    elseif target isa TensorKit.AdjointTensorMap
+        return _may_alias_conservative(container, parent(target))
+    elseif target isa DiagonalTensorMap
+        return _may_alias_conservative(container, target.data)
+    end
+
+    # Recurse into known container types on `container`.
+    if container isa Tuple
+        for x in container
+            _may_alias_conservative(x, target) && return true
+        end
+        return false
+    elseif container isa KrylovKit.ConvergenceInfo
+        return _may_alias_conservative(container.residual, target)
+    elseif container isa KrylovKit.Block
+        return _may_alias_conservative(container.vec, target)
+    elseif container isa AbstractBlockTensorMap
+        for b in nonzero_values(container)
+            _may_alias_conservative(b, target) && return true
+        end
+        return false
+    elseif container isa AbstractArray && !(container isa AbstractArray{<:Number})
+        for i in eachindex(container)
+            if isassigned(container, i)
+                _may_alias_conservative(@inbounds(container[i]), target) && return true
+            end
+        end
+        return false
+    end
+
+    # Recurse into known container types on `target`.
+    if target isa Tuple
+        for x in target
+            _may_alias_conservative(container, x) && return true
+        end
+        return false
+    elseif target isa KrylovKit.ConvergenceInfo
+        return _may_alias_conservative(container, target.residual)
+    elseif target isa KrylovKit.Block
+        return _may_alias_conservative(container, target.vec)
+    elseif target isa AbstractBlockTensorMap
+        for b in nonzero_values(target)
+            _may_alias_conservative(container, b) && return true
+        end
+        return false
+    elseif target isa AbstractArray && !(target isa AbstractArray{<:Number})
+        for i in eachindex(target)
+            if isassigned(target, i)
+                _may_alias_conservative(container, @inbounds(target[i])) && return true
+            end
+        end
+        return false
+    end
+
+    # Leaf TensorMap / numeric AbstractArray checks: delegate to freed-safe canonical helper.
+    if (container isa TensorMap || container isa AbstractArray{<:Number}) &&
+            (target isa TensorMap || target isa AbstractArray{<:Number})
+        c_leaf = container isa TensorMap ? container.data : container
+        t_leaf = target isa TensorMap ? target.data : target
+        return _tensor_aliases_data(c_leaf, t_leaf)
+    end
+
+    # Unknown type on either side: conservative true.
+    return true
 end
 
-# Recursively check whether `container` may retain a reference to or alias any storage buffer
-# belonging to `target`. Unknown types return `true` conservatively so we never free a GPU
-# tensor that could still be reachable through an opaque returned wrapper.
-@inline _may_alias_tensor(container, target)::Bool = container === target ? true : true
-@inline _may_alias_tensor(::Nothing, ::Any)::Bool = false
-@inline _may_alias_tensor(::Missing, ::Any)::Bool = false
-@inline _may_alias_tensor(::Number, ::Any)::Bool = false
-@inline _may_alias_tensor(::Symbol, ::Any)::Bool = false
-@inline function _may_alias_tensor(a::AbstractArray{<:Number}, target::TensorMap)::Bool
-    return _arrays_may_alias(a, target.data)
-end
-@inline function _may_alias_tensor(a::AbstractArray{<:Number}, target::AbstractBlockTensorMap)::Bool
-    for b in _eager_free_leaves(target)
-        _may_alias_tensor(a, b) && return true
-    end
-    return false
-end
-@inline function _may_alias_tensor(t::TensorMap, target::TensorMap)::Bool
-    return t === target || _arrays_may_alias(t.data, target.data)
-end
-@inline function _may_alias_tensor(t::TensorMap, target::AbstractBlockTensorMap)::Bool
-    for b in _eager_free_leaves(target)
-        _may_alias_tensor(t, b) && return true
-    end
-    return false
-end
-@inline function _may_alias_tensor(t::TensorKit.AdjointTensorMap, target)::Bool
-    return _may_alias_tensor(parent(t), target)
-end
-@inline function _may_alias_tensor(t::BlockTensorMap, target)::Bool
-    for b in parent(t)
-        _may_alias_tensor(b, target) && return true
-    end
-    return false
-end
-@inline function _may_alias_tensor(t::SparseBlockTensorMap, target)::Bool
-    for b in nonzero_values(t)
-        _may_alias_tensor(b, target) && return true
-    end
-    return false
-end
-@inline function _may_alias_tensor(t::Tuple, target)::Bool
-    for x in t
-        _may_alias_tensor(x, target) && return true
-    end
-    return false
-end
-@inline function _may_alias_tensor(v::AbstractVector, target)::Bool
-    for i in eachindex(v)
-        if isassigned(v, i)
-            _may_alias_tensor(@inbounds(v[i]), target) && return true
+@inline _is_device_tensor(x) = false
+@inline _is_device_tensor(x::Union{TensorMap, AbstractBlockTensorMap}) =
+    _is_device_storage(storagetype(x))
+@inline _is_device_tensor(x::TensorKit.AdjointTensorMap) = _is_device_tensor(parent(x))
+@inline function _is_device_tensor(x::AbstractArray)
+    x isa AbstractArray{<:Number} && return _is_device_storage(typeof(x))
+    for i in eachindex(x)
+        if isassigned(x, i)
+            return _is_device_tensor(@inbounds(x[i]))
         end
     end
     return false
 end
-@inline function _may_alias_tensor(b::KrylovKit.Block, target)::Bool
-    return _may_alias_tensor(b.vec, target)
-end
-@inline function _may_alias_tensor(info::KrylovKit.ConvergenceInfo, target)::Bool
-    return _may_alias_tensor(info.residual, target)
-end
-@inline _may_alias_tensor(s::DiagonalTensorMap, target)::Bool =
-    _may_alias_tensor(s.data, target)
-@inline _may_alias_tensor(t::TensorMap, target::DiagonalTensorMap)::Bool =
-    _may_alias_tensor(t, target.data)
-@inline _may_alias_tensor(s::DiagonalTensorMap, target::DiagonalTensorMap)::Bool =
-    s === target || _may_alias_tensor(s.data, target.data)
-@inline _may_alias_tensor(t::TensorMap, target::AbstractArray{<:Number})::Bool =
-    _arrays_may_alias(t.data, target)
-@inline _may_alias_tensor(a::AbstractArray{<:Number}, target::AbstractArray{<:Number})::Bool =
-    _arrays_may_alias(a, target)
-@inline _may_alias_tensor(::AbstractBlockTensorMap, ::DiagonalTensorMap)::Bool = false
-
-@inline _eager_free_leaves(t::BlockTensorMap) = parent(t)
-@inline _eager_free_leaves(t::SparseBlockTensorMap) = nonzero_values(t)
-
-# Free an exclusively owned temporary allocated through `allocator` (or `copy`/`similar`
-# when `allocator isa DefaultAllocator` on device). No-op on CPU.
-@inline function _free_scratch_output!(t, allocator)
-    if allocator isa DefaultAllocator
-        _is_device_storage(storagetype(t)) && _free_temp_gpu_tensor!(t)
-    else
-        TensorOperations.tensorfree!(t, allocator)
-    end
-    return nothing
-end
 
 # Release exclusively owned device buffers inside a prepared derivative operator (e.g. `Hac`
 # / `Hc` constructed per VUMPS local update). Never frees user-owned `operator` blocks (`D`),
-# environment slices (`I`, `E`, `GL_I`, `GR_E`), or anything that may alias `keep...`.
-# No-op on CPU and for unrecognized operator types.
+# environment slices (`I`, `E`, `GL_I`, `GR_E`), staged `HostEnvStorage` caches, or anything
+# that may alias `keep...`. No-op on CPU and for unrecognized operator types.
 _free_prepared!(op, keep...) = nothing
+_free_prepared!(op, free_lr::Bool, keep...) = _free_prepared!(op, keep...)
 
 function _free_prepared_precomputed!(op, free_lr::Bool, keep...)
-    _is_device_storage(storagetype(op.leftenv_fused)) || return nothing
+    _is_device_tensor(op.leftenv_fused) || return nothing
     lf, rf = op.leftenv_fused, op.rightenv_fused
     l, r = op.leftenv, op.rightenv
-    (_may_alias_tensor(l, lf) || _may_alias_tensor(r, lf) || _may_alias_tensor(keep, lf)) ||
-        _free_temp_gpu_tensor!(lf)
-    (_may_alias_tensor(l, rf) || _may_alias_tensor(r, rf) ||
-        _may_alias_tensor(lf, rf) || _may_alias_tensor(keep, rf)) ||
-        _free_temp_gpu_tensor!(rf)
-    if free_lr
-        (_may_alias_tensor(r, l) || _may_alias_tensor(keep, l)) || _free_temp_gpu_tensor!(l)
-        _may_alias_tensor(keep, r) || _free_temp_gpu_tensor!(r)
-    end
+
+    # Compute ALL alias flags BEFORE freeing anything so we never touch freed buffers
+    # or skip deduplication between aliased fields.
+    free_lf = !(_may_alias_conservative(l, lf) || _may_alias_conservative(r, lf) ||
+        _may_alias_conservative(keep, lf))
+    free_rf = !(_may_alias_conservative(l, rf) || _may_alias_conservative(r, rf) ||
+        _may_alias_conservative(lf, rf) || _may_alias_conservative(keep, rf))
+    free_l = free_lr && !(_may_alias_conservative(r, l) || _may_alias_conservative(keep, l))
+    free_r = free_lr && !_may_alias_conservative(keep, r)
+
+    free_lf && _free_temp_gpu_tensor!(lf)
+    free_rf && _free_temp_gpu_tensor!(rf)
+    free_l && _free_temp_gpu_tensor!(l)
+    free_r && _free_temp_gpu_tensor!(r)
     return nothing
+end
+
+# Free `x` conservatively on device: check `_may_alias_conservative` against every protected
+# object first (which handles unknown wrapper types as conservatively aliasing), and then
+# delegate per-element / per-block deduplicated freeing to `_free_non_aliasing_gpu_tensor!`.
+function _free_gpu_if_unaliased!(x, protected...)
+    isnothing(x) && return nothing
+    for p in protected
+        _may_alias_conservative(p, x) && return nothing
+    end
+    return _free_non_aliasing_gpu_tensor!(x, protected...)
 end
 
 # Clear HostEnvStorage's transient device staging caches for `envs` (no-op for other storages).
 @inline function _clear_env_dev_caches!(envs)
-    envs isa InfiniteEnvironments && envs.storage isa HostEnvStorage &&
-        _clear_host_env_dev_caches!(tensor_slots(envs.GLs, envs.GRs))
+    if envs isa InfiniteEnvironments && envs.storage isa HostEnvStorage
+        try
+            _clear_host_env_dev_caches!(tensor_slots(envs.GLs, envs.GRs))
+        catch err
+            @warn "Failed to clear HostEnvStorage transient device caches" exception = (err, catch_backtrace()) _group = :mpskit_warning
+        end
+    end
     return nothing
 end

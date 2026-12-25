@@ -54,7 +54,7 @@ Used as the `algorithm` argument of [`find_groundstate`](@ref) and [`leading_bou
     "algorithm used for the MPS environments (defaults to `krylovdim = 30` and `OrthonormalBasisSpec()` on CPU, and `krylovdim = 10` and `StridedBasisSpec()` on device-backed states; opt out via `MPSKIT_DEVICE_KRYLOV_BASIS=orthonormal` / [`Defaults.set_device_krylov_basis!`](@ref MPSKit.Defaults.set_device_krylov_basis!). Pass `alg_environments = Defaults.alg_environments(; krylovdim = K, basis = B)` so VUMPS rebuilds honor your choice. For pinned-host basis offloading, use `storage = HostEnvStorage(...)` together with `MPSKIT_KRYLOV_BASIS_STORAGE=1` / [`Defaults.set_krylov_basis_storage!`](@ref MPSKit.Defaults.set_krylov_basis_storage!)—the default `DiskStorage` selects `MmapBasisSpec`, which falls back to `OrthonormalBasisSpec` on device vectors)"
     alg_environments = Defaults.alg_environments()
 
-    "callback function applied after each iteration, of signature `finalize(iter, ψ, H, envs) -> ψ, envs`; VUMPS drops its own duplicate reference to the pre-finalize `envs` before calling the callback and clears transient device caches on any replaced `envs` (do not assume VUMPS keeps old `envs` alive after `finalize` returns, and treat replaced `envs` as owned by the caller if retained)"
+    "callback function applied after each iteration, of signature `finalize(iter, ψ, H, envs) -> ψ, envs`"
     finalize::F = Defaults._finalize
 
     "backend for tensor contractions and index manipulations"
@@ -83,23 +83,16 @@ Used as the `algorithm` argument of [`find_groundstate`](@ref) and [`leading_bou
     end
 end
 
-# Internal state of the VUMPS algorithm (mutable so `Base.iterate` can drop the duplicate
-# reference to pre-finalize `envs` before invoking `it.finalize`).
-mutable struct VUMPSState{S, O, E, T, A}
+# Internal state of the VUMPS algorithm
+struct VUMPSState{S, O, E, T, A}
     mps::S
     operator::O
-    envs::Union{Nothing, E}
+    envs::E
     iter::Int
     ϵ::Float64
     which::Symbol
     timeroutput::T
     scratch::A # see `vumps_scratch`
-end
-function VUMPSState(
-        mps::S, operator::O, envs::E, iter::Int, ϵ::Float64, which::Symbol,
-        timeroutput::T, scratch::A
-    ) where {S, O, E, T, A}
-    return VUMPSState{S, O, E, T, A}(mps, operator, envs, iter, ϵ, which, timeroutput, scratch)
 end
 
 # Scratch allocators that persist across iterations, such that their buffers are sized by the
@@ -128,12 +121,15 @@ end
 vumps_objective(mps, operator, envs) = expectation_value(mps, operator, envs)
 vumps_objective(mps::MultilineMPS, operator, envs) = leading_eigenvalue(mps, operator, envs)
 
-function dominant_eigsolve(operator, mps, alg::VUMPS; which)
-    storage = alg.sequential ? default_storage(mps, operator, mps) : MemoryStorage()
-    envs = environments(mps, operator, mps, alg.alg_environments; storage, alg.backend)
-    return _dominant_eigsolve(operator, mps, alg, envs; which, envs_fresh = true)
-end
-function dominant_eigsolve(operator, mps, alg::VUMPS, envs; which)
+function dominant_eigsolve(
+        operator, mps, alg::VUMPS,
+        envs = environments(
+            mps, operator, mps, alg.alg_environments;
+            storage = alg.sequential ? default_storage(mps, operator, mps) : MemoryStorage(),
+            alg.backend
+        );
+        which
+    )
     # all sites are used at once: convert disk-backed environments (a fresh binding keeps `envs` unboxed)
     envs_in = alg.sequential ? envs : with_verbosity(; alg.verbosity) do
         in_memory_environments(
@@ -141,10 +137,10 @@ function dominant_eigsolve(operator, mps, alg::VUMPS, envs; which)
             "all sites are updated at the same time (`sequential = false`)"
         )
     end
-    return _dominant_eigsolve(operator, mps, alg, envs_in; which, envs_fresh = false)
+    return _dominant_eigsolve(operator, mps, alg, envs_in; which)
 end
 
-function _dominant_eigsolve(operator, mps, alg::VUMPS, envs; which, envs_fresh::Bool = false)
+function _dominant_eigsolve(operator, mps, alg::VUMPS, envs; which)
     log = IterLog(alg)
     timeroutput = alg.verbosity > 3 ? TimerOutput("VUMPS") : NoTimerOutput()
     iter = 0
@@ -157,15 +153,10 @@ function _dominant_eigsolve(operator, mps, alg::VUMPS, envs; which, envs_fresh::
         _clear_env_dev_caches!(envs)
     end
     alg_environments = adapt_solver(alg.alg_environments; iter, g_global = ϵ)
-    # When `envs` was just constructed by `dominant_eigsolve` using `alg.alg_environments`
-    # and `adapt_solver` returned the exact same solver, recalculating again at `iter = 0`
-    # is redundant and doubles peak build cost; skip it for bit-identical results.
-    if !(envs_fresh && alg_environments === alg.alg_environments)
-        recalculate!(
-            envs, mps, operator, mps, alg_environments;
-            timeroutput, alg.backend
-        )
-    end
+    recalculate!(
+        envs, mps, operator, mps, alg_environments;
+        timeroutput, alg.backend
+    )
 
     state = VUMPSState(mps, operator, envs, iter, Float64(ϵ), which, timeroutput, scratch)
     it = IterativeSolver(alg, state)
@@ -208,32 +199,10 @@ function Base.iterate(it::IterativeSolver{<:VUMPS}, state::VUMPSState)
         envs = @timeit timeroutput "envs (parallel)" envs_step!(it, state, mps)
     end
 
-    # Drop duplicate `state.envs` / `it.state.envs` references before calling `finalize`
-    # so a replacing callback (e.g. `changebonds(..., OptimalExpand(...), envs)`) does not
-    # compete with a pinned copy in `VUMPSState`. Do not destructively free `old_envs`
-    # buffers because a caller may have passed `envs` in or retained it inside `finalize`.
-    old_envs = envs
-    prev_it_state = it.state
-    state.envs = nothing
-    if prev_it_state !== state && prev_it_state isa VUMPSState
-        prev_it_state.envs = nothing
-    end
-    mps, envs = try
-        @timeit timeroutput "finalize" it.finalize(
-            iter, mps, operator, old_envs
-        )::typeof((mps, old_envs))
-    catch
-        state.envs = old_envs
-        if prev_it_state !== state && prev_it_state isa VUMPSState
-            prev_it_state.envs = old_envs
-        end
-        rethrow()
-    end
-    if envs !== old_envs
-        _clear_env_dev_caches!(old_envs)
-    end
-    old_envs = nothing
-    prev_it_state = nothing
+    # finalize
+    mps, envs = @timeit timeroutput "finalize" it.finalize(
+        iter, mps, operator, envs
+    )::typeof((mps, envs))
 
     # error criterion
     ϵ = @timeit timeroutput "calc_galerkin" try
@@ -288,16 +257,14 @@ function localupdate_step!(
     tree_point = timer_treepoint(state.timeroutput)
     pairs = state.scratch.pairs
     sites = collect(sites)
-    envs = state.envs
-    isnothing(envs) && throw(ArgumentError("VUMPSState environments were already released"))
-    sched_eff = _env_scheduler(envs, mps, scheduler)
+    sched_eff = _env_scheduler(state.envs, mps, scheduler)
     tforeach(eachindex(sites); scheduler = sched_eff) do k
         site = sites[k]
         sub_timeroutput = subtimer(state.timeroutput)
         pair = take!(pairs) # waits if all pairs are in use, see `vumps_scratch`
         try
             dst_ACs[site] = _localupdate_vumps_step!(
-                site, mps, state.operator, envs, src_ACs[site], src_Cs[site];
+                site, mps, state.operator, state.envs, src_ACs[site], src_Cs[site];
                 alg_orth, state.which, alg_eigsolve,
                 timeroutput = sub_timeroutput, it.backend,
                 allocator = pair[1], c_allocator = pair[2],
@@ -313,6 +280,21 @@ function localupdate_step!(
     return ACs
 end
 
+@inline function _vumps_cleanup_prepared!(H, envs, x₀, x, is_dev::Bool)
+    is_dev || return nothing
+    envs isa InfiniteEnvironments || return nothing
+    try
+        # Only allow freeing `leftenv`/`rightenv` on `MemoryStorage` device envs where
+        # `envs.GLs`/`envs.GRs` slots are directly visible to `_may_alias_conservative`
+        # (never on `HostEnvStorage`, whose staged device caches are managed separately).
+        free_lr = envs.storage isa MemoryStorage
+        _free_prepared!(H, free_lr, envs.GLs, envs.GRs, x₀, x)
+    catch err
+        @warn "Failed to eagerly free prepared VUMPS derivative operator" exception = (err, catch_backtrace()) _group = :mpskit_warning
+    end
+    return nothing
+end
+
 function _localupdate_vumps_step!(
         site, mps, operator, envs, AC₀, C₀;
         alg_orth = Defaults.alg_orth(),
@@ -321,6 +303,7 @@ function _localupdate_vumps_step!(
         backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator(),
         c_allocator = allocator, parallel::Bool = true, scheduler = Defaults.scheduler[],
     )
+    is_dev = _is_device_tensor(AC₀) || _is_device_tensor(C₀)
     function AC_step(timeroutput, allocator)
         local AC = nothing
         @timeit timeroutput "AC_eigsolve" begin
@@ -328,11 +311,10 @@ function _localupdate_vumps_step!(
             try
                 _, AC = fixedpoint(Hac, AC₀, which, alg_eigsolve, allocator)
             finally
-                # `Hac` is exclusively constructed for this local solve; free its prepared
-                # device tensors (`PrecomputedACDerivative`, `B`, `C`, `_C_perm`) before
-                # clearing HostEnvStorage staging caches.
-                _free_prepared!(Hac, envs.GLs, envs.GRs, AC₀, AC)
-                parallel || _clear_env_dev_caches!(envs)
+                _vumps_cleanup_prepared!(Hac, envs, AC₀, AC, is_dev)
+                if is_dev && !parallel
+                    _clear_env_dev_caches!(envs)
+                end
             end
         end
         return AC
@@ -344,8 +326,10 @@ function _localupdate_vumps_step!(
             try
                 _, C = fixedpoint(Hc, C₀, which, alg_eigsolve, allocator)
             finally
-                _free_prepared!(Hc, envs.GLs, envs.GRs, C₀, C)
-                parallel || _clear_env_dev_caches!(envs)
+                _vumps_cleanup_prepared!(Hc, envs, C₀, C, is_dev)
+                if is_dev && !parallel
+                    _clear_env_dev_caches!(envs)
+                end
             end
         end
         return C
@@ -364,7 +348,7 @@ function _localupdate_vumps_step!(
                     C_step(sub_timeroutputs[2], c_alloc)
             end
         finally
-            _clear_env_dev_caches!(envs)
+            is_dev && _clear_env_dev_caches!(envs)
         end
         foreach(sub -> merge_subtimer!(timeroutput, sub; tree_point), sub_timeroutputs)
         AC, C = results
@@ -372,7 +356,7 @@ function _localupdate_vumps_step!(
         AC = AC_step(timeroutput, allocator)
         C = C_step(timeroutput, c_allocator)
     end
-    if !_is_device_storage(storagetype(C))
+    if !_is_device_tensor(C)
         return regauge!(AC, C; alg = alg_orth)
     end
     res = nothing
@@ -380,12 +364,16 @@ function _localupdate_vumps_step!(
         res = regauge!(AC, C; alg = alg_orth)
         return res
     finally
-        # `C` is a freshly returned eigsolve output consumed by `regauge!`; never free `C₀`
-        # (owned by `mps`) or anything aliased by the returned `res`.
-        (_may_alias_tensor(C₀, C) || _may_alias_tensor(res, C)) || _free_temp_gpu_tensor!(C)
-        # On exception `AC` is not returned; free it iff distinct from `AC₀` and `res`.
-        if isnothing(res) && !_may_alias_tensor(AC₀, AC)
-            _free_temp_gpu_tensor!(AC)
+        try
+            # `C` is a freshly returned eigsolve output consumed by `regauge!`; never free `C₀`
+            # (owned by `mps`) or anything aliased by the returned `res`.
+            _free_gpu_if_unaliased!(C, C₀, res)
+            # On exception `AC` is not returned; free it iff distinct from `AC₀` and `res`.
+            if isnothing(res)
+                _free_gpu_if_unaliased!(AC, AC₀, C₀)
+            end
+        catch err
+            @warn "Failed to eagerly free VUMPS local-update tensors" exception = (err, catch_backtrace()) _group = :mpskit_warning
         end
     end
 end
@@ -407,11 +395,9 @@ function gauge_step!(it::IterativeSolver{<:VUMPS}, state, ACs::AbstractMatrix)
 end
 
 function envs_step!(it::IterativeSolver{<:VUMPS}, state, mps)
-    envs = state.envs
-    isnothing(envs) && throw(ArgumentError("VUMPSState environments were already released"))
     alg_environments = adapt_solver(it.alg_environments; iter = state.iter, g_global = state.ϵ)
     return recalculate!(
-        envs, mps, state.operator, mps, alg_environments;
+        state.envs, mps, state.operator, mps, alg_environments;
         state.timeroutput, it.backend
     )
 end

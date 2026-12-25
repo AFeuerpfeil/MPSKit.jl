@@ -8,7 +8,8 @@ using .TestSetup
 using Test
 using MPSKit
 using MPSKit: HostEnvStorage, MemoryStorage, DefaultAllocator,
-    with_scratch_copy, _apply_chain, _may_alias_tensor, _free_temp_gpu_tensor!,
+    with_scratch_copy, _apply_chain, _may_alias_conservative, _free_temp_gpu_tensor!,
+    _free_prepared!, _free_prepared_precomputed!, _free_gpu_if_unaliased!,
     compact_environments!, TransferMatrix, AC2_projection, regauge!
 using TensorKit
 using BlockTensorKit: BlockTensorMap, SparseBlockTensorMap, SumSpace, nonzero_values
@@ -108,27 +109,52 @@ end
 @testset "CUDA Eager Free (M9)" begin
     CUDA.allowscalar(false)
 
-    @testset "_may_alias_tensor ownership guards" begin
+    @testset "_may_alias_conservative ownership guards & zero ambiguities" begin
+        # Zero method ambiguities on eager-free helpers
+        ambs = Test.detect_ambiguities(MPSKit)
+        ef_syms = Set([
+            :_may_alias_conservative, :_free_prepared!, :_free_prepared_precomputed!,
+            :_free_gpu_if_unaliased!, :_is_device_tensor, :_clear_env_dev_caches!,
+        ])
+        ef_ambs = filter(ambs) do (m1, m2)
+            m1.name in ef_syms || m2.name in ef_syms
+        end
+        @test isempty(ef_ambs)
+
         a = adapt(CuVecCF32, randn(ComplexF32, ℂ^16 ← ℂ^16))
         b = adapt(CuVecCF32, randn(ComplexF32, ℂ^16 ← ℂ^16))
-        @test _may_alias_tensor(a, a)
-        @test !_may_alias_tensor(b, a)
-        @test !_may_alias_tensor(nothing, a)
-        @test !_may_alias_tensor(1.0f0, a)
-        @test _may_alias_tensor(adjoint(a), a)
-        @test !_may_alias_tensor(adjoint(b), a)
-        @test _may_alias_tensor((b, a), a)
-        @test !_may_alias_tensor((b, nothing), a)
-        @test _may_alias_tensor([b, a], a)
-        @test !_may_alias_tensor([b], a)
-        @test _may_alias_tensor(a.data, a)
-        @test _may_alias_tensor(view(a.data, 5:20), a)
-        @test !_may_alias_tensor(b.data, a)
+        @test _may_alias_conservative(a, a)
+        @test !_may_alias_conservative(b, a)
+        @test !_may_alias_conservative(nothing, a)
+        @test !_may_alias_conservative(missing, a)
+        @test !_may_alias_conservative(1.0f0, a)
+        @test !_may_alias_conservative(:sym, a)
+        @test _may_alias_conservative(adjoint(a), a)
+        @test !_may_alias_conservative(adjoint(b), a)
+        @test _may_alias_conservative(a, adjoint(a))
+        @test !_may_alias_conservative(b, adjoint(a))
+        @test _may_alias_conservative((b, a), a)
+        @test !_may_alias_conservative((b, nothing), a)
+        @test _may_alias_conservative([b, a], a)
+        @test !_may_alias_conservative([b], a)
+        @test _may_alias_conservative(a.data, a)
+        @test _may_alias_conservative(view(a.data, 5:20), a)
+        @test !_may_alias_conservative(b.data, a)
         # Unknown wrapper struct must be treated conservatively as aliasing
-        @test _may_alias_tensor(_OpaqueWrapper(b), a)
-        @test _may_alias_tensor(_OpaqueWrapper(a), a)
-        @test _may_alias_tensor(KrylovKit.ConvergenceInfo(1, a, 0.0f0, 1, 1), a)
-        @test !_may_alias_tensor(KrylovKit.ConvergenceInfo(1, b, 0.0f0, 1, 1), a)
+        @test _may_alias_conservative(_OpaqueWrapper(b), a)
+        @test _may_alias_conservative(_OpaqueWrapper(a), a)
+        @test _may_alias_conservative(a, _OpaqueWrapper(b))
+        # ConvergenceInfo with TensorMap, missing, and Vector residuals
+        @test _may_alias_conservative(KrylovKit.ConvergenceInfo(1, a, 0.0f0, 1, 1), a)
+        @test !_may_alias_conservative(KrylovKit.ConvergenceInfo(1, b, 0.0f0, 1, 1), a)
+        @test !_may_alias_conservative(KrylovKit.ConvergenceInfo(1, missing, 0.0f0, 1, 1), a)
+        @test _may_alias_conservative(KrylovKit.ConvergenceInfo(1, [b, a], 0.0f0, 1, 1), a)
+        @test !_may_alias_conservative(KrylovKit.ConvergenceInfo(1, [b], 0.0f0, 1, 1), a)
+        # Freed CuArray must not throw on alias check
+        c = adapt(CuVecCF32, randn(ComplexF32, ℂ^16 ← ℂ^16))
+        _free_temp_gpu_tensor!(c)
+        @test !_may_alias_conservative(c, a)
+        @test !_may_alias_conservative(a, c)
         # Clean up explicitly
         _free_temp_gpu_tensor!(a)
         _free_temp_gpu_tensor!(b)

@@ -420,23 +420,27 @@ end
 # The right environments are only needed one after the other, so none of them are stored.
 function _streaming_expval(ψ::FiniteMPS, H::FiniteMPOHamiltonian; backend, allocator)
     AC = ψ.AC[1] # first, as this moves the gauge center all the way to the left
-    GR = finite_rightstart(ψ, H, ψ)
-    is_dev = _is_device_storage(storagetype(GR))
+    GR0 = finite_rightstart(ψ, H, ψ)
+    GR = GR0
+    is_dev = _is_device_tensor(GR)
     owned = false
     try
         for site in length(ψ):-1:2
             AR = ψ.AR[site]
             GR_next = TransferMatrix(AR, H[site], AR; backend, allocator) * GR
-            if is_dev && owned && !_may_alias_tensor(GR_next, GR)
-                _free_temp_gpu_tensor!(GR)
-            end
+            old = GR
+            was_owned = owned
             GR = GR_next
-            owned = true
+            owned = !_may_alias_conservative(GR0, GR)
+            if is_dev && was_owned && !_may_alias_conservative(GR, old) &&
+                    !_may_alias_conservative(GR0, old)
+                _free_non_aliasing_gpu_tensor!(old, GR, GR0)
+            end
         end
         return contract_mpo_expval(AC, finite_leftstart(ψ, H, ψ), H[1], GR, AC; backend, allocator)
     finally
-        if is_dev && owned
-            _free_temp_gpu_tensor!(GR)
+        if is_dev && owned && !_may_alias_conservative(GR0, GR)
+            _free_non_aliasing_gpu_tensor!(GR, GR0)
         end
     end
 end

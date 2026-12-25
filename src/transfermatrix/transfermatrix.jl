@@ -50,25 +50,25 @@ Base.:*(vec, tm::AbstractTransferMatrix) = flip(tm)(vec);
 # input `vec`, the final returned tensor, or any intermediate aliased by `y`.
 function _apply_chain(tms, vec)
     isempty(tms) && return vec
-    if !(vec isa Union{TensorMap, AbstractBlockTensorMap}) ||
-            !_is_device_storage(storagetype(vec))
+    if !_is_device_tensor(vec)
         return foldr((a, b) -> a(b), tms; init = vec)
     end
     x = vec
     try
         for k in reverse(eachindex(tms))
             y = tms[k](x)
-            if x !== vec && !_may_alias_tensor(y, x) && !_may_alias_tensor(vec, x)
-                _free_temp_gpu_tensor!(x)
-            end
+            old = x
             x = y
+            if old !== vec && !_may_alias_conservative(x, old) && !_may_alias_conservative(vec, old)
+                _free_non_aliasing_gpu_tensor!(old, x, vec)
+            end
         end
         out = x
         x = vec # ownership transfers to caller
         return out
     finally
-        if x !== vec && !_may_alias_tensor(vec, x)
-            _free_temp_gpu_tensor!(x)
+        if x !== vec && !_may_alias_conservative(vec, x)
+            _free_non_aliasing_gpu_tensor!(x, vec)
         end
     end
 end
@@ -136,11 +136,14 @@ function _apply_buffered(
             # as `_apply_inplace!` has consumed it (no-op for stack allocators, `unsafe_free!`
             # for `CUDAAllocator`).
             if x !== vec
-                TensorOperations.tensorfree!(x, allocator)
-                x = vec
+                old = x
+                x = y
+                y = nothing
+                TensorOperations.tensorfree!(old, allocator)
+            else
+                x = y
+                y = nothing
             end
-            x = y
-            y = nothing
         end
         returned = true
         return out
@@ -288,13 +291,13 @@ function regularize!(
     )
     λ = @plansor allocator = allocator lvec[2; 1] * removeunit(removeunit(v, 3), 2)[1; 2]
     r_ins = insertleftunit(insertrightunit(rvec, 1; dual = isdual(space(v, 2))), 3)
-    if !_is_device_storage(storagetype(v))
+    if !_is_device_tensor(v)
         return add!(v, r_ins, -λ)
     end
     try
         return add!(v, r_ins, -λ)
     finally
-        (_may_alias_tensor(v, r_ins) || _may_alias_tensor(rvec, r_ins)) ||
-            _free_temp_gpu_tensor!(r_ins)
+        (_may_alias_conservative(v, r_ins) || _may_alias_conservative(rvec, r_ins)) ||
+            _free_non_aliasing_gpu_tensor!(r_ins, v, rvec)
     end
 end
