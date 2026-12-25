@@ -51,7 +51,7 @@ const ext = Base.get_extension(MPSKit, :MPSKitCUDAExt)
             end
 
             # Verify flatstorage sees one contiguous buffer and increments refcount while alive,
-            # then releasing flatstorage restores count to length(nonempty).
+            # then releasing flatstorage restores count to length(nonempty) (even for 1-site QPs).
             f = KrylovKit.flatstorage(qp)
             @test f isa CuVector{ComplexF64}
             @test length(f) == total_len

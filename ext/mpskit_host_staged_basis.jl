@@ -36,7 +36,6 @@ function MPSKit._qp_wrap_contiguous_flat(
         first_vec::CuVector{T, M}, total::Int, Xs
     ) where {T, M}
     total == 0 && return CuVector{T, M}(undef, 0)
-    length(first_vec) == total && return first_vec
     needed = first_vec.offset + total * sizeof(T)
     if needed <= first_vec.maxsize
         # Verify all non-empty Xs share the exact same underlying CUDA Managed buffer.
