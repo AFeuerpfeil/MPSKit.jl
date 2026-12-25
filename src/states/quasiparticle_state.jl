@@ -137,7 +137,7 @@ function RightGaugedQP(
     Xs = map(enumerate(VRs)) do (i, vr)
         x = similar(
             vr, _quasiparticle_scalartype(left_gs),
-            left_virtualspace(left_gs, i)' ← excitation_space ⊗ _firstspace(vr)
+            left_virtualspace(left_gs, i) ← excitation_space ⊗ _firstspace(vr)
         )
         return fill_data!(x, datfun)
     end
@@ -231,11 +231,23 @@ function _qp_setindex!(
     )
     idx = mod1(i, length(v.Xs))
     VR = v.VRs[idx]
-    backend_eff = backend isa DefaultBackend ? _with_cached_cutensor(backend, v.Xs[idx]) : backend
-    if BraidingStyle(sectortype(B)) isa Bosonic
-        @tensor backend = backend_eff allocator = allocator v.Xs[idx][-1; -2 -3] = B[-1 1; -2 2] * conj(VR[-3; 2 1])
+    X = v.Xs[idx]
+    backend_eff = backend isa DefaultBackend ? _with_cached_cutensor(backend, X) : backend
+    expected_V = space(B, 1) ← (space(B, 3)' ⊗ space(VR, 1))
+    if space(X) == expected_V &&
+            promote_type(scalartype(VR), scalartype(B)) <: scalartype(X)
+        if BraidingStyle(sectortype(B)) isa Bosonic
+            @tensor backend = backend_eff allocator = allocator X[-1; -2 -3] = B[-1 1; -2 2] * conj(VR[-3; 2 1])
+        else
+            @plansor backend = backend_eff allocator = allocator X[-1; -2 -3] = B[-1 1; -2 2] * conj(VR[-3; 2 1])
+        end
     else
-        @plansor backend = backend_eff allocator = allocator v.Xs[idx][-1; -2 -3] = B[-1 1; -2 2] * conj(VR[-3; 2 1])
+        if BraidingStyle(sectortype(B)) isa Bosonic
+            @tensor backend = backend_eff allocator = allocator Xnew[-1; -2 -3] := B[-1 1; -2 2] * conj(VR[-3; 2 1])
+        else
+            @plansor backend = backend_eff allocator = allocator Xnew[-1; -2 -3] := B[-1 1; -2 2] * conj(VR[-3; 2 1])
+        end
+        v.Xs[idx] = Xnew
     end
     return v
 end

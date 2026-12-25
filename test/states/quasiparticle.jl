@@ -67,8 +67,7 @@ fast_tests && (quasiparticle_infinite_cases = quasiparticle_infinite_cases[1:1])
         @test ev_f ≈ ev_q atol = 1.0e-5
     end
 
-    @testset "Infinite" for (th, D, d) in quasiparticle_infinite_cases
-        period = rand(1:4)
+    @testset "Infinite (period = $period)" for (th, D, d) in quasiparticle_infinite_cases, period in (1, 2)
         ψ = InfiniteMPS(fill(d, period), fill(D, period))
 
         @test eltype(ψ) == eltype(typeof(ψ))
@@ -76,6 +75,11 @@ fast_tests && (quasiparticle_infinite_cases = quasiparticle_infinite_cases[1:1])
         #rand_quasiparticle is a private non-exported function
         ϕ₁ = LeftGaugedQP(rand, ψ)
         ϕ₂ = LeftGaugedQP(rand, ψ)
+
+        # Direct RightGaugedQP construction + indexing catches constructor space mismatches
+        # before any `setindex!` call can mask them.
+        rg_direct = RightGaugedQP(rand, ψ)
+        @test space(rg_direct[1], 1) == left_virtualspace(ψ, 1)
 
         @test GeometryStyle(ϕ₁) == InfiniteChainStyle()
         @test GeometryStyle(typeof(ϕ₂)) == InfiniteChainStyle()
