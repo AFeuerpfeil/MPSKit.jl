@@ -47,6 +47,8 @@ end
 # depends on those when queried
 changebonds!(ψ::AbstractFiniteMPS, H, alg::SvdCut, envs) = changebonds!(ψ, alg), envs
 
+_changebonds_uses_envs(::SvdCut) = false
+
 changebonds(mpo::FiniteMPO, alg::SvdCut) = changebonds!(copy(mpo), alg)
 function changebonds!(mpo::FiniteMPO, alg::SvdCut)
     N = length(mpo)
@@ -123,29 +125,81 @@ end
 function changebonds(ψ::InfiniteMPS, alg::SvdCut)
     copied = copy.(ψ.AL)
     ncr = ψ.C[1]
+    owns_ncr = false
 
     for i in 1:length(ψ)
-        U, ncr, = svd_trunc(ψ.C[i]; trunc = alg.trunc, alg = alg.alg_svd)
-        copied[i] = copied[i] * U
-        copied[i + 1] = _transpose_front(U' * _transpose_tail(copied[i + 1]))
+        U = nothing
+        S_new = nothing
+        Vᴴ = nothing
+        old_left = nothing
+        old_right = nothing
+        old_right_t = nothing
+        new_left = nothing
+        new_right = nothing
+        prod_right = nothing
+        try
+            U, S_new, Vᴴ = svd_trunc(ψ.C[i]; trunc = alg.trunc, alg = alg.alg_svd)
+            old_ncr = ncr
+            was_owned = owns_ncr
+            ncr = S_new
+            owns_ncr = true
+            was_owned && _free_if_owned!(old_ncr, ψ.C[1], ncr)
+
+            old_left = copied[i]
+            new_left = old_left * U
+            copied[i] = new_left
+
+            old_right = copied[i + 1]
+            old_right_t = _transpose_tail(old_right)
+            prod_right = U' * old_right_t
+            new_right = _transpose_front(prod_right)
+            copied[i + 1] = new_right
+        finally
+            keep_l = copied[i]
+            keep_r = copied[i + 1]
+            _free_if_owned!(prod_right, keep_l, keep_r, old_right)
+            _free_if_owned!(old_right_t, old_right, keep_l, keep_r)
+            _free_if_owned!(old_right, keep_l, keep_r)
+            _free_if_owned!(old_left, keep_l, keep_r, old_right)
+            _free_if_owned!(Vᴴ, keep_l, keep_r, ncr)
+            _free_if_owned!(U, keep_l, keep_r, ncr, Vᴴ)
+        end
     end
 
     # make sure everything is full rank:
     makefullrank!(copied)
 
     # if the bond dimension is not changed, we can keep the same center, otherwise recompute
-    ψ = if space(ncr, 1) != space(copied[1], 1)
+    newψ = if space(ncr, 1) != space(copied[1], 1)
         InfiniteMPS(copied)
     else
         C₀ = ncr isa TensorMap ? ncr : TensorMap(ncr)
         InfiniteMPS(copied, C₀)
     end
-    return normalize!(ψ)
+    owns_ncr && _free_if_owned!(ncr, newψ.C...)
+    return normalize!(newψ)
 end
 
-function changebonds(ψ, H, alg::SvdCut, envs = nothing)
+function changebonds(ψ::AbstractFiniteMPS, H, alg::SvdCut, envs = nothing)
     newψ = changebonds(ψ, alg)
     return newψ, environments(newψ, H, newψ; storage = environment_storage(envs))
+end
+function changebonds(ψ, H, alg::SvdCut, envs = nothing; envs_policy::Symbol = :build)
+    _validate_envs_policy(envs_policy)
+    newψ = changebonds(ψ, alg)
+    return newψ, _finish_changebonds_envs(
+        newψ, H, envs, envs_policy; invalidate_on_none = false
+    )
+end
+function changebonds!(
+        ψ::Union{InfiniteMPS, MultilineMPS}, H, alg::SvdCut, envs;
+        envs_policy::Symbol = :reuse_inplace
+    )
+    _validate_envs_policy(envs_policy)
+    newψ = changebonds(ψ, alg)
+    _assign_mps_tensors!(ψ, newψ)
+    envs = _finish_changebonds_envs(ψ, H, envs, envs_policy; invalidate_on_none = true)
+    return ψ, envs
 end
 
 changebonds(mpo::FiniteMPOHamiltonian, alg::SvdCut) = changebonds!(copy(mpo), alg)

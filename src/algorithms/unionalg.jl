@@ -21,6 +21,8 @@ end
 
 Base.:&(alg1::Algorithm, alg2::Algorithm) = UnionAlg(alg1, alg2)
 
+_changebonds_uses_envs(alg::UnionAlg) = _changebonds_uses_envs(alg.alg1)
+
 function changebonds(state, alg::UnionAlg)
     state = changebonds(state, alg.alg1)
     state = changebonds(state, alg.alg2)
@@ -30,6 +32,55 @@ end
 function changebonds(state, H, alg::UnionAlg, envs = algorithm_environments(state, H, state))
     state, envs = changebonds(state, H, alg.alg1, envs)
     state, envs = changebonds(state, H, alg.alg2, envs)
+    return state, envs
+end
+function changebonds(
+        state::Union{InfiniteMPS, MultilineMPS}, H, alg::UnionAlg, envs;
+        envs_policy::Symbol = :build
+    )
+    _validate_envs_policy(envs_policy)
+    if !_changebonds_uses_envs(alg.alg2)
+        state1, envs1 = changebonds(state, H, alg.alg1, envs; envs_policy = :none)
+        next_envs = envs_policy === :reuse_inplace ? envs : envs1
+        return changebonds(state1, H, alg.alg2, next_envs; envs_policy)
+    end
+    p1 = envs_policy === :reuse_inplace ? :reuse_inplace : :build
+    state1, envs1 = changebonds(state, H, alg.alg1, envs; envs_policy = p1)
+    p2 = envs_policy === :build ? :reuse_inplace : envs_policy
+    return try
+        changebonds(state1, H, alg.alg2, envs1; envs_policy = p2)
+    catch
+        envs1 !== envs && _release_changebonds_envs!(envs1)
+        rethrow()
+    end
+end
+function changebonds(
+        state::Union{InfiniteMPS, MultilineMPS}, H, alg::UnionAlg;
+        envs_policy::Symbol = :build
+    )
+    _validate_envs_policy(envs_policy)
+    if !_changebonds_uses_envs(alg.alg1)
+        state1 = changebonds(state, alg.alg1)
+        return changebonds(state1, H, alg.alg2; envs_policy)
+    end
+    tmp_envs = algorithm_environments(state, H, state)
+    inner_policy = envs_policy === :build ? :reuse_inplace : envs_policy
+    return try
+        changebonds!(copy(state), H, alg, tmp_envs; envs_policy = inner_policy)
+    catch
+        _release_changebonds_envs!(tmp_envs)
+        rethrow()
+    end
+end
+
+function changebonds!(
+        state::Union{InfiniteMPS, MultilineMPS}, H, alg::UnionAlg, envs;
+        envs_policy::Symbol = :reuse_inplace
+    )
+    _validate_envs_policy(envs_policy)
+    p1 = _changebonds_uses_envs(alg.alg2) ? :reuse_inplace : :none
+    state, envs = changebonds!(state, H, alg.alg1, envs; envs_policy = p1)
+    state, envs = changebonds!(state, H, alg.alg2, envs; envs_policy)
     return state, envs
 end
 

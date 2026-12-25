@@ -26,13 +26,21 @@ end
 function _regauge_from_sweep!(ψ::InfiniteMPS, A_src::PeriodicVector, order::Symbol, alg_gauge)
     makefullrank!(A_src)
     A = copy.(A_src)
-    ψ.AL .= similar.(A)
-    ψ.AR .= similar.(A)
-    ψ.AC .= similar.(A)
-    C₀ = _init_sketched_C0(ψ.C[0], right_virtualspace(A[end]))
-    gaugefix!(ψ, A, C₀; order = order, alg_gauge.tol, alg_gauge.maxiter)
-    mul!.(ψ.AC, ψ.AL, ψ.C)
-    return ψ
+    C₀ = nothing
+    try
+        ψ.AL .= similar.(A)
+        ψ.AR .= similar.(A)
+        ψ.AC .= similar.(A)
+        C₀ = _init_sketched_C0(ψ.C[0], right_virtualspace(A[end]))
+        gaugefix!(ψ, A, C₀; order = order, alg_gauge.tol, alg_gauge.maxiter)
+        mul!.(ψ.AC, ψ.AL, ψ.C)
+        return ψ
+    finally
+        seen = IdDict{Any, Nothing}()
+        _collect_mps_data!(seen, ψ)
+        _free_tensor_array_dedup!(parent(A), seen)
+        isnothing(C₀) || _free_tensor_dedup_gpu!(C₀, seen)
+    end
 end
 
 # embed `src` in a tensor of space `V`, filling the new entries with noise of size `noisefactor`
@@ -48,8 +56,12 @@ function _pad_left!(ψ::InfiniteMPS, work, i::Int, noisefactor::Real)
     V = right_virtualspace(ψ.AL[i]) ⊗ physicalspace(AL_next) ← right_virtualspace(AL_next)
     ψ.AL[i + 1] = _pad_with_noise(AL_next, V, noisefactor)
     if !isnothing(work)
-        work[i] = _pad_with_noise(work[i], space(ψ.AL[i]), noisefactor)
-        work[i + 1] = _pad_with_noise(work[i + 1], V, noisefactor)
+        old_wi = work[i]
+        work[i] = _pad_with_noise(old_wi, space(ψ.AL[i]), noisefactor)
+        old_wip1 = work[i + 1]
+        work[i + 1] = _pad_with_noise(old_wip1, V, noisefactor)
+        _free_if_owned!(old_wip1, work[i], work[i + 1])
+        _free_if_owned!(old_wi, work[i], work[i + 1], old_wip1)
     end
     return ψ
 end
@@ -60,8 +72,12 @@ function _pad_right!(ψ::InfiniteMPS, work, i::Int, noisefactor::Real)
     V = left_virtualspace(AR_prev) ⊗ physicalspace(AR_prev) ← left_virtualspace(ψ.AR[i])
     ψ.AR[i - 1] = _pad_with_noise(AR_prev, V, noisefactor)
     if !isnothing(work)
-        work[i] = _pad_with_noise(work[i], space(ψ.AR[i]), noisefactor)
-        work[i - 1] = _pad_with_noise(work[i - 1], V, noisefactor)
+        old_wi = work[i]
+        work[i] = _pad_with_noise(old_wi, space(ψ.AR[i]), noisefactor)
+        old_wim1 = work[i - 1]
+        work[i - 1] = _pad_with_noise(old_wim1, V, noisefactor)
+        _free_if_owned!(old_wim1, work[i], work[i - 1])
+        _free_if_owned!(old_wi, work[i], work[i - 1], old_wim1)
     end
     return ψ
 end
@@ -73,7 +89,12 @@ function _expand_left!(ψ, i, Q, work, noisefactor)
 end
 function _expand_right!(ψ, i, Q, work, noisefactor)
     (isnothing(Q) || dim(codomain(Q)) == 0) && return ψ
-    ψ.AR[i] = _transpose_front(catcodomain(_transpose_tail(ψ.AR[i]), Q))
+    ar_tail = _transpose_tail(ψ.AR[i])
+    ar_cat = catcodomain(ar_tail, Q)
+    new_AR = _transpose_front(ar_cat)
+    _free_if_owned!(ar_cat, new_AR, ar_tail, ψ.AR[i])
+    _free_if_owned!(ar_tail, new_AR, ψ.AR[i])
+    ψ.AR[i] = new_AR
     return _pad_right!(ψ, work, i, noisefactor)
 end
 
@@ -92,48 +113,92 @@ With `wrap`, the environment at the unit cell boundary is updated as well (if th
 more than one site: for a single site that environment is the one just expanded from), and with
 `wrap_sweeps` the sweep continues around the unit cell until all tensors have full rank.
 """
+function _free_work_buffers!(work, ψ)
+    isnothing(work) && return nothing
+    seen = IdDict{Any, Nothing}()
+    _collect_mps_data!(seen, ψ)
+    arr = work isa PeriodicArray ? parent(work) : work
+    _free_tensor_array_dedup!(arr, seen)
+    return nothing
+end
+
 function _two_pass_expand!(
         ψ::InfiniteMPS, H, envs, propose_left, propose_right;
         make_work = Returns(nothing), noisefactor::Real, alg_gauge, wrap::Bool,
-        wrap_sweeps::Bool = wrap, backend, allocator
+        wrap_sweeps::Bool = wrap, backend, allocator,
+        envs_policy::Symbol = :reuse_inplace, invalidate_on_none::Bool = true,
+        shared_caller_envs = nothing
     )
+    _validate_envs_policy(envs_policy)
     L = length(ψ)
 
     # left-to-right pass
     work = make_work(ψ)
-    for i in 1:L
-        _expand_left!(ψ, i, propose_left(i, envs, work), work, noisefactor)
-        if i < L || (wrap && L > 1)
-            transfer_leftenv!(envs, ψ, H, ψ, i + 1; backend, allocator)
+    try
+        for i in 1:L
+            Q = propose_left(i, envs, work)
+            try
+                _expand_left!(ψ, i, Q, work, noisefactor)
+            finally
+                _free_if_owned!(Q, ψ.AL[i])
+            end
+            if i < L || (wrap && L > 1)
+                transfer_leftenv!(envs, ψ, H, ψ, i + 1; backend, allocator)
+            end
         end
-    end
-    if wrap_sweeps
-        for i in 1:(L - 1)
-            isfullrank(ψ.AL[i]; side = :left) ||
-                _expand_left!(ψ, i, propose_left(i, envs, work), work, noisefactor)
-            transfer_leftenv!(envs, ψ, H, ψ, i + 1; backend, allocator)
+        if wrap_sweeps
+            for i in 1:(L - 1)
+                if !isfullrank(ψ.AL[i]; side = :left)
+                    Q = propose_left(i, envs, work)
+                    try
+                        _expand_left!(ψ, i, Q, work, noisefactor)
+                    finally
+                        _free_if_owned!(Q, ψ.AL[i])
+                    end
+                end
+                transfer_leftenv!(envs, ψ, H, ψ, i + 1; backend, allocator)
+            end
         end
+    finally
+        _free_work_buffers!(work, ψ)
     end
     _regauge_from_sweep!(ψ, ψ.AL, :LR, alg_gauge)
-    envs = environments(ψ, H, ψ; backend, storage = environment_storage(envs))
+    _release_unshared_envs!(envs, shared_caller_envs)
+    shared_caller_envs = nothing
+    envs = recalculate!(envs, ψ, H, ψ; backend)
 
     # right-to-left pass
     work = make_work(ψ)
-    for i in reverse(1:L)
-        _expand_right!(ψ, i, propose_right(i, envs, work), work, noisefactor)
-        if i > 1 || (wrap && L > 1)
-            transfer_rightenv!(envs, ψ, H, ψ, i - 1; backend, allocator)
+    try
+        for i in reverse(1:L)
+            Q = propose_right(i, envs, work)
+            try
+                _expand_right!(ψ, i, Q, work, noisefactor)
+            finally
+                _free_if_owned!(Q, ψ.AR[i])
+            end
+            if i > 1 || (wrap && L > 1)
+                transfer_rightenv!(envs, ψ, H, ψ, i - 1; backend, allocator)
+            end
         end
-    end
-    if wrap_sweeps
-        for i in reverse(2:L)
-            isfullrank(ψ.AR[i]; side = :right) ||
-                _expand_right!(ψ, i, propose_right(i, envs, work), work, noisefactor)
-            transfer_rightenv!(envs, ψ, H, ψ, i - 1; backend, allocator)
+        if wrap_sweeps
+            for i in reverse(2:L)
+                if !isfullrank(ψ.AR[i]; side = :right)
+                    Q = propose_right(i, envs, work)
+                    try
+                        _expand_right!(ψ, i, Q, work, noisefactor)
+                    finally
+                        _free_if_owned!(Q, ψ.AR[i])
+                    end
+                end
+                transfer_rightenv!(envs, ψ, H, ψ, i - 1; backend, allocator)
+            end
         end
+    finally
+        _free_work_buffers!(work, ψ)
     end
     _regauge_from_sweep!(ψ, ψ.AR, :RL, alg_gauge)
-    envs = environments(ψ, H, ψ; backend, storage = environment_storage(envs))
+    envs = _finish_changebonds_envs(ψ, H, envs, envs_policy; backend, invalidate_on_none)
 
     return ψ, envs
 end

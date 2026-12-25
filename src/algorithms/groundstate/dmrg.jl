@@ -195,12 +195,29 @@ end
 # contracted with the isometry on the other site of the bond
 function galerkin_expand!(site, direction, ψ, O, alg_expand::OptimalExpand, envs; backend, allocator)
     bond = direction === Val(:right) ? site : site - 1
-    AC2 = AC2_projection(bond, ψ, O, ψ, envs; alg_expand.backend, allocator)
-    AC´ = direction === Val(:right) ? AC2 * adjoint(_transpose_tail(ψ.AR[site + 1])) :
-        _transpose_front(adjoint(ψ.AL[site - 1]) * AC2)
-    ϵ = _galerkin_complement_norm(AC´, ψ.AL[site]; backend, allocator)
-    expand_from_projection!(site, direction, ψ, AC2, alg_expand)
-    return ϵ
+    AC2 = nothing
+    AC´ = nothing
+    AC´_raw = nothing
+    try
+        AC2 = AC2_projection(bond, ψ, O, ψ, envs; alg_expand.backend, allocator)
+        if direction === Val(:right)
+            AC´ = AC2 * adjoint(_transpose_tail(ψ.AR[site + 1]))
+        else
+            AC´_raw = adjoint(ψ.AL[site - 1]) * AC2
+            AC´ = _transpose_front(AC´_raw)
+        end
+        ϵ = _galerkin_complement_norm(AC´, ψ.AL[site]; backend, allocator)
+        _free_if_owned!(AC´, AC2, AC´_raw)
+        _free_if_owned!(AC´_raw, AC2)
+        AC´ = nothing
+        AC´_raw = nothing
+        expand_from_projection!(site, direction, ψ, AC2, alg_expand)
+        return ϵ
+    finally
+        _free_if_owned!(AC´, AC2, AC´_raw)
+        _free_if_owned!(AC´_raw, AC2)
+        _free_if_owned!(AC2)
+    end
 end
 
 """
