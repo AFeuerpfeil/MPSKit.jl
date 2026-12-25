@@ -45,14 +45,18 @@ using Random
 
         CUDA.unsafe_free!(v1)
         @test _is_freed(v1)
-        @test _is_freed(v1_view)
+        # On CUDA, `view(v1, 1:8)` returns a derived `CuArray` with its own refcounted `DataRef`
+        # (`copy(v1.data)`), so freeing `v1` leaves `v1_view` live until `v1_view` is freed.
+        @test !_is_freed(v1_view)
         @test !_tensor_aliases_data(t1, t1_off)
+        CUDA.unsafe_free!(v1_view)
+        @test _is_freed(v1_view)
         CUDA.unsafe_free!(v1_off)
     end
 
     @testset "InfiniteMPO GPU env build + recalculate! with vector residuals" begin
         ψ = Adapt.adapt(CuArray, InfiniteMPS(randn, ComplexF32, [ℂ^2], [ℂ^4]))
-        O = Adapt.adapt(CuArray, InfiniteMPO([TensorMap(randn, ComplexF32, ℂ^2 ⊗ ℂ^2 ← ℂ^2 ⊗ ℂ^2)]))
+        O = Adapt.adapt(CuArray, InfiniteMPO([randn(ComplexF32, ℂ^2 ⊗ ℂ^2 ← ℂ^2 ⊗ ℂ^2)]))
         envs = environments(ψ, O, ψ; storage = MemoryStorage())
         @test envs isa InfiniteEnvironments
         recalculate!(envs, ψ, O, ψ)
