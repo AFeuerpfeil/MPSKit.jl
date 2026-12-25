@@ -206,7 +206,19 @@ function AC2_projection(
         backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator(), kwargs...
     )
     H = AC2_hamiltonian(site, below, operator, above, envs; prepare = false, backend, allocator)
-    return H * AC2(above, site; kwargs...)
+    ac2 = AC2(above, site; kwargs...)
+    if !_is_device_tensor(ac2)
+        return H * ac2
+    end
+    res = nothing
+    try
+        res = H * ac2
+        return res
+    finally
+        # `ac2` is a freshly contracted two-site tensor exclusively owned by this call;
+        # never free it if `H * ac2` somehow returned or aliased it.
+        _may_alias_conservative(res, ac2) || _free_non_aliasing_gpu_tensor!(ac2, res)
+    end
 end
 
 # Multiline

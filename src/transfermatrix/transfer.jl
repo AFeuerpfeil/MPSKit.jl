@@ -407,10 +407,32 @@ end
 
 # signatures without a dedicated in-place contraction (e.g. tensors with several physical legs)
 function transfer_left!(y, v, O, A, Ab, α::Number, β::Number; kwargs...)
-    return _accumulate!(y, transfer_left(v, O, A, Ab; kwargs...), α, β)
+    x = transfer_left(v, O, A, Ab; kwargs...)
+    if !_is_device_tensor(x)
+        return _accumulate!(y, x, α, β)
+    end
+    try
+        return _accumulate!(y, x, α, β)
+    finally
+        # `x` is a freshly allocated transfer output consumed by `_accumulate!`;
+        # guard against aliasing `y` or `v` in case an overload returns an input.
+        (_may_alias_conservative(y, x) || _may_alias_conservative(v, x)) ||
+            _free_non_aliasing_gpu_tensor!(x, y, v)
+    end
 end
 function transfer_right!(y, v, O, A, Ab, α::Number, β::Number; kwargs...)
-    return _accumulate!(y, transfer_right(v, O, A, Ab; kwargs...), α, β)
+    x = transfer_right(v, O, A, Ab; kwargs...)
+    if !_is_device_tensor(x)
+        return _accumulate!(y, x, α, β)
+    end
+    try
+        return _accumulate!(y, x, α, β)
+    finally
+        # `x` is a freshly allocated transfer output consumed by `_accumulate!`;
+        # guard against aliasing `y` or `v` in case an overload returns an input.
+        (_may_alias_conservative(y, x) || _may_alias_conservative(v, x)) ||
+            _free_non_aliasing_gpu_tensor!(x, y, v)
+    end
 end
 _accumulate!(y, x, α, β) = _iszero_scalar(β) ? scale!(y, x, α) : add!(y, x, α, β)
 

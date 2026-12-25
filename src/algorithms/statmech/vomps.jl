@@ -84,10 +84,18 @@ function _dominant_eigsolve_vomps(operator, mps, alg::VOMPS, envs; which, fresh_
     log = IterLog(alg)
     iter = 0
     scratch = default_allocator(mps, SerialScheduler())
-    ϵ = calc_galerkin(mps, operator, mps, envs; alg.backend, allocator = scratch)
-    if !fresh_envs
+    if !issamespace(envs, mps, operator, mps)
+        alg_env0 = adapt_solver(alg.alg_environments; iter, g_global = one(real(scalartype(mps))))
+        recalculate!(envs, mps, operator, mps, alg_env0)
+        ϵ = calc_galerkin(mps, operator, mps, envs; alg.backend, allocator = scratch)
         alg_environments = adapt_solver(alg.alg_environments; iter, g_global = ϵ)
         recalculate!(envs, mps, operator, mps, alg_environments)
+    else
+        ϵ = calc_galerkin(mps, operator, mps, envs; alg.backend, allocator = scratch)
+        if !fresh_envs
+            alg_environments = adapt_solver(alg.alg_environments; iter, g_global = ϵ)
+            recalculate!(envs, mps, operator, mps, alg_environments)
+        end
     end
 
     state = VOMPSState(mps, operator, envs, iter, ϵ, scratch)
@@ -120,6 +128,13 @@ function Base.iterate(it::IterativeSolver{<:VOMPS}, state::VOMPSState)
 
     # finalizer step
     mps, envs = it.finalize(state.iter, mps, state.operator, envs)::typeof((mps, envs))
+
+    if !issamespace(envs, mps, state.operator, mps)
+        alg_env_fin = adapt_solver(
+            it.alg_environments; iter = state.iter, g_global = one(real(scalartype(mps)))
+        )
+        envs = recalculate!(envs, mps, state.operator, mps, alg_env_fin)
+    end
 
     # error criterion
     ϵ = calc_galerkin(mps, state.operator, mps, envs; it.backend, allocator = state.scratch)

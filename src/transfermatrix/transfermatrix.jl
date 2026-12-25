@@ -45,13 +45,41 @@ TensorKit.flip(tm::RegTransferMatrix) = RegTransferMatrix(flip(tm.tm), tm.rvec, 
 Base.:*(tm::AbstractTransferMatrix, vec) = tm(vec);
 Base.:*(vec, tm::AbstractTransferMatrix) = flip(tm)(vec);
 
+# Apply transfer factors right-to-left, eagerly freeing each GPU intermediate output
+# once the next factor consumes it (or if a factor throws). Never frees the caller's
+# input `vec`, the final returned tensor, or any intermediate aliased by `y`.
+function _apply_chain(tms, vec)
+    isempty(tms) && return vec
+    if !_is_device_tensor(vec)
+        return foldr((a, b) -> a(b), tms; init = vec)
+    end
+    x = vec
+    try
+        for k in reverse(eachindex(tms))
+            y = tms[k](x)
+            old = x
+            x = y
+            if old !== vec && !_may_alias_conservative(x, old) && !_may_alias_conservative(vec, old)
+                _free_non_aliasing_gpu_tensor!(old, x, vec)
+            end
+        end
+        out = x
+        x = vec # ownership transfers to caller
+        return out
+    finally
+        if x !== vec && !_may_alias_conservative(vec, x)
+            _free_non_aliasing_gpu_tensor!(x, vec)
+        end
+    end
+end
+
 # TransferMatrix acting as a function
 function (d::ProductTransferMatrix)(vec)
-    length(d.tms) > 1 || return foldr((a, b) -> a(b), d.tms; init = vec)
+    length(d.tms) > 1 || return _apply_chain(d.tms, vec)
     allocator = last(d.tms).allocator
     if !(vec isa Union{TensorMap, BlockTensorMap}) || allocator isa DefaultAllocator ||
             !all(tm -> tm isa SingleTransferMatrix && tm.allocator === allocator, d.tms)
-        return foldr((a, b) -> a(b), d.tms; init = vec)
+        return _apply_chain(d.tms, vec)
     end
     return _apply_buffered(d.tms, vec, allocator)
 end
@@ -77,7 +105,7 @@ function _apply_buffered(
     for k in reverse(eachindex(tms))
         tm = tms[k]
         V = _transfer_space(tm, V)
-        isnothing(V) && return foldr((a, b) -> a(b), tms; init = vec)
+        isnothing(V) && return _apply_chain(tms, vec)
         T = promote_type(
             T, scalartype(tm.above), scalartype(tm.below), _scalartype(tm.middle)
         )
@@ -92,21 +120,50 @@ function _apply_buffered(
 
     cp = allocator_checkpoint!(allocator)
     x = vec
-    for k in reverse(eachindex(tms))
-        tm = tms[k]
-        if k == firstindex(tms)
-            y = out
-        else
-            W = _transfer_space(tm, space(x))
-            y = TensorOperations.tensoralloc(TT(W), W, Val(true), allocator)
+    y = nothing
+    returned = false
+    try
+        for k in reverse(eachindex(tms))
+            tm = tms[k]
+            if k == firstindex(tms)
+                y = out
+            else
+                W = _transfer_space(tm, space(x))
+                y = TensorOperations.tensoralloc(TT(W), W, Val(true), allocator)
+            end
+            _apply_inplace!(y, tm, x)
+            # `x` is an exclusively owned intermediate once `x !== vec`; free it as soon
+            # as `_apply_inplace!` has consumed it (no-op for stack allocators, `unsafe_free!`
+            # for `CUDAAllocator`).
+            if x !== vec
+                old = x
+                x = y
+                y = nothing
+                TensorOperations.tensorfree!(old, allocator)
+            else
+                x = y
+                y = nothing
+            end
         end
-        _apply_inplace!(y, tm, x)
-        # the reset below does not release anything for allocators that do not use a stack
-        x === vec || TensorOperations.tensorfree!(x, allocator)
-        x = y
+        returned = true
+        return out
+    finally
+        # On exception, release any live intermediates and the unreturned `out` buffer.
+        if !returned
+            if !isnothing(y) && y !== out && y !== vec
+                TensorOperations.tensorfree!(y, allocator)
+            end
+            if x !== vec && x !== out
+                TensorOperations.tensorfree!(x, allocator)
+            end
+            if isnothing(outalloc)
+                _is_device_storage(storagetype(out)) && _free_temp_gpu_tensor!(out)
+            else
+                TensorOperations.tensorfree!(out, outalloc)
+            end
+        end
+        allocator_reset!(allocator, cp)
     end
-    allocator_reset!(allocator, cp)
-    return out
 end
 
 # outputs of transfer matrices in the scratch space of a Krylov solve, see `apply_into_scratch`
@@ -119,7 +176,7 @@ function apply_into_scratch(d::ProductTransferMatrix, x::Union{TensorMap, BlockT
     return _apply_buffered(d.tms, x, scratch, scratch)
 end
 function apply_into_scratch(d::RegTransferMatrix, x::Union{TensorMap, BlockTensorMap}, scratch::BufferAllocator)
-    return regularize!(apply_into_scratch(d.tm, x, scratch), d.lvec, d.rvec)
+    return regularize!(apply_into_scratch(d.tm, x, scratch), d.lvec, d.rvec; allocator = scratch)
 end
 
 _scalartype(::Nothing) = Bool
@@ -175,7 +232,7 @@ function (d::SingleTransferMatrix)(vec)
         transfer_right(vec, d.middle, d.above, d.below; d.backend, d.allocator)
     end
 end;
-(d::RegTransferMatrix)(vec) = regularize!(d.tm * vec, d.lvec, d.rvec);
+(d::RegTransferMatrix)(vec) = regularize!(d.tm * vec, d.lvec, d.rvec; allocator = _operator_allocator(d.tm));
 
 # constructors
 TransferMatrix(a; kwargs...) = TransferMatrix(a, nothing, a; kwargs...);
@@ -199,26 +256,48 @@ end
 
 regularize(t::AbstractTransferMatrix, lvec, rvec) = RegTransferMatrix(t, lvec, rvec);
 
-function regularize!(v::MPSBondTensor, lvec::MPSBondTensor, rvec::MPSBondTensor)
-    return @plansor v[-1; -2] -= lvec[1; 2] * v[2; 1] * rvec[-1; -2]
+function regularize!(
+        v::MPSBondTensor, lvec::MPSBondTensor, rvec::MPSBondTensor;
+        allocator = DefaultAllocator(),
+    )
+    return @plansor allocator = allocator v[-1; -2] -= lvec[1; 2] * v[2; 1] * rvec[-1; -2]
 end
 
-function regularize!(v::MPSTensor, lvec::MPSBondTensor, rvec::MPSBondTensor)
-    return @plansor v[-1 -2; -3] -= lvec[1; 2] * v[2 -2; 1] * rvec[-1; -3]
+function regularize!(
+        v::MPSTensor, lvec::MPSBondTensor, rvec::MPSBondTensor;
+        allocator = DefaultAllocator(),
+    )
+    return @plansor allocator = allocator v[-1 -2; -3] -= lvec[1; 2] * v[2 -2; 1] * rvec[-1; -3]
 end
 
 function regularize!(
         v::AbstractTensorMap{T, S, 1, 2} where {T, S}, lvec::MPSBondTensor,
-        rvec::MPSBondTensor
+        rvec::MPSBondTensor;
+        allocator = DefaultAllocator(),
     )
-    return @plansor v[-1; -2 -3] -= lvec[1; 2] * v[2; -2 1] * rvec[-1; -3]
+    return @plansor allocator = allocator v[-1; -2 -3] -= lvec[1; 2] * v[2; -2 1] * rvec[-1; -3]
 end
 
-function regularize!(v::MPOTensor, lvec::MPSTensor, rvec::MPSTensor)
-    return @plansor v[-1 -2; -3 -4] -= v[1 2; -3 3] * lvec[3 2; 1] * rvec[-1 -2; -4]
+function regularize!(
+        v::MPOTensor, lvec::MPSTensor, rvec::MPSTensor;
+        allocator = DefaultAllocator(),
+    )
+    return @plansor allocator = allocator v[-1 -2; -3 -4] -= v[1 2; -3 3] * lvec[3 2; 1] * rvec[-1 -2; -4]
 end
 
-function regularize!(v::MPOTensor, lvec::MPSBondTensor, rvec::MPSBondTensor)
-    λ = @plansor lvec[2; 1] * removeunit(removeunit(v, 3), 2)[1; 2]
-    return add!(v, insertleftunit(insertrightunit(rvec, 1; dual = isdual(space(v, 2))), 3), -λ)
+function regularize!(
+        v::MPOTensor, lvec::MPSBondTensor, rvec::MPSBondTensor;
+        allocator = DefaultAllocator(),
+    )
+    λ = @plansor allocator = allocator lvec[2; 1] * removeunit(removeunit(v, 3), 2)[1; 2]
+    r_ins = insertleftunit(insertrightunit(rvec, 1; dual = isdual(space(v, 2))), 3)
+    if !_is_device_tensor(v)
+        return add!(v, r_ins, -λ)
+    end
+    try
+        return add!(v, r_ins, -λ)
+    finally
+        (_may_alias_conservative(v, r_ins) || _may_alias_conservative(rvec, r_ins)) ||
+            _free_non_aliasing_gpu_tensor!(r_ins, v, rvec)
+    end
 end

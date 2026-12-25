@@ -92,6 +92,18 @@ function prepare_operator!!(H::JordanMPO_C_Hamiltonian{O1, O2}) where {O1, O2}
     )
 end
 
+# For `JordanMPO_C_Hamiltonian`, `A.leftenv`/`A.rightenv` are `TensorMap(GL_bulk)` /
+# `TensorMap(GR_bulk)` dense copies when `GL_bulk`/`GR_bulk` are `BlockTensorMap`s;
+# pass `free_lr` through (only enabled for `MemoryStorage` device envs) and guard
+# against `H.I`/`H.E`/`H.GL_I`/`H.GR_E` and `keep...` (which include env slots).
+function _free_prepared!(H::JordanMPO_C_Hamiltonian, free_lr::Bool, keep...)
+    if !ismissing(H.A) && H.A isa PrecomputedDerivative
+        _free_prepared_precomputed!(H.A, free_lr, H.I, H.E, H.GL_I, H.GR_E, keep...)
+    end
+    return nothing
+end
+_free_prepared!(H::JordanMPO_C_Hamiltonian, keep...) = _free_prepared!(H, false, keep...)
+
 (H::JordanMPO_C_Hamiltonian)(x::MPSBondTensor) = _jordan_apply(H, x, nothing)
 apply_into_scratch(H::JordanMPO_C_Hamiltonian, x::MPSBondTensor, out) = _jordan_apply(H, x, out)
 

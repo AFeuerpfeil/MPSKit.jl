@@ -144,6 +144,9 @@ function _find_groundstate_idmrg(mps, operator, alg::alg_type, envs) where {alg_
     iter = 0
     # the sweeps are serial, so one allocator serves the whole solve
     allocator = default_allocator(mps, SerialScheduler())
+    if !issamespace(envs, mps, operator, mps)
+        recalculate!(envs, mps, operator, mps; alg.backend)
+    end
     ϵ = calc_galerkin(mps, operator, mps, envs; alg.backend, allocator)
     E = zero(TensorOperations.promote_contract(scalartype(mps), scalartype(operator)))
 
