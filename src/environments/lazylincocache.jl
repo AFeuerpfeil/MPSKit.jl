@@ -26,3 +26,40 @@ function release_environments!(envs::LazyLincoCache)
     foreach(release_environments!, envs.envs)
     return nothing
 end
+
+function _release_mismatched_linco!(
+        envs::LazyLincoCache, below, operator::LinearCombination, above
+    )
+    is_dev = _is_device_storage(TensorKit.storagetype(below)) ||
+        _is_device_storage(TensorKit.storagetype(above))
+    (is_dev || environment_storage(envs) isa DiskStorage) || return nothing
+    for (subenvs, subO) in zip(envs.envs, operator.opps)
+        if subenvs isa InfiniteEnvironments && !issamespace(subenvs, below, subO, above)
+            release_environments!(subenvs)
+        end
+    end
+    return nothing
+end
+
+function recalculate!(
+        envs::LazyLincoCache, below, operator::LinearCombination, above = below; kwargs...
+    )
+    length(envs.envs) == length(operator.opps) ||
+        throw(DimensionMismatch("LazyLincoCache and LinearCombination must have the same number of summands"))
+    _release_mismatched_linco!(envs, below, operator, above)
+    for (subenvs, subO) in zip(envs.envs, operator.opps)
+        recalculate!(subenvs, below, subO, above; kwargs...)
+    end
+    return envs
+end
+function recalculate!(
+        envs::LazyLincoCache, below, operator::LinearCombination, above, alg; kwargs...
+    )
+    length(envs.envs) == length(operator.opps) ||
+        throw(DimensionMismatch("LazyLincoCache and LinearCombination must have the same number of summands"))
+    _release_mismatched_linco!(envs, below, operator, above)
+    for (subenvs, subO) in zip(envs.envs, operator.opps)
+        recalculate!(subenvs, below, subO, above, alg; kwargs...)
+    end
+    return envs
+end

@@ -11,7 +11,7 @@ using MPSKit: MemoryStorage, DiskStorage, HostEnvStorage,
     setslot!, update_slot!, compact!, release_retired!, compact_environments!,
     release_environments!, release_outdated_halves!, has_halves,
     recalculate!, environment_storage, allocate_tensor, tensor_slots, inbuffer,
-    TransferMatrix, leftenv, rightenv, issamespace
+    TransferMatrix, leftenv, rightenv, issamespace, Multiline
 using TensorKit
 using Random
 
@@ -174,6 +174,18 @@ end
     recalculate!(menvs, ψi2, Hlazy, ψi2)
     @test all(e -> issamespace(e, ψi2, Hi, ψi2), menvs.envs)
     @test expectation_value(ψi2, Hlazy, menvs) ≈ expectation_value(ψi2, Hi) atol = 1.0e-8
+
+    # LazyLincoCache recalculate! (4-arg and 5-arg, including space change)
+    Hlc = MPSKit.LinearCombination((Hi, Hi), (0.3, 0.7))
+    lcenvs = environments(ψi1, Hlc, ψi1; storage = MemoryStorage())
+    @test recalculate!(lcenvs, ψi2, Hlc, ψi2) === lcenvs
+    @test all(e -> issamespace(e, ψi2, Hi, ψi2), lcenvs.envs)
+    @test expectation_value(ψi2, Hlc, lcenvs) ≈ expectation_value(ψi2, Hi) atol = 1.0e-8
+    @test recalculate!(lcenvs, ψi1, Hlc, ψi1, MPSKit.Defaults.alg_environments()) === lcenvs
+    @test all(e -> issamespace(e, ψi1, Hi, ψi1), lcenvs.envs)
+    @test_throws DimensionMismatch recalculate!(
+        lcenvs, ψi1, MPSKit.LinearCombination((Hi,), (1.0,)), ψi1
+    )
 end
 
 @testset "VOMPS fresh envs vs supplied envs" begin
