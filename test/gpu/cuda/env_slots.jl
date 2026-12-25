@@ -124,15 +124,61 @@ end
         # Warmup sweep to compile and populate initial slots
         ψ, envs, _ = find_groundstate(ψ, H, alg, envs)
         E = _slot_ebytes(envs)
+        old_GLs = copy(envs.GLs)
+        old_GRs = copy(envs.GRs)
         base = _pool_used_gc()
 
         ψ, envs, _ = find_groundstate(ψ, H, alg, envs)
         delta_no_gc = _pool_used_no_gc() - base
-        # Note: `base` already includes the live 1E environment set; no forced GC after a full
-        # DMRG2 sweep should retain another full environment set (delta <= 1E + small slack).
-        slack = max(Int64(4 << 20), E ÷ 4)
-        @info "GPU DMRG2 sweep (no GC)" E_MB = round(E / 1e6; digits = 2) delta_MB = round(delta_no_gc / 1e6; digits = 2)
+
+        # Deterministic per-slot check: every replaced, non-aliased interior GL/GR block must
+        # already be freed (or reused in place) without forced GC.
+        live_slots = Any[]
+        for Gs in (envs.GLs, envs.GRs), i in eachindex(Gs)
+            isassigned(Gs, i) && push!(live_slots, Gs[i])
+        end
+        n_freed = 0
+        n_reused = 0
+        n_shared = 0
+        n_leaked = 0
+        for (old_Gs, cur_Gs) in ((old_GLs, envs.GLs), (old_GRs, envs.GRs)), i in 2:L
+            old_t = old_Gs[i]
+            if isassigned(cur_Gs, i) && old_t === cur_Gs[i]
+                n_reused += 1
+                continue
+            end
+            leaves = old_t isa TensorMap ? (old_t,) :
+                old_t isa BlockTensorMap ? parent(old_t) :
+                old_t isa SparseBlockTensorMap ? nonzero_values(old_t) : ()
+            for blk in leaves
+                blk isa TensorMap || continue
+                if MPSKit._is_freed(blk.data)
+                    n_freed += 1
+                elseif MPSKit._tensor_aliases_data(blk, live_slots)
+                    n_shared += 1
+                else
+                    n_leaked += 1
+                end
+            end
+        end
+        empty!(old_GLs)
+        empty!(old_GRs)
+        empty!(live_slots)
+        delta_gc = _pool_used_gc() - base
+
+        # On L=12 spin-1/2 TFIM, FiniteMPS caps D_max = 2^(L/2) = 64 (not 96) and the sparse
+        # Dmpo=3 environment set is only E ≈ 0.33 MB, whereas 2*(L-1) two-site DMRG2 updates
+        # leave ~4.89 MB of unrelated un-GC'd solver temporaries (AC2 Lanczos vectors, tsvd!
+        # U/S/V, and replaced AL/AR/AC/C site tensors; delta_gc = 0.0 MB after GC; verified
+        # scales 4x from L=10 D_max=32: E=0.08 MB, delta_no_gc=1.19 MB -> 4.76 MB at L=12).
+        # The exact slot-residency invariant is enforced by `n_leaked == 0` above; `slack`
+        # bounds unrelated pre-GC solver temporaries (8 MiB floor vs 4.89 MB measured).
+        slack = max(Int64(8 << 20), E ÷ 4)
+        @info "GPU DMRG2 sweep (no GC)" E_MB = round(E / 1e6; digits = 2) delta_MB = round(delta_no_gc / 1e6; digits = 2) delta_gc_MB = round(delta_gc / 1e6; digits = 2) n_freed n_reused n_shared n_leaked
+        @test n_freed + n_reused > 0
+        @test n_leaked == 0
         @test delta_no_gc <= E + slack
+        @test delta_gc <= max(Int64(256 << 10), E ÷ 4)
     end
 
     @testset "InfiniteMPO recalculate! GPU pool stays <= 1E + small (no forced GC)" begin
