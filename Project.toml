@@ -43,7 +43,7 @@ MPSKitMakieExt = "Makie"
 MPSKitPlotsExt = "RecipesBase"
 
 [sources]
-KrylovKit = {url = "https://github.com/AFeuerpfeil/KrylovKit.jl", rev = "5d57a31"}
+KrylovKit = {url = "https://github.com/AFeuerpfeil/KrylovKit.jl", rev = "af599f7"}
 TensorKit = {url = "https://github.com/AFeuerpfeil/TensorKit.jl", rev = "b757f206"}
 
 [compat]
