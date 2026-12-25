@@ -100,7 +100,7 @@ end
 #     `d2h_event` (copy -> compute), waiting on `d2h_event` on the host only before CPU reads/writes
 #     `host_buf` (single-stream rule, no CUDA graph capture).
 #   - `getindex` = H2D copy into a deterministic round-robin ring of `pool_slots` device staging
-#     buffers (default `pool_slots = 2`). A vector returned by `getindex` stays valid until
+#     buffers (default `pool_slots = 8`). A vector returned by `getindex` stays valid until
 #     `pool_slots - 1` subsequent `getindex` calls (each slot waits on its `CuEvent` before reuse).
 #     `push!(b, blk::KrylovKit.Block)` automatically grows the ring to `>= 2 * length(blk) + 2`
 #     slots before pushing so block solvers (e.g. `BlockLanczos`, holding `X` and `Xprev`) never
@@ -414,13 +414,15 @@ function _release_hoststaged!(b::HostStagedBasis)
                 _hs_free_device_vec!(v)
             end
         end
+        # Only free pinned host buffers after syncing events in a valid, non-capturing context;
+        # under graph capture or an invalid context, leave them to GC.
+        _free_pinned_buf!(b.host_buf)
+        _free_pinned_buf!(b.scratch_vec)
     end
     empty!(b.pending_d2h_refs)
     b.d2h_pending = false
     empty!(b.stage_ring)
     empty!(b.stage_events)
-    _free_pinned_buf!(b.host_buf)
-    _free_pinned_buf!(b.scratch_vec)
     b.transform_buf = nothing
     empty!(b.hbuf)
     return nothing
@@ -1203,8 +1205,9 @@ function KrylovKit.orthogonalize!!(
     if _hs_compatible(b.proto, v)
         # Fuse both passes into a single D2H + H2D round-trip.
         # For unweighted Float64/ComplexF64 BLAS types, use multi-threaded BLAS-2 gemv CGS2
-        # (2.5x less host memory traffic than two sequential MGS passes, identical O(eps)
-        # orthogonality); otherwise retain Float64-accumulated MGS2.
+        # (2.5x less host memory traffic than two sequential MGS passes; orthogonality-equivalent
+        # at O(eps), not bit-identical to KrylovKit MGS2). HostStagedBasis is opt-in so CPU
+        # default paths are unaffected. Otherwise retain Float64-accumulated MGS2.
         _sync_hs_d2h!(b)
         _hs_d2h_sync!(b.scratch_vec, 1, _hs_data(v), b.n, b.scratch_event)
         vh = view(b.scratch_vec.data, 1:b.n)
