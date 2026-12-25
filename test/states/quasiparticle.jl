@@ -67,7 +67,7 @@ fast_tests && (quasiparticle_infinite_cases = quasiparticle_infinite_cases[1:1])
         @test ev_f ≈ ev_q atol = 1.0e-5
     end
 
-    @testset "Infinite (period = $period)" for (th, D, d) in quasiparticle_infinite_cases, period in (1, 2)
+    @testset "Infinite (period = $period)" for (th, D, d) in quasiparticle_infinite_cases, period in (1, 2, 3)
         ψ = InfiniteMPS(fill(d, period), fill(D, period))
 
         @test eltype(ψ) == eltype(typeof(ψ))

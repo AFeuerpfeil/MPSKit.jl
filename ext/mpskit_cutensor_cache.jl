@@ -178,7 +178,8 @@ end
 #   marking `e.evicted = true` and `e.allow_free_pinned = true`; it is freed only when the last
 #   active caller exits `_release_cutensor_plan_entry!`.
 # - If freeing is deferred because the caller's stream is capturing, the entry is pushed onto
-#   `c.retired` and drained on the next non-capturing acquire, reclaim, or cap update.
+#   `c.retired` and drained on the next non-capturing cache miss, reclaim, or cap update (not on
+#   every acquire).
 # - `_free_cutensor_entries!` synchronizes the entry's stream (or context when `allow_pinned`
 #   or cross-stream) before destroying the plan handle and freeing its workspace.
 
@@ -624,7 +625,9 @@ end
 `TensorMap`s (`U1Irrep`, `SU2Irrep`, ...) and a `(ctx, stream)`-scoped, alignment-keyed LRU
 cache of `cuTENSOR.CuTensorPlan` objects (when `cuTENSOR` is loaded), bounded by both
 `max_entries` and `max_workspace_bytes` (default `256 MiB`, overridable via
-`ENV["MPSKIT_CUTENSOR_CACHE_BYTES"]`).
+`ENV["MPSKIT_CUTENSOR_CACHE_BYTES"]`). Plans whose workspace exceeds `max_workspace_bytes` run
+uncached and are destroyed after a stream synchronization on every call (and cannot be CUDA
+graph-captured).
 """
 struct CachedCuTENSORBackend <: TensorOperations.AbstractBackend
     cache::CuTensorPlanCache

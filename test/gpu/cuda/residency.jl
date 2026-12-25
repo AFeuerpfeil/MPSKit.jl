@@ -66,6 +66,7 @@ function _host_env_cache_stats(ext)
 end
 
 function _ts(msg::AbstractString)
+    get(ENV, "MPSKIT_TEST_VERBOSE", "0") == "1" || return nothing
     println("[gpu-residency ", round(time(); digits = 1), "] ", msg)
     flush(stdout)
     return nothing

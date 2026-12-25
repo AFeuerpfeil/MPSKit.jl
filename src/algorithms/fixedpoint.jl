@@ -37,12 +37,16 @@ end
 # the reset.
 #
 # How much of the Krylov basis ends up in the buffer depends on the solver and basis spec
-# (KrylovKit 0.10.7). Only `Lanczos` with `OrthonormalBasisSpec` reuses operator outputs
-# directly as basis vectors; `Arnoldi` and `GMRES` copy rescaled outputs into their own basis
-# storage via `pushscaled!!`, and copy-in basis specs (e.g. `MmapBasisSpec`,
-# `HostStagedBasisSpec`) copy outputs into their own basis storage as well. The M3 guard in
-# `_run_krylov_direct` therefore wraps operators in `ScratchOutputOperator` only for
-# `Lanczos` with `OrthonormalBasisSpec`.
+# (KrylovKit 0.10.7). On the default `OrthonormalBasis`, `pushscaled!!` calls `scale!!` in place
+# and pushes `r` without copying it, so `Lanczos`, `Arnoldi`, and `GMRES` would all retain
+# scratch-backed operator outputs in the Krylov basis (whereas copy-in basis specs such as
+# `StridedBasisSpec`, `MmapBasisSpec`, and `HostStagedBasisSpec` copy into their own basis
+# storage). The M3 guard in `_run_krylov_direct` therefore wraps operators in
+# `ScratchOutputOperator` only for `Lanczos` with `OrthonormalBasisSpec`, keeping scratch-backed
+# vectors out of the Krylov basis of `Arnoldi` and `GMRES` (and avoiding unnecessary wrapping for
+# copy-in basis specs). Note: `Lanczos` itself uses a bounded short recurrence only when
+# `keepvecs = false`; with `keepvecs = true` (as in `eigsolve`), `OrthonormalBasis` retains up to
+# `krylovdim` scratch-backed vectors until the checkpoint reset at the end of the solve.
 
 """
     ScratchOutputOperator(op, allocator, limit)
@@ -85,10 +89,11 @@ apply_into_scratch(op, x, allocator) = op(x)
     fixedpoint(A, x₀, which::Symbol, alg, scratch) -> val, vec, info
 
 Variant of `fixedpoint` that serves the outputs of `A` from the scratch allocator `scratch`.
-With `Lanczos` these outputs become the Krylov basis vectors, whereas `Arnoldi` keeps heap
-copies of them as its basis. Only a `TensorOperations.BufferAllocator` is used this way; any
-other allocator falls back on the plain solve. The returned vectors never refer to the scratch
-space.
+Only `Lanczos` with `OrthonormalBasisSpec` wraps `A` in [`ScratchOutputOperator`](@ref);
+`Arnoldi` and copy-in basis specs do not, because on KrylovKit 0.10.7 `pushscaled!!` reuses `r` in
+place on the default `OrthonormalBasis` rather than copying it. Only a
+`TensorOperations.BufferAllocator` is used this way; any other allocator falls back on the plain
+solve. The returned vectors never refer to the scratch space.
 """
 fixedpoint(A, x₀, which::Symbol, alg, scratch) = fixedpoint(A, x₀, which, alg)
 function fixedpoint(A, x₀, which::Symbol, alg::Union{Lanczos, Arnoldi}, scratch::BufferAllocator)
@@ -101,8 +106,9 @@ end
     linsolve_scratch(A, b, x₀, alg, a₀, a₁, scratch) -> x, info
 
 Variant of `KrylovKit.linsolve` that serves the outputs of `A` from the scratch allocator
-`scratch`, in the same way as [`fixedpoint`](@ref) does. Note that `GMRES` keeps heap copies of
-these outputs as its Krylov basis.
+`scratch`, in the same way as [`fixedpoint`](@ref) does. `_run_krylov_direct` does not wrap `A`
+in [`ScratchOutputOperator`](@ref) for `GMRES` (on KrylovKit 0.10.7, `pushscaled!!` reuses `r`
+in place on the default `OrthonormalBasis` rather than copying it).
 """
 linsolve_scratch(A, b, x₀, alg, a₀, a₁, scratch) = linsolve(A, b, x₀, alg, a₀, a₁)
 function linsolve_scratch(A, b, x₀, alg, a₀, a₁, scratch::BufferAllocator)

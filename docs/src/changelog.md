@@ -57,11 +57,17 @@ When releasing a new version, move the "Unreleased" changes to a new version sec
   intermediates of products of transfer matrices live in the scratch allocator, and `VUMPS`
   evaluates its convergence measure with a scratch allocator.
 - Local eigensolves and the environment solves of `InfiniteEnvironments` serve the outputs of the
-  operator from a scratch allocator. With KrylovKit 0.10.7 only `Lanczos` with
-  `OrthonormalBasisSpec` also reuses these outputs as its Krylov basis vectors; `Arnoldi`, `GMRES`
-  (via `pushscaled!!`), and copy-in basis specs (`MmapBasisSpec`, `HostStagedBasisSpec`) copy them
-  into their own basis storage, so `_run_krylov_direct` now only wraps operators in
-  `ScratchOutputOperator` for `Lanczos` with `OrthonormalBasisSpec` (M3).
+  operator from a scratch allocator. With KrylovKit 0.10.7, `pushscaled!!` on the default
+  `OrthonormalBasis` scales and pushes `r` in place rather than copying it, so `Lanczos`, `Arnoldi`,
+  and `GMRES` would all retain scratch-backed operator outputs in the Krylov basis (whereas copy-in
+  basis specs such as `StridedBasisSpec`, `MmapBasisSpec`, and `HostStagedBasisSpec` copy into their
+  own storage). `_run_krylov_direct` therefore wraps operators in `ScratchOutputOperator` only for
+  `Lanczos` with `OrthonormalBasisSpec` (M3), keeping scratch-backed vectors out of the Krylov
+  basis of `Arnoldi`/`GMRES` and avoiding unnecessary scratch-output wrapping for copy-in basis
+  specs. Note that `Lanczos` with `keepvecs = true` (as in `eigsolve`) still retains up to
+  `krylovdim` basis vectors until the checkpoint reset at the end of the solve (and `scratch_outputs`
+  bounds the scratch allocations); the guard keeps `Arnoldi`, `GMRES`, and copy-in basis specs off
+  `ScratchOutputOperator`.
 - **Behaviour change — GPU default allocator (M2)**: `MPSKitCUDAExt` now unconditionally overrides
   `MPSKit.default_allocator` for `CuArray` storage to return the stateless
   `TensorOperations.CUDAAllocator{M, M, M}()` under every scheduler, independent of
@@ -69,12 +75,29 @@ When releasing a new version, move the "Unreleased" changes to a new version sec
   retaining multi-GiB `CUDABufferAllocator` buffers. `Defaults.buffering` now only affects CPU
   (`BufferAllocator`); graph-captured operators use their own dedicated `CUDABufferAllocator`s.
   Callers that expect buffer reuse on GPU (such as `grouped_gemm` tests) should pass an explicit
-  `CUDABufferAllocator`.
+  `CUDABufferAllocator`. On GPU, M1/M3/M4 take effect only when a caller supplies a
+  `CUDABufferAllocator`; the default `CUDAAllocator` frees temporaries eagerly instead.
+- **Behaviour change — CPU `DiskStorage` default**: With the default `DiskStorage` (and any
+  non-`MemoryStorage`), `scratch.halves` `BufferAllocator`s are released and dropped
+  (`envs.scratch.halves = nothing`) in the `finally` blocks of `leftenv`/`rightenv`
+  (`src/environments/finite_envs.jl`) and `recalculate!` (`src/environments/infinite_envs.jl`) to
+  minimise resident RAM. This trades some allocation/GC churn for lower residency; numerical results
+  are unchanged. Users who prefer allocator reuse can pass `storage = MemoryStorage()`.
+- `CuTensorPlanCache` (used by `CachedCuTENSORBackend`/`cached_cutensor_backend`) now enforces a
+  workspace byte cap (`max_workspace_bytes`, default 256 MiB in `ext/mpskit_cutensor_cache.jl`),
+  overridable via the `MPSKIT_CUTENSOR_CACHE_BYTES` environment variable or the
+  `max_workspace_bytes` keyword argument on `CachedCuTENSORBackend`/`cached_cutensor_backend`.
+  `cache_stats` now includes `workspace_bytes` and `max_workspace_bytes` fields, and `Base.show`
+  prints `workspace_bytes=<used>/<max>`. Plans whose workspace exceeds `max_workspace_bytes` (or
+  when `max_entries == 0` / pinned and in-use entries fill the budget) run uncached and are
+  destroyed after a stream synchronization on every call (performance note: oversized plans also
+  cannot be CUDA graph-captured).
 - The compatibility bounds are raised to TensorOperations 5.8 and BlockTensorKit 0.3.21.
 - Added CPU and GPU residency testsets (`test/internals/residency.jl`, `test/gpu/cuda/residency.jl`)
   covering eigsolve, linsolve, and 3-build retention, along with GPU allocator release tests
   (`test/gpu/cuda/allocator_release.jl`), and bumped the `KrylovKit` source pin to `af599f7`
-  (v0.10.7).
+  (v0.10.7) and the `TensorKit` fork pin to `944fb37e` (exception-safe temporary freeing with
+  `try`/`finally` and `tensorfree!` for `AdjointTensorMap`).
 
 - `VUMPS` with `sequential = false` and `GradientGrassmann` with a non-serial scheduler, which use
   the environments of all sites at once, now copy environments that are passed in as `DiskStorage`
@@ -98,20 +121,32 @@ When releasing a new version, move the "Unreleased" changes to a new version sec
 ### Fixed
 
 - GPU VRAM retention fixes (M1–M5):
-  - **M1**: Environment `BufferAllocator` scratch buffers on device storage (and non-`MemoryStorage`
-    scratch halves) are now released and dropped via `_release_allocator!` /
-    `envs.scratch.halves = nothing` in `finally` blocks of `finite_envs.jl` (`leftenv`/`rightenv`)
-    and `infinite_envs.jl` (`recalculate!`).
+  - **M1**: Environment `BufferAllocator` scratch buffers on device storage are now released and
+    dropped via `_release_allocator!` / `envs.scratch.halves = nothing` in `finally` blocks of
+    `finite_envs.jl` (`leftenv`/`rightenv`) and `infinite_envs.jl` (`recalculate!`). (On GPU, M1/M3/M4
+    take effect only when a caller supplies a `CUDABufferAllocator`; the default `CUDAAllocator`
+    frees temporaries eagerly instead.)
   - **M2**: `MPSKitCUDAExt` unconditionally defaults `CuArray` storage to the stateless
     `TensorOperations.CUDAAllocator{M, M, M}()` (see **Changed** above — behaviour change).
   - **M3**: `_run_krylov_direct` only wraps operators in `ScratchOutputOperator` for `Lanczos` with
-    `OrthonormalBasisSpec` (avoiding wasted scratch output allocations with `Arnoldi`, `GMRES`,
-    `MmapBasisSpec`, and `HostStagedBasisSpec`).
+    `OrthonormalBasisSpec`, keeping scratch-backed outputs out of the Krylov basis of
+    `Arnoldi`/`GMRES` (where KrylovKit 0.10.7's `pushscaled!!` reuses `r` in place on the default
+    `OrthonormalBasis`) and avoiding unnecessary wrapping for copy-in basis specs (`MmapBasisSpec`,
+    `HostStagedBasisSpec`).
   - **M4**: Identity levels in `InfiniteEnvironments` (`compute_leftenvs!`/`compute_rightenvs!`)
     use `DefaultAllocator()` instead of a device `BufferAllocator` so regularized solves do not
     grow/pin device scratch buffers across levels.
   - **M5**: `HostEnvStorage` device caches are cleared inside `compute_leftenvs!` and
     `compute_rightenvs!` `finally` blocks.
+- Stage-2 GPU OOM reclaim in `MPSKitCUDAExt` (`ext/mpskit_host_env_storage.jl`): when device tensor
+  allocation hits `CUDA.OutOfGPUMemoryError` outside stream capture and the initial non-shared cache
+  reclaim is insufficient, a second reclaim pass runs with `include_shared_caches = true` (evicting
+  shared `TensorKit` GPU GEMM caches and `CuTensorPlanCache` entries) before retrying allocation.
+- Removed the spurious dual on `left_virtualspace(left_gs, i)` in the `RightGaugedQP` constructor
+  (`src/states/quasiparticle_state.jl`), fixing `SpaceMismatch` on non-self-dual spaces
+  (`PlanarTrivial`, `SU2Irrep`), and made `_qp_setindex!(::RightGaugedQP, ...)` throw a strict
+  `SpaceMismatch` on mismatched `X` spaces (falling back to allocating `:=` only for scalar-type
+  promotion).
 - `MmapBasis` copy / `deepcopy` fallback on `SystemError` / `Base.IOError` now returns a
   type-preserving heap-backed `MmapBasis` (`storage === nothing`) instead of a bare
   `KrylovKit.StridedBasis`, restoring the `::typeof(b)` assertion in `Base.deepcopy_internal`.

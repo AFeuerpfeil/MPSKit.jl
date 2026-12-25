@@ -40,6 +40,8 @@ Return a `TensorOperations.AbstractBackend` that caches `cuTENSOR` plans across 
 both `CUDA` and `cuTENSOR` are loaded, or `DefaultBackend()` otherwise.
 The plan cache bounds both entry count (`max_entries`) and total private workspace bytes
 (`max_workspace_bytes`, default `256 MiB`, overridable via `ENV["MPSKIT_CUTENSOR_CACHE_BYTES"]`).
+Plans whose workspace exceeds `max_workspace_bytes` run uncached and are destroyed after a stream
+synchronization on every call (and cannot be CUDA graph-captured).
 """
 function cached_cutensor_backend(; kwargs...)
     ext = Base.get_extension(@__MODULE__, :MPSKitCUDAExt)
