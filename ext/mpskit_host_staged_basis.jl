@@ -57,6 +57,92 @@ function MPSKit._qp_slice_buf_owned(buf::CuVector{T, M}, ::Nothing, off::Int, n:
     n == 0 && return CuVector{T, M}(undef, 0)
     return CuArray{T, 1}(copy(buf.data), (n,); buf.maxsize, offset = buf.offset + (off - 1) * sizeof(T))
 end
+# Release `buf`'s own `DataRef` handle after slicing (non-empty `buf` only; empty `buf` has no
+# live per-site views sharing its ref, and `total == 0` callers may still inspect length(buf) == 0).
+# Each non-empty site view holds its own `copy(buf.data)` refcount, so the underlying CUDA
+# `Managed` buffer remains alive until all site views (and any `flatstorage` span) are freed.
+function MPSKit._qp_release_pack_buf!(buf::CuVector)
+    isempty(buf) || _safe_unsafe_free!(buf)
+    return nothing
+end
+# Free the variational `Xs` buffers of an OWNED `CuVector`-backed `QP` deterministically.
+# - If `qp.Xs` is an owned contiguous pack (all non-empty sites share the same `DataRef.rc`
+#   and `Managed` object, first non-empty site has `offset == 0`, sites are contiguous in site
+#   order, and `total_bytes == maxsize`), release every site's own `DataRef` once via
+#   `_safe_unsafe_free!`. If an external `flatstorage` span still holds a `copy(data)` ref,
+#   `RefCounted.release` merely decrements the refcount and does NOT free the underlying
+#   `Managed` buffer — no use-after-free.
+# - If `qp.Xs` is NOT an owned contiguous pack (e.g. `StridedBasis` column views where
+#   `first.offset > 0` or `total_bytes < maxsize`, or mixed buffers), fall back to per-site
+#   `MPSKit._free_temp_gpu_tensor!`, which skips all derived views.
+# - Completely idempotent: already-freed `DataRef`s are skipped without throwing or double-freeing.
+# - If a packed QP already has some freed sites and some unfreed sites (partial free), refuse to
+#   touch the remaining sites so we never silently misclassify a partial pack.
+function MPSKit._free_temp_qp_xs!(qp::MPSKit.QP)
+    Xs = qp.Xs
+    isempty(Xs) && return nothing
+    T1 = eltype(Xs)
+    T1 <: TensorMap || return nothing
+    T = eltype(first(Xs).data)
+    first(Xs).data isa CuVector || return nothing
+    esz = sizeof(T)
+    first_rc = nothing
+    first_st = nothing
+    first_maxsize = 0
+    expected_off = 0
+    total_bytes = 0
+    is_owned_pack = true
+    has_nonempty = false
+    has_freed = false
+    @inbounds for x in Xs
+        d = x.data
+        d isa CuVector{T} || (is_owned_pack = false; break)
+        n = length(d)
+        n == 0 && continue
+        if d.data.freed
+            has_freed = true
+            is_owned_pack = false
+            break
+        end
+        nbytes = n * esz
+        if !has_nonempty
+            has_nonempty = true
+            first_rc = d.data.rc
+            first_st = d.data[]
+            first_maxsize = d.maxsize
+            if d.offset != 0 || d.maxsize <= 0
+                is_owned_pack = false
+                break
+            end
+            expected_off = nbytes
+            total_bytes = nbytes
+        else
+            if d.data.rc !== first_rc || d.data[] !== first_st ||
+                    d.maxsize != first_maxsize || d.offset != expected_off
+                is_owned_pack = false
+                break
+            end
+            expected_off += nbytes
+            total_bytes += nbytes
+        end
+    end
+    has_freed && return nothing
+    if is_owned_pack && has_nonempty && total_bytes == first_maxsize
+        @inbounds for x in Xs
+            d = x.data
+            (isempty(d) || d.data.freed) && continue
+            _safe_unsafe_free!(d)
+        end
+        return nothing
+    end
+    # Fallback for unpacked or non-owned QPs (skips derived views such as StridedBasis columns).
+    @inbounds for x in Xs
+        d = x.data
+        (isempty(d) || (d isa CuVector && d.data.freed)) && continue
+        MPSKit._free_temp_gpu_tensor!(x)
+    end
+    return nothing
+end
 function MPSKit._qp_wrap_col_slice(col::CuVector{T, M}, ::Nothing, off::Int, n::Int) where {T, M}
     n == 0 && return CuVector{T, M}(undef, 0)
     return CuArray{T, 1}(copy(col.data), (n,); col.maxsize, offset = col.offset + (off - 1) * sizeof(T))

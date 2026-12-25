@@ -225,8 +225,14 @@ function _qp_pack_contiguous_xs(
     if h !== nothing && (@atomic h.refs) == 0
         @lock _PINNED_QP_MEMS_LOCK delete!(_PINNED_QP_MEMS, h.id)
     end
+    _qp_release_pack_buf!(buf)
     return Xs, buf
 end
+
+# Release the packing buffer's own handle after slicing into per-site views (no-op on CPU).
+# `MPSKitCUDAExt` overrides this for `CuVector` so the discarded `buf` does not retain an
+# extra refcounted `CUDA.DataRef` beyond the per-site views.
+@inline _qp_release_pack_buf!(buf) = nothing
 
 #constructors
 function LeftGaugedQP(

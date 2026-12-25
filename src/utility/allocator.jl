@@ -195,5 +195,6 @@ objects within a single call. No-op on CPU tensors (returns immediately without 
     return _free_non_aliasing_gpu_tensor_dedup!(t, protected, IdDict{Any, Nothing}())
 end
 
+@inline _free_temp_qp_xs!(qp) = nothing
 @inline _scale_tensor!(dst, src, α) = scale!(dst, src, α)
 @inline _add_tensor!(dst, src, α) = add!(dst, src, α)
