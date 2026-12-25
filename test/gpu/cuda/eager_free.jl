@@ -289,12 +289,12 @@ end
         AC_c = copy(ψ_cpu.AC[1])
         C_c = copy(ψ_cpu.C[1])
         AL_cpu = regauge!(AC_c, C_c)
-        @test isapprox(adapt(Vector, AL_gpu), AL_cpu; rtol = 1.0f-3, atol = 1.0f-3)
+        @test isapprox(adapt(Array, AL_gpu), AL_cpu; rtol = 1.0f-3, atol = 1.0f-3)
 
         # AC2_projection correctness
         ac2p_gpu = AC2_projection(1, ψ, H, ψ, envs_gpu)
         ac2p_cpu = AC2_projection(1, ψ_cpu, H_cpu, ψ_cpu, envs_cpu)
-        @test isapprox(adapt(Vector, ac2p_gpu), ac2p_cpu; rtol = 1.0f-3, atol = 1.0f-3)
+        @test isapprox(adapt(Array, ac2p_gpu), ac2p_cpu; rtol = 1.0f-3, atol = 1.0f-3)
         _free_temp_gpu_tensor!(ac2p_gpu)
         _free_temp_gpu_tensor!(AL_gpu)
 
