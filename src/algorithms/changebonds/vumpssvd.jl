@@ -243,11 +243,15 @@ function changebonds!(state::InfiniteMPS, H, alg::VUMPSSvdCut; envs_policy::Symb
         return state, envs
     end
     tmp_envs = environments(state, H, state; storage = MemoryStorage(), alg.backend)
+    inner_policy = envs_policy === :build ?
+        (tmp_envs isa LazyLincoCache ? :build : :reuse_inplace) : envs_policy
+    mutate_tmp = (inner_policy !== :build)
     return try
         new_state, envs = _vumpssvd_n(
-            state, H, alg, tmp_envs, envs_policy;
-            mutate_envs_inplace = true, invalidate_on_none = true
+            state, H, alg, tmp_envs, inner_policy;
+            mutate_envs_inplace = mutate_tmp, invalidate_on_none = true
         )
+        envs !== tmp_envs && _release_changebonds_envs!(tmp_envs)
         _assign_mps_tensors!(state, new_state)
         state, envs
     catch
