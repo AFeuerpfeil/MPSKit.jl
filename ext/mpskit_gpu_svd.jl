@@ -307,10 +307,15 @@ end
 function _run_tier2_gram!(t::TensorMap{T}, tier2::Vector{Int}, sectors, descs, s_struct, h_S, info_ok, eig_meta, tmp_allocs) where {T}
     Tr = real(T); G_list = Dict{Int, CuMatrix{T}}()
     for i in tier2
-        d = descs[i]; A_c = block(t, sectors[i])
-        G = CuMatrix{T}(undef, d.minmn, d.minmn); push!(tmp_allocs, G)
-        d.m <= d.n ? mul!(G, A_c, A_c') : mul!(G, A_c', A_c)
-        G_list[i] = G
+        d = descs[i]
+        A_c = TensorKit._blockview(t, sectors[i])
+        try
+            G = CuMatrix{T}(undef, d.minmn, d.minmn); push!(tmp_allocs, G)
+            d.m <= d.n ? mul!(G, A_c, A_c') : mul!(G, A_c', A_c)
+            G_list[i] = G
+        finally
+            TensorKit._blockview_releasable(t) && TensorKit._release_blockview!(A_c)
+        end
     end
     small_le32 = [i for i in tier2 if descs[i].minmn <= 32]
     large_gt32 = [i for i in tier2 if descs[i].minmn > 32]
@@ -373,14 +378,26 @@ function _MAK.svd_trunc!(t::TensorMap{T, S, N₁, N₂, <:CuVector{T}}, out, alg
     f64_sc = (use_f64_gram && !isempty(tier2)) || (salg.promote_f64 && !isempty(tier3)) ?
         _checkout_svd_f64_scratch(_memory_type(t.data)) : nothing
     try
-        for i in tier0; h_S[first(s_struct[sectors[i]])] = Tr(norm(block(t, sectors[i]))); end
+        for i in tier0
+            A_c = TensorKit._blockview(t, sectors[i])
+            try
+                h_S[first(s_struct[sectors[i]])] = Tr(norm(A_c))
+            finally
+                TensorKit._blockview_releasable(t) && TensorKit._release_blockview!(A_c)
+            end
+        end
         if !isempty(tier2)
             use_f64_gram ? _run_tier2_gram_f64!(t, tier2, sectors, descs, s_struct, h_S, info_ok, eig_meta, tmp_allocs, f64_sc) :
                 _run_tier2_gram!(t, tier2, sectors, descs, s_struct, h_S, info_ok, eig_meta, tmp_allocs)
         end
         cpu_fb_thresh = max(salg.cpu_max_elems, 16384)
         for i in tier3
-            res = _exact_fallback_block!(block(t, sectors[i]), descs[i], cpu_fb_thresh, salg.promote_f64, f64_sc)
+            A_c = TensorKit._blockview(t, sectors[i])
+            res = try
+                _exact_fallback_block!(A_c, descs[i], cpu_fb_thresh, salg.promote_f64, f64_sc)
+            finally
+                TensorKit._blockview_releasable(t) && TensorKit._release_blockview!(A_c)
+            end
             exact_res[i] = res; copyto!(h_S, first(s_struct[sectors[i]]), res[3], 1, descs[i].minmn)
         end
         S_sv = TensorKit.SectorVector{Tr, TensorKit.sectortype(V_full), Vector{Tr}}(h_S, s_struct)
@@ -417,7 +434,12 @@ function _MAK.svd_trunc!(t::TensorMap{T, S, N₁, N₂, <:CuVector{T}}, out, alg
                     push!(escalate_f64_gram, i)
                 elseif !info_ok[i] || cond_bad
                     f64_sc === nothing && salg.promote_f64 && (f64_sc = _checkout_svd_f64_scratch(_memory_type(t.data)))
-                    res = _exact_fallback_block!(block(t, c), d, cpu_fb_thresh, salg.promote_f64, f64_sc)
+                    A_c = TensorKit._blockview(t, c)
+                    res = try
+                        _exact_fallback_block!(A_c, d, cpu_fb_thresh, salg.promote_f64, f64_sc)
+                    finally
+                        TensorKit._blockview_releasable(t) && TensorKit._release_blockview!(A_c)
+                    end
                     exact_res[i] = res; copyto!(h_S, first(rs), res[3], 1, d.minmn); any_fb = true
                 end
             end
@@ -428,7 +450,12 @@ function _MAK.svd_trunc!(t::TensorMap{T, S, N₁, N₂, <:CuVector{T}}, out, alg
                     f64_sc === nothing && (f64_sc = _checkout_svd_f64_scratch(_memory_type(t.data)))
                     for i in escalate_f64_gram
                         d = descs[i]; c = sectors[i]; rs = s_struct[c]
-                        res = _exact_fallback_block!(block(t, c), d, cpu_fb_thresh, salg.promote_f64, f64_sc)
+                        A_c = TensorKit._blockview(t, c)
+                        res = try
+                            _exact_fallback_block!(A_c, d, cpu_fb_thresh, salg.promote_f64, f64_sc)
+                        finally
+                            TensorKit._blockview_releasable(t) && TensorKit._release_blockview!(A_c)
+                        end
                         exact_res[i] = res; copyto!(h_S, first(rs), res[3], 1, d.minmn)
                     end
                 else
@@ -449,22 +476,23 @@ function _MAK.svd_trunc!(t::TensorMap{T, S, N₁, N₂, <:CuVector{T}}, out, alg
             keep = _normalize_keep_idx(inds[c], d.minmn); isempty(keep) && continue
             rs_src = s_struct[c]; s_kept = Tr[h_S[first(rs_src) + j - 1] for j in keep]
             copyto!(h_S_out, first(bs_s[c]), s_kept, 1, length(keep))
-            U_c = block(out_U, c); Vh_c = block(out_Vh, c); A_c = block(t, c)
-            if exact_res[d.idx] !== nothing
-                kind, Ue, _, Vhe = exact_res[d.idx]
-                if kind === :gpu && _is_prefix_range(keep)
-                    kb = length(keep); copyto!(U_c, view(Ue, :, 1:kb)); copyto!(Vh_c, view(Vhe, 1:kb, :))
+            TensorKit._with_blockviews(c, (), out_U, out_Vh, t) do _, (U_c, Vh_c, A_c)
+                if exact_res[d.idx] !== nothing
+                    kind, Ue, _, Vhe = exact_res[d.idx]
+                    if kind === :gpu && _is_prefix_range(keep)
+                        kb = length(keep); copyto!(U_c, view(Ue, :, 1:kb)); copyto!(Vh_c, view(Vhe, 1:kb, :))
+                    else
+                        copyto!(U_c, Ue[:, keep]); copyto!(Vh_c, Vhe[keep, :])
+                    end
+                elseif d.minmn == 1
+                    _gpu_rank1_fill!(U_c, Vh_c, A_c, s_kept[1])
+                elseif eig_meta[d.idx][1] === :f64
+                    _, eig_arr, bi, d_pad, left_side, A64_c, s64_b = eig_meta[d.idx]
+                    _recover_gram_block_f64!(U_c, Vh_c, A64_c, eig_arr, bi, d_pad, keep, s64_b, left_side, f64_sc)
                 else
-                    copyto!(U_c, Ue[:, keep]); copyto!(Vh_c, Vhe[keep, :])
+                    eig_arr, bi, d_pad, left_side = eig_meta[d.idx]
+                    _recover_gram_block!(U_c, Vh_c, A_c, eig_arr, bi, d_pad, keep, s_kept, left_side)
                 end
-            elseif d.minmn == 1
-                _gpu_rank1_fill!(U_c, Vh_c, A_c, s_kept[1])
-            elseif eig_meta[d.idx][1] === :f64
-                _, eig_arr, bi, d_pad, left_side, A64_c, s64_b = eig_meta[d.idx]
-                _recover_gram_block_f64!(U_c, Vh_c, A64_c, eig_arr, bi, d_pad, keep, s64_b, left_side, f64_sc)
-            else
-                eig_arr, bi, d_pad, left_side = eig_meta[d.idx]
-                _recover_gram_block!(U_c, Vh_c, A_c, eig_arr, bi, d_pad, keep, s_kept, left_side)
             end
         end
         isempty(h_S_out) || copyto!(out_S.data, 1, h_S_out, 1, length(h_S_out))

@@ -274,8 +274,12 @@ function rmul_rho_inv_regularized(Δ::GrassmannTangent, C; rtol = eps(real(scala
 end
 
 function pinv_tikhonov!!(S::DiagonalTensorMap{<:Real}; rtol = zero(scalartype(S)))
-    δ² = (rtol * maximum(maximum ∘ last, blocks(S); init = zero(scalartype(S))))^2
-    for (_, b) in blocks(S)
+    smax = zero(scalartype(S))
+    TensorKit._foreachblock(S) do _, (b,)
+        isempty(b.diag) || (smax = max(smax, maximum(b.diag)))
+    end
+    δ² = (rtol * smax)^2
+    TensorKit._foreachblock(S) do _, (b,)
         b.diag .= inv.(b.diag .^ 2 .+ δ²)
     end
     return S

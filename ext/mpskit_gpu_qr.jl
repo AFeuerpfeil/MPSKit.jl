@@ -702,7 +702,12 @@ function _tiered_orth_impl!(t::TensorMap{T, S, N₁, N₂, <:CuVector{T}}, out, 
     isempty(large_idxs) && return F1, F2
     need_chol = alg.use_cholesky_qr2 && any(i -> let d = descs[i]; IS_LQ ? d.m <= d.n : d.m >= d.n; end, large_idxs)
     if !need_chol
-        for i in large_idxs; c = sectors[i]; _fallback_orth_block!(block(F1, c), block(F2, c), block(t, c), alg, Val(IS_LQ)); end
+        for i in large_idxs
+            c = sectors[i]
+            TensorKit._with_blockviews(c, (), F1, F2, t) do _, (F1_c, F2_c, A_c)
+                _fallback_orth_block!(F1_c, F2_c, A_c, alg, Val(IS_LQ))
+            end
+        end
         return F1, F2
     end
     dev_id = _gemm_device_id(t.data)
@@ -714,16 +719,18 @@ function _tiered_orth_impl!(t::TensorMap{T, S, N₁, N₂, <:CuVector{T}}, out, 
     qr_sc = _checkout_qr_scratch(_memory_type(t.data))
     try
         for i in large_idxs
-            c = sectors[i]; A_c, F1_c, F2_c = block(t, c), block(F1, c), block(F2, c)
-            ok = if use_f64_chol
-                _gpu_cholqr_block_f64!(F1_c, F2_c, A_c, qr_sc, Val(IS_LQ))
-            elseif prefer_f32_chol
-                _gpu_cholqr_block_native!(F1_c, F2_c, A_c, qr_sc, cond_tol, skip_pass2_tol, Val(IS_LQ)) ||
+            c = sectors[i]
+            TensorKit._with_blockviews(c, (), t, F1, F2) do _, (A_c, F1_c, F2_c)
+                ok = if use_f64_chol
                     _gpu_cholqr_block_f64!(F1_c, F2_c, A_c, qr_sc, Val(IS_LQ))
-            else
-                _gpu_cholqr_block_native!(F1_c, F2_c, A_c, qr_sc, cond_tol, skip_pass2_tol, Val(IS_LQ))
+                elseif prefer_f32_chol
+                    _gpu_cholqr_block_native!(F1_c, F2_c, A_c, qr_sc, cond_tol, skip_pass2_tol, Val(IS_LQ)) ||
+                        _gpu_cholqr_block_f64!(F1_c, F2_c, A_c, qr_sc, Val(IS_LQ))
+                else
+                    _gpu_cholqr_block_native!(F1_c, F2_c, A_c, qr_sc, cond_tol, skip_pass2_tol, Val(IS_LQ))
+                end
+                ok || _fallback_orth_block!(F1_c, F2_c, A_c, alg, Val(IS_LQ))
             end
-            ok || _fallback_orth_block!(F1_c, F2_c, A_c, alg, Val(IS_LQ))
         end
     finally
         _checkin_qr_scratch!(qr_sc)

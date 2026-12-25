@@ -118,7 +118,7 @@ function range_sketch(::Type{T}, Vpert, Vavail, alg::SVD3SExpand) where {T}
     # an isometry `Vpert_c ← Vℓ_c` shrinks the singular values in sector `c` by about
     # `sqrt(dim(Vℓ, c) / dim(Vpert, c))`, which differs between sectors; undo this so that the
     # global selection by singular value compares like with like
-    for (c, b) in blocks(Ω)
+    TensorKit._foreachblock(Ω) do c, (b,)
         scale!(b, sqrt(dim(Vpert, c) / dim(Vℓ, c)))
     end
     return Ω

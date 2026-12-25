@@ -139,16 +139,28 @@ end
 
 function _cast_host_tensor(t::AbstractTensorMap, ::Type{Tnew}) where {Tnew <: Number}
     dst = similar(t, Vector{Tnew}, space(t))
-    for (c, b) in blocks(t)
-        copy!(block(dst, c), b)
+    rel_dst = TensorKit._blockview_releasable(dst)
+    TensorKit._foreachblock(t) do c, (b,)
+        bd = TensorKit._blockview(dst, c)
+        try
+            copy!(bd, b)
+        finally
+            rel_dst && TensorKit._release_blockview!(bd)
+        end
     end
     return dst
 end
 
 _copy_tensor_cast!(dst::TensorMap, src::TensorMap) = (copyto!(dst.data, src.data); dst)
 function _copy_tensor_cast!(dst::AbstractTensorMap, src::AbstractTensorMap)
-    for (c, b) in blocks(src)
-        copy!(block(dst, c), b)
+    rel_dst = TensorKit._blockview_releasable(dst)
+    TensorKit._foreachblock(src) do c, (b,)
+        bd = TensorKit._blockview(dst, c)
+        try
+            copy!(bd, b)
+        finally
+            rel_dst && TensorKit._release_blockview!(bd)
+        end
     end
     return dst
 end

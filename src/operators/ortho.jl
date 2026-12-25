@@ -304,9 +304,14 @@ function _split_unit(V::SumSpace, unit, ::Type{A}) where {A}
     T = scalartype(A)
     TT = tensormaptype(spacetype(X), 1, 1, A)
     Π₁ = TT(undef, unit ← X)
-    copyto!(block(Π₁, c₀), [one(T) zeros(T, 1, blockdim(X, c₀) - 1)])
+    b₁ = TensorKit._blockview(Π₁, c₀)
+    try
+        copyto!(b₁, [one(T) zeros(T, 1, blockdim(X, c₀) - 1)])
+    finally
+        TensorKit._blockview_releasable(Π₁) && TensorKit._release_blockview!(b₁)
+    end
     Π₂ = TT(undef, rest ← X)
-    for (c, b) in blocks(Π₂)
+    TensorKit._foreachblock(Π₂) do c, (b,)
         Id = Matrix{T}(LinearAlgebra.I, size(b, 1), size(b, 1))
         copyto!(b, c == c₀ ? [zeros(T, size(b, 1)) Id] : Id)
     end

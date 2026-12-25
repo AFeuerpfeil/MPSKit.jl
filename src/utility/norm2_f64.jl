@@ -12,7 +12,7 @@ function _tensor_norm2_f64(t::TensorMap)
     TensorKit.InnerProductStyle(spacetype(t)) === TensorKit.EuclideanInnerProduct() ||
         return Float64(LinearAlgebra.norm(t))^2
     acc = 0.0
-    for (c, b) in blocks(t)
+    TensorKit._foreachblock(t) do c, (b,)
         acc += Float64(dim(c)) * _block_norm2_f64(b)
     end
     return acc

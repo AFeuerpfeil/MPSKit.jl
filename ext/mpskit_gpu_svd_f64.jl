@@ -894,13 +894,18 @@ function _run_tier2_gram_f64!(
 
     A64_list = Dict{Int, CuMatrix{T64}}()
     for i in tier2
-        d = descs[i]; A_c = block(t, sectors[i])
-        A64 = sc !== nothing ?
-            TensorOperations.tensoralloc(CuMatrix{T64}, (d.m, d.n), Val(true), sc.persist_alloc) :
-            CuMatrix{T64}(undef, d.m, d.n)
-        push!(tmp_allocs, A64)
-        T === T64 ? copyto!(A64, A_c) : @cuda threads = 256 blocks = cld(d.len, 256) _cast_mat_kernel!(A64, A_c, Int32(d.m), Int32(d.n))
-        A64_list[i] = A64
+        d = descs[i]
+        A_c = TensorKit._blockview(t, sectors[i])
+        try
+            A64 = sc !== nothing ?
+                TensorOperations.tensoralloc(CuMatrix{T64}, (d.m, d.n), Val(true), sc.persist_alloc) :
+                CuMatrix{T64}(undef, d.m, d.n)
+            push!(tmp_allocs, A64)
+            T === T64 ? copyto!(A64, A_c) : @cuda threads = 256 blocks = cld(d.len, 256) _cast_mat_kernel!(A64, A_c, Int32(d.m), Int32(d.n))
+            A64_list[i] = A64
+        finally
+            TensorKit._blockview_releasable(t) && TensorKit._release_blockview!(A_c)
+        end
     end
 
     if tot_w > 0

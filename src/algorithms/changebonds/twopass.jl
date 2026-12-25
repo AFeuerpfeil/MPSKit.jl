@@ -13,12 +13,22 @@ function _init_sketched_C0(C_old::MPSBondTensor, V::ElementarySpace)
     C₀ = similar(C_old, V ← V)
     id!(C₀)
     scale!(C₀, eps(real(scalartype(C_old)))^(3 / 4))
+    rel_new = TensorKit._blockview_releasable(C₀)
+    rel_old = TensorKit._blockview_releasable(C_old)
     for c in intersect(blocksectors(C₀), blocksectors(C_old))
-        b_new = block(C₀, c)
-        b_old = block(C_old, c)
-        m = min(size(b_new, 1), size(b_old, 1))
-        n = min(size(b_new, 2), size(b_old, 2))
-        b_new[1:m, 1:n] .= @view b_old[1:m, 1:n]
+        b_new = TensorKit._blockview(C₀, c)
+        try
+            b_old = TensorKit._blockview(C_old, c)
+            try
+                m = min(size(b_new, 1), size(b_old, 1))
+                n = min(size(b_new, 2), size(b_old, 2))
+                b_new[1:m, 1:n] .= @view b_old[1:m, 1:n]
+            finally
+                rel_old && TensorKit._release_blockview!(b_old)
+            end
+        finally
+            rel_new && TensorKit._release_blockview!(b_new)
+        end
     end
     return normalize!(C₀)
 end

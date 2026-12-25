@@ -108,11 +108,23 @@ function bond_change(C_old::AbstractTensorMap, C_new::AbstractTensorMap)
     # the isometry onto a subspace selects the leading rows and columns of every block
     V = infimum(V_old, V_new)
     ϵ² = zero(real(scalartype(C_new)))
+    rel_old = TensorKit._blockview_releasable(C_old)
+    rel_new = TensorKit._blockview_releasable(C_new)
     for c in sectors(V)
         d = dim(V, c)
-        b_old = view(block(C_old, c), 1:d, 1:d)
-        b_new = view(block(C_new, c), 1:d, 1:d)
-        ϵ² += dim(c) * norm(b_new - b_old)^2
+        b_old_full = TensorKit._blockview(C_old, c)
+        try
+            b_new_full = TensorKit._blockview(C_new, c)
+            try
+                b_old = view(b_old_full, 1:d, 1:d)
+                b_new = view(b_new_full, 1:d, 1:d)
+                ϵ² += dim(c) * norm(b_new - b_old)^2
+            finally
+                rel_new && TensorKit._release_blockview!(b_new_full)
+            end
+        finally
+            rel_old && TensorKit._release_blockview!(b_old_full)
+        end
     end
     return sqrt(ϵ²)
 end
@@ -201,7 +213,7 @@ function fill_data!(a::TensorMap, dfun)
 end
 
 function _fill_data_storage!(::Any, a::TensorMap, dfun)
-    for (k, v) in blocks(a)
+    TensorKit._foreachblock(a) do _, (v,)
         map!(x -> dfun(typeof(x)), v, v)
     end
 
@@ -323,15 +335,19 @@ function matrix_contract!(
     pB = transpose ? ((2,), (1,)) : ((1,), (2,))
     pAB = TensorKit._canonicalize(TT.insertafter(ntuple(identity, N - 1), i - 1, (N,)), C)
 
-    Bblocks = blocks(B)
+    rel_B = TensorKit._blockview_releasable(B)
     for ((f₁, f₂), c) in subblocks(C)
         uncoupled_i = i <= N₁ ? f₁.uncoupled[i] : f₂.uncoupled[i - N₁]
         transpose && (uncoupled_i = dual(uncoupled_i))
         if TensorKit.hasblock(B, uncoupled_i)
             a = A[f₁, f₂]
-            b_blk = Bblocks[uncoupled_i]
-            b = B isa TensorMap ? TensorKit.StridedView(b_blk) : b_blk
-            TensorOperations.tensorcontract!(c, a, pA, false, b, pB, false, pAB, α, β, backend, allocator)
+            b_blk = TensorKit._blockview(B, uncoupled_i)
+            try
+                b = B isa TensorMap ? TensorKit.StridedView(b_blk) : b_blk
+                TensorOperations.tensorcontract!(c, a, pA, false, b, pB, false, pAB, α, β, backend, allocator)
+            finally
+                rel_B && TensorKit._release_blockview!(b_blk)
+            end
         else
             scale!(c, β)
         end
@@ -377,7 +393,7 @@ function mul_front!(
 
     cp = allocator_checkpoint!(allocator)
 
-    Ablocks = blocks(A)
+    rel_A = TensorKit._blockview_releasable(A)
     Bstructure = TensorKit.subblockstructure(space(B))
     is_gemm_candidate = numout(B) == 2 && numin(B) == 1 &&
         A isa TensorMap && B isa TensorMap && C isa TensorMap &&
@@ -392,32 +408,42 @@ function mul_front!(
     for ((f₁, f₂), c) in subblocks(C)
         # fetch A block
         u = first(f₁.uncoupled)
-        a = Ablocks[u]
-        isempty(a) && (scale!(c, β); continue)
+        a = TensorKit._blockview(A, u)
+        try
+            if isempty(a)
+                scale!(c, β)
+                continue
+            end
 
-        # fetch B block via token lookup to avoid rebuilding `subblockstructure`
-        found, token = TensorKit.gettoken(Bstructure, (f₁, f₂))
-        found || (scale!(c, β); continue)
-        szB, strB, offB = TensorKit.gettokenvalue(Bstructure, token)
+            # fetch B block via token lookup to avoid rebuilding `subblockstructure`
+            found, token = TensorKit.gettoken(Bstructure, (f₁, f₂))
+            if !found
+                scale!(c, β)
+                continue
+            end
+            szB, strB, offB = TensorKit.gettokenvalue(Bstructure, token)
 
-        if is_gemm_candidate && c.op === identity &&
-                _is_contiguous_2to1(szB, strB) && _is_contiguous_2to1(c.size, c.strides)
-            m, k = size(a)
-            (szB[1] == k && c.size == (m, szB[2], szB[3])) || throw(SpaceMismatch())
-            n = szB[2] * szB[3]
-            c_mat = reshape(view(c.parent, (c.offset + 1):(c.offset + m * n)), m, n)
-            b_mat = reshape(view(B.data, (offB + 1):(offB + k * n)), k, n)
-            _mat_mul!(c_mat, a, b_mat, α_blas, β_blas, backend)
-        else
-            a_view = A isa TensorMap ? TensorKit.StridedView(a) : a
-            b = B isa TensorMap ? TensorKit.StridedView(B.data, szB, strB, offB) : B[f₁, f₂]
-            tensorcontract!(
-                c,
-                a_view, pA, false,
-                b, pB, false,
-                pAB,
-                α, β, backend, allocator
-            )
+            if is_gemm_candidate && c.op === identity &&
+                    _is_contiguous_2to1(szB, strB) && _is_contiguous_2to1(c.size, c.strides)
+                m, k = size(a)
+                (szB[1] == k && c.size == (m, szB[2], szB[3])) || throw(SpaceMismatch())
+                n = szB[2] * szB[3]
+                c_mat = reshape(view(c.parent, (c.offset + 1):(c.offset + m * n)), m, n)
+                b_mat = reshape(view(B.data, (offB + 1):(offB + k * n)), k, n)
+                _mat_mul!(c_mat, a, b_mat, α_blas, β_blas, backend)
+            else
+                a_view = A isa TensorMap ? TensorKit.StridedView(a) : a
+                b = B isa TensorMap ? TensorKit.StridedView(B.data, szB, strB, offB) : B[f₁, f₂]
+                tensorcontract!(
+                    c,
+                    a_view, pA, false,
+                    b, pB, false,
+                    pAB,
+                    α, β, backend, allocator
+                )
+            end
+        finally
+            rel_A && TensorKit._release_blockview!(a)
         end
     end
     allocator_reset!(allocator, cp)
@@ -456,31 +482,41 @@ function mul_tail!(
     pAB = (ntuple(identity, N₁), (N, ntuple(i -> i + N₁, N₂ - 1)...))
 
     Astructure = TensorKit.subblockstructure(space(A))
-    Bblocks = blocks(B)
+    rel_B = TensorKit._blockview_releasable(B)
     for ((f₁, f₂), c) in subblocks(C)
         # fetch B block
         u = first(f₂.uncoupled)
-        b = Bblocks[u]
-        isempty(b) && (scale!(c, β); continue)
+        b = TensorKit._blockview(B, u)
+        try
+            if isempty(b)
+                scale!(c, β)
+                continue
+            end
 
-        # fetch A block via token lookup to avoid rebuilding `subblockstructure`
-        found, token = TensorKit.gettoken(Astructure, (f₁, f₂))
-        found || (scale!(c, β); continue)
-        a = if A isa TensorMap
-            szA, strA, offA = TensorKit.gettokenvalue(Astructure, token)
-            TensorKit.StridedView(A.data, szA, strA, offA)
-        else
-            A[f₁, f₂]
+            # fetch A block via token lookup to avoid rebuilding `subblockstructure`
+            found, token = TensorKit.gettoken(Astructure, (f₁, f₂))
+            if !found
+                scale!(c, β)
+                continue
+            end
+            a = if A isa TensorMap
+                szA, strA, offA = TensorKit.gettokenvalue(Astructure, token)
+                TensorKit.StridedView(A.data, szA, strA, offA)
+            else
+                A[f₁, f₂]
+            end
+
+            b_view = B isa TensorMap ? TensorKit.StridedView(b) : b
+            tensorcontract!(
+                c,
+                a, pA, false,
+                b_view, pB, false,
+                pAB,
+                α, β, backend, allocator
+            )
+        finally
+            rel_B && TensorKit._release_blockview!(b)
         end
-
-        b_view = B isa TensorMap ? TensorKit.StridedView(b) : b
-        tensorcontract!(
-            c,
-            a, pA, false,
-            b_view, pB, false,
-            pAB,
-            α, β, backend, allocator
-        )
     end
 
     allocator_reset!(allocator, cp)
