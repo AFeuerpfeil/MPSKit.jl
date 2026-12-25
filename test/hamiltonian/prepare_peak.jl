@@ -32,7 +32,7 @@ using Random
         W
     end
     H = InfiniteMPOHamiltonian(Ws)
-    ψ = InfiniteMPS(fill(P, 2), fill(V, 2); T = ComplexF64)
+    ψ = InfiniteMPS(randn, ComplexF64, fill(P, 2), fill(V, 2))
     envs = environments(ψ, H, ψ; krylovdim = 8)
 
     # Rank-6: prepare_operator_right(::Val{1}, GR_single_block, ...) reuses underlying block without copying
