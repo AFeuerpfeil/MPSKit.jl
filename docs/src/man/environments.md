@@ -139,7 +139,10 @@ or direct `GLs`/`GRs` indexing are valid only until the next mutating operation 
 environments object (`recalculate!`, `leftenv`/`rightenv` after a state change, `changebonds!`, or
 `release_environments!`). Replacing a slot via `setslot!`/`update_slot!` writes in place when
 compatible or eagerly frees the unaliased previous GPU tensor to avoid holding two environment sets
-in VRAM at once. Copy a returned tensor explicitly if it must outlive a subsequent mutation, or
+in VRAM at once. Likewise, `InfiniteEnvironments(GLs, GRs, ::MemoryStorage)` takes ownership of the
+device tensors passed to the constructor on device-backed states (they may be overwritten in place
+or eagerly freed on subsequent mutations or `release_environments!`). Copy a returned or supplied
+tensor explicitly if it must outlive a subsequent mutation, or
 set `MPSKIT_ENV_EAGER_FREE=false` (preference `"env_eager_free"`) to revert to plain rebinding.
 CPU `MemoryStorage` never frees or mutates replaced slots in place.
 - Runtime setter / getter: `MPSKit.Defaults.set_krylov_basis_storage!(true)` and

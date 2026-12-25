@@ -65,8 +65,7 @@ When releasing a new version, move the "Unreleased" changes to a new version sec
   owned sweep boundaries while preserving refcounted live views.
 - `MultilineEnvironments` (both 4- and 5-arg) and `MultipleEnvironments` `recalculate!` pre-release
   mismatched environments on device/disk storage before allocating; `MultilineEnvironments` uses
-  `tforeach` with `_env_scheduler`. `VOMPS` skips the redundant `iter = 0` `recalculate!` when
-  environments are freshly constructed, `variance(::InfiniteQP)` reuses `environment_storage(envs)`
+  `tforeach` with `_env_scheduler`. `variance(::InfiniteQP)` reuses `environment_storage(envs)`
   and releases `rescaled_envs`, and `time_evolve` releases owned real environments after
   real-to-complex promotion.
 - Changed default `pool_slots` on `MPSKit.HostStagedBasisSpec` from `8` to `2` (sufficient for all
