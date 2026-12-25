@@ -70,8 +70,9 @@ function environments(
     )
     # `backend` and `scheduler` are named explicitly so that they are not swept into
     # `environment_alg`'s keyword arguments, which describe the linear solver. Same
-    # convention as `recalculate!`.
-    alg = resolve_environment_solver(DefaultAlgorithm(; kwargs...), exci, operator, above; storage)
+    # convention as `recalculate!`. Pass `DefaultAlgorithm` through so the inner overload
+    # calls `resolve_environment_solver` exactly once (preserving explicit `basis` specs).
+    alg = DefaultAlgorithm(; kwargs...)
     return environments(exci, operator, above, alg; lenvs, renvs, backend, scheduler, storage)
 end
 
@@ -144,8 +145,8 @@ function left_qp_sweep(
     GBL, step = _left_sweep(exci, H, lenvs, solver, GBL₀; backend, allocator)
     isnothing(left) && return GBL, step
     (; slots, storage) = left
-    stored_step(GBL, pos) = setslot!(storage, slots, pos + 1, step(GBL, pos))
-    return setslot!(storage, slots, 1, GBL), stored_step
+    stored_step(GBL, pos) = _setslot_free_old!(storage, slots, pos + 1, step(GBL, pos))
+    return _setslot_free_old!(storage, slots, 1, GBL), stored_step
 end
 
 _half_allocator(exci, ::Nothing, half) = default_allocator(exci.left_gs, SerialScheduler())
@@ -195,6 +196,31 @@ function regularize_GBR!(GBR, exci::InfiniteQP, ids, pos::Int)
     return GBR
 end
 
+# Free a temporary residual tensor inside `KrylovKit.ConvergenceInfo` once its norm has been checked.
+@inline function _free_convhist_residual!(convhist, protected...)
+    (isnothing(convhist) || !hasproperty(convhist, :residual)) && return nothing
+    r = getproperty(convhist, :residual)
+    isnothing(r) && return nothing
+    _free_non_aliasing_gpu_tensor!(r, protected...)
+    return nothing
+end
+
+# Store `x` in `slots[idx]` and free `x` when the storage copied/staged it instead of storing `x`
+# (and it does not alias `stored` or `keep`). For `MemoryStorage`, `slots[idx]` becomes `x` itself,
+# so the *previous* slot tensor (when non-aliasing with `stored` and `keep`) is freed instead.
+function _setslot_free_old!(storage::EnvironmentStorage, slots, idx, x; free_x::Bool = true, keep = nothing)
+    old = storage isa MemoryStorage ? (@inbounds slots[idx]) : nothing
+    stored = setslot!(storage, slots, idx, x)
+    if storage isa MemoryStorage
+        if !isnothing(old)
+            _free_non_aliasing_gpu_tensor!(old, stored, keep)
+        end
+    elseif free_x
+        _free_non_aliasing_gpu_tensor!(x, stored, keep)
+    end
+    return stored
+end
+
 # Shared canonical QP transfer steps (propagating env with β=Zero() + kicked-bond source with β=One())
 function _qp_alloc_out(ref, V, T_out)
     M = TensorKit.similarstoragetype(storagetype(ref), T_out)
@@ -214,9 +240,24 @@ function _qp_transfer_left(GBL, GL, O, A_prop, B, Ab, α; backend, allocator)
         transfer_left!(GBL′, GL, O, B, Ab, α, One(); backend, allocator)
         return GBL′
     end
-    GBL′ = GBL * TransferMatrix(A_prop, O, Ab; backend, allocator) * α
-    GBL′ += GL * TransferMatrix(B, O, Ab; backend, allocator) * α
-    return convert(typeof(GBL), GBL′)
+    t1 = GBL * TransferMatrix(A_prop, O, Ab; backend, allocator) * α
+    GBL′ = nothing
+    GBL′ = try
+        t2 = GL * TransferMatrix(B, O, Ab; backend, allocator) * α
+        try
+            GBL′ = t1 + t2
+        finally
+            _free_non_aliasing_gpu_tensor!(t2, GBL′)
+        end
+    finally
+        _free_non_aliasing_gpu_tensor!(t1, GBL′)
+    end
+    res = nothing
+    return try
+        res = convert(typeof(GBL), GBL′)
+    finally
+        _free_non_aliasing_gpu_tensor!(GBL′, res)
+    end
 end
 
 function _qp_transfer_right(GBR, GR, O, A_prop, B, Ab, α; backend, allocator)
@@ -232,9 +273,24 @@ function _qp_transfer_right(GBR, GR, O, A_prop, B, Ab, α; backend, allocator)
         transfer_right!(GBR′, GR, O, B, Ab, α, One(); backend, allocator)
         return GBR′
     end
-    GBR′ = TransferMatrix(A_prop, O, Ab; backend, allocator) * GBR * α
-    GBR′ += TransferMatrix(B, O, Ab; backend, allocator) * GR * α
-    return convert(typeof(GBR), GBR′)
+    t1 = TransferMatrix(A_prop, O, Ab; backend, allocator) * GBR * α
+    GBR′ = nothing
+    GBR′ = try
+        t2 = TransferMatrix(B, O, Ab; backend, allocator) * GR * α
+        try
+            GBR′ = t1 + t2
+        finally
+            _free_non_aliasing_gpu_tensor!(t2, GBR′)
+        end
+    finally
+        _free_non_aliasing_gpu_tensor!(t1, GBR′)
+    end
+    res = nothing
+    return try
+        res = convert(typeof(GBR), GBR′)
+    finally
+        _free_non_aliasing_gpu_tensor!(GBR′, res)
+    end
 end
 
 function _update_qp_right_slot!(
@@ -281,7 +337,7 @@ function _update_qp_right_slot!(
         end
     end
     GBR′ = _qp_transfer_right(GBR, GR, O, A_prop, B, Ab, α; backend, allocator)
-    return setslot!(storage, slots, dst_idx, GBR′)
+    return _setslot_free_old!(storage, slots, dst_idx, GBR′; keep = GBR)
 end
 
 function _with_qp_site(f::F, exci::QP, pos::Int, backend, allocator) where {F}
@@ -295,13 +351,22 @@ function _with_qp_site(f::F, exci::QP, pos::Int, backend, allocator) where {F}
     end
 end
 
+# Precondition for `HostEnvStorage`: `dst` returned by `getslot` is cache-resident and
+# `setslot!` writes through without racing concurrent threads (GPU sweeps run serially via
+# `_excitation_scheduler`).
 function _add_to_slot!(storage::EnvironmentStorage, slots, idx, delta)
     dst = getslot(storage, slots, idx, delta)
     if promote_type(scalartype(dst), scalartype(delta)) === scalartype(dst)
         add!(dst, delta)
         return storage isa HostEnvStorage ? setslot!(storage, slots, idx, dst) : dst
     end
-    return setslot!(storage, slots, idx, dst + delta)
+    sum_t = dst + delta
+    return try
+        _setslot_free_old!(storage, slots, idx, sum_t; keep = delta)
+    catch
+        _free_non_aliasing_gpu_tensor!(sum_t, dst, delta)
+        rethrow()
+    end
 end
 
 # The left environments are generated by a sweep: `_left_sweep` returns the environment on the
@@ -325,11 +390,20 @@ function _left_sweep(
         return regularize_GBL!(GBL′, exci, ids, pos)
     end
 
-    # push through unitcell to obtain the inhomogeneity
-    GBL = foldl(step, 1:length(exci); init = zerovector!(GBL₀))
-
-    # solve the fixed point equation
-    GBL₁ = left_excitation_transfer_system(GBL, H, exci; solver = alg, backend = backend_eff, allocator)
+    # push through unitcell to obtain the inhomogeneity (free intermediate step tensors on GPU)
+    GBL = zerovector!(GBL₀)
+    GBL₁ = nothing
+    GBL₁ = try
+        for pos in 1:length(exci)
+            GBL_next = step(GBL, pos)
+            _free_non_aliasing_gpu_tensor!(GBL, GBL_next)
+            GBL = GBL_next
+        end
+        # solve the fixed point equation
+        GBL₁ = left_excitation_transfer_system(GBL, H, exci; solver = alg, backend = backend_eff, allocator)
+    finally
+        _free_non_aliasing_gpu_tensor!(GBL, GBL₁)
+    end
 
     return GBL₁, step
 end
@@ -340,9 +414,20 @@ function compute_leftenvs!(
     )
     lBs = envs.leftBenvs
     GBL, step = _left_sweep(exci, H, envs.leftenvs, alg, allocate_GBL(exci, H, exci, 1); backend, allocator)
-    setslot!(envs.storage, lBs, 1, GBL)
+    try
+        _setslot_free_old!(envs.storage, lBs, 1, GBL)
+    catch
+        _free_non_aliasing_gpu_tensor!(GBL)
+        rethrow()
+    end
     for pos in 1:(length(exci) - 1)
-        setslot!(envs.storage, lBs, pos + 1, step(getslot(envs.storage, lBs, pos, exci), pos))
+        GBL_next = step(getslot(envs.storage, lBs, pos, exci), pos)
+        try
+            _setslot_free_old!(envs.storage, lBs, pos + 1, GBL_next)
+        catch
+            _free_non_aliasing_gpu_tensor!(GBL_next)
+            rethrow()
+        end
     end
     return envs
 end
@@ -374,25 +459,54 @@ function compute_rightenvs!(
     end
 
     # solve the fixed point equation
-    GBR = right_excitation_transfer_system(getslot(envs.storage, rBs, lastindex(rBs), exci), H, exci; solver = alg, backend = backend_eff, allocator)
-    setslot!(envs.storage, rBs, lastindex(rBs), GBR)
+    GBR_rhs = getslot(envs.storage, rBs, lastindex(rBs), exci)
+    GBR = right_excitation_transfer_system(GBR_rhs, H, exci; solver = alg, backend = backend_eff, allocator)
+    # Note: for `HostEnvStorage`, `GBR_rhs` is cache-resident (must not be freed directly);
+    # for `MemoryStorage`, `_setslot_free_old!` frees the overwritten `rBs[end]` tensor.
+    _setslot_free_old!(envs.storage, rBs, lastindex(rBs), GBR)
 
-    # push the solution through the unitcell
+    # push the solution through the unitcell.
+    # `owns_cur` is `false` for the initial cache-resident `getslot` tensor so we never hold an
+    # evictable `HostEnvStorage` slot reference across `_add_to_slot!` or free a cache slot.
     rB_cur = getslot(envs.storage, rBs, lastindex(rBs), exci)
-    for i in length(exci):-1:2
-        V = _transfer_right_space(space(rB_cur), H[i], AL[i], AR[i])
-        rB_next = if isnothing(V)
-            TransferMatrix(AL[i], H[i], AR[i]; backend = backend_eff, allocator) * rB_cur * phase
-        else
-            T_out = promote_type(_transfer_scalartype(rB_cur, H[i], AL[i], AR[i]), typeof(phase))
-            transfer_right!(
-                _qp_alloc_out(rB_cur, V, T_out), rB_cur, H[i], AL[i], AR[i], phase, Zero();
-                backend = backend_eff, allocator
-            )
+    owns_cur = false
+    try
+        for i in length(exci):-1:2
+            V = _transfer_right_space(space(rB_cur), H[i], AL[i], AR[i])
+            rB_next = if isnothing(V)
+                tm_out = TransferMatrix(AL[i], H[i], AR[i]; backend = backend_eff, allocator) * rB_cur
+                res = nothing
+                try
+                    res = tm_out * phase
+                finally
+                    _free_non_aliasing_gpu_tensor!(tm_out, res)
+                end
+            else
+                T_out = promote_type(_transfer_scalartype(rB_cur, H[i], AL[i], AR[i]), typeof(phase))
+                dst = _qp_alloc_out(rB_cur, V, T_out)
+                try
+                    transfer_right!(
+                        dst, rB_cur, H[i], AL[i], AR[i], phase, Zero();
+                        backend = backend_eff, allocator
+                    )
+                catch
+                    _free_non_aliasing_gpu_tensor!(dst)
+                    rethrow()
+                end
+            end
+            try
+                regularize_GBR!(rB_next, exci, ids, i)
+                _add_to_slot!(envs.storage, rBs, i - 1, rB_next)
+            catch
+                _free_non_aliasing_gpu_tensor!(rB_next)
+                rethrow()
+            end
+            owns_cur && _free_non_aliasing_gpu_tensor!(rB_cur, rB_next)
+            rB_cur = rB_next
+            owns_cur = true
         end
-        regularize_GBR!(rB_next, exci, ids, i)
-        _add_to_slot!(envs.storage, rBs, i - 1, rB_next)
-        rB_cur = rB_next
+    finally
+        owns_cur && _free_non_aliasing_gpu_tensor!(rB_cur)
     end
 
     return envs
@@ -414,9 +528,20 @@ function environments(
     lBs = envs.leftBenvs
 
     GBL, step = _left_sweep(exci, H, lenvs, nothing, allocate_GBL(exci, H, exci, 1); backend, allocator)
-    setslot!(envs.storage, lBs, 1, GBL)
+    try
+        _setslot_free_old!(envs.storage, lBs, 1, GBL)
+    catch
+        _free_non_aliasing_gpu_tensor!(GBL)
+        rethrow()
+    end
     for pos in 1:(length(exci) - 1)
-        setslot!(envs.storage, lBs, pos + 1, step(getslot(envs.storage, lBs, pos, exci), pos))
+        GBL_next = step(getslot(envs.storage, lBs, pos, exci), pos)
+        try
+            _setslot_free_old!(envs.storage, lBs, pos + 1, GBL_next)
+        catch
+            _free_non_aliasing_gpu_tensor!(GBL_next)
+            rethrow()
+        end
     end
 
     compute_rightenvs!(envs, exci, H, above, alg; backend, allocator)
@@ -512,25 +637,40 @@ function _left_sweep(
         end
     end
 
-    # push through unitcell to obtain the inhomogeneity
-    gbl = foldl(step, 1:length(exci); init = zerovector!(GBL₀))
+    # push through unitcell to obtain the inhomogeneity (free intermediate step tensors on GPU)
+    gbl = zerovector!(GBL₀)
+    sol = nothing
+    GBL₁ = try
+        for col in 1:length(exci)
+            gbl_next = step(gbl, col)
+            _free_non_aliasing_gpu_tensor!(gbl, gbl_next)
+            gbl = gbl_next
+        end
 
-    # solve the fixed point equation
-    T_RL = TransferMatrix(right_gs.AR, O, left_gs.AL; backend = backend_eff, allocator)
-    if istrivial(exci)
-        @plansor rvec[-1 -2; -3] := rightenv(lenvs, 0, left_gs)[-1 -2; 1] *
-            conj(left_gs.C[0][-3; 1])
-        @plansor lvec[-1 -2; -3] := leftenv(lenvs, 1, left_gs)[-1 -2; 1] *
-            left_gs.C[0][1; -3]
-        T_RL = regularize(T_RL, lvec, rvec)
+        # solve the fixed point equation
+        T_RL = TransferMatrix(right_gs.AR, O, left_gs.AL; backend = backend_eff, allocator)
+        if istrivial(exci)
+            @plansor rvec[-1 -2; -3] := rightenv(lenvs, 0, left_gs)[-1 -2; 1] *
+                conj(left_gs.C[0][-3; 1])
+            @plansor lvec[-1 -2; -3] := leftenv(lenvs, 1, left_gs)[-1 -2; 1] *
+                left_gs.C[0][1; -3]
+            T_RL = regularize(T_RL, lvec, rvec)
+        end
+
+        sol, convhist = linsolve(
+            flip(T_RL), gbl, gbl, alg, 1,
+            -cis(-length(exci) * exci.momentum) * prod(regularization)
+        )
+        try
+            convhist.converged == 0 &&
+                @warn "GBL failed to converge: normres = $(convhist.normres)"
+        finally
+            _free_convhist_residual!(convhist, sol, gbl)
+        end
+        sol
+    finally
+        _free_non_aliasing_gpu_tensor!(gbl, sol)
     end
-
-    GBL₁, convhist = linsolve(
-        flip(T_RL), gbl, gbl, alg, 1,
-        -cis(-length(exci) * exci.momentum) * prod(regularization)
-    )
-    convhist.converged == 0 &&
-        @warn "GBL failed to converge: normres = $(convhist.normres)"
 
     return GBL₁, step
 end
@@ -552,17 +692,15 @@ function compute_rightenvs!(
     # push through unitcell to obtain the inhomogeneity
     # GBR[i] lives on the right MPO bond of site i. Applying site i from the
     # right therefore produces an object in GBR[i - 1].
-    gbr = _zero_slot!(envs.storage, GBR, lastindex(GBR), exci)
+    _zero_slot!(envs.storage, GBR, lastindex(GBR), exci)
     for col in reverse(1:length(exci))
         GR = rightenv(renvs, col, right_gs; backend = backend_eff, allocator)
         α = regularization[col] * cis(exci.momentum)
-        gbr = let g = gbr
-            _with_qp_site(exci, col, backend_eff, allocator) do B
-                _update_qp_right_slot!(
-                    envs.storage, GBR, col - 1, g, GR, O[col], left_gs.AL[col], B, right_gs.AR[col], α;
-                    backend = backend_eff, allocator
-                )
-            end
+        _with_qp_site(exci, col, backend_eff, allocator) do B
+            _update_qp_right_slot!(
+                envs.storage, GBR, col - 1, getslot(envs.storage, GBR, col, exci), GR, O[col], left_gs.AL[col], B, right_gs.AR[col], α;
+                backend = backend_eff, allocator
+            )
         end
     end
 
@@ -576,30 +714,66 @@ function compute_rightenvs!(
         T_LR = regularize(T_LR, lvec, rvec)
     end
 
+    gbr = getslot(envs.storage, GBR, lastindex(GBR), exci)
     GBRₙ, convhist = linsolve(
         T_LR, gbr, gbr, alg, 1,
         -cis(length(exci) * exci.momentum) * prod(regularization)
     )
-    setslot!(envs.storage, GBR, lastindex(GBR), GBRₙ)
-    convhist.converged == 0 &&
-        @warn "GBR failed to converge: normres = $(convhist.normres)"
+    try
+        convhist.converged == 0 &&
+            @warn "GBR failed to converge: normres = $(convhist.normres)"
+    finally
+        _free_convhist_residual!(convhist, GBRₙ, gbr)
+    end
+    try
+        _setslot_free_old!(envs.storage, GBR, lastindex(GBR), GBRₙ)
+    catch
+        _free_non_aliasing_gpu_tensor!(GBRₙ, gbr)
+        rethrow()
+    end
 
-    # push the solution through the unitcell
+    # push the solution through the unitcell.
+    # `owns_cur` is `false` for the initial cache-resident `getslot` tensor so we never hold an
+    # evictable `HostEnvStorage` slot reference across `_add_to_slot!` or free a cache slot.
     right_cur = getslot(envs.storage, GBR, lastindex(GBR), exci)
-    for col in reverse(2:length(exci))
-        α = cis(exci.momentum) * regularization[col]
-        V = _transfer_right_space(space(right_cur), O[col], left_gs.AL[col], right_gs.AR[col])
-        right_next = if isnothing(V)
-            TransferMatrix(left_gs.AL[col], O[col], right_gs.AR[col]; backend = backend_eff, allocator) * right_cur * α
-        else
-            T_out = promote_type(_transfer_scalartype(right_cur, O[col], left_gs.AL[col], right_gs.AR[col]), typeof(α))
-            transfer_right!(
-                _qp_alloc_out(right_cur, V, T_out), right_cur, O[col], left_gs.AL[col], right_gs.AR[col], α, Zero();
-                backend = backend_eff, allocator
-            )
+    owns_cur = false
+    try
+        for col in reverse(2:length(exci))
+            α = cis(exci.momentum) * regularization[col]
+            V = _transfer_right_space(space(right_cur), O[col], left_gs.AL[col], right_gs.AR[col])
+            right_next = if isnothing(V)
+                tm_out = TransferMatrix(left_gs.AL[col], O[col], right_gs.AR[col]; backend = backend_eff, allocator) * right_cur
+                res = nothing
+                try
+                    res = tm_out * α
+                finally
+                    _free_non_aliasing_gpu_tensor!(tm_out, res)
+                end
+            else
+                T_out = promote_type(_transfer_scalartype(right_cur, O[col], left_gs.AL[col], right_gs.AR[col]), typeof(α))
+                dst = _qp_alloc_out(right_cur, V, T_out)
+                try
+                    transfer_right!(
+                        dst, right_cur, O[col], left_gs.AL[col], right_gs.AR[col], α, Zero();
+                        backend = backend_eff, allocator
+                    )
+                catch
+                    _free_non_aliasing_gpu_tensor!(dst)
+                    rethrow()
+                end
+            end
+            try
+                _add_to_slot!(envs.storage, GBR, col - 1, right_next)
+            catch
+                _free_non_aliasing_gpu_tensor!(right_next)
+                rethrow()
+            end
+            owns_cur && _free_non_aliasing_gpu_tensor!(right_cur, right_next)
+            right_cur = right_next
+            owns_cur = true
         end
-        _add_to_slot!(envs.storage, GBR, col - 1, right_next)
-        right_cur = right_next
+    finally
+        owns_cur && _free_non_aliasing_gpu_tensor!(right_cur)
     end
 
     return envs

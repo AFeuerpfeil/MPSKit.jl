@@ -405,6 +405,11 @@ which by default is the [`EnvironmentStorage`](@ref MPSKit.EnvironmentStorage) o
 environments `lenvs` and `renvs`: [`DiskStorage`](@ref) if these are, and the heap otherwise.
 Applying it repeatedly refreshes the environments in place and compacts them, so that the disk
 space does not grow with the number of applications.
+
+For `HostEnvStorage` / device-backed environments, tensors returned by `getslot` are borrowed
+views valid only until the next slot mutation or cache eviction; callers must not hold them across
+`setslot!` / `_add_to_slot!` calls, and device sweeps execute serially via `_excitation_scheduler`
+so no concurrent reader observes an evicted or freed slot.
 """
 struct EffectiveExcitationHamiltonian{TO, TGL, TGR, E, S <: EnvironmentStorage}
     operator::TO
@@ -521,15 +526,17 @@ function _excitation_sweep(
         end
     end
     if scheduler isa SerialScheduler
-        for site in 1:length(ϕ)
-            apply(site, GBL)
-            if site < length(ϕ)
-                GBL_old = GBL
-                GBL = step(GBL_old, site)
-                free_gbl && GBL !== GBL_old && _free_temp_gpu_tensor!(GBL_old)
-            elseif free_gbl
-                _free_temp_gpu_tensor!(GBL)
+        try
+            for site in 1:length(ϕ)
+                apply(site, GBL)
+                if site < length(ϕ)
+                    GBL_old = GBL
+                    GBL = step(GBL_old, site)
+                    free_gbl && _free_non_aliasing_gpu_tensor!(GBL_old, GBL)
+                end
             end
+        finally
+            free_gbl && _free_non_aliasing_gpu_tensor!(GBL)
         end
     else
         # no more sites than there are threads are in flight, which also bounds how many
@@ -1088,7 +1095,7 @@ function _effective_excitation_local_apply(
     if out_allocator isa BufferAllocator
         dst = TensorOperations.tensoralloc(typeof(T), space(T), Val(true), out_allocator)
         _scale_tensor!(dst, T, inv(E))
-        _free_temp_gpu_tensor!(T)
+        _free_non_aliasing_gpu_tensor!(T, dst)
         return dst
     end
     return scale!(T, inv(E))
