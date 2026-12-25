@@ -246,6 +246,14 @@ function _empty_envs_like(envs::LazyLincoCache)
     return LazyLincoCache(envs.operator, map(_empty_envs_like, envs.envs))
 end
 
+@inline function _check_reuse_inplace_supported(envs)
+    envs isa LazyLincoCache && throw(ArgumentError(
+        "`envs_policy = :reuse_inplace` is not supported for `LazyLincoCache` because " *
+        "`recalculate!` is not defined for it; use `envs_policy = :build` or `:none`."
+    ))
+    return nothing
+end
+
 function _finish_changebonds_envs(
         newψ, H, envs, envs_policy::Symbol;
         backend = nothing, invalidate_on_none::Bool = false
@@ -261,10 +269,7 @@ function _finish_changebonds_envs(
             return _empty_envs_like(envs)
         end
     elseif envs_policy === :reuse_inplace && !isnothing(envs)
-        envs isa LazyLincoCache && throw(ArgumentError(
-            "`envs_policy = :reuse_inplace` is not supported for `LazyLincoCache` because " *
-            "`recalculate!` is not defined for it; use `envs_policy = :build` or `:none`."
-        ))
+        _check_reuse_inplace_supported(envs)
         _release_changebonds_envs!(envs)
         return isnothing(backend) ?
             recalculate!(envs, newψ, H, newψ, DefaultAlgorithm()) :

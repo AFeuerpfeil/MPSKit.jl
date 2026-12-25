@@ -151,6 +151,7 @@ function _vumpssvd_n(
 
             if loc < L
                 if owns_cur_envs || mutate_envs_inplace
+                    cur_envs === envs && _check_reuse_inplace_supported(cur_envs)
                     cur_envs === envs && (envs_mutated = true)
                     cur_envs = _finish_changebonds_envs(
                         state, H, cur_envs, :reuse_inplace; alg.backend

@@ -875,6 +875,31 @@ struct _M12BoomTrunc <: MPSKit.TruncationStrategy end
         ψ_uri, envs_uri_out = changebonds(ψ₀, H, SVD3SExpand(; add_rank = 2) & SvdCut(; trunc = truncrank(5)), envs_uri; envs_policy = :reuse_inplace)
         @test envs_uri_out === envs_uri && ψ_uri !== ψ₀
         @test sum(expectation_value(ψ_uri, H, envs_uri_out)) ≈ sum(expectation_value(ψ_uri, H)) atol = 1.0e-8
+
+        # 4-arg changebonds with :none when alg2 uses envs leaves caller envs untouched
+        ψ_un2, envs_un2 = changebonds(ψ₀, H, OptimalExpand(; trunc = truncrank(1)) & OptimalExpand(; trunc = truncrank(1)), envs₀; envs_policy = :none)
+        @test isempty(envs_un2.GLs) && envs_un2 !== envs₀ && sum(expectation_value(ψ₀, H, envs₀)) ≈ E₀ atol = 1.0e-12
+
+        # changebonds! with envs_policy = :build must NOT mutate caller envs (both alg2 orderings)
+        for alg in (
+                OptimalExpand(; trunc = truncrank(2)) & SvdCut(; trunc = truncrank(4)),
+                SvdCut(; trunc = truncrank(3)) & OptimalExpand(; trunc = truncrank(2)),
+            )
+            ψ_ub = copy(ψ₀)
+            ψ_ubr, envs_ub = changebonds!(ψ_ub, H, alg, envs₀; envs_policy = :build)
+            @test ψ_ubr === ψ_ub && envs_ub !== envs₀
+            @test sum(expectation_value(ψ₀, H, envs₀)) ≈ E₀ atol = 1.0e-12
+            @test sum(expectation_value(ψ_ub, H, envs_ub)) ≈ sum(expectation_value(ψ_ub, H)) atol = 1.0e-10
+        end
+
+        # Nested UnionAlg (3-arg and 4-arg): _changebonds_uses_envs recurses into both branches
+        nested = (SvdCut(; trunc = truncrank(3)) & OptimalExpand(; trunc = truncrank(2))) & SvdCut(; trunc = truncrank(4))
+        @test MPSKit._changebonds_uses_envs(nested)
+        ψ_n3, envs_n3 = changebonds(ψ₀, H, nested)
+        @test sum(expectation_value(ψ_n3, H, envs_n3)) ≈ sum(expectation_value(ψ_n3, H)) atol = 1.0e-10
+        ψ_n4, envs_n4 = changebonds(ψ₀, H, nested, envs₀)
+        @test envs_n4 !== envs₀ && sum(expectation_value(ψ₀, H, envs₀)) ≈ E₀ atol = 1.0e-12
+        @test sum(expectation_value(ψ_n4, H, envs_n4)) ≈ sum(expectation_value(ψ_n4, H)) atol = 1.0e-10
     end
 
     @testset "HostEnvStorage, DiskStorage, LazyLincoCache & exception safety" begin

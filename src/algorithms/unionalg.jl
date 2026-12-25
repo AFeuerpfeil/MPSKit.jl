@@ -21,7 +21,8 @@ end
 
 Base.:&(alg1::Algorithm, alg2::Algorithm) = UnionAlg(alg1, alg2)
 
-_changebonds_uses_envs(alg::UnionAlg) = _changebonds_uses_envs(alg.alg1)
+_changebonds_uses_envs(alg::UnionAlg) =
+    _changebonds_uses_envs(alg.alg1) || _changebonds_uses_envs(alg.alg2)
 
 function changebonds(state, alg::UnionAlg)
     state = changebonds(state, alg.alg1)
@@ -51,7 +52,9 @@ function changebonds(
     state1, envs1 = changebonds(state, H, alg.alg1, envs; envs_policy = p1)
     p2 = envs_policy === :build ? :reuse_inplace : envs_policy
     return try
-        changebonds(state1, H, alg.alg2, envs1; envs_policy = p2)
+        state2, envs2 = changebonds(state1, H, alg.alg2, envs1; envs_policy = p2)
+        envs1 !== envs && envs1 !== envs2 && _release_changebonds_envs!(envs1)
+        state2, envs2
     catch
         envs1 !== envs && _release_changebonds_envs!(envs1)
         rethrow()
@@ -81,6 +84,30 @@ function changebonds!(
         envs_policy::Symbol = :reuse_inplace
     )
     _validate_envs_policy(envs_policy)
+    if envs_policy === :build
+        if !_changebonds_uses_envs(alg.alg2)
+            state1, envs1 = changebonds(state, H, alg.alg1, envs; envs_policy = :none)
+            _assign_mps_tensors!(state, state1)
+            return try
+                state2, envs2 = changebonds!(state, H, alg.alg2, envs1; envs_policy = :build)
+                envs1 !== envs && envs1 !== envs2 && _release_changebonds_envs!(envs1)
+                state2, envs2
+            catch
+                envs1 !== envs && _release_changebonds_envs!(envs1)
+                rethrow()
+            end
+        end
+        state, envs1 = changebonds!(state, H, alg.alg1, envs; envs_policy = :build)
+        p2 = envs1 isa LazyLincoCache ? :build : :reuse_inplace
+        return try
+            state2, envs2 = changebonds!(state, H, alg.alg2, envs1; envs_policy = p2)
+            envs1 !== envs && envs1 !== envs2 && _release_changebonds_envs!(envs1)
+            state2, envs2
+        catch
+            envs1 !== envs && _release_changebonds_envs!(envs1)
+            rethrow()
+        end
+    end
     p1 = _changebonds_uses_envs(alg.alg2) ? :reuse_inplace : :none
     state, envs = changebonds!(state, H, alg.alg1, envs; envs_policy = p1)
     state, envs = changebonds!(state, H, alg.alg2, envs; envs_policy)
