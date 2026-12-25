@@ -44,7 +44,7 @@ MPSKitPlotsExt = "RecipesBase"
 
 [sources]
 KrylovKit = {url = "https://github.com/AFeuerpfeil/KrylovKit.jl", rev = "af599f7"}
-TensorKit = {url = "https://github.com/AFeuerpfeil/TensorKit.jl", rev = "b757f206"}
+TensorKit = {url = "https://github.com/AFeuerpfeil/TensorKit.jl", rev = "944fb37e0c404e49b41b5343f2547d6dc4a9f440"}
 
 [compat]
 Accessors = "0.1"
