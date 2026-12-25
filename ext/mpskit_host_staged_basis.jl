@@ -95,8 +95,10 @@ end
 # -----------------------------------------------------------------------------
 # Stores Krylov basis columns in page-locked (pinned) host RAM (`_PinnedHostBuf{S}`) while
 # operator applications run on the GPU:
-#   - `push!` / `setindex!` = D2H copy into pinned host column (with `GC.@preserve` + `CuEvent`
-#     wait before reusing pinned host memory; single-stream rule, no CUDA graph capture).
+#   - `push!` / `setindex!` = async D2H copy into pinned host column on the shared non-blocking
+#     copy stream (`_get_host_env_copy_stream`), fenced by `src_event` (compute -> copy) and
+#     `d2h_event` (copy -> compute), waiting on `d2h_event` on the host only before CPU reads/writes
+#     `host_buf` (single-stream rule, no CUDA graph capture).
 #   - `getindex` = H2D copy into a deterministic round-robin ring of `pool_slots` device staging
 #     buffers (default `pool_slots = 8`). A vector returned by `getindex` stays valid until
 #     `pool_slots - 1` subsequent `getindex` calls (each slot waits on its `CuEvent` before reuse).
@@ -198,6 +200,9 @@ function _hs_host_weights(v::Union{_CuKrylovQP, GPUKrylovQPVec})::Union{Nothing,
     return all_one ? nothing : w
 end
 
+# Maximum pageable scratch size (in bytes) for row-blocked in-place `basistransform!`.
+const _HS_TRANSFORM_SCRATCH_BYTES = 64 * 1024 * 1024
+
 mutable struct HostStagedBasis{T <: _HostStagedVec, S <: _GPUKrylovScalar} <: KrylovKit.Basis{T}
     const ctx::CUDA.CuContext
     const ctx_id::UInt
@@ -212,17 +217,101 @@ mutable struct HostStagedBasis{T <: _HostStagedVec, S <: _GPUKrylovScalar} <: Kr
     const stage_ring::Vector{T}                     # deterministic round-robin device staging ring
     const stage_events::Vector{CUDA.CuEvent}        # per-slot H2D completion event
     stage_cursor::Int
-    const d2h_event::CUDA.CuEvent                   # event guarding `scratch_vec` / `host_buf`
-    buf_host::Union{Nothing, _PinnedHostBuf{S}}     # lazy pinned (n, maxdim) scratch for `basistransform!`
-    buf_mat::Union{Nothing, Matrix{S}}
+    const d2h_event::CUDA.CuEvent                   # event guarding async D2H into `host_buf`
+    const src_event::CUDA.CuEvent                   # compute-stream fence before copy stream reads source
+    const scratch_event::CUDA.CuEvent               # event guarding sync D2H/H2D on `scratch_vec`
+    d2h_pending::Bool                               # true while async D2H on copy stream may be in flight
+    const pending_d2h_refs::Vector{Any}             # GC roots for in-flight async D2H device sources
+    transform_buf::Union{Nothing, Vector{S}}        # lazy bounded pageable scratch for `basistransform!`
     const hbuf::Vector{S}                           # length-`maxdim` host scratch for CGS2/MGS
     const fallback::Bool
+    released::Bool
 end
 
 function _check_hs_ctx!(b::HostStagedBasis)
+    b.released && throw(ArgumentError("HostStagedBasis has been released"))
     _cuda_ctx_isvalid(b.ctx) || throw(ErrorException("HostStagedBasis CUDA context is no longer valid"))
     _cuda_ctx_id() == b.ctx_id || throw(ErrorException("HostStagedBasis used on a different CUDA context than it was created on"))
     _is_gemm_capturing() && throw(ErrorException("HostStagedBasis cannot be used inside CUDA graph capture"))
+    return nothing
+end
+
+# Free an internally owned device vector from `stage_ring` (never called on caller-owned vectors).
+@inline function _hs_free_device_vec!(v::_CuKrylovTensorMap)
+    MPSKit._free_temp_gpu_tensor!(v)
+    return nothing
+end
+@inline function _hs_free_device_vec!(v::GPUKrylovVec)
+    MPSKit._free_temp_gpu_tensor!(v.tensor)
+    return nothing
+end
+@inline function _hs_free_device_vec!(v::_CuKrylovQP)
+    f = KrylovKit.flatstorage(v)
+    if f !== nothing && !isempty(f) && !_is_derived_cu_vec(f)
+        _safe_unsafe_free!(f)
+    else
+        for x in v.Xs
+            MPSKit._free_temp_gpu_tensor!(x)
+        end
+    end
+    return nothing
+end
+@inline function _hs_free_device_vec!(v::GPUKrylovQPVec)
+    _hs_free_device_vec!(v.qp)
+    return nothing
+end
+
+# Wait for any pending async D2H on the copy stream to finish before CPU reads/writes `host_buf`
+# or frees buffers, and release GC roots for completed device source vectors.
+function _sync_hs_d2h!(b::HostStagedBasis)
+    b.d2h_pending || return nothing
+    ev = b.d2h_event
+    if _cuda_ctx_isvalid(b.ctx) && _cuda_ctx_isvalid(ev.ctx)
+        CUDA.CUDACore.isdone(ev) || CUDA.synchronize(ev)
+    end
+    empty!(b.pending_d2h_refs)
+    b.d2h_pending = false
+    return nothing
+end
+
+# Async D2H of device vector `src_dev` (length `n`) into pinned `b.host_buf` at `dst_off` using
+# the shared non-blocking copy stream (`_get_host_env_copy_stream`).
+# Cross-stream ordering:
+#   1. `record(src_event, compute_st)` + `wait(src_event, copy_st)` so prior compute writes to
+#      `src_dev` complete before the copy stream reads it.
+#   2. `unsafe_copyto!(..., stream = copy_st, async = true)` + `record(d2h_event, copy_st)`.
+#   3. `wait(d2h_event, compute_st)` so subsequent compute writes or stream-ordered frees
+#      (`cuMemFreeAsync`) on `compute_st` cannot reuse `src_dev` before D2H finishes, and so
+#      subsequent H2D reads from `host_buf` on `compute_st` are ordered after the D2H.
+# The host CPU returns immediately without synchronizing; `_sync_hs_d2h!` is called only before
+# host CPU code reads or modifies `host_buf` / `host_mat` or frees buffers.
+function _hs_d2h_async!(
+        b::HostStagedBasis{T, S}, dst_off::Int, src_dev::CuVector{S}, n::Int
+    ) where {T, S}
+    n == 0 && return nothing
+    if b.d2h_pending && CUDA.CUDACore.isdone(b.d2h_event)
+        empty!(b.pending_d2h_refs)
+        b.d2h_pending = false
+    end
+    compute_st = CUDA.stream()
+    copy_st = _get_host_env_copy_stream(b.ctx, b.ctx_id)
+    dst_buf = b.host_buf
+    pdata = dst_buf.data
+    GC.@preserve dst_buf pdata src_dev begin
+        CUDA.record(b.src_event, compute_st)
+        CUDA.wait(b.src_event, copy_st)
+        unsafe_copyto!(
+            pointer(pdata, dst_off),
+            pointer(src_dev),
+            n;
+            stream = copy_st,
+            async = true,
+        )
+        CUDA.record(b.d2h_event, copy_st)
+        CUDA.wait(b.d2h_event, compute_st)
+    end
+    push!(b.pending_d2h_refs, src_dev)
+    b.d2h_pending = true
     return nothing
 end
 
@@ -291,13 +380,58 @@ function _construct_host_staged_basis(
     stage_ring = T[_hs_alloc_owned(v) for _ in 1:pool_slots]
     stage_events = CUDA.CuEvent[CUDA.CuEvent(CUDA.EVENT_DISABLE_TIMING) for _ in 1:pool_slots]
     d2h_event = CUDA.CuEvent(CUDA.EVENT_DISABLE_TIMING)
+    src_event = CUDA.CuEvent(CUDA.EVENT_DISABLE_TIMING)
+    scratch_event = CUDA.CuEvent(CUDA.EVENT_DISABLE_TIMING)
     hbuf = Vector{S}(undef, maxdim)
     return HostStagedBasis{T, S}(
         ctx, ctx_id, v, n, maxdim, 0,
         host_buf, host_mat_concrete, weights, scratch_vec,
-        stage_ring, stage_events, 0, d2h_event,
-        nothing, nothing, hbuf, spec.fallback,
+        stage_ring, stage_events, 0, d2h_event, src_event, scratch_event,
+        false, Any[], nothing, hbuf, spec.fallback, false,
     )
+end
+
+# Idempotent eager release of all pinned host memory, pageable scratch, and the internal device
+# staging ring owned by `b`. Never frees `b.proto` or any vector returned to callers.
+function _release_hoststaged!(b::HostStagedBasis)
+    b.released && return nothing
+    b.released = true
+    b.k = 0
+    if _cuda_ctx_isvalid(b.ctx) && !_is_gemm_capturing()
+        _with_valid_ctx(b.ctx) do
+            if b.d2h_pending && _cuda_ctx_isvalid(b.d2h_event.ctx)
+                CUDA.CUDACore.isdone(b.d2h_event) || CUDA.synchronize(b.d2h_event)
+            end
+            if _cuda_ctx_isvalid(b.scratch_event.ctx)
+                CUDA.CUDACore.isdone(b.scratch_event) || CUDA.synchronize(b.scratch_event)
+            end
+            for ev in b.stage_events
+                if _cuda_ctx_isvalid(ev.ctx)
+                    CUDA.CUDACore.isdone(ev) || CUDA.synchronize(ev)
+                end
+            end
+            for v in b.stage_ring
+                _hs_free_device_vec!(v)
+            end
+        end
+        # Only free pinned host buffers after syncing events in a valid, non-capturing context;
+        # under graph capture or an invalid context, leave them to GC.
+        _free_pinned_buf!(b.host_buf)
+        _free_pinned_buf!(b.scratch_vec)
+    end
+    empty!(b.pending_d2h_refs)
+    b.d2h_pending = false
+    empty!(b.stage_ring)
+    empty!(b.stage_events)
+    b.transform_buf = nothing
+    empty!(b.hbuf)
+    return nothing
+end
+
+# Wire eager release to KrylovKit's basis-release hook when present (works with both
+# KrylovKit af599f7 without `release_basis!` and newer revisions that define it).
+@static if isdefined(KrylovKit, :release_basis!)
+    KrylovKit.release_basis!(b::HostStagedBasis) = _release_hoststaged!(b)
 end
 
 function KrylovKit.allocate_basis(
@@ -335,7 +469,7 @@ KrylovKit.is_threadsafe_basis(::Type{<:HostStagedBasis}) = false
 
 function _copy_host_staged_basis(b::HostStagedBasis{T, S}) where {T, S}
     _check_hs_ctx!(b)
-    CUDA.synchronize(b.d2h_event)
+    _sync_hs_d2h!(b)
     spec = MPSKit.HostStagedBasisSpec(;
         threshold = 0, pool_slots = length(b.stage_ring), fallback = b.fallback
     )
@@ -357,42 +491,47 @@ end
 # Wait on any pending H2D transfers that read from `b.host_buf` before mutating `b.host_mat`.
 @inline function _sync_hs_reads!(b::HostStagedBasis)
     for ev in b.stage_events
-        CUDA.synchronize(ev)
+        CUDA.CUDACore.isdone(ev) || CUDA.synchronize(ev)
     end
     return nothing
 end
 
-# Lazy pinned (n, maxdim) buffer for `basistransform!`.
-function _ensure_hs_buf!(b::HostStagedBasis{T, S}) where {T, S}
-    if b.buf_mat === nothing
-        bh = _alloc_pinned_buf(S, max(b.n * b.maxdim, 1))
-        bm = unsafe_wrap(Array, pointer(bh.data), (b.n, b.maxdim); own = false)
-        b.buf_host = bh
-        b.buf_mat = bm
+# Lazy bounded pageable scratch buffer for row-blocked in-place `basistransform!`.
+# Never allocates a second full pinned `(n, maxdim)` matrix.
+function _ensure_hs_transform_buf!(b::HostStagedBasis{T, S}) where {T, S}
+    tb = b.transform_buf
+    if tb === nothing
+        max_elems = max(div(_HS_TRANSFORM_SCRATCH_BYTES, sizeof(S)), max(b.maxdim, 1))
+        need = min(max(b.n * b.maxdim, 1), max_elems)
+        need = max(need, max(b.maxdim, 1))
+        tb = Vector{S}(undef, need)
+        b.transform_buf = tb
     end
-    return b.buf_mat::Matrix{S}
+    return tb::Vector{S}
 end
 
 # -----------------------------------------------------------------------------
 # Required Basis{T} primitives (§4.1) & I/O-avoidance hooks (§4.4)
 # -----------------------------------------------------------------------------
 
-Base.length(b::HostStagedBasis) = b.k
+Base.length(b::HostStagedBasis) = b.released ? 0 : b.k
 Base.sizehint!(b::HostStagedBasis, ::Int) = b
 
 # Deterministic round-robin staging ring: a vector returned by `getindex` stays valid until
 # `length(b.stage_ring) - 1` subsequent `getindex` calls; the `length(b.stage_ring)`-th call
 # waits on that slot's `CuEvent` before overwriting it.
 function Base.getindex(b::HostStagedBasis{T, S}, i::Integer) where {T, S}
-    @boundscheck (1 <= i <= b.k) || throw(BoundsError(b, i))
     _check_hs_ctx!(b)
+    @boundscheck (1 <= i <= b.k) || throw(BoundsError(b, i))
     nslots = length(b.stage_ring)
     slot = mod1(b.stage_cursor + 1, nslots)
     b.stage_cursor = slot
     ev = b.stage_events[slot]
-    CUDA.synchronize(ev)
+    CUDA.CUDACore.isdone(ev) || CUDA.synchronize(ev)
     col_off = (Int(i) - 1) * b.n + 1
     dst = b.stage_ring[slot]
+    # `_hs_d2h_async!` fences `d2h_event -> compute_st`, so H2D on `compute_st` is already
+    # stream-ordered after any in-flight D2H write to `b.host_buf`.
     _hs_h2d_async!(_hs_data(dst), b.host_buf, col_off, b.n, ev)
     return dst
 end
@@ -400,6 +539,7 @@ end
 # Grow the device staging ring to at least `min_slots` buffers (used by block solvers so
 # `BlockLanczos` holding `X` and `Xprev` = `2 * bs` live vectors never aliases a ring slot).
 function _ensure_hs_pool_slots!(b::HostStagedBasis{T}, min_slots::Int) where {T}
+    _check_hs_ctx!(b)
     cur = length(b.stage_ring)
     cur >= min_slots && return b
     for _ in (cur + 1):min_slots
@@ -410,6 +550,7 @@ function _ensure_hs_pool_slots!(b::HostStagedBasis{T}, min_slots::Int) where {T}
 end
 
 function Base.push!(b::HostStagedBasis{T, S}, blk::KrylovKit.Block{T}) where {T, S}
+    _check_hs_ctx!(b)
     bs = length(blk)
     _ensure_hs_pool_slots!(b, 2 * bs + 2)
     for v in blk
@@ -422,33 +563,35 @@ function _hs_copy_owned_col(b::HostStagedBasis{T, S}, i::Int) where {T, S}
     _check_hs_ctx!(b)
     out = _hs_alloc_owned(b.proto)
     col_off = (i - 1) * b.n + 1
-    _hs_h2d_async!(_hs_data(out), b.host_buf, col_off, b.n, b.d2h_event)
-    CUDA.synchronize(b.d2h_event)
+    _hs_h2d_async!(_hs_data(out), b.host_buf, col_off, b.n, b.scratch_event)
+    CUDA.synchronize(b.scratch_event)
     return out
 end
 
 function Base.setindex!(b::HostStagedBasis{T, S}, v::T, i::Integer) where {T, S}
-    @boundscheck (1 <= i <= b.k) || throw(BoundsError(b, i))
     _check_hs_ctx!(b)
+    @boundscheck (1 <= i <= b.k) || throw(BoundsError(b, i))
     _hs_compatible(b.proto, v) || throw(ArgumentError("incompatible vector for HostStagedBasis"))
-    _sync_hs_reads!(b)
     col_off = (Int(i) - 1) * b.n + 1
-    _hs_d2h_sync!(b.host_buf, col_off, _hs_data(v), b.n, b.d2h_event)
+    # Note: `_hs_d2h_async!` fences `compute_st -> copy_st` so any prior H2D read of column `i`
+    # on `compute_st` completes before `copy_st` writes to column `i`.
+    _hs_d2h_async!(b, col_off, _hs_data(v), b.n)
     return b
 end
 
 function Base.push!(b::HostStagedBasis{T, S}, v::T) where {T, S}
+    _check_hs_ctx!(b)
     knew = b.k + 1
     knew <= b.maxdim || throw(ArgumentError("HostStagedBasis capacity maxdim = $(b.maxdim) exceeded (attempted push to index $knew)"))
-    _check_hs_ctx!(b)
     _hs_compatible(b.proto, v) || throw(ArgumentError("incompatible vector for HostStagedBasis"))
     col_off = (knew - 1) * b.n + 1
-    _hs_d2h_sync!(b.host_buf, col_off, _hs_data(v), b.n, b.d2h_event)
+    _hs_d2h_async!(b, col_off, _hs_data(v), b.n)
     b.k = knew
     return b
 end
 
 function Base.pop!(b::HostStagedBasis)
+    _check_hs_ctx!(b)
     b.k >= 1 || throw(ArgumentError("cannot pop! from an empty HostStagedBasis"))
     out = _hs_copy_owned_col(b, b.k)
     b.k -= 1
@@ -456,8 +599,10 @@ function Base.pop!(b::HostStagedBasis)
 end
 
 function Base.popfirst!(b::HostStagedBasis)
+    _check_hs_ctx!(b)
     b.k >= 1 || throw(ArgumentError("cannot popfirst! from an empty HostStagedBasis"))
     out = _hs_copy_owned_col(b, 1)
+    _sync_hs_d2h!(b)
     _sync_hs_reads!(b)
     if b.n > 0
         GC.@preserve b begin
@@ -471,7 +616,9 @@ function Base.popfirst!(b::HostStagedBasis)
 end
 
 function KrylovKit._dropfirst!(b::HostStagedBasis)
+    _check_hs_ctx!(b)
     b.k >= 1 || throw(ArgumentError("cannot drop first from an empty HostStagedBasis"))
+    _sync_hs_d2h!(b)
     _sync_hs_reads!(b)
     if b.n > 0
         GC.@preserve b begin
@@ -484,32 +631,41 @@ function KrylovKit._dropfirst!(b::HostStagedBasis)
     return b
 end
 
-Base.empty!(b::HostStagedBasis) = (b.k = 0; return b)
+function Base.empty!(b::HostStagedBasis)
+    b.released && throw(ArgumentError("HostStagedBasis has been released"))
+    b.k = 0
+    return b
+end
 
 function Base.resize!(b::HostStagedBasis, k::Int)
+    b.released && throw(ArgumentError("HostStagedBasis has been released"))
     0 <= k <= b.k || throw(ArgumentError("HostStagedBasis resize! is shrink-only: requested $k with length $(b.k)"))
     b.k = k
     return b
 end
 
 function KrylovKit.truncate!(b::HostStagedBasis, k::Int)
+    b.released && throw(ArgumentError("HostStagedBasis has been released"))
     0 <= k <= b.k || throw(ArgumentError("HostStagedBasis truncate! requires 0 <= $k <= $(b.k)"))
     b.k = k
     return b
 end
 
 function KrylovKit.setscaled!(b::HostStagedBasis{T, S}, i::Int, x::T, α::Number) where {T, S}
-    @boundscheck (1 <= i <= b.k) || throw(BoundsError(b, i))
     _check_hs_ctx!(b)
+    @boundscheck (1 <= i <= b.k) || throw(BoundsError(b, i))
     _hs_compatible(b.proto, x) || throw(ArgumentError("incompatible vector for HostStagedBasis"))
-    _sync_hs_reads!(b)
     col_off = (i - 1) * b.n + 1
     if iszero(α)
+        _sync_hs_d2h!(b)
+        _sync_hs_reads!(b)
         b.n > 0 && GC.@preserve b fill!(view(b.host_mat, :, i), zero(S))
     else
-        _hs_d2h_sync!(b.host_buf, col_off, _hs_data(x), b.n, b.d2h_event)
+        _hs_d2h_async!(b, col_off, _hs_data(x), b.n)
         a = convert(S, α)
         if !isone(a) && b.n > 0
+            _sync_hs_d2h!(b)
+            _sync_hs_reads!(b)
             GC.@preserve b rmul!(view(b.host_mat, :, i), a)
         end
     end
@@ -517,17 +673,21 @@ function KrylovKit.setscaled!(b::HostStagedBasis{T, S}, i::Int, x::T, α::Number
 end
 
 function KrylovKit.pushscaled!(b::HostStagedBasis{T, S}, r::T, α::Number) where {T, S}
+    _check_hs_ctx!(b)
     knew = b.k + 1
     knew <= b.maxdim || throw(ArgumentError("HostStagedBasis capacity maxdim = $(b.maxdim) exceeded (attempted pushscaled! to index $knew)"))
-    _check_hs_ctx!(b)
     _hs_compatible(b.proto, r) || throw(ArgumentError("incompatible vector for HostStagedBasis"))
     col_off = (knew - 1) * b.n + 1
     if iszero(α)
+        _sync_hs_d2h!(b)
+        _sync_hs_reads!(b)
         b.n > 0 && GC.@preserve b fill!(view(b.host_mat, :, knew), zero(S))
     else
-        _hs_d2h_sync!(b.host_buf, col_off, _hs_data(r), b.n, b.d2h_event)
+        _hs_d2h_async!(b, col_off, _hs_data(r), b.n)
         a = convert(S, α)
         if !isone(a) && b.n > 0
+            _sync_hs_d2h!(b)
+            _sync_hs_reads!(b)
             GC.@preserve b rmul!(view(b.host_mat, :, knew), a)
         end
     end
@@ -602,12 +762,13 @@ function KrylovKit.project!!(
         y::AbstractVector, b::HostStagedBasis{T, S}, x,
         α::Number = true, β::Number = false, r = Base.OneTo(length(b))
     ) where {T, S}
+    _check_hs_ctx!(b)
     nr = length(r)
     length(y) == nr || throw(DimensionMismatch("length(y) = $(length(y)) != length(r) = $nr"))
     nr == 0 && return y
-    _check_hs_ctx!(b)
     if x isa T && _hs_compatible(b.proto, x)
-        _hs_d2h_sync!(b.scratch_vec, 1, _hs_data(x), b.n, b.d2h_event)
+        _sync_hs_d2h!(b)
+        _hs_d2h_sync!(b.scratch_vec, 1, _hs_data(x), b.n, b.scratch_event)
         xh = view(b.scratch_vec.data, 1:b.n)
         w = b.weights
         GC.@preserve b begin
@@ -638,25 +799,26 @@ function KrylovKit.unproject!!(
         y, b::HostStagedBasis{T, S}, x::AbstractVector,
         α::Number = true, β::Number = false, r = Base.OneTo(length(b))
     ) where {T, S}
+    _check_hs_ctx!(b)
     nr = length(r)
     length(x) == nr || throw(DimensionMismatch("length(x) = $(length(x)) != length(r) = $nr"))
     if nr == 0
         return iszero(β) ? VectorInterface.scale!!(y, false) :
             (β == 1 ? y : VectorInterface.scale!!(y, β))
     end
-    _check_hs_ctx!(b)
     if y isa T && _hs_compatible(b.proto, y) && eltype(x) === S &&
             !(S <: Real && (α isa Complex || β isa Complex))
+        _sync_hs_d2h!(b)
         yh = view(b.scratch_vec.data, 1:b.n)
         if !iszero(β)
-            _hs_d2h_sync!(b.scratch_vec, 1, _hs_data(y), b.n, b.d2h_event)
+            _hs_d2h_sync!(b.scratch_vec, 1, _hs_data(y), b.n, b.scratch_event)
         end
         GC.@preserve b begin
             Vr = view(b.host_mat, :, r)
             mul!(yh, Vr, x, convert(S, α), iszero(β) ? false : convert(S, β))
         end
-        _hs_h2d_async!(_hs_data(y), b.scratch_vec, 1, b.n, b.d2h_event)
-        CUDA.synchronize(b.d2h_event)
+        _hs_h2d_async!(_hs_data(y), b.scratch_vec, 1, b.n, b.scratch_event)
+        CUDA.synchronize(b.scratch_event)
         return y
     end
     if iszero(β)
@@ -674,14 +836,15 @@ function KrylovKit.rank1update!(
         b::HostStagedBasis{T, S}, y, x::AbstractVector,
         α::Number = true, β::Number = true, r = Base.OneTo(length(b))
     ) where {T, S}
+    _check_hs_ctx!(b)
     nr = length(r)
     length(x) == nr || throw(DimensionMismatch("length(x) = $(length(x)) != length(r) = $nr"))
     nr == 0 && return b
-    _check_hs_ctx!(b)
     if y isa T && _hs_compatible(b.proto, y) && eltype(x) === S &&
             !(S <: Real && (α isa Complex || β isa Complex))
+        _sync_hs_d2h!(b)
         _sync_hs_reads!(b)
-        _hs_d2h_sync!(b.scratch_vec, 1, _hs_data(y), b.n, b.d2h_event)
+        _hs_d2h_sync!(b.scratch_vec, 1, _hs_data(y), b.n, b.scratch_event)
         yh = view(b.scratch_vec.data, 1:b.n)
         GC.@preserve b begin
             Vr = view(b.host_mat, :, r)
@@ -702,46 +865,80 @@ function KrylovKit.rank1update!(
     return b
 end
 
+# Row-blocked in-place basis transform: computes `V[:, 1:n] = V[:, 1:m] * U` using a bounded
+# pageable scratch buffer (`<= _HS_TRANSFORM_SCRATCH_BYTES`), eliminating the second full
+# pinned `(n, maxdim)` allocation.
 function KrylovKit.basistransform!(b::HostStagedBasis{T, S}, U::AbstractMatrix) where {T, S}
+    _check_hs_ctx!(b)
     m, n = size(U)
     m == b.k || throw(DimensionMismatch("size(U, 1) = $m != length(b) = $(b.k)"))
     n <= m || throw(DimensionMismatch("size(U, 2) = $n > size(U, 1) = $m"))
-    n == 0 && return b
-    _check_hs_ctx!(b)
+    (n == 0 || b.n == 0) && return b
+    _sync_hs_d2h!(b)
     _sync_hs_reads!(b)
-    bm = _ensure_hs_buf!(b)
-    U_S = eltype(U) === S ? U : convert(Matrix{S}, U)
-    GC.@preserve b begin
-        Vsrc = view(b.host_mat, :, 1:m)
-        Bdst = view(bm, :, 1:n)
-        mul!(Bdst, Vsrc, U_S)
-        copyto!(view(b.host_mat, :, 1:n), Bdst)
+    tb = _ensure_hs_transform_buf!(b)
+    U_S = (U isa Matrix{S} || (eltype(U) === S && U isa StridedMatrix)) ? U : Matrix{S}(U)
+    nrows = b.n
+    chunk_rows = clamp(div(length(tb), n), 1, nrows)
+    hmat = b.host_mat
+    GC.@preserve b tb begin
+        tptr = pointer(tb)
+        r0 = 1
+        while r0 <= nrows
+            r1 = min(r0 + chunk_rows - 1, nrows)
+            nr = r1 - r0 + 1
+            Vblk = view(hmat, r0:r1, 1:m)
+            Wblk = unsafe_wrap(Array, tptr, (nr, n); own = false)
+            mul!(Wblk, Vblk, U_S)
+            @inbounds for j in 1:n
+                copyto!(hmat, (j - 1) * nrows + r0, Wblk, (j - 1) * nr + 1, nr)
+            end
+            r0 = r1 + 1
+        end
     end
     # Leave b.k == m unchanged (KrylovKit B-2 contract).
     return b
 end
 
 function LinearAlgebra.rmul!(b::HostStagedBasis{T, S}, G::KrylovKit.Givens) where {T, S}
-    @boundscheck (1 <= G.i1 <= b.k && 1 <= G.i2 <= b.k) || throw(BoundsError(b, (G.i1, G.i2)))
     _check_hs_ctx!(b)
+    @boundscheck (1 <= G.i1 <= b.k && 1 <= G.i2 <= b.k) || throw(BoundsError(b, (G.i1, G.i2)))
+    _sync_hs_d2h!(b)
     _sync_hs_reads!(b)
     c = G.c
     s = G.s
-    cs = conj(s)
     GC.@preserve b begin
         q1 = view(b.host_mat, :, G.i1)
         q2 = view(b.host_mat, :, G.i2)
-        @inbounds @simd for i in 1:b.n
-            a = q1[i]
-            bv = q2[i]
-            q1[i] = c * a - cs * bv
-            q2[i] = s * a + c * bv
+        if S <: LinearAlgebra.BLAS.BlasFloat && G.i1 != G.i2 &&
+                (c isa Real || iszero(imag(c))) &&
+                (S <: Complex || (s isa Real || iszero(imag(s))))
+            # Match KrylovKit's Givens convention:
+            #   q1' = c * q1 - conj(s) * q2,  q2' = s * q1 + c * q2
+            # BLAS.rot! computes x' = c*x + s_arg*y, y' = -conj(s_arg)*x + c*y,
+            # so pass s_arg = -conj(s).
+            c_r = convert(real(S), real(c))
+            s_arg = convert(S, -conj(s))
+            LinearAlgebra.BLAS.rot!(b.n, q1, 1, q2, 1, c_r, s_arg)
+        else
+            cs = conj(s)
+            @inbounds @simd for i in 1:b.n
+                a = q1[i]
+                bv = q2[i]
+                q1[i] = c * a - cs * bv
+                q2[i] = s * a + c * bv
+            end
         end
     end
     return b
 end
 
-# Host-side MGS / CGS orthogonalization with Float64 inner-product accumulation (single D2H + H2D).
+@inline function _hs_norm_f64(vh::AbstractVector{S}, w::Union{Nothing, Vector{Float64}})::Float64 where {S}
+    return sqrt(max(0.0, real(_hs_dot_f64(vh, vh, w))))
+end
+
+# Host-side MGS orthogonalization: BLAS `dotc`/`axpy!` for Float64/ComplexF64 Euclidean metrics,
+# Float64-accumulated loop for Float32/ComplexF32 and weighted SU(2) metrics.
 function _hs_mgs_pass!(
         vh::AbstractVector{S}, b::HostStagedBasis{T, S}, x::AbstractVector, accumulate::Bool
     ) where {T, S}
@@ -749,33 +946,221 @@ function _hs_mgs_pass!(
     k == 0 && return x
     w = b.weights
     GC.@preserve b begin
-        @inbounds for j in 1:k
-            qj = view(b.host_mat, :, j)
-            s_f64 = _hs_dot_f64(qj, vh, w)
-            s = convert(S, s_f64)
-            neg_s = -s
-            @simd for i in 1:b.n
-                vh[i] += neg_s * qj[i]
+        if (S === Float64 || S === ComplexF64) && w === nothing
+            @inbounds for j in 1:k
+                qj = view(b.host_mat, :, j)
+                s = dot(qj, vh) # dispatches to BLAS.dotc / BLAS.dot
+                LinearAlgebra.BLAS.axpy!(-s, qj, vh)
+                x[j] = accumulate ? convert(eltype(x), x[j] + s) : convert(eltype(x), s)
             end
-            x[j] = accumulate ? convert(eltype(x), x[j] + s_f64) : convert(eltype(x), s_f64)
+        else
+            @inbounds for j in 1:k
+                qj = view(b.host_mat, :, j)
+                s_f64 = _hs_dot_f64(qj, vh, w)
+                s = convert(S, s_f64)
+                neg_s = -s
+                @simd for i in 1:b.n
+                    vh[i] += neg_s * qj[i]
+                end
+                x[j] = accumulate ? convert(eltype(x), x[j] + s_f64) : convert(eltype(x), s_f64)
+            end
         end
     end
     return x
 end
 
-function KrylovKit.orthogonalize!!(
-        v::T, b::HostStagedBasis{T, S}, x::AbstractVector, ::KrylovKit.ModifiedGramSchmidt
+# Host-side CGS orthogonalization: multi-threaded BLAS-2 `gemv` for Float64/ComplexF64 Euclidean
+# metrics; Float64-accumulated projections + BLAS-2 `gemv` update (or scalar fallback) otherwise.
+function _hs_cgs_pass!(
+        vh::AbstractVector{S}, b::HostStagedBasis{T, S}, s::AbstractVector
     ) where {T, S}
+    k = b.k
+    k == 0 && return s
+    w = b.weights
+    GC.@preserve b begin
+        Vr = view(b.host_mat, :, 1:k)
+        if (S === Float64 || S === ComplexF64) && w === nothing &&
+                eltype(s) === S && s isa StridedVector{S}
+            mul!(s, Vr', vh)
+            mul!(vh, Vr, s, -one(S), one(S))
+        else
+            @inbounds for j in 1:k
+                qj = view(b.host_mat, :, j)
+                s[j] = convert(eltype(s), _hs_dot_f64(qj, vh, w))
+            end
+            if eltype(s) === S && s isa StridedVector{S} && S <: LinearAlgebra.BLAS.BlasFloat
+                mul!(vh, Vr, s, -one(S), one(S))
+            else
+                @inbounds for j in 1:k
+                    qj = view(b.host_mat, :, j)
+                    neg_s = -convert(S, s[j])
+                    @simd for i in 1:b.n
+                        vh[i] += neg_s * qj[i]
+                    end
+                end
+            end
+        end
+    end
+    return s
+end
+
+function KrylovKit.orthogonalize!!(
+        v::T, b::HostStagedBasis{T, S}, x::AbstractVector, ::KrylovKit.ClassicalGramSchmidt
+    ) where {T, S}
+    _check_hs_ctx!(b)
     k = b.k
     length(x) == k || throw(DimensionMismatch())
     k == 0 && return (v, x)
-    _check_hs_ctx!(b)
     if _hs_compatible(b.proto, v)
-        _hs_d2h_sync!(b.scratch_vec, 1, _hs_data(v), b.n, b.d2h_event)
+        _sync_hs_d2h!(b)
+        _hs_d2h_sync!(b.scratch_vec, 1, _hs_data(v), b.n, b.scratch_event)
+        vh = view(b.scratch_vec.data, 1:b.n)
+        if x isa StridedVector{S} && !(x isa CuArray)
+            _hs_cgs_pass!(vh, b, x)
+        else
+            s = view(b.hbuf, 1:k)
+            _hs_cgs_pass!(vh, b, s)
+            copyto!(x, s)
+        end
+        _hs_h2d_async!(_hs_data(v), b.scratch_vec, 1, b.n, b.scratch_event)
+        CUDA.synchronize(b.scratch_event)
+        return (v, x)
+    end
+    s = similar(x)
+    s = KrylovKit.project!!(s, b, v)
+    v = KrylovKit.unproject!!(v, b, s, -one(S), one(S))
+    copyto!(x, s)
+    return (v, x)
+end
+
+function KrylovKit.reorthogonalize!!(
+        v::T, b::HostStagedBasis{T, S}, x::AbstractVector, ::KrylovKit.ClassicalGramSchmidt
+    ) where {T, S}
+    _check_hs_ctx!(b)
+    k = b.k
+    length(x) == k || throw(DimensionMismatch())
+    k == 0 && return (v, x)
+    if _hs_compatible(b.proto, v)
+        _sync_hs_d2h!(b)
+        _hs_d2h_sync!(b.scratch_vec, 1, _hs_data(v), b.n, b.scratch_event)
+        vh = view(b.scratch_vec.data, 1:b.n)
+        s = view(b.hbuf, 1:k)
+        _hs_cgs_pass!(vh, b, s)
+        if !(x isa CuArray)
+            @inbounds for j in 1:k
+                x[j] += s[j]
+            end
+        else
+            x .+= s
+        end
+        _hs_h2d_async!(_hs_data(v), b.scratch_vec, 1, b.n, b.scratch_event)
+        CUDA.synchronize(b.scratch_event)
+        return (v, x)
+    end
+    s = similar(x)
+    s = KrylovKit.project!!(s, b, v)
+    v = KrylovKit.unproject!!(v, b, s, -one(S), one(S))
+    x .+= s
+    return (v, x)
+end
+
+function KrylovKit.orthogonalize!!(
+        v::T, b::HostStagedBasis{T, S}, x::AbstractVector, ::KrylovKit.ClassicalGramSchmidt2
+    ) where {T, S}
+    _check_hs_ctx!(b)
+    k = b.k
+    length(x) == k || throw(DimensionMismatch())
+    k == 0 && return (v, x)
+    if _hs_compatible(b.proto, v)
+        # Fuse both BLAS-2 CGS passes into a single D2H + H2D round-trip.
+        _sync_hs_d2h!(b)
+        _hs_d2h_sync!(b.scratch_vec, 1, _hs_data(v), b.n, b.scratch_event)
+        vh = view(b.scratch_vec.data, 1:b.n)
+        s = view(b.hbuf, 1:k)
+        if x isa StridedVector{S} && !(x isa CuArray)
+            _hs_cgs_pass!(vh, b, x)
+            _hs_cgs_pass!(vh, b, s)
+            @inbounds for j in 1:k
+                x[j] += s[j]
+            end
+        else
+            _hs_cgs_pass!(vh, b, s)
+            copyto!(x, s)
+            _hs_cgs_pass!(vh, b, s)
+            x .+= s
+        end
+        _hs_h2d_async!(_hs_data(v), b.scratch_vec, 1, b.n, b.scratch_event)
+        CUDA.synchronize(b.scratch_event)
+        return (v, x)
+    end
+    (v, x) = KrylovKit.orthogonalize!!(v, b, x, KrylovKit.ClassicalGramSchmidt())
+    return KrylovKit.reorthogonalize!!(v, b, x, KrylovKit.ClassicalGramSchmidt())
+end
+
+function KrylovKit.orthogonalize!!(
+        v::T, b::HostStagedBasis{T, S}, x::AbstractVector, alg::KrylovKit.ClassicalGramSchmidtIR
+    ) where {T, S}
+    _check_hs_ctx!(b)
+    k = b.k
+    length(x) == k || throw(DimensionMismatch())
+    k == 0 && return (v, x)
+    if _hs_compatible(b.proto, v)
+        # Fuse iterative reorthogonalization into a single D2H + H2D round-trip.
+        _sync_hs_d2h!(b)
+        _hs_d2h_sync!(b.scratch_vec, 1, _hs_data(v), b.n, b.scratch_event)
+        vh = view(b.scratch_vec.data, 1:b.n)
+        w = b.weights
+        s = view(b.hbuf, 1:k)
+        nold = _hs_norm_f64(vh, w)
+        if x isa StridedVector{S} && !(x isa CuArray)
+            _hs_cgs_pass!(vh, b, x)
+        else
+            _hs_cgs_pass!(vh, b, s)
+            copyto!(x, s)
+        end
+        nnew = _hs_norm_f64(vh, w)
+        tol = eps(one(real(S)))
+        while tol < nnew < alg.η * nold
+            nold = nnew
+            _hs_cgs_pass!(vh, b, s)
+            if !(x isa CuArray)
+                @inbounds for j in 1:k
+                    x[j] += s[j]
+                end
+            else
+                x .+= s
+            end
+            nnew = _hs_norm_f64(vh, w)
+        end
+        _hs_h2d_async!(_hs_data(v), b.scratch_vec, 1, b.n, b.scratch_event)
+        CUDA.synchronize(b.scratch_event)
+        return (v, x)
+    end
+    nold = norm(v)
+    (v, x) = KrylovKit.orthogonalize!!(v, b, x, KrylovKit.ClassicalGramSchmidt())
+    nnew = norm(v)
+    while eps(one(nnew)) < nnew < alg.η * nold
+        nold = nnew
+        (v, x) = KrylovKit.reorthogonalize!!(v, b, x, KrylovKit.ClassicalGramSchmidt())
+        nnew = norm(v)
+    end
+    return (v, x)
+end
+
+function KrylovKit.orthogonalize!!(
+        v::T, b::HostStagedBasis{T, S}, x::AbstractVector, ::KrylovKit.ModifiedGramSchmidt
+    ) where {T, S}
+    _check_hs_ctx!(b)
+    k = b.k
+    length(x) == k || throw(DimensionMismatch())
+    k == 0 && return (v, x)
+    if _hs_compatible(b.proto, v)
+        _sync_hs_d2h!(b)
+        _hs_d2h_sync!(b.scratch_vec, 1, _hs_data(v), b.n, b.scratch_event)
         vh = view(b.scratch_vec.data, 1:b.n)
         _hs_mgs_pass!(vh, b, x, false)
-        _hs_h2d_async!(_hs_data(v), b.scratch_vec, 1, b.n, b.d2h_event)
-        CUDA.synchronize(b.d2h_event)
+        _hs_h2d_async!(_hs_data(v), b.scratch_vec, 1, b.n, b.scratch_event)
+        CUDA.synchronize(b.scratch_event)
         return (v, x)
     end
     for (i, q) in enumerate(b)
@@ -789,16 +1174,17 @@ end
 function KrylovKit.reorthogonalize!!(
         v::T, b::HostStagedBasis{T, S}, x::AbstractVector, ::KrylovKit.ModifiedGramSchmidt
     ) where {T, S}
+    _check_hs_ctx!(b)
     k = b.k
     length(x) == k || throw(DimensionMismatch())
     k == 0 && return (v, x)
-    _check_hs_ctx!(b)
     if _hs_compatible(b.proto, v)
-        _hs_d2h_sync!(b.scratch_vec, 1, _hs_data(v), b.n, b.d2h_event)
+        _sync_hs_d2h!(b)
+        _hs_d2h_sync!(b.scratch_vec, 1, _hs_data(v), b.n, b.scratch_event)
         vh = view(b.scratch_vec.data, 1:b.n)
         _hs_mgs_pass!(vh, b, x, true)
-        _hs_h2d_async!(_hs_data(v), b.scratch_vec, 1, b.n, b.d2h_event)
-        CUDA.synchronize(b.d2h_event)
+        _hs_h2d_async!(_hs_data(v), b.scratch_vec, 1, b.n, b.scratch_event)
+        CUDA.synchronize(b.scratch_event)
         return (v, x)
     end
     for (i, q) in enumerate(b)
@@ -812,20 +1198,72 @@ end
 function KrylovKit.orthogonalize!!(
         v::T, b::HostStagedBasis{T, S}, x::AbstractVector, ::KrylovKit.ModifiedGramSchmidt2
     ) where {T, S}
+    _check_hs_ctx!(b)
     k = b.k
     length(x) == k || throw(DimensionMismatch())
     k == 0 && return (v, x)
-    _check_hs_ctx!(b)
     if _hs_compatible(b.proto, v)
-        # Fuse both MGS passes into a single D2H + H2D round-trip!
-        _hs_d2h_sync!(b.scratch_vec, 1, _hs_data(v), b.n, b.d2h_event)
+        # Fuse both passes into a single D2H + H2D round-trip.
+        # For unweighted Float64/ComplexF64 BLAS types, use multi-threaded BLAS-2 gemv CGS2
+        # (2.5x less host memory traffic than two sequential MGS passes; orthogonality-equivalent
+        # at O(eps), not bit-identical to KrylovKit MGS2). HostStagedBasis is opt-in so CPU
+        # default paths are unaffected. Otherwise retain Float64-accumulated MGS2.
+        _sync_hs_d2h!(b)
+        _hs_d2h_sync!(b.scratch_vec, 1, _hs_data(v), b.n, b.scratch_event)
         vh = view(b.scratch_vec.data, 1:b.n)
-        _hs_mgs_pass!(vh, b, x, false)
-        _hs_mgs_pass!(vh, b, x, true)
-        _hs_h2d_async!(_hs_data(v), b.scratch_vec, 1, b.n, b.d2h_event)
-        CUDA.synchronize(b.d2h_event)
+        if (S === Float64 || S === ComplexF64) && b.weights === nothing &&
+                x isa StridedVector{S} && !(x isa CuArray)
+            s = view(b.hbuf, 1:k)
+            _hs_cgs_pass!(vh, b, x)
+            _hs_cgs_pass!(vh, b, s)
+            @inbounds for j in 1:k
+                x[j] += s[j]
+            end
+        else
+            _hs_mgs_pass!(vh, b, x, false)
+            _hs_mgs_pass!(vh, b, x, true)
+        end
+        _hs_h2d_async!(_hs_data(v), b.scratch_vec, 1, b.n, b.scratch_event)
+        CUDA.synchronize(b.scratch_event)
         return (v, x)
     end
     (v, x) = KrylovKit.orthogonalize!!(v, b, x, KrylovKit.ModifiedGramSchmidt())
     return KrylovKit.reorthogonalize!!(v, b, x, KrylovKit.ModifiedGramSchmidt())
+end
+
+function KrylovKit.orthogonalize!!(
+        v::T, b::HostStagedBasis{T, S}, x::AbstractVector, alg::KrylovKit.ModifiedGramSchmidtIR
+    ) where {T, S}
+    _check_hs_ctx!(b)
+    k = b.k
+    length(x) == k || throw(DimensionMismatch())
+    k == 0 && return (v, x)
+    if _hs_compatible(b.proto, v)
+        # Fuse iterative reorthogonalization into a single D2H + H2D round-trip.
+        _sync_hs_d2h!(b)
+        _hs_d2h_sync!(b.scratch_vec, 1, _hs_data(v), b.n, b.scratch_event)
+        vh = view(b.scratch_vec.data, 1:b.n)
+        w = b.weights
+        nold = _hs_norm_f64(vh, w)
+        _hs_mgs_pass!(vh, b, x, false)
+        nnew = _hs_norm_f64(vh, w)
+        tol = eps(one(real(S)))
+        while tol < nnew < alg.η * nold
+            nold = nnew
+            _hs_mgs_pass!(vh, b, x, true)
+            nnew = _hs_norm_f64(vh, w)
+        end
+        _hs_h2d_async!(_hs_data(v), b.scratch_vec, 1, b.n, b.scratch_event)
+        CUDA.synchronize(b.scratch_event)
+        return (v, x)
+    end
+    nold = norm(v)
+    (v, x) = KrylovKit.orthogonalize!!(v, b, x, KrylovKit.ModifiedGramSchmidt())
+    nnew = norm(v)
+    while eps(one(nnew)) < nnew < alg.η * nold
+        nold = nnew
+        (v, x) = KrylovKit.reorthogonalize!!(v, b, x, KrylovKit.ModifiedGramSchmidt())
+        nnew = norm(v)
+    end
+    return (v, x)
 end

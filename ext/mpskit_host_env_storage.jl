@@ -10,7 +10,11 @@ const _CuEnvTensor = Union{_CuEnvTensorMap, _CuEnvBlockTensorMap, _CuEnvSparseBl
 
 # Maximum byte size for EACH individual pinned staging buffer (`pf_pinned` and `sync_pinned`
 # separately; up to ~2× per cache). Configurable via ENV["MPSKIT_HOST_ENV_MAX_PINNED_BYTES"].
+# For tensors larger than this cap (when cap >= `_HOST_ENV_MIN_CHUNK_PINNED_BYTES`), synchronous
+# H2D/D2H transfers use bounded chunked pinned staging instead of falling back to pageable copies.
 const _HOST_ENV_MAX_PINNED_BYTES_DEFAULT = 64 * 1024 * 1024
+const _HOST_ENV_MIN_CHUNK_PINNED_BYTES = 4096
+const _HOST_ENV_PIPELINE_CHUNK_MAX = 4 * 1024 * 1024
 # Internal test override: when >= 0, overrides ENV["MPSKIT_HOST_ENV_MAX_PINNED_BYTES"] and default.
 const _HOST_ENV_MAX_PINNED_BYTES_OVERRIDE = Ref{Int}(-1)
 
@@ -456,26 +460,194 @@ function _get_dev_cache(slots, ::Type{DT})::_DevSlotCache{DT} where {DT}
     return cache::_DevSlotCache{DT}
 end
 
-# Caller must hold `cache.lock`. Synchronous H2D copy reusing `cache.sync_pinned` when safe
-# and within the pinned byte cap; falls back seamlessly to `MPSKit._copy_tensor_data!`.
+function _ensure_sync_pinned_locked!(cache::_DevSlotCache, need_bytes::Int)::Union{Nothing, _PinnedHostBuf{UInt8}}
+    sp = cache.sync_pinned
+    if isnothing(sp) || sp.freed || sp.ctx != cache.ctx || length(sp.data) < need_bytes
+        if !isnothing(sp)
+            _free_pinned_buf!(sp)
+            cache.sync_pinned = nothing
+        end
+        sp = _try_alloc_pinned_u8(need_bytes)
+        cache.sync_pinned = sp
+    end
+    return sp
+end
+
+function _chunked_h2d_bytes!(
+        dst::TensorMap{T}, src::TensorMap{T}, sp::_PinnedHostBuf{UInt8}, chunk_bytes::Int, st::CUDA.CuStream
+    ) where {T}
+    dd = dst.data
+    sd = src.data
+    nb = length(sd) * sizeof(T)
+    nb == 0 && return dst
+    pdata = sp.data
+    sub = min(div(chunk_bytes, 2), _HOST_ENV_PIPELINE_CHUNK_MAX)
+    if sub >= 4096 && nb > sub
+        # Double-buffered ping-pong inside `sp` so CPU memcpy of chunk i+1 overlaps PCIe DMA of chunk i.
+        ev0 = CUDA.CuEvent(CUDA.EVENT_DISABLE_TIMING)
+        ev1 = CUDA.CuEvent(CUDA.EVENT_DISABLE_TIMING)
+        in_flight0 = false
+        in_flight1 = false
+        GC.@preserve sp pdata dd sd begin
+            dst_base = convert(CuPtr{UInt8}, pointer(dd))
+            src_base = reinterpret(Ptr{UInt8}, pointer(sd))
+            pin0 = pointer(pdata, 1)
+            pin1 = pointer(pdata, sub + 1)
+            off = 0
+            slot = 0
+            while off < nb
+                len = min(sub, nb - off)
+                if slot == 0
+                    in_flight0 && CUDA.synchronize(ev0)
+                    unsafe_copyto!(pin0, src_base + off, len)
+                    unsafe_copyto!(dst_base + off, pin0, len; stream = st, async = true)
+                    CUDA.record(ev0, st)
+                    in_flight0 = true
+                    slot = 1
+                else
+                    in_flight1 && CUDA.synchronize(ev1)
+                    unsafe_copyto!(pin1, src_base + off, len)
+                    unsafe_copyto!(dst_base + off, pin1, len; stream = st, async = true)
+                    CUDA.record(ev1, st)
+                    in_flight1 = true
+                    slot = 0
+                end
+                off += len
+            end
+            in_flight0 && CUDA.synchronize(ev0)
+            in_flight1 && CUDA.synchronize(ev1)
+        end
+        return dst
+    end
+    GC.@preserve sp pdata dd sd begin
+        dst_base = convert(CuPtr{UInt8}, pointer(dd))
+        src_base = reinterpret(Ptr{UInt8}, pointer(sd))
+        pin_ptr = pointer(pdata, 1)
+        off = 0
+        while off < nb
+            len = min(chunk_bytes, nb - off)
+            unsafe_copyto!(pin_ptr, src_base + off, len)
+            unsafe_copyto!(dst_base + off, pin_ptr, len; stream = st, async = false)
+            off += len
+        end
+    end
+    return dst
+end
+
+function _chunked_h2d_bytes!(
+        dst::BlockTensorMap, src::BlockTensorMap, sp::_PinnedHostBuf{UInt8}, chunk_bytes::Int, st::CUDA.CuStream
+    )
+    dp, spb = parent(dst), parent(src)
+    @inbounds for i in eachindex(dp, spb)
+        _chunked_h2d_bytes!(dp[i], spb[i], sp, chunk_bytes, st)
+    end
+    return dst
+end
+
+function _chunked_d2h_bytes!(
+        dst::TensorMap{T}, src::TensorMap{T}, sp::_PinnedHostBuf{UInt8}, chunk_bytes::Int, st::CUDA.CuStream
+    ) where {T}
+    dd = dst.data
+    sd = src.data
+    nb = length(dd) * sizeof(T)
+    nb == 0 && return dst
+    pdata = sp.data
+    sub = min(div(chunk_bytes, 2), _HOST_ENV_PIPELINE_CHUNK_MAX)
+    if sub >= 4096 && nb > sub
+        # Double-buffered ping-pong inside `sp`: launch DMA for chunk i+1 before CPU unpacking chunk i.
+        ev0 = CUDA.CuEvent(CUDA.EVENT_DISABLE_TIMING)
+        ev1 = CUDA.CuEvent(CUDA.EVENT_DISABLE_TIMING)
+        GC.@preserve sp pdata dd sd begin
+            dst_base = reinterpret(Ptr{UInt8}, pointer(dd))
+            src_base = convert(CuPtr{UInt8}, pointer(sd))
+            pin0 = pointer(pdata, 1)
+            pin1 = pointer(pdata, sub + 1)
+            off = 0
+            len0 = min(sub, nb)
+            unsafe_copyto!(pin0, src_base, len0; stream = st, async = true)
+            CUDA.record(ev0, st)
+            cur_slot = 0
+            cur_off = 0
+            cur_len = len0
+            off += len0
+            while off < nb
+                next_len = min(sub, nb - off)
+                if cur_slot == 0
+                    unsafe_copyto!(pin1, src_base + off, next_len; stream = st, async = true)
+                    CUDA.record(ev1, st)
+                    CUDA.synchronize(ev0)
+                    unsafe_copyto!(dst_base + cur_off, pin0, cur_len)
+                    cur_slot = 1
+                else
+                    unsafe_copyto!(pin0, src_base + off, next_len; stream = st, async = true)
+                    CUDA.record(ev0, st)
+                    CUDA.synchronize(ev1)
+                    unsafe_copyto!(dst_base + cur_off, pin1, cur_len)
+                    cur_slot = 0
+                end
+                cur_off = off
+                cur_len = next_len
+                off += next_len
+            end
+            if cur_slot == 0
+                CUDA.synchronize(ev0)
+                unsafe_copyto!(dst_base + cur_off, pin0, cur_len)
+            else
+                CUDA.synchronize(ev1)
+                unsafe_copyto!(dst_base + cur_off, pin1, cur_len)
+            end
+        end
+        return dst
+    end
+    GC.@preserve sp pdata dd sd begin
+        dst_base = reinterpret(Ptr{UInt8}, pointer(dd))
+        src_base = convert(CuPtr{UInt8}, pointer(sd))
+        pin_ptr = pointer(pdata, 1)
+        off = 0
+        while off < nb
+            len = min(chunk_bytes, nb - off)
+            unsafe_copyto!(pin_ptr, src_base + off, len; stream = st, async = false)
+            unsafe_copyto!(dst_base + off, pin_ptr, len)
+            off += len
+        end
+    end
+    return dst
+end
+
+function _chunked_d2h_bytes!(
+        dst::BlockTensorMap, src::BlockTensorMap, sp::_PinnedHostBuf{UInt8}, chunk_bytes::Int, st::CUDA.CuStream
+    )
+    dp, spb = parent(dst), parent(src)
+    @inbounds for i in eachindex(dp, spb)
+        _chunked_d2h_bytes!(dp[i], spb[i], sp, chunk_bytes, st)
+    end
+    return dst
+end
+
+# Caller must hold `cache.lock`. Synchronous H2D copy reusing `cache.sync_pinned`:
+# single-shot pinned DMA when `nbytes <= max_bytes`, bounded chunked pinned staging when
+# `nbytes > max_bytes >= _HOST_ENV_MIN_CHUNK_PINNED_BYTES`, else `MPSKit._copy_tensor_data!`.
 function _copy_host_to_dev_sync_locked!(cache::_DevSlotCache, dst, src)
     if !cache.multi_task && !_is_host_env_capturing() && _can_stage_pair(dst, src)
         nbytes = _tensor_stage_nbytes(src)
         max_bytes = _host_env_max_pinned_bytes()
         if 0 < nbytes <= max_bytes
-            sp = cache.sync_pinned
-            if isnothing(sp) || sp.freed || sp.ctx != cache.ctx || length(sp.data) < nbytes
-                if !isnothing(sp)
-                    _free_pinned_buf!(sp)
-                    cache.sync_pinned = nothing
-                end
-                sp = _try_alloc_pinned_u8(nbytes)
-                cache.sync_pinned = sp
-            end
+            sp = _ensure_sync_pinned_locked!(cache, nbytes)
             if !isnothing(sp)
                 try
                     _pack_host_bytes!(sp.data, 1, src)
                     _dma_h2d_bytes!(dst, sp, 1, CUDA.stream(), false)
+                    return dst
+                catch err
+                    err isa InterruptException && rethrow()
+                    _is_host_env_alloc_err(err) || rethrow()
+                end
+            end
+        elseif nbytes > max_bytes && max_bytes >= _HOST_ENV_MIN_CHUNK_PINNED_BYTES
+            sp = _ensure_sync_pinned_locked!(cache, max_bytes)
+            if !isnothing(sp)
+                try
+                    _chunked_h2d_bytes!(dst, src, sp, max_bytes, CUDA.stream())
                     return dst
                 catch err
                     err isa InterruptException && rethrow()
@@ -487,26 +659,30 @@ function _copy_host_to_dev_sync_locked!(cache::_DevSlotCache, dst, src)
     return MPSKit._copy_tensor_data!(dst, src)
 end
 
-# Caller must hold `cache.lock`. Synchronous D2H copy reusing `cache.sync_pinned` when safe
-# and within the pinned byte cap; falls back seamlessly to `MPSKit._copy_tensor_data!`.
+# Caller must hold `cache.lock`. Synchronous D2H copy reusing `cache.sync_pinned`:
+# single-shot pinned DMA when `nbytes <= max_bytes`, bounded chunked pinned staging when
+# `nbytes > max_bytes >= _HOST_ENV_MIN_CHUNK_PINNED_BYTES`, else `MPSKit._copy_tensor_data!`.
 function _copy_dev_to_host_sync_locked!(cache::_DevSlotCache, dst_host, src_dev)
     if !cache.multi_task && !_is_host_env_capturing() && _can_stage_pair(src_dev, dst_host)
         nbytes = _tensor_stage_nbytes(dst_host)
         max_bytes = _host_env_max_pinned_bytes()
         if 0 < nbytes <= max_bytes
-            sp = cache.sync_pinned
-            if isnothing(sp) || sp.freed || sp.ctx != cache.ctx || length(sp.data) < nbytes
-                if !isnothing(sp)
-                    _free_pinned_buf!(sp)
-                    cache.sync_pinned = nothing
-                end
-                sp = _try_alloc_pinned_u8(nbytes)
-                cache.sync_pinned = sp
-            end
+            sp = _ensure_sync_pinned_locked!(cache, nbytes)
             if !isnothing(sp)
                 try
                     _dma_d2h_bytes!(sp, 1, src_dev, CUDA.stream(), false)
                     _unpack_host_bytes!(dst_host, sp.data, 1)
+                    return dst_host
+                catch err
+                    err isa InterruptException && rethrow()
+                    _is_host_env_alloc_err(err) || rethrow()
+                end
+            end
+        elseif nbytes > max_bytes && max_bytes >= _HOST_ENV_MIN_CHUNK_PINNED_BYTES
+            sp = _ensure_sync_pinned_locked!(cache, max_bytes)
+            if !isnothing(sp)
+                try
+                    _chunked_d2h_bytes!(dst_host, src_dev, sp, max_bytes, CUDA.stream())
                     return dst_host
                 catch err
                     err isa InterruptException && rethrow()
