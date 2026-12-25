@@ -15,34 +15,38 @@ const ext = Base.get_extension(MPSKit, :MPSKitCUDAExt)
     @assert ext !== nothing
     CUDA.allowscalar(false)
 
-    function _pool_used()
+    function _used_bytes()
         CUDA.synchronize()
-        return Int(CUDA.pool_used())
+        return Int(CUDA.used_memory())
     end
 
-    # Use a large enough bond dimension so the QP buffer is unmistakably above pool rounding noise.
     @testset "Multi-site & 1-site owned packed QP (_free_temp_qp_xs!)" begin
-        P = ℂ^2
-        D = ℂ^64
-        for L in (1, 2, 4)
-            rng = MersenneTwister(100 + L)
+        # Choose geometries with non-trivial left_null spaces:
+        #  - L=1, P=ℂ^2, D=ℂ^64 -> 1 non-empty site (16 B)
+        #  - L=5, P=ℂ^4, D=ℂ^16 -> >=2 non-empty sites
+        #  - L=7, P=ℂ^4, D=ℂ^64 -> >=3 non-empty sites (>=64 KiB)
+        for (L, P, D, min_sites, min_bytes) in (
+                (1, ℂ^2, ℂ^64, 1, 16),
+                (5, ℂ^4, ℂ^16, 2, 4 * 1024),
+                (7, ℂ^4, ℂ^64, 3, 64 * 1024),
+            )
             ψ_cpu = FiniteMPS(randn, ComplexF64, L, P, D)
             ψ_gpu = Adapt.adapt(CuArray, ψ_cpu)
             qp = LeftGaugedQP(randn, ψ_gpu, ψ_gpu)
             nonempty = filter(x -> !isempty(x.data), qp.Xs)
-            @test length(nonempty) == L
+            @test length(nonempty) >= min_sites
             total_len = sum(x -> length(x.data), nonempty)
             total_bytes = total_len * sizeof(ComplexF64)
-            @test total_bytes >= 64 * 1024
+            @test total_bytes >= min_bytes
 
-            # Claim 2 regression: packing buffer's own DataRef MUST already be released, so the
-            # underlying RefCounted count equals the exact number of non-empty site views (NOT +1).
+            # Claim 2 regression (plus fill_data! derived-view leak fix):
+            # the underlying RefCounted count MUST equal the exact number of non-empty site views.
             rc = nonempty[1].data.data.rc
             @test all(x -> x.data.data.rc === rc, nonempty)
             @test rc.count[] == length(nonempty)
 
-            # For L >= 2, per-site views are still classified as derived (StridedBasis guard intact).
-            if L >= 2
+            # For >=2 non-empty sites, per-site views are still classified as derived (StridedBasis guard intact).
+            if length(nonempty) >= 2
                 @test all(x -> ext._is_derived_cu_vec(x.data), nonempty)
             end
 
@@ -56,13 +60,13 @@ const ext = Base.get_extension(MPSKit, :MPSKitCUDAExt)
             @test rc.count[] == length(nonempty)
 
             # Verify deterministic free WITHOUT calling GC.gc().
-            used_before = _pool_used()
+            used_before = _used_bytes()
             MPSKit._free_temp_qp_xs!(qp)
-            used_after = _pool_used()
+            used_after = _used_bytes()
             @test all(x -> x.data.data.freed, nonempty)
             @test rc.count[] == 0
             freed_bytes = used_before - used_after
-            @info "QP free L=$L: total_bytes=$total_bytes freed_bytes=$freed_bytes"
+            @info "QP free L=$L nonempty=$(length(nonempty)): total_bytes=$total_bytes freed_bytes=$freed_bytes"
             @test freed_bytes >= total_bytes
 
             # Idempotency: calling again is a safe no-op.
@@ -72,25 +76,36 @@ const ext = Base.get_extension(MPSKit, :MPSKitCUDAExt)
         end
     end
 
-    @testset "Direct _qp_pack_contiguous_xs releases buf DataRef" begin
-        V = ℂ^16 ← ℂ^16
-        spaces = [V, V, V]
+    @testset "Direct _qp_pack_contiguous_xs releases buf DataRef (1-site & 3-site)" begin
+        V = ℂ^64 ← ℂ^64
         proto = CUDA.zeros(ComplexF64, 1)
-        Xs, buf = MPSKit._qp_pack_contiguous_xs(spaces, proto, ComplexF64)
-        @test buf.data.freed
-        rc = Xs[1].data.data.rc
-        @test rc.count[] == 3
-        for x in Xs
-            @test !x.data.data.freed
-            CUDA.unsafe_free!(x.data)
+        for nsites in (1, 3)
+            spaces = fill(V, nsites)
+            used_before_alloc = _used_bytes()
+            Xs, buf = MPSKit._qp_pack_contiguous_xs(spaces, proto, ComplexF64)
+            @test buf.data.freed
+            rc = Xs[1].data.data.rc
+            @test rc.count[] == nsites
+            total_bytes = nsites * 64 * 64 * sizeof(ComplexF64)
+            used_before_free = _used_bytes()
+            @test used_before_free - used_before_alloc >= total_bytes
+            for x in Xs
+                @test !x.data.data.freed
+                CUDA.unsafe_free!(x.data)
+            end
+            used_after_free = _used_bytes()
+            @test rc.count[] == 0
+            freed_bytes = used_before_free - used_after_free
+            @info "Direct pack free nsites=$nsites: total_bytes=$total_bytes freed_bytes=$freed_bytes"
+            @test freed_bytes >= total_bytes
         end
-        @test rc.count[] == 0
     end
 
     @testset "Live flatstorage span prevents premature reclamation" begin
-        ψ_gpu = Adapt.adapt(CuArray, FiniteMPS(randn, ComplexF64, 3, ℂ^2, ℂ^16))
+        ψ_gpu = Adapt.adapt(CuArray, FiniteMPS(randn, ComplexF64, 5, ℂ^4, ℂ^16))
         qp = RightGaugedQP(randn, ψ_gpu, ψ_gpu)
         nonempty = filter(x -> !isempty(x.data), qp.Xs)
+        @test length(nonempty) >= 2
         rc = nonempty[1].data.data.rc
         f = KrylovKit.flatstorage(qp)
         ref_host = Array(f)
@@ -105,7 +120,7 @@ const ext = Base.get_extension(MPSKit, :MPSKitCUDAExt)
     end
 
     @testset "StridedBasis column views are NOT freed by _free_temp_qp_xs!" begin
-        ψ_gpu = Adapt.adapt(CuArray, FiniteMPS(randn, ComplexF64, 3, ℂ^2, ℂ^16))
+        ψ_gpu = Adapt.adapt(CuArray, FiniteMPS(randn, ComplexF64, 5, ℂ^4, ℂ^16))
         qp1 = LeftGaugedQP(randn, ψ_gpu, ψ_gpu)
         qp2 = LeftGaugedQP(randn, ψ_gpu, ψ_gpu)
         b_str = KrylovKit.allocate_basis(StridedBasisSpec(), qp1, 3)
@@ -127,18 +142,18 @@ const ext = Base.get_extension(MPSKit, :MPSKitCUDAExt)
     end
 
     @testset "Unpacked QP fallback frees per-site owned buffers" begin
-        ψ_gpu = Adapt.adapt(CuArray, FiniteMPS(randn, ComplexF64, 3, ℂ^2, ℂ^16))
+        ψ_gpu = Adapt.adapt(CuArray, FiniteMPS(randn, ComplexF64, 5, ℂ^4, ℂ^16))
         qp_packed = LeftGaugedQP(randn, ψ_gpu, ψ_gpu)
         qp_unpacked = LeftGaugedQP(
             qp_packed.left_gs, qp_packed.right_gs, qp_packed.VLs,
             [copy(x) for x in qp_packed.Xs], qp_packed.momentum,
         )
         nonempty = filter(x -> !isempty(x.data), qp_unpacked.Xs)
-        @test length(nonempty) == 3
+        @test length(nonempty) >= 2
         @test all(x -> !ext._is_derived_cu_vec(x.data), nonempty)
-        used_before = _pool_used()
+        used_before = _used_bytes()
         MPSKit._free_temp_qp_xs!(qp_unpacked)
-        used_after = _pool_used()
+        used_after = _used_bytes()
         @test all(x -> x.data.data.freed, nonempty)
         total_bytes = sum(x -> length(x.data) * sizeof(ComplexF64), nonempty)
         @test used_before - used_after >= total_bytes

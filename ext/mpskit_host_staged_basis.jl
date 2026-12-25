@@ -65,6 +65,16 @@ function MPSKit._qp_release_pack_buf!(buf::CuVector)
     isempty(buf) || _safe_unsafe_free!(buf)
     return nothing
 end
+
+# Avoid leaking derived `view`/`reshape` `DataRef`s when initializing GPU `TensorMap`s:
+# `blocks(a)` creates two derived `CuArray` wrappers per block (`view` + `reshape`), pinning
+# the entire underlying `Managed` buffer until GC and defeating deterministic `_free_temp_qp_xs!`.
+function MPSKit.fill_data!(a::TensorMap{<:Any, <:Any, <:Any, <:Any, <:CuVector}, dfun)
+    d = a.data
+    isempty(d) && return a
+    map!(x -> dfun(typeof(x)), d, d)
+    return a
+end
 # Free the variational `Xs` buffers of an OWNED `CuVector`-backed `QP` deterministically.
 # - If `qp.Xs` is an owned contiguous pack (all non-empty sites share the same `DataRef.rc`
 #   and `Managed` object, first non-empty site has `offset == 0`, sites are contiguous in site
