@@ -167,11 +167,15 @@ end
             mul!(y_mul, g, ac2_alt)
             @test maximum(abs, Array(y_mul.data) .- y_ref_alt) < 1f-5
 
-            scratch = MPSKit.default_allocator(ψ, MPSKit.SerialScheduler())
-            MPSKit.apply_into_scratch(g, ac2_alt, scratch)
-            empty!(scratch)
-            y_scr = MPSKit.apply_into_scratch(g, ac2_alt, scratch)
-            @test maximum(abs, Array(y_scr.data) .- y_ref_alt) < 1f-5
+            scratch = TensorOperations.CUDABufferAllocator(; memory = CUDA.DeviceMemory)
+            try
+                MPSKit.apply_into_scratch(g, ac2_alt, scratch)
+                empty!(scratch)
+                y_scr = MPSKit.apply_into_scratch(g, ac2_alt, scratch)
+                @test maximum(abs, Array(y_scr.data) .- y_ref_alt) < 1f-5
+            finally
+                MPSKit._release_allocator!(scratch)
+            end
         finally
             MPSKit.release!(g)
             MPSKit.release!(g)
@@ -277,6 +281,135 @@ end
 
         MPSKit.release!(cb)
         MPSKit.release!(cb_al)
+    end
+
+    @testset "CachedCuTENSORBackend workspace byte budget, LRU & pinned guard" begin
+        # Distinct contraction shapes produce plans with private `workspace::CuArray{UInt8}`.
+        function _run_distinct_contract!(backend, k::Int)
+            # Varying inner/outer dimensions produces distinct plan keys and workspaces.
+            m = 16 + 4 * k
+            n = 16 + 4 * k
+            p = 32
+            A = CUDA.randn(Float32, m, p, 4)
+            B = CUDA.randn(Float32, 4, p, n)
+            C = CUDA.zeros(Float32, m, n)
+            C_ref = CUDA.zeros(Float32, m, n)
+            TensorOperations.tensorcontract!(
+                C_ref, A, ((1,), (2, 3)), false, B, ((1, 2), (3,)), false, ((1, 2), ()),
+                1.0f0, 0.0f0, TensorOperations.cuTENSORBackend(), TensorOperations.DefaultAllocator()
+            )
+            TensorOperations.tensorcontract!(
+                C, A, ((1,), (2, 3)), false, B, ((1, 2), (3,)), false, ((1, 2), ()),
+                1.0f0, 0.0f0, backend, TensorOperations.DefaultAllocator()
+            )
+            @test maximum(abs, Array(C) .- Array(C_ref)) < 1.0f-3
+            return nothing
+        end
+
+        # Probe actual workspace size of one contraction on an unbounded cache first
+        cb_probe = MPSKit.cached_cutensor_backend(; max_entries = 64, max_workspace_bytes = 256 << 20, shared = false)
+        _run_distinct_contract!(cb_probe, 1)
+        _run_distinct_contract!(cb_probe, 2)
+        probe_ws = ext_cuda.cache_stats(cb_probe).workspace_bytes
+        MPSKit.release!(cb_probe)
+        @test ext_cuda.cache_stats(cb_probe).workspace_bytes == 0
+
+        # Choose a tight budget: either ~1.5x one plan (if nonzero) or a small byte cap (1024 B)
+        budget = probe_ws > 0 ? max(1, (probe_ws ÷ 2) + 1) : 1024
+        cb_b = MPSKit.cached_cutensor_backend(; max_entries = 64, max_workspace_bytes = budget, shared = false)
+        try
+            for k in 1:6
+                _run_distinct_contract!(cb_b, k)
+                st = ext_cuda.cache_stats(cb_b)
+                tracked = @lock cb_b.cache.lock sum(e.workspace_bytes for e in values(cb_b.cache.plans); init = 0)
+                @test st.workspace_bytes == tracked
+                @test st.workspace_bytes <= budget
+            end
+
+            # Verify env var MPSKIT_CUTENSOR_CACHE_BYTES override is respected for new caches
+            withenv("MPSKIT_CUTENSOR_CACHE_BYTES" => string(budget)) do
+                cb_env = MPSKit.cached_cutensor_backend(; shared = false)
+                @test ext_cuda.cache_stats(cb_env).max_workspace_bytes == budget
+                MPSKit.release!(cb_env)
+            end
+
+            # Verify setter updates default override & restores cleanly
+            prev = ext_cuda._CUTENSOR_MAX_WORKSPACE_BYTES_OVERRIDE[]
+            try
+                @test ext_cuda._set_cutensor_max_workspace_bytes!(budget) == budget
+                cb_set = MPSKit.cached_cutensor_backend(; shared = false)
+                @test ext_cuda.cache_stats(cb_set).max_workspace_bytes == budget
+                MPSKit.release!(cb_set)
+                ext_cuda._set_cutensor_max_workspace_bytes!(nothing)
+            finally
+                ext_cuda._CUTENSOR_MAX_WORKSPACE_BYTES_OVERRIDE[] = prev
+            end
+
+            # Pinned entries must never be evicted by byte-budget trimming or non-pinned reclaim
+            c_pin = cb_b.cache
+            fake_ctx = CUDA.context()
+            fake_st = CUDA.stream()
+            fake_plan = (handle = C_NULL, workspace = CUDA.zeros(UInt8, 4096))
+            @lock c_pin.lock begin
+                c_pin.plans[:__pinned_test__] = ext_cuda._CuTensorPlanEntry(
+                    fake_ctx, ext_cuda._gemm_stream_id(fake_st), fake_plan, 4096,
+                    UInt64(0), 0, false, true, WeakRef(fake_st),
+                )
+                c_pin.workspace_bytes += 4096
+            end
+            ext_cuda._set_cutensor_cache_bytes!(c_pin, 0)
+            @test haskey(c_pin.plans, :__pinned_test__)
+            ext_cuda._reclaim_cutensor_cache!(c_pin, false)
+            @test haskey(c_pin.plans, :__pinned_test__)
+            # Clean up synthetic pinned entry without calling cuTENSOR destructor on C_NULL handle
+            @lock c_pin.lock begin
+                e = pop!(c_pin.plans, :__pinned_test__)
+                c_pin.workspace_bytes = max(0, c_pin.workspace_bytes - e.workspace_bytes)
+            end
+            CUDA.unsafe_free!(fake_plan.workspace)
+
+            # In-use entries must never be evicted by LRU byte-budget trimming while executing,
+            # and deferred reclaim waits until `_release_cutensor_plan_entry!` drops `in_use` to 0.
+            fake_plan_use = (handle = C_NULL, workspace = CUDA.zeros(UInt8, 4096))
+            in_use_entry = ext_cuda._CuTensorPlanEntry(
+                fake_ctx, ext_cuda._gemm_stream_id(fake_st), fake_plan_use, 4096,
+                UInt64(0), 1, false, false, nothing,
+            )
+            @lock c_pin.lock begin
+                c_pin.plans[:__in_use_test__] = in_use_entry
+                c_pin.workspace_bytes += 4096
+            end
+            ext_cuda._set_cutensor_cache_bytes!(c_pin, 0)
+            @test haskey(c_pin.plans, :__in_use_test__)
+            # Releasing decrements `in_use` to 0, after which budget trimming evicts & frees it
+            ext_cuda._release_cutensor_plan_entry!(c_pin, in_use_entry)
+            ext_cuda._set_cutensor_cache_bytes!(c_pin, 0)
+            @test !haskey(c_pin.plans, :__in_use_test__)
+            @test ext_cuda.cache_stats(cb_b).workspace_bytes == 0
+
+            # Also verify a realistic rank-3 transfer-style contraction sequence respects a tiny cap
+            # and triggers evictions without freeing any active plan.
+            cb_tm = MPSKit.cached_cutensor_backend(; max_entries = 64, max_workspace_bytes = 1 << 20, shared = false)
+            try
+                for d_b in (32, 40, 48, 56, 64, 72)
+                    A_tm = CUDA.randn(ComplexF32, d_b, 2, d_b)
+                    B_tm = CUDA.randn(ComplexF32, d_b, 2, d_b)
+                    C_tm = CUDA.zeros(ComplexF32, d_b, d_b)
+                    TensorOperations.tensorcontract!(
+                        C_tm, A_tm, ((1,), (2, 3)), false, B_tm, ((2, 3), (1,)), true, ((1, 2), ()),
+                        1.0f0 + 0.0f0im, 0.0f0 + 0.0f0im, cb_tm, TensorOperations.DefaultAllocator()
+                    )
+                    st_tm = ext_cuda.cache_stats(cb_tm)
+                    @test st_tm.workspace_bytes <= (1 << 20)
+                end
+            finally
+                MPSKit.release!(cb_tm)
+            end
+            @test ext_cuda.cache_stats(cb_tm).workspace_bytes == 0
+        finally
+            MPSKit.release!(cb_b)
+        end
+        @test ext_cuda.cache_stats(cb_b).workspace_bytes == 0
     end
 
     @testset "GraphCapturedOperator preserves custom AbstractBackend" begin
@@ -521,14 +654,15 @@ end
 
         # 1. LazyGraphCapturedOperator lifecycle (capture_after = 1 & 2) + deterministic release!
         for cap_after in (1, 2)
+            scratch_r = TensorOperations.CUDABufferAllocator(; memory = CUDA.DeviceMemory)
             g = ext_cuda.LazyGraphCapturedOperator(
                 MPSKit._with_cached_cutensor(op_ac2, ac2_r), ac2_r; capture_after = cap_after
             )
             try
                 y_ref = Array(op_ac2(ac2_r).data)
                 for _ in 1:4
-                    empty!(alloc)
-                    y = MPSKit.apply_into_scratch(g, ac2_r, alloc)
+                    empty!(scratch_r)
+                    y = MPSKit.apply_into_scratch(g, ac2_r, scratch_r)
                     @test maximum(abs, Array(y.data) .- y_ref) < 1.0f-5
                 end
                 @test g.captures == 1
@@ -543,6 +677,7 @@ end
                 @test isempty(pb_ref.cache.plans)
             finally
                 MPSKit.release!(g)
+                MPSKit._release_allocator!(scratch_r)
             end
         end
 
@@ -571,20 +706,22 @@ end
 
         # 3. ProductTransferMatrix capture + RegTransferMatrix exclusion in KrylovKit solves
         c_inf = copy(ψ_inf.C[1])
+        scratch_tm = TensorOperations.CUDABufferAllocator(; memory = CUDA.DeviceMemory)
         g_tm = ext_cuda.LazyGraphCapturedOperator(
             MPSKit._with_cached_cutensor(tm_inf, c_inf), c_inf; capture_after = 2
         )
         try
             y_tm_ref = Array(tm_inf(c_inf).data)
             for _ in 1:3
-                empty!(alloc)
-                y_tm = MPSKit.apply_into_scratch(g_tm, c_inf, alloc)
+                empty!(scratch_tm)
+                y_tm = MPSKit.apply_into_scratch(g_tm, c_inf, scratch_tm)
                 @test maximum(abs, Array(y_tm.data) .- y_tm_ref) < 1.0f-5
             end
             @test g_tm.captures == 1
             @test g_tm.replays == 1
         finally
             MPSKit.release!(g_tm)
+            MPSKit._release_allocator!(scratch_tm)
         end
 
         try
