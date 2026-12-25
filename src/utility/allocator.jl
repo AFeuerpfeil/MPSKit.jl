@@ -52,9 +52,13 @@ default_allocator(::Type, ::Scheduler) = DefaultAllocator()
 @inline _release_allocator!(alloc) = nothing
 @inline _free_temp_gpu_tensor!(x) = nothing
 @inline _is_freed(x) = false
-@inline _is_freed(x::Base.WrappedArray) = _is_freed(parent(x))
+const _WrappedArray = Union{
+    SubArray, Base.ReshapedArray, Base.ReinterpretArray, PermutedDimsArray,
+    LinearAlgebra.Adjoint, LinearAlgebra.Transpose,
+}
+@inline _is_freed(x::_WrappedArray) = _is_freed(parent(x))
 @inline _buffer_dataids(x) = Base.dataids(x)
-@inline _buffer_dataids(x::Base.WrappedArray) = _buffer_dataids(parent(x))
+@inline _buffer_dataids(x::_WrappedArray) = _buffer_dataids(parent(x))
 
 @inline function _unwrap_alias_tensor(x)
     x isa TensorKit.AdjointTensorMap && return parent(x)
