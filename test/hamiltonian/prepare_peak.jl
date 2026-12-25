@@ -110,7 +110,7 @@ end
         A_ref_ac2 = MPSKit.PrecomputedAC2Derivative{T, spacetype(ψ), Vector{T}, DefaultBackend, DefaultAllocator}(
             L_ref, R2_ref, DefaultBackend(), DefaultAllocator()
         )
-        @test Hac2_fast.A(AC2).data == A_ref_ac2(AC2).data
+        @test Hac2_fast.AA(AC2).data == A_ref_ac2(AC2).data
     end
 end
 
