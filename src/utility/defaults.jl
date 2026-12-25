@@ -140,9 +140,9 @@ on device-backed states (opt out via `MPSKIT_DEVICE_KRYLOV_BASIS=orthonormal`,
 
 !!! note "Basis precedence"
     In [`MPSKit.resolve_environment_solver`](@ref), an explicit `basis` passed via
-    `alg_environments(; basis = ...)`, `environments(...; basis = ...)`, or a concrete solver
-    (e.g. `GMRES(; basis = ...)`) always takes precedence over `MPSKIT_KRYLOV_BASIS_STORAGE`
-    and the device default (`StridedBasisSpec()`).
+    `alg_environments(; basis = ...)`, `environments(...; basis = ...)`,
+    `recalculate!(...; basis = ...)`, or a concrete solver (e.g. `GMRES(; basis = ...)`) always
+    takes precedence over `MPSKIT_KRYLOV_BASIS_STORAGE` and the device default (`StridedBasisSpec()`).
 
 !!! note "GPU VRAM usage"
     With `krylovdim = 10` on GPU, the device-resident `StridedBasis` allocates one contiguous
@@ -389,7 +389,8 @@ end
 Whether [`MPSKit.resolve_environment_solver`](@ref) automatically attaches a storage-mapped
 Krylov basis specification ([`MmapBasisSpec`](@ref MPSKit.MmapBasisSpec) for [`DiskStorage`](@ref MPSKit.DiskStorage),
 [`HostStagedBasisSpec`](@ref MPSKit.HostStagedBasisSpec) for [`HostEnvStorage`](@ref MPSKit.HostEnvStorage)
-on GPU states) when the solver uses the default `KrylovKit.OrthonormalBasisSpec()`.
+on GPU states) when no explicit `basis` is supplied (replacing CPU `OrthonormalBasisSpec()` or
+the implicit device default `StridedBasisSpec()`).
 
 Defaults to `false` (opt-in) so standard environment solves retain `OrthonormalBasisSpec()`
 unless explicitly requested. Controlled by the `MPSKIT_KRYLOV_BASIS_STORAGE` environment variable
@@ -428,7 +429,7 @@ Controlled by the `MPSKIT_DEVICE_KRYLOV_BASIS` environment variable (takes prece
 the `"device_krylov_basis"` preference via [`set_device_krylov_basis!`](@ref).
 """
 function device_krylov_basis_kind()::Symbol
-    kind = get(ENV, "MPSKIT_DEVICE_KRYLOV_BASIS", "")
+    kind = strip(get(ENV, "MPSKIT_DEVICE_KRYLOV_BASIS", ""))
     isempty(kind) &&
         (kind = cached_preference(DEVICE_KRYLOV_BASIS_PREFERENCE, "device_krylov_basis", "strided"))
     kind = lowercase(strip(kind))

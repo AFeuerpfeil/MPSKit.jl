@@ -48,6 +48,10 @@ end
 end
 
 @inline MPSKit._is_freed(x::CuArray)::Bool = x.data.freed
+# Use `GPUArrays.DataRef` (`data.rc`) identity instead of `CUDACore.dataids(::CuArray)`
+# (which dereferences `A.data[].mem` and throws on freed refs). Catches offset/derived views
+# sharing the same `Managed` allocation without throwing.
+@inline MPSKit._buffer_dataids(x::CuArray) = Base.dataids(x.data)
 
 function MPSKit._free_temp_gpu_tensor!(t::TensorMap{<:Any, <:Any, <:Any, <:Any, <:CuVector})
     # Never free a derived/offset view (e.g. StridedBasis column backed by a shared CuMatrix

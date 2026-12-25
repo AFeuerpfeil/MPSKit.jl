@@ -89,8 +89,12 @@ using Random
         @test alg_env_def_cpu.basis isa KrylovKit.OrthonormalBasisSpec
         @test alg_env_def_cpu.krylovdim <= MPSKit.Defaults.krylovdim
 
-        # Device basis env-var validation & preference parsing
-        for (raw, expected) in (("strided", :strided), (" STRIDED ", :strided), ("orthonormal", :orthonormal), (" Orthonormal ", :orthonormal))
+        # Device basis env-var validation & preference parsing (including whitespace-only string)
+        for (raw, expected) in (
+                ("strided", :strided), (" STRIDED ", :strided),
+                ("orthonormal", :orthonormal), (" Orthonormal ", :orthonormal),
+                ("   ", :strided),
+            )
             withenv("MPSKIT_DEVICE_KRYLOV_BASIS" => raw) do
                 @test MPSKit.Defaults.device_krylov_basis_kind() === expected
             end
@@ -99,6 +103,61 @@ using Random
             @test_throws ArgumentError MPSKit.Defaults.device_krylov_basis_kind()
         end
         @test_throws ArgumentError MPSKit.Defaults.set_device_krylov_basis!(:bogus)
+
+        # #4 regression: environments(...; basis = OrthonormalBasisSpec()) and
+        # recalculate!(...; basis = OrthonormalBasisSpec()) must NOT be clobbered by
+        # MPSKIT_KRYLOV_BASIS_STORAGE=1 (double resolve_environment_solver bug).
+        withenv("MPSKIT_KRYLOV_BASIS_STORAGE" => "1") do
+            tmp_dir = mktempdir()
+            try
+                ds = DiskStorage(; dir = tmp_dir, threshold = 0)
+                s_disk_exp = resolve_environment_solver(
+                    MPSKit.Defaults.alg_environments(; basis = KrylovKit.OrthonormalBasisSpec()),
+                    ψ_inf, H_ham, ψ_inf; storage = ds,
+                )
+                @test s_disk_exp.basis isa KrylovKit.OrthonormalBasisSpec
+                s_disk_def = resolve_environment_solver(
+                    MPSKit.Defaults.alg_environments(),
+                    ψ_inf, H_ham, ψ_inf; storage = ds,
+                )
+                @test s_disk_def.basis isa MmapBasisSpec
+                # Also exercise environments(...) and recalculate!(...) end-to-end with explicit basis
+                envs_d = environments(
+                    ψ_inf, H_ham, ψ_inf; storage = ds, basis = KrylovKit.OrthonormalBasisSpec()
+                )
+                @test MPSKit.issamespace(envs_d, ψ_inf, H_ham, ψ_inf)
+                MPSKit.recalculate!(
+                    envs_d, ψ_inf, H_ham, ψ_inf; basis = KrylovKit.OrthonormalBasisSpec()
+                )
+                @test MPSKit.issamespace(envs_d, ψ_inf, H_ham, ψ_inf)
+                # Direct single-resolve check using the exact DefaultAlgorithm path used by
+                # environments(...) / recalculate!(...) kwargs overloads
+                da_exp = MPSKit.DefaultAlgorithm(; basis = KrylovKit.OrthonormalBasisSpec())
+                r_exp = resolve_environment_solver(da_exp, ψ_inf, H_ham, ψ_inf; storage = ds)
+                @test r_exp.basis isa KrylovKit.OrthonormalBasisSpec
+                # Contrast: feeding an already-resolved OrthonormalBasis GMRES into a second resolve clobbers it
+                r_double = resolve_environment_solver(r_exp, ψ_inf, H_ham, ψ_inf; storage = ds)
+                @test r_double.basis isa MmapBasisSpec
+            finally
+                rm(tmp_dir; recursive = true, force = true)
+            end
+        end
+
+        # #2 canonical _tensor_aliases_data & _free_non_aliasing_gpu_tensor! (CPU checks)
+        v_a = ones(ComplexF64, 8)
+        v_b = ones(ComplexF64, 8)
+        t_a = TensorMap(v_a, ℂ^2 ⊗ ℂ^2 ← ℂ^2)
+        t_a_view = TensorMap(view(v_a, 1:8), ℂ^2 ⊗ ℂ^2 ← ℂ^2)
+        t_b = TensorMap(v_b, ℂ^2 ⊗ ℂ^2 ← ℂ^2)
+        @test MPSKit._tensor_aliases_data(t_a, t_a)
+        @test MPSKit._tensor_aliases_data(t_a, t_a_view)
+        @test MPSKit._tensor_aliases_data(t_a', t_a)
+        @test MPSKit._tensor_aliases_data([t_b, t_a], t_a_view)
+        @test !MPSKit._tensor_aliases_data([t_b], t_a)
+        @test !MPSKit._tensor_aliases_data(t_a, t_b)
+        @test !MPSKit._tensor_aliases_data(nothing, t_a)
+        @test MPSKit._is_freed(view(v_a, 1:4)) == false
+        MPSKit._free_non_aliasing_gpu_tensor!([t_a, t_b], t_a) # no-op on CPU, must not throw
 
         # M12: `release_environments!` empties slots, makes `issamespace` false, is idempotent,
         # and `recalculate!` cleanly repopulates the released environments.

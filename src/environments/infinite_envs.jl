@@ -48,11 +48,14 @@ function _free_env_slot_data!(GLs, GRs)
     seen = IdDict{Any, Nothing}()
     for Gs in (GLs, GRs)
         data = parent(Gs)
-        for i in eachindex(data)
-            isassigned(data, i) || continue
-            _free_env_tensor_dedup!(data[i], seen)
+        try
+            for i in eachindex(data)
+                isassigned(data, i) || continue
+                _free_env_tensor_dedup!(data[i], seen)
+            end
+        finally
+            empty!(data)
         end
-        empty!(data)
     end
     return nothing
 end
@@ -93,8 +96,9 @@ function environments(
     )
     # `backend`, `scheduler` and `storage` are named explicitly so that they are not swept into
     # `environment_alg`'s keyword arguments, which describe the linear solver.
-    alg = resolve_environment_solver(DefaultAlgorithm(; kwargs...), below, operator, above; storage)
-    return environments(below, operator, above, alg; timeroutput, backend, scheduler, storage)
+    # Pass `DefaultAlgorithm(; kwargs...)` rather than pre-resolving so `recalculate!` resolves
+    # once and preserves an explicit `basis = OrthonormalBasisSpec()` under `MPSKIT_KRYLOV_BASIS_STORAGE=1`.
+    return environments(below, operator, above, DefaultAlgorithm(; kwargs...); timeroutput, backend, scheduler, storage)
 end
 function environments(
         below::InfiniteMPS, operator::Union{InfiniteMPO, InfiniteMPOHamiltonian}, above,
@@ -140,10 +144,9 @@ function recalculate!(
     )
     # `backend` and `scheduler` are named explicitly so that they are not swept into
     # `environment_alg`'s keyword arguments, which describe the linear solver.
-    alg = resolve_environment_solver(
-        DefaultAlgorithm(; kwargs...), below, operator, above; storage = envs.storage
+    return recalculate!(
+        envs, below, operator, above, DefaultAlgorithm(; kwargs...); timeroutput, backend, scheduler
     )
-    return recalculate!(envs, below, operator, above, alg; timeroutput, backend, scheduler)
 end
 function recalculate!(
         envs::InfiniteEnvironments, below::InfiniteMPS,
@@ -170,6 +173,7 @@ function recalculate!(
     # concurrency depends on scheduler, but each half takes its own dedicated scratch allocator
     sched_eff = _env_scheduler(envs, below, scheduler)
     release_scratch = _is_device_storage(TensorKit.storagetype(below)) ||
+        _is_device_storage(TensorKit.storagetype(above)) ||
         !(envs.storage isa MemoryStorage)
     allocators = half_allocators!(envs.scratch, below)
     try
@@ -225,18 +229,18 @@ function compute_leftenvs!(
     try
         # compute eigenvector
         T = TransferMatrix(above.AL, operator, below.AL; backend, allocator)
-        is_dev = _is_device_storage(TensorKit.storagetype(below))
+        is_dev = _is_device_storage(TensorKit.storagetype(below)) ||
+            _is_device_storage(TensorKit.storagetype(above))
         GL_init = getslot(envs.storage, envs.GLs, 1, below)
         λ, GL, info = fixedpoint(flip(T), GL_init, :LM, alg, allocator)
-        # Precompute alias flags before `setslot!`: an eager `setslot!(::MemoryStorage)`
-        # may free `GL_init`, after which calling `pointer(GL_init.data)` in `finally` throws.
-        free_res = is_dev && !isnothing(info) && hasproperty(info, :residual) &&
-            !_tensor_aliases_data(info.residual, GL) &&
-            !_tensor_aliases_data(info.residual, GL_init)
+        # Precompute per-element non-aliasing residuals BEFORE `setslot!`:
+        # `eigsolve`/`schursolve` return `info.residual` as a `Vector` of tensors, and an eager
+        # `setslot!(::MemoryStorage)` may free `GL_init` (making post-call alias checks on `GL_init` unsafe).
+        res_to_free = _collect_non_aliasing_residuals(is_dev, info, (GL, GL_init))
         try
             setslot!(envs.storage, envs.GLs, 1, GL)
         finally
-            free_res && _free_temp_gpu_tensor!(info.residual)
+            isnothing(res_to_free) || _free_env_residual_list!(res_to_free)
         end
         # push through unitcell
         for i in 2:length(operator)
@@ -260,18 +264,18 @@ function compute_rightenvs!(
     try
         # compute eigenvector
         T = TransferMatrix(above.AR, operator, below.AR; backend, allocator)
-        is_dev = _is_device_storage(TensorKit.storagetype(below))
+        is_dev = _is_device_storage(TensorKit.storagetype(below)) ||
+            _is_device_storage(TensorKit.storagetype(above))
         GR_init = getslot(envs.storage, envs.GRs, lastindex(envs.GRs), below)
         λ, GR, info = fixedpoint(T, GR_init, :LM, alg, allocator)
-        # Precompute alias flags before `setslot!`: an eager `setslot!(::MemoryStorage)`
-        # may free `GR_init`, after which calling `pointer(GR_init.data)` in `finally` throws.
-        free_res = is_dev && !isnothing(info) && hasproperty(info, :residual) &&
-            !_tensor_aliases_data(info.residual, GR) &&
-            !_tensor_aliases_data(info.residual, GR_init)
+        # Precompute per-element non-aliasing residuals BEFORE `setslot!`:
+        # `eigsolve`/`schursolve` return `info.residual` as a `Vector` of tensors, and an eager
+        # `setslot!(::MemoryStorage)` may free `GR_init` (making post-call alias checks on `GR_init` unsafe).
+        res_to_free = _collect_non_aliasing_residuals(is_dev, info, (GR, GR_init))
         try
             setslot!(envs.storage, envs.GRs, lastindex(envs.GRs), GR)
         finally
-            free_res && _free_temp_gpu_tensor!(info.residual)
+            isnothing(res_to_free) || _free_env_residual_list!(res_to_free)
         end
         # push through unitcell
         for i in reverse(1:(length(operator) - 1))
@@ -360,26 +364,47 @@ function _diagonal_entries(operator::InfiniteMPOHamiltonian, i::Int)
     return map(identity, diag), λ
 end
 
-@inline function _tensor_aliases_data(a, b)::Bool
-    a === b && return true
-    if a isa TensorMap && b isa TensorMap
-        a.data === b.data && return true
-        (_is_freed(a.data) || _is_freed(b.data)) && return false
-        return !isempty(a.data) && !isempty(b.data) &&
-            pointer(a.data) == pointer(b.data)
+function _collect_non_aliasing_residuals(is_dev::Bool, info, protected::Tuple)
+    is_dev || return nothing
+    (isnothing(info) || !hasproperty(info, :residual)) && return nothing
+    res = info.residual
+    isnothing(res) && return nothing
+    out = Any[]
+    if res isa AbstractVector && !(res isa AbstractArray{<:Number})
+        for r in res
+            isnothing(r) && continue
+            _collect_unprotected_tensors!(out, r, protected)
+        end
+    else
+        _collect_unprotected_tensors!(out, res, protected)
     end
-    return false
+    return isempty(out) ? nothing : out
+end
+
+function _collect_unprotected_tensors!(out::Vector{Any}, t, protected::Tuple)
+    t = _unwrap_alias_tensor(t)
+    if t isa AbstractBlockTensorMap
+        for b in nonzero_values(t)
+            _collect_unprotected_tensors!(out, b, protected)
+        end
+    elseif !_any_aliases_data(t, protected)
+        push!(out, t)
+    end
+    return out
+end
+
+function _free_env_residual_list!(items::Vector{Any})
+    seen = IdDict{Any, Nothing}()
+    for t in items
+        _free_env_tensor_dedup!(t, seen)
+    end
+    return nothing
 end
 
 @inline function _free_env_solver_temps!(x, convhist, prev, target)
-    if !_tensor_aliases_data(x, prev) && !_tensor_aliases_data(x, target)
-        _free_temp_gpu_tensor!(x)
-    end
-    res = convhist.residual
-    if !_tensor_aliases_data(res, x) && !_tensor_aliases_data(res, prev) &&
-            !_tensor_aliases_data(res, target)
-        _free_temp_gpu_tensor!(res)
-    end
+    _free_non_aliasing_gpu_tensor!(x, prev, target)
+    res = (!isnothing(convhist) && hasproperty(convhist, :residual)) ? convhist.residual : nothing
+    _free_non_aliasing_gpu_tensor!(res, x, prev, target)
     return nothing
 end
 
@@ -420,7 +445,8 @@ function compute_leftenvs!(
 
     try
         (L > 1) && left_cyclethrough!(1, GLs, below, operator, above; backend, allocator, storage = envs.storage)
-        is_dev = _is_device_storage(TensorKit.storagetype(below))
+        is_dev = _is_device_storage(TensorKit.storagetype(below)) ||
+            _is_device_storage(TensorKit.storagetype(above))
 
         for i in 2:vsize
             GL1_init = getslot(envs.storage, GLs, 1, below)
@@ -543,7 +569,8 @@ function compute_rightenvs!(
 
     try
         (L > 1) && right_cyclethrough!(vsize, GRs, below, operator, above; backend, allocator, storage = envs.storage) # populate other sites
-        is_dev = _is_device_storage(TensorKit.storagetype(below))
+        is_dev = _is_device_storage(TensorKit.storagetype(below)) ||
+            _is_device_storage(TensorKit.storagetype(above))
 
         for i in (vsize - 1):-1:1
             GRend_init = getslot(envs.storage, GRs, lastindex(GRs), below)

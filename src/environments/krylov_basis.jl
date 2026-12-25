@@ -642,7 +642,9 @@ function _attach_storage_basis(
     return Accessors.@set alg.basis = spec
 end
 
-# Guard against aliasing/premature free: `_free_temp_gpu_tensor!` is a no-op on CPU tensors
-# and non-TensorMap values (e.g. `Nothing`). In `compute_leftenvs!`/`compute_rightenvs!`,
-# `prev`, `x`, and `convhist.residual` are only freed when strictly distinct (`!==`) from
-# stored environment slots; see `infinite_envs.jl`.
+# Guard against aliasing/premature free: `_free_temp_gpu_tensor!` and
+# `_free_non_aliasing_gpu_tensor!` are no-ops on CPU tensors and non-TensorMap values (e.g.
+# `Nothing`). In `compute_leftenvs!`/`compute_rightenvs!`, `prev`, `x`, and `convhist.residual`
+# (including vector residuals from `eigsolve`/`schursolve`) are only freed for elements/blocks
+# whose backing buffers do not alias stored environment slots or protected outputs (using
+# canonical `_tensor_aliases_data` in `src/utility/allocator.jl`); see `infinite_envs.jl`.

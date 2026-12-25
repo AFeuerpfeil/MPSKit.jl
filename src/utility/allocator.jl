@@ -52,5 +52,111 @@ default_allocator(::Type, ::Scheduler) = DefaultAllocator()
 @inline _release_allocator!(alloc) = nothing
 @inline _free_temp_gpu_tensor!(x) = nothing
 @inline _is_freed(x) = false
+@inline _is_freed(x::Base.WrappedArray) = _is_freed(parent(x))
+@inline _buffer_dataids(x) = Base.dataids(x)
+@inline _buffer_dataids(x::Base.WrappedArray) = _buffer_dataids(parent(x))
+
+@inline function _unwrap_alias_tensor(x)
+    x isa TensorKit.AdjointTensorMap && return parent(x)
+    return x
+end
+
+@inline function _dataids_overlap(ids_a::Tuple, ids_b::Tuple)::Bool
+    for ida in ids_a
+        ida in ids_b && return true
+    end
+    return false
+end
+
+"""
+    _tensor_aliases_data(a, b) -> Bool
+
+Conservatively check whether `a` and `b` may share backing storage.
+
+- Returns `true` if `a === b` or (for `TensorMap` / numeric `AbstractArray`) `a.data === b.data`
+  or their buffer `dataids` overlap (`MPSKitCUDAExt` overrides `_buffer_dataids(::CuArray)` to
+  key on `GPUArrays.DataRef.rc` so offset views are caught without dereferencing freed memory).
+- Unwraps `AdjointTensorMap` via `parent`.
+- Recurses into `AbstractBlockTensorMap` via `nonzero_values` and `AbstractVector`
+  (vector of tensors, e.g. `info.residual` from `eigsolve`/`schursolve`), returning `true`
+  if any pair aliases.
+- Short-circuits to `false` when either side's backing buffer is already freed (`_is_freed`).
+"""
+@inline function _tensor_aliases_data(a, b)::Bool
+    a === b && return true
+    (isnothing(a) || isnothing(b)) && return false
+    a = _unwrap_alias_tensor(a)
+    b = _unwrap_alias_tensor(b)
+    a === b && return true
+    if a isa AbstractBlockTensorMap
+        for ba in nonzero_values(a)
+            _tensor_aliases_data(ba, b) && return true
+        end
+        return false
+    elseif b isa AbstractBlockTensorMap
+        for bb in nonzero_values(b)
+            _tensor_aliases_data(a, bb) && return true
+        end
+        return false
+    elseif a isa AbstractVector && !(a isa AbstractArray{<:Number})
+        for ea in a
+            _tensor_aliases_data(ea, b) && return true
+        end
+        return false
+    elseif b isa AbstractVector && !(b isa AbstractArray{<:Number})
+        for eb in b
+            _tensor_aliases_data(a, eb) && return true
+        end
+        return false
+    elseif a isa TensorMap && b isa TensorMap
+        a.data === b.data && return true
+        (_is_freed(a.data) || _is_freed(b.data)) && return false
+        return _dataids_overlap(_buffer_dataids(a.data), _buffer_dataids(b.data))
+    elseif a isa AbstractArray{<:Number} && b isa AbstractArray{<:Number}
+        (_is_freed(a) || _is_freed(b)) && return false
+        return _dataids_overlap(_buffer_dataids(a), _buffer_dataids(b))
+    end
+    return false
+end
+
+@inline _any_aliases_data(t, protected::Tuple)::Bool =
+    any(p -> _tensor_aliases_data(t, p), protected)
+
+function _free_non_aliasing_gpu_tensor_dedup!(t, protected::Tuple, seen::IdDict{Any, Nothing})
+    isnothing(t) && return nothing
+    t = _unwrap_alias_tensor(t)
+    if t isa AbstractBlockTensorMap
+        for b in nonzero_values(t)
+            _free_non_aliasing_gpu_tensor_dedup!(b, protected, seen)
+        end
+    elseif t isa AbstractVector && !(t isa AbstractArray{<:Number})
+        for e in t
+            _free_non_aliasing_gpu_tensor_dedup!(e, protected, seen)
+        end
+    elseif t isa TensorMap
+        haskey(seen, t.data) && return nothing
+        _any_aliases_data(t, protected) && return nothing
+        seen[t.data] = nothing
+        _free_temp_gpu_tensor!(t)
+    else
+        _any_aliases_data(t, protected) && return nothing
+        _free_temp_gpu_tensor!(t)
+    end
+    return nothing
+end
+
+"""
+    _free_non_aliasing_gpu_tensor!(t, protected...)
+
+Eagerly free GPU buffers inside `t` (recursing through `AdjointTensorMap`,
+`AbstractBlockTensorMap`, and vectors of tensors) except for any block/element that aliases
+any object in `protected...`. Deduplicates repeated `t.data` objects within a single call.
+No-op on CPU tensors.
+"""
+function _free_non_aliasing_gpu_tensor!(t, protected...)
+    isnothing(t) && return nothing
+    return _free_non_aliasing_gpu_tensor_dedup!(t, protected, IdDict{Any, Nothing}())
+end
+
 @inline _scale_tensor!(dst, src, α) = scale!(dst, src, α)
 @inline _add_tensor!(dst, src, α) = add!(dst, src, α)
