@@ -197,6 +197,10 @@ map every element in the tensormap to dfun(E)
 allows us to create random tensormaps for any storagetype
 =#
 function fill_data!(a::TensorMap, dfun)
+    return _fill_data_storage!(a.data, a, dfun)
+end
+
+function _fill_data_storage!(::Any, a::TensorMap, dfun)
     for (k, v) in blocks(a)
         map!(x -> dfun(typeof(x)), v, v)
     end
