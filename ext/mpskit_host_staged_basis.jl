@@ -5,7 +5,7 @@
 # NOTE: Never define KrylovKit traits on `TensorMap` here — that belongs to
 # `TensorKit/ext/TensorKitKrylovKitExt.jl` (Aqua piracy must stay green).
 
-# Opt-in KrylovKit traits for MPSKit-owned `GPUKrylovVec`
+# Opt-in KrylovKit traits for MPSKit-owned `GPUKrylovVec` & `GPUKrylovQPVec`
 @inline KrylovKit.flatstorage(v::GPUKrylovVec) = KrylovKit.flatstorage(v.tensor)
 
 function KrylovKit.flatcompatible(proto::GPUKrylovVec, x::GPUKrylovVec)
@@ -18,6 +18,61 @@ end
 
 function KrylovKit.innerweights(v::GPUKrylovVec)
     return KrylovKit.innerweights(v.tensor)
+end
+
+# GPU contiguous-span wrapper for CuVector-backed `QP` (`MPSKit._qp_wrap_contiguous_flat`).
+# All `Xs[i].data` are derived `CuVector` views into the same `CUDA.DataRef` (`v.data`),
+# laid out contiguously from `first_vec`'s byte offset, so we build a single refcounted
+# `CuArray{T, 1}(copy(first_vec.data), (total,); first_vec.maxsize, first_vec.offset)`
+# (matching `GPUArrays.derive` in `CUDACore/src/array.jl`; zero-copy, GC-safe).
+function MPSKit._qp_wrap_contiguous_flat(
+        first_vec::CuVector{T, M}, total::Int, Xs
+    ) where {T, M}
+    total == 0 && return CuVector{T, M}(undef, 0)
+    length(first_vec) == total && return first_vec
+    needed = first_vec.offset + total * sizeof(T)
+    if needed <= first_vec.maxsize
+        # Verify all non-empty Xs share the exact same underlying CUDA Managed buffer.
+        st = first_vec.data[]
+        @inbounds for x in Xs
+            d = x.data
+            isempty(d) && continue
+            d.data[] === st || return nothing
+        end
+        return CuArray{T, 1}(copy(first_vec.data), (total,); first_vec.maxsize, first_vec.offset)
+    end
+    return nothing
+end
+
+# GPU-safe zero-copy contiguous slicing of a `CuVector`: `CuArray{T, 1}(copy(buf.data), ...)`
+# increments the `DataRef` refcount and computes byte offset `buf.offset + (off - 1) * sizeof(T)`.
+function MPSKit._qp_slice_buf_owned(buf::CuVector{T, M}, ::Nothing, off::Int, n::Int) where {T, M}
+    n == 0 && return CuVector{T, M}(undef, 0)
+    return CuArray{T, 1}(copy(buf.data), (n,); buf.maxsize, offset = buf.offset + (off - 1) * sizeof(T))
+end
+function MPSKit._qp_wrap_col_slice(col::CuVector{T, M}, ::Nothing, off::Int, n::Int) where {T, M}
+    n == 0 && return CuVector{T, M}(undef, 0)
+    return CuArray{T, 1}(copy(col.data), (n,); col.maxsize, offset = col.offset + (off - 1) * sizeof(T))
+end
+
+@inline KrylovKit.flatstorage(v::GPUKrylovQPVec) = KrylovKit.flatstorage(v.qp)
+
+function KrylovKit.flatcompatible(proto::GPUKrylovQPVec, x::GPUKrylovQPVec)
+    return KrylovKit.flatcompatible(proto.qp, x.qp)
+end
+KrylovKit.flatcompatible(::GPUKrylovQPVec, ::Any) = false
+KrylovKit.flatcompatible(::Any, ::GPUKrylovQPVec) = false
+
+function KrylovKit.wrapflat(proto::GPUKrylovQPVec, col::AbstractVector)
+    return GPUKrylovQPVec(KrylovKit.wrapflat(proto.qp, col), proto.weights)
+end
+
+function KrylovKit.innerweights(v::GPUKrylovQPVec)
+    return KrylovKit.innerweights(v.qp)
+end
+
+function KrylovKit.flatalloc(proto::GPUKrylovQPVec, maxdim::Int)
+    return KrylovKit.flatalloc(proto.qp, maxdim)
 end
 
 # -----------------------------------------------------------------------------
@@ -39,19 +94,29 @@ end
 #   - `unproject!!` / `rank1update!` / `basistransform!` = exact in `S` on pinned host matrix
 #     (with H2D/D2H for the single target vector `y`).
 
-const _HostStagedVec = Union{_CuKrylovTensorMap, GPUKrylovVec}
+const _HostStagedVec = Union{_CuKrylovTensorMap, GPUKrylovVec, _CuKrylovQP, GPUKrylovQPVec}
 
 @inline _hs_tensor(v::_CuKrylovTensorMap) = v
 @inline _hs_tensor(v::GPUKrylovVec) = v.tensor
+@inline _hs_tensor(v::_CuKrylovQP) = v.Xs[1]
+@inline _hs_tensor(v::GPUKrylovQPVec) = v.qp.Xs[1]
 
 @inline _hs_data(v::_CuKrylovTensorMap) = v.data
 @inline _hs_data(v::GPUKrylovVec) = v.tensor.data
+@inline _hs_data(v::_CuKrylovQP) = KrylovKit.flatstorage(v)
+@inline _hs_data(v::GPUKrylovQPVec) = KrylovKit.flatstorage(v.qp)
 
 @inline function _hs_wrap_device(proto::_CuKrylovTensorMap, d::CuVector)
     return typeof(proto)(d, TensorKit.space(proto))
 end
 @inline function _hs_wrap_device(proto::GPUKrylovVec, d::CuVector)
     return GPUKrylovVec(typeof(proto.tensor)(d, TensorKit.space(proto.tensor)), proto.weights)
+end
+@inline function _hs_wrap_device(proto::_CuKrylovQP, d::CuVector)
+    return KrylovKit.wrapflat(proto, d)
+end
+@inline function _hs_wrap_device(proto::GPUKrylovQPVec, d::CuVector)
+    return KrylovKit.wrapflat(proto, d)
 end
 
 @inline function _hs_alloc_owned(proto::T) where {T <: _HostStagedVec}
@@ -66,10 +131,16 @@ end
 @inline function _hs_compatible(proto::GPUKrylovVec, x::GPUKrylovVec)::Bool
     return _hs_compatible(proto.tensor, x.tensor)
 end
+@inline function _hs_compatible(proto::_CuKrylovQP, x::_CuKrylovQP)::Bool
+    return KrylovKit.flatcompatible(proto, x)
+end
+@inline function _hs_compatible(proto::GPUKrylovQPVec, x::GPUKrylovQPVec)::Bool
+    return KrylovKit.flatcompatible(proto.qp, x.qp)
+end
 @inline _hs_compatible(proto, x)::Bool = false
 
 # Build dense host Float64 weights for SU(2) / non-Abelian sectors (or `nothing` for Euclidean).
-function _hs_host_weights(v::_HostStagedVec)::Union{Nothing, Vector{Float64}}
+function _hs_host_weights(v::Union{_CuKrylovTensorMap, GPUKrylovVec})::Union{Nothing, Vector{Float64}}
     t = _hs_tensor(v)
     TensorKit.FusionStyle(TensorKit.sectortype(t)) isa TensorKit.UniqueFusion && return nothing
     n = length(t.data)
@@ -82,6 +153,31 @@ function _hs_host_weights(v::_HostStagedVec)::Union{Nothing, Vector{Float64}}
         dw == 1.0 || (all_one = false)
         @inbounds for idx in r
             w[idx] = dw
+        end
+    end
+    return all_one ? nothing : w
+end
+
+function _hs_host_weights(v::Union{_CuKrylovQP, GPUKrylovQPVec})::Union{Nothing, Vector{Float64}}
+    qp = v isa GPUKrylovQPVec ? v.qp : v
+    TensorKit.FusionStyle(TensorKit.sectortype(qp)) isa TensorKit.UniqueFusion && return nothing
+    total = sum(x -> length(x.data), qp.Xs; init = 0)
+    total == 0 && return nothing
+    w = zeros(Float64, total)
+    off = 0
+    all_one = true
+    @inbounds for x in qp.Xs
+        ni = length(x.data)
+        if ni > 0
+            for (c, (_, r)) in pairs(TensorKit.blockstructure(TensorKit.space(x)))
+                isempty(r) && continue
+                dw = Float64(TensorKit.dim(c))
+                dw == 1.0 || (all_one = false)
+                for idx in r
+                    w[off + idx] = dw
+                end
+            end
+            off += ni
         end
     end
     return all_one ? nothing : w
@@ -192,6 +288,9 @@ end
 function KrylovKit.allocate_basis(
         spec::MPSKit.HostStagedBasisSpec, v::T, maxdim::Int
     ) where {T <: _HostStagedVec}
+    if (v isa _CuKrylovQP && isempty(v.Xs)) || (v isa GPUKrylovQPVec && isempty(v.qp.Xs))
+        return KrylovKit.allocate_basis(KrylovKit.OrthonormalBasisSpec(), v, maxdim)
+    end
     t = _hs_tensor(v)
     S = eltype(t.data)
     if !(S <: _GPUKrylovScalar) ||
@@ -199,7 +298,9 @@ function KrylovKit.allocate_basis(
             _is_gemm_capturing()
         return KrylovKit.allocate_basis(KrylovKit.OrthonormalBasisSpec(), v, maxdim)
     end
-    nbytes = length(t.data) * maxdim * sizeof(S)
+    d = _hs_data(v)
+    d === nothing && return KrylovKit.allocate_basis(KrylovKit.OrthonormalBasisSpec(), v, maxdim)
+    nbytes = length(d) * maxdim * sizeof(S)
     if nbytes < spec.threshold
         return KrylovKit.allocate_basis(KrylovKit.OrthonormalBasisSpec(), v, maxdim)
     end

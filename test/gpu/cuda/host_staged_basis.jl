@@ -205,4 +205,93 @@ using Random
             @test s_gpu.basis.threshold == MPSKit.Defaults.environment_threshold
         end
     end
+
+    @testset "CuArray-backed QP & GPUKrylovQPVec flatstorage, StridedBasis & HostStagedBasis" begin
+        for (label, P, D, R, sec, T) in (
+                ("U1Irrep", U1Space(0 => 1, 1 => 1), U1Space(0 => 2, 1 => 3, 2 => 3, 3 => 2), U1Space(3 => 1), U1Irrep(0), ComplexF32),
+                ("SU2Irrep", Rep[SU₂](1 // 2 => 1), Rep[SU₂](0 => 2, 1 // 2 => 3, 1 => 2), Rep[SU₂](0 => 1), SU2Irrep(0), ComplexF64),
+            )
+            L = 6
+            ψ_cpu = FiniteMPS(randn, T, L, P, D; right = R)
+            normalize!(ψ_cpu)
+            ϕ1_cpu = LeftGaugedQP(randn, ψ_cpu, ψ_cpu; sector = sec)
+            ϕ2_cpu = LeftGaugedQP(randn, ψ_cpu, ψ_cpu; sector = sec)
+            q_cpu = LeftGaugedQP(randn, ψ_cpu, ψ_cpu; sector = sec)
+
+            CuV = CuVector{T, CUDA.DeviceMemory}
+            ψ_gpu = Adapt.adapt(CuV, ψ_cpu)
+            ϕ1_gpu = LeftGaugedQP(ψ_gpu, ψ_gpu, Adapt.adapt.(CuV, ϕ1_cpu.VLs), Adapt.adapt.(CuV, ϕ1_cpu.Xs), ϕ1_cpu.momentum)
+            ϕ2_gpu = LeftGaugedQP(ψ_gpu, ψ_gpu, Adapt.adapt.(CuV, ϕ2_cpu.VLs), Adapt.adapt.(CuV, ϕ2_cpu.Xs), ϕ2_cpu.momentum)
+            q_gpu = LeftGaugedQP(ψ_gpu, ψ_gpu, Adapt.adapt.(CuV, q_cpu.VLs), Adapt.adapt.(CuV, q_cpu.Xs), q_cpu.momentum)
+
+            tol = real(T) === Float32 ? 1.0f-4 : 1.0e-11
+
+            # flatstorage returns a CuVector (re-packing separately adapted Xs cleanly)
+            f1 = KrylovKit.flatstorage(ϕ1_gpu)
+            @test f1 isa CuVector{T}
+            @test length(f1) == sum(x -> length(x.data), ϕ1_cpu.Xs)
+            @test Array(f1) ≈ KrylovKit.flatstorage(ϕ1_cpu) rtol = tol
+
+            # StridedBasis on GPU QP
+            b_str = KrylovKit.allocate_basis(StridedBasisSpec(), ϕ1_gpu, 4)
+            @test b_str isa KrylovKit.StridedBasis
+            push!(b_str, ϕ1_gpu)
+            push!(b_str, ϕ2_gpu)
+            y_str = Vector{T}(undef, 2)
+            KrylovKit.project!!(y_str, b_str, q_gpu)
+            @test y_str[1] ≈ inner(ϕ1_cpu, q_cpu) rtol = tol
+            @test y_str[2] ≈ inner(ϕ2_cpu, q_cpu) rtol = tol
+
+            # HostStagedBasis on raw CuArray-backed QP
+            b_hs = KrylovKit.allocate_basis(HostStagedBasisSpec(; threshold = 0, pool_slots = 4), ϕ1_gpu, 4)
+            @test b_hs isa ext.HostStagedBasis
+            push!(b_hs, ϕ1_gpu)
+            push!(b_hs, ϕ2_gpu)
+            @test length(b_hs) == 2
+            y_hs = Vector{T}(undef, 2)
+            KrylovKit.project!!(y_hs, b_hs, q_gpu)
+            @test y_hs[1] ≈ inner(ϕ1_cpu, q_cpu) rtol = tol
+            @test y_hs[2] ≈ inner(ϕ2_cpu, q_cpu) rtol = tol
+
+            z_hs = zerovector(q_gpu)
+            KrylovKit.unproject!!(z_hs, b_hs, y_hs)
+            z_ref = y_hs[1] * ϕ1_cpu + y_hs[2] * ϕ2_cpu
+            @test Array(KrylovKit.flatstorage(z_hs)) ≈ KrylovKit.flatstorage(z_ref) rtol = tol
+
+            # HostStagedBasis on GPUKrylovQPVec (what `excitations` wraps GPU QP into)
+            _, x1_k = MPSKit._wrap_krylov_problem(identity, ϕ1_gpu)
+            _, x2_k = MPSKit._wrap_krylov_problem(identity, ϕ2_gpu)
+            _, q_k = MPSKit._wrap_krylov_problem(identity, q_gpu)
+            @test x1_k isa ext.GPUKrylovQPVec
+            b_hs_k = KrylovKit.allocate_basis(HostStagedBasisSpec(; threshold = 0, pool_slots = 4), x1_k, 4)
+            @test b_hs_k isa ext.HostStagedBasis
+            push!(b_hs_k, x1_k)
+            push!(b_hs_k, x2_k)
+            y_hs_k = Vector{T}(undef, 2)
+            KrylovKit.project!!(y_hs_k, b_hs_k, q_k)
+            @test y_hs_k[1] ≈ inner(ϕ1_cpu, q_cpu) rtol = tol
+            @test y_hs_k[2] ≈ inner(ϕ2_cpu, q_cpu) rtol = tol
+
+            # eigsolve parity on a simple Hermitian linear map over GPU QP with HostStagedBasis
+            n_flat = length(f1)
+            rng_qp = MersenneTwister(777)
+            diag_w = CuArray(real(T).(range(1.0, 5.0; length = n_flat)))
+            function diag_op(v)
+                out = similar(v)
+                fout = KrylovKit.flatstorage(out)
+                fv = KrylovKit.flatstorage(v)
+                fout .= diag_w .* fv
+                return out
+            end
+            alg_ref = Lanczos(; tol = real(T) === Float32 ? 1.0f-5 : 1.0e-10, krylovdim = 12, maxiter = 30, verbosity = 0)
+            alg_hs = Lanczos(;
+                tol = real(T) === Float32 ? 1.0f-5 : 1.0e-10, krylovdim = 12, maxiter = 30, verbosity = 0,
+                basis = HostStagedBasisSpec(; threshold = 0),
+            )
+            vals_ref, _, info_ref = eigsolve(diag_op, ϕ1_gpu, 1, :SR, alg_ref)
+            vals_hs, _, info_hs = eigsolve(diag_op, ϕ1_gpu, 1, :SR, alg_hs)
+            @test info_ref.converged >= 1 && info_hs.converged >= 1
+            @test vals_hs[1] ≈ vals_ref[1] rtol = tol
+        end
+    end
 end

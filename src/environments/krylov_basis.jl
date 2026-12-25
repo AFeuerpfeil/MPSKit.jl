@@ -393,6 +393,205 @@ KrylovKit.block_reorthogonalize!(R::KrylovKit.Block{T}, V::MmapBasis{T}) where {
     KrylovKit.block_reorthogonalize!(R, V.inner)
 
 # ----------------------------------------------------------------------------
+# KrylovKit flat-storage traits for MPSKit-owned `QP` (LeftGaugedQP / RightGaugedQP)
+# ----------------------------------------------------------------------------
+# Zero type piracy: MPSKit owns `LeftGaugedQP` and `RightGaugedQP` (`const QP`).
+
+@inline function _qp_supports_flat(qp::QP)::Bool
+    isempty(qp.Xs) && return false
+    x1 = qp.Xs[1]
+    x1 isa TensorMap || return false
+    TensorKit.InnerProductStyle(x1) === TensorKit.EuclideanInnerProduct() || return false
+    x1.data isa DenseVector || return false
+    return true
+end
+
+# Check whether all non-empty `Xs[i].data` are laid out contiguously in memory in site order.
+# Returns `(is_contig, first_nonempty_idx, total_len)`.
+function _qp_check_contiguous(Xs::Vector{<:TensorMap})
+    total = 0
+    first_idx = 0
+    expected_ptr = UInt(0)
+    T = eltype(Xs[1].data)
+    esz = UInt(sizeof(T))
+    @inbounds for i in eachindex(Xs)
+        d = Xs[i].data
+        ni = length(d)
+        ni == 0 && continue
+        p = UInt(pointer(d))
+        if first_idx == 0
+            first_idx = i
+            expected_ptr = p + UInt(ni) * esz
+        else
+            p == expected_ptr || return (false, first_idx, 0)
+            expected_ptr += UInt(ni) * esz
+        end
+        total += ni
+    end
+    return (true, first_idx, total)
+end
+
+# Wrap a contiguous host span starting at `first_vec` (length `total`), keeping `Xs` strongly
+# pinned in `_PINNED_QP_BUFS` until the returned `Memory` is finalized.
+# For device `DenseVector`s (e.g. `CuVector`), `MPSKitCUDAExt` overrides `_qp_wrap_contiguous_flat`.
+function _qp_wrap_contiguous_flat(first_vec::Vector{T}, total::Int, Xs) where {T}
+    if total == 0
+        return Vector{T}(undef, 0)
+    end
+    if length(first_vec) == total
+        return first_vec
+    end
+    h = _pin_flat_buf(Xs)
+    return GC.@preserve Xs _wrap_pinned_slice(h, pointer(first_vec), total)
+end
+_qp_wrap_contiguous_flat(::DenseVector, ::Int, ::Any) = nothing
+
+# If `qp.Xs` are not contiguous in memory, re-pack them in place into a single contiguous
+# buffer (preserving all values). This makes `flatstorage(qp)` succeed even for manually
+# constructed `QP`s whose `Xs` were allocated separately (e.g., `adapt.(CuV, ϕ.Xs)`).
+function _qp_ensure_contiguous!(qp::QP)
+    Xs = qp.Xs
+    T = eltype(Xs[1].data)
+    spaces = [space(x) for x in Xs]
+    new_Xs, buf = _qp_pack_contiguous_xs(spaces, Xs[1].data, T)
+    @inbounds for i in eachindex(Xs)
+        ni = length(Xs[i].data)
+        ni > 0 && copyto!(new_Xs[i].data, Xs[i].data)
+        Xs[i] = new_Xs[i]
+    end
+    return buf
+end
+
+function KrylovKit.flatstorage(qp::QP)
+    _qp_supports_flat(qp) || return nothing
+    is_contig, first_idx, total = _qp_check_contiguous(qp.Xs)
+    if is_contig
+        if first_idx == 0
+            return similar(qp.Xs[1].data, eltype(qp.Xs[1].data), 0)
+        end
+        wrapped = _qp_wrap_contiguous_flat(qp.Xs[first_idx].data, total, qp.Xs)
+        wrapped !== nothing && return wrapped
+    end
+    # Re-pack into a single contiguous backing buffer in place so subsequent calls are zero-copy.
+    return _qp_ensure_contiguous!(qp)
+end
+
+function KrylovKit.flatcompatible(proto::QP, x::QP)
+    typeof(proto) === typeof(x) || return false
+    _qp_supports_flat(proto) || return false
+    length(proto.Xs) == length(x.Xs) || return false
+    @inbounds for i in eachindex(proto.Xs, x.Xs)
+        space(proto.Xs[i]) == space(x.Xs[i]) || return false
+        length(proto.Xs[i].data) == length(x.Xs[i].data) || return false
+    end
+    return true
+end
+KrylovKit.flatcompatible(::QP, ::Any) = false
+KrylovKit.flatcompatible(::Any, ::QP) = false
+
+function _qp_wrap_col_slice(col::Vector{T}, h::_FlatBufHandle, off::Int, n::Int) where {T}
+    if n == 0
+        return Vector{T}(undef, 0)
+    end
+    return GC.@preserve col _wrap_pinned_slice(h, pointer(col, off), n)
+end
+function _qp_wrap_col_slice(col::DenseVector{T}, ::Nothing, off::Int, n::Int) where {T}
+    return view(col, off:(off + n - 1))
+end
+
+function KrylovKit.wrapflat(proto::LeftGaugedQP, col::AbstractVector)
+    _qp_supports_flat(proto) || throw(ArgumentError("wrapflat(::LeftGaugedQP, col) requires Euclidean TensorMap Xs"))
+    T = eltype(proto.Xs[1].data)
+    eltype(col) === T || throw(ArgumentError("column eltype $(eltype(col)) != QP scalartype $T"))
+    total = sum(x -> length(x.data), proto.Xs; init = 0)
+    length(col) == total || throw(DimensionMismatch("column length $(length(col)) != QP data length $total"))
+    col isa DenseVector{T} || throw(ArgumentError("wrapflat(::LeftGaugedQP, col) requires a DenseVector{$T}, got $(typeof(col))"))
+    h = (col isa Vector{T} && total > 0) ? _pin_flat_buf(col) : nothing
+    off = 1
+    Xs = Vector{eltype(proto.Xs)}(undef, length(proto.Xs))
+    @inbounds for i in eachindex(proto.Xs)
+        xi = proto.Xs[i]
+        ni = length(xi.data)
+        slice = _qp_wrap_col_slice(col, h, off, ni)
+        off += ni
+        Xs[i] = KrylovKit.wrapflat(xi, slice)
+    end
+    if h !== nothing && (@atomic h.refs) == 0
+        @lock _PINNED_QP_BUFS_LOCK delete!(_PINNED_QP_BUFS, h.id)
+    end
+    return LeftGaugedQP(proto.left_gs, proto.right_gs, proto.VLs, Xs, proto.momentum)
+end
+
+function KrylovKit.wrapflat(proto::RightGaugedQP, col::AbstractVector)
+    _qp_supports_flat(proto) || throw(ArgumentError("wrapflat(::RightGaugedQP, col) requires Euclidean TensorMap Xs"))
+    T = eltype(proto.Xs[1].data)
+    eltype(col) === T || throw(ArgumentError("column eltype $(eltype(col)) != QP scalartype $T"))
+    total = sum(x -> length(x.data), proto.Xs; init = 0)
+    length(col) == total || throw(DimensionMismatch("column length $(length(col)) != QP data length $total"))
+    col isa DenseVector{T} || throw(ArgumentError("wrapflat(::RightGaugedQP, col) requires a DenseVector{$T}, got $(typeof(col))"))
+    h = (col isa Vector{T} && total > 0) ? _pin_flat_buf(col) : nothing
+    off = 1
+    Xs = Vector{eltype(proto.Xs)}(undef, length(proto.Xs))
+    @inbounds for i in eachindex(proto.Xs)
+        xi = proto.Xs[i]
+        ni = length(xi.data)
+        slice = _qp_wrap_col_slice(col, h, off, ni)
+        off += ni
+        Xs[i] = KrylovKit.wrapflat(xi, slice)
+    end
+    if h !== nothing && (@atomic h.refs) == 0
+        @lock _PINNED_QP_BUFS_LOCK delete!(_PINNED_QP_BUFS, h.id)
+    end
+    return RightGaugedQP(proto.left_gs, proto.right_gs, Xs, proto.VRs, proto.momentum)
+end
+
+function KrylovKit.innerweights(qp::QP)
+    _qp_supports_flat(qp) || return nothing
+    if TensorKit.FusionStyle(TensorKit.sectortype(qp)) isa TensorKit.UniqueFusion
+        return nothing
+    end
+    T = eltype(qp.Xs[1].data)
+    RT = real(T)
+    total = sum(x -> length(x.data), qp.Xs; init = 0)
+    total == 0 && return nothing
+    w_host = zeros(RT, total)
+    off = 0
+    all_one = true
+    @inbounds for x in qp.Xs
+        ni = length(x.data)
+        if ni > 0
+            for (c, (_, r)) in pairs(TensorKit.blockstructure(space(x)))
+                isempty(r) && continue
+                dw = convert(RT, TensorKit.dim(c))
+                dw == one(RT) || (all_one = false)
+                for idx in r
+                    w_host[off + idx] = dw
+                end
+            end
+            off += ni
+        end
+    end
+    all_one && return nothing
+    if qp.Xs[1].data isa Vector{T}
+        return w_host
+    end
+    w_dev = similar(qp.Xs[1].data, RT, total)
+    copyto!(w_dev, w_host)
+    return w_dev
+end
+
+function KrylovKit.flatalloc(proto::QP, maxdim::Int)
+    _qp_supports_flat(proto) || throw(ArgumentError("flatalloc(::QP, maxdim) requires Euclidean TensorMap Xs"))
+    T = eltype(proto.Xs[1].data)
+    total = sum(x -> length(x.data), proto.Xs; init = 0)
+    M = similar(proto.Xs[1].data, T, total, maxdim)
+    if !(TensorKit.FusionStyle(TensorKit.sectortype(proto)) isa TensorKit.UniqueFusion)
+        fill!(M, zero(T))
+    end
+    return M
+end
+
+# ----------------------------------------------------------------------------
 # Storage → Krylov basis selection helper (opt-in via Defaults.krylov_basis_storage())
 # ----------------------------------------------------------------------------
 

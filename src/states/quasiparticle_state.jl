@@ -92,6 +92,128 @@ end
 _quasiparticle_scalartype(gs::InfiniteMPS) = complex(scalartype(gs))
 _quasiparticle_scalartype(gs) = scalartype(gs)
 
+function _qp_slice_buf(buf::Vector{T}, off::Int, n::Int) where {T}
+    if n == 0
+        return Vector{T}(undef, 0)
+    end
+    @static if VERSION >= v"1.11"
+        if off == 1 && n == length(buf) && Base.memoryrefoffset(buf.ref) == 1
+            return buf
+        end
+        mem = GC.@preserve buf unsafe_wrap(Memory{T}, pointer(buf, off), n)
+        return Base.wrap(Array, mem, (n,))
+    else
+        if off == 1 && n == length(buf)
+            return buf
+        end
+        return GC.@preserve buf unsafe_wrap(Array, pointer(buf, off), (n,); own = false)
+    end
+end
+
+function _qp_slice_buf(buf::DenseVector{T}, off::Int, n::Int) where {T}
+    return view(buf, off:(off + n - 1))
+end
+
+# Construct a single contiguous backing buffer for `Xs` and carve each `Xs[i]` as a zero-copy
+# alias into `buf` (zero-offset `Vector{T}` on CPU so `TensorKit.StridedSubblocks` sees
+# `memoryrefoffset == 1`, or contiguous `CuVector` slice on GPU).
+#
+# GC lifetime invariant (CPU Julia >= 1.11):
+#   `unsafe_wrap(Memory{T}, pointer(buf, off), n)` does NOT keep `buf` alive by itself, AND
+#   an object only reachable via a finalizer is finalized in the same GC cycle
+#   (`src/environments/storage.jl:16`). We therefore pin `buf` in the module-global
+#   `_PINNED_QP_BUFS::Dict{UInt, Any}` keyed by a unique `_FlatBufHandle.id`, and decrement
+#   `@atomic h.refs -= 1` in each carved `Memory`'s finalizer, deleting from `_PINNED_QP_BUFS`
+#   once `refs == 0`.
+mutable struct _FlatBufHandle
+    const id::UInt
+    @atomic refs::Int
+end
+
+const _PINNED_QP_BUFS_LOCK = ReentrantLock()
+const _PINNED_QP_BUFS = Dict{UInt, Any}()
+const _PINNED_QP_NEXT_ID = Threads.Atomic{UInt}(UInt(0))
+
+struct _ReleaseFlatBuf
+    handle::_FlatBufHandle
+end
+function (r::_ReleaseFlatBuf)(_)
+    h = r.handle
+    if (@atomic h.refs -= 1) == 0
+        @lock _PINNED_QP_BUFS_LOCK delete!(_PINNED_QP_BUFS, h.id)
+    end
+    return nothing
+end
+
+function _pin_flat_buf(buf)::_FlatBufHandle
+    id = Threads.atomic_add!(_PINNED_QP_NEXT_ID, UInt(1)) + UInt(1)
+    h = _FlatBufHandle(id, 0)
+    @lock _PINNED_QP_BUFS_LOCK _PINNED_QP_BUFS[id] = buf
+    return h
+end
+
+function _wrap_pinned_slice(h::_FlatBufHandle, ptr::Ptr{T}, n::Int) where {T}
+    @static if VERSION >= v"1.11"
+        mem = unsafe_wrap(Memory{T}, ptr, n)
+        @atomic h.refs += 1
+        finalizer(_ReleaseFlatBuf(h), mem)
+        return Base.wrap(Array, mem, (n,))
+    else
+        arr = unsafe_wrap(Array, ptr, (n,); own = false)
+        @atomic h.refs += 1
+        finalizer(_ReleaseFlatBuf(h), arr)
+        return arr
+    end
+end
+
+function _qp_slice_buf_owned(buf::Vector{T}, h::_FlatBufHandle, off::Int, n::Int) where {T}
+    if n == 0
+        return Vector{T}(undef, 0)
+    end
+    return GC.@preserve buf _wrap_pinned_slice(h, pointer(buf, off), n)
+end
+
+function _qp_slice_buf_owned(buf::DenseVector{T}, ::Nothing, off::Int, n::Int) where {T}
+    return view(buf, off:(off + n - 1))
+end
+
+# Determine exact `TensorMap` data buffer length for a `HomSpace` (matching `TensorKit.blockstructure`).
+@inline function _qp_homspace_datalen(sp::HomSpace)::Int
+    n = 0
+    for (_, r) in values(TensorKit.blockstructure(sp))
+        n = max(n, last(r))
+    end
+    return n
+end
+
+function _qp_pack_contiguous_xs(
+        spaces::Vector{H}, proto_vec::V, ::Type{T}
+    ) where {H <: HomSpace, V <: DenseVector, T <: Number}
+    lens = Int[_qp_homspace_datalen(sp) for sp in spaces]
+    total = sum(lens; init = 0)
+    buf = similar(proto_vec, T, total)
+    h = (buf isa Vector{T} && total > 0) ? _pin_flat_buf(buf) : nothing
+    # Compute concrete element type `T2` so `Xs` is strictly inferred (`Vector{TensorMap{...}}`).
+    S = spacetype(H)
+    N₁ = numout(H)
+    N₂ = numin(H)
+    T2 = TensorMap{T, S, N₁, N₂, typeof(buf)}
+    Xs = Vector{T2}(undef, length(spaces))
+    off = 1
+    @inbounds for i in eachindex(spaces)
+        ni = lens[i]
+        sp = spaces[i]
+        xi_data = _qp_slice_buf_owned(buf, h, off, ni)
+        off += ni
+        Xs[i] = T2(xi_data, sp)
+    end
+    # If every site had `ni == 0`, release the unused pin immediately.
+    if h !== nothing && (@atomic h.refs) == 0
+        @lock _PINNED_QP_BUFS_LOCK delete!(_PINNED_QP_BUFS, h.id)
+    end
+    return Xs, buf
+end
+
 #constructors
 function LeftGaugedQP(
         datfun, left_gs, right_gs = left_gs;
@@ -100,13 +222,28 @@ function LeftGaugedQP(
     # find the left null spaces for the TNS
     excitation_space = Vect[typeof(sector)](sector => 1)
     VLs = convert(Vector, map(left_null, left_gs.AL))
-    Xs = map(enumerate(VLs)) do (loc, vl)
-        x = similar(
-            vl, _quasiparticle_scalartype(left_gs),
+    T = _quasiparticle_scalartype(left_gs)
+    T1 = eltype(VLs)
+    if T1 <: TensorMap && storagetype(T1) <: DenseVector &&
+            TensorKit.InnerProductStyle(spacetype(T1)) === TensorKit.EuclideanInnerProduct() &&
+            !isempty(VLs)
+        spaces = [
             right_virtualspace(vl) ← excitation_space ⊗ right_virtualspace(right_gs, loc)
-        )
-        fill_data!(x, datfun)
-        return x
+            for (loc, vl) in enumerate(VLs)
+        ]
+        Xs, _ = _qp_pack_contiguous_xs(spaces, VLs[1].data, T)
+        for x in Xs
+            fill_data!(x, datfun)
+        end
+    else
+        Xs = map(enumerate(VLs)) do (loc, vl)
+            x = similar(
+                vl, T,
+                right_virtualspace(vl) ← excitation_space ⊗ right_virtualspace(right_gs, loc)
+            )
+            fill_data!(x, datfun)
+            return x
+        end
     end
     sum(dim, Xs) == 0 && @warn "LeftGaugedQP: No possible fusion channels"
     left_gs isa InfiniteMPS ||
@@ -134,12 +271,27 @@ function RightGaugedQP(
     # find the left null spaces for the TNS
     excitation_space = Vect[typeof(sector)](sector => 1)
     VRs = convert(Vector, map(x -> right_null!(_transpose_tail(x; copy = true)), right_gs.AR))
-    Xs = map(enumerate(VRs)) do (i, vr)
-        x = similar(
-            vr, _quasiparticle_scalartype(left_gs),
+    T = _quasiparticle_scalartype(left_gs)
+    T1 = eltype(VRs)
+    if T1 <: TensorMap && storagetype(T1) <: DenseVector &&
+            TensorKit.InnerProductStyle(spacetype(T1)) === TensorKit.EuclideanInnerProduct() &&
+            !isempty(VRs)
+        spaces = [
             left_virtualspace(left_gs, i) ← excitation_space ⊗ _firstspace(vr)
-        )
-        return fill_data!(x, datfun)
+            for (i, vr) in enumerate(VRs)
+        ]
+        Xs, _ = _qp_pack_contiguous_xs(spaces, VRs[1].data, T)
+        for x in Xs
+            fill_data!(x, datfun)
+        end
+    else
+        Xs = map(enumerate(VRs)) do (i, vr)
+            x = similar(
+                vr, T,
+                left_virtualspace(left_gs, i) ← excitation_space ⊗ _firstspace(vr)
+            )
+            return fill_data!(x, datfun)
+        end
     end
     left_gs isa InfiniteMPS ||
         momentum == zero(momentum) ||
@@ -156,11 +308,23 @@ end
 with_momentum(ϕ::Multiline, momentum) = Multiline(map(x -> with_momentum(x, momentum), parent(ϕ)))
 
 #gauge dependent code
+function _qp_similar_xs(Xs::Vector{TM}, ::Type{T}) where {TM <: TensorMap, T <: Number}
+    if storagetype(TM) <: DenseVector &&
+            TensorKit.InnerProductStyle(spacetype(TM)) === TensorKit.EuclideanInnerProduct() &&
+            !isempty(Xs)
+        spaces = [space(x) for x in Xs]
+        new_Xs, _ = _qp_pack_contiguous_xs(spaces, Xs[1].data, T)
+        return new_Xs
+    end
+    return similar.(Xs, T)
+end
+_qp_similar_xs(Xs, ::Type{T}) where {T <: Number} = similar.(Xs, T)
+
 function Base.similar(v::LeftGaugedQP, ::Type{T} = scalartype(v)) where {T <: Number}
-    return LeftGaugedQP(v.left_gs, v.right_gs, v.VLs, similar.(v.Xs, T), v.momentum)
+    return LeftGaugedQP(v.left_gs, v.right_gs, v.VLs, _qp_similar_xs(v.Xs, T), v.momentum)
 end
 function Base.similar(v::RightGaugedQP, ::Type{T} = scalartype(v)) where {T <: Number}
-    return RightGaugedQP(v.left_gs, v.right_gs, similar.(v.Xs, T), v.VRs, v.momentum)
+    return RightGaugedQP(v.left_gs, v.right_gs, _qp_similar_xs(v.Xs, T), v.VRs, v.momentum)
 end
 
 function _qp_getindex(
