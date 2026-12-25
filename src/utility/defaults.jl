@@ -201,9 +201,11 @@ from an allocator that bypasses Julia's memory manager, which cuts both the allo
 garbage-collection time substantially. Disabling it trades that back for lower memory use, which is
 worthwhile when memory rather than time is the binding constraint.
 
-This only affects storage types for which MPSKit provides a dedicated allocator (host memory, and
-device storage when a backend extension overrides [`MPSKit.default_allocator`](@ref)); see
-[`MPSKit.default_allocator`](@ref).
+This only affects CPU host memory (`BufferAllocator`). When `MPSKitCUDAExt` is loaded,
+`CuArray` storage always uses the stateless `TensorOperations.CUDAAllocator{M, M, M}()`
+under every scheduler regardless of `buffering`, freeing temporaries eagerly via
+`unsafe_free!`; graph-captured operators use their own dedicated `CUDABufferAllocator`s.
+See [`MPSKit.default_allocator`](@ref).
 
 !!! note
     This setting is stored in a `LocalPreferences.toml` file next to the active `Project.toml` and is

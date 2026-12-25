@@ -37,10 +37,12 @@ end
 # the reset.
 #
 # How much of the Krylov basis ends up in the buffer depends on the solver and basis spec
-# (KrylovKit 0.10.6). Only `Lanczos` with `OrthonormalBasisSpec` reuses operator outputs
-# directly as basis vectors; `Arnoldi`, `GMRES`, and copy-in basis specs (e.g. `MmapBasisSpec`,
-# `HostStagedBasisSpec`) copy outputs into their own basis storage, so `_run_krylov_direct`
-# wraps operators in `ScratchOutputOperator` only for `Lanczos` with `OrthonormalBasisSpec`.
+# (KrylovKit 0.10.7). Only `Lanczos` with `OrthonormalBasisSpec` reuses operator outputs
+# directly as basis vectors; `Arnoldi` and `GMRES` copy rescaled outputs into their own basis
+# storage via `pushscaled!!`, and copy-in basis specs (e.g. `MmapBasisSpec`,
+# `HostStagedBasisSpec`) copy outputs into their own basis storage as well. The M3 guard in
+# `_run_krylov_direct` therefore wraps operators in `ScratchOutputOperator` only for
+# `Lanczos` with `OrthonormalBasisSpec`.
 
 """
     ScratchOutputOperator(op, allocator, limit)

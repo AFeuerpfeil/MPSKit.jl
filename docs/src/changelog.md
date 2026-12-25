@@ -57,9 +57,24 @@ When releasing a new version, move the "Unreleased" changes to a new version sec
   intermediates of products of transfer matrices live in the scratch allocator, and `VUMPS`
   evaluates its convergence measure with a scratch allocator.
 - Local eigensolves and the environment solves of `InfiniteEnvironments` serve the outputs of the
-  operator from a scratch allocator. With KrylovKit 0.10.4 only `Lanczos` also reuses these outputs
-  as its Krylov basis vectors; `Arnoldi` and `GMRES` keep heap copies of them as their basis.
+  operator from a scratch allocator. With KrylovKit 0.10.7 only `Lanczos` with
+  `OrthonormalBasisSpec` also reuses these outputs as its Krylov basis vectors; `Arnoldi`, `GMRES`
+  (via `pushscaled!!`), and copy-in basis specs (`MmapBasisSpec`, `HostStagedBasisSpec`) copy them
+  into their own basis storage, so `_run_krylov_direct` now only wraps operators in
+  `ScratchOutputOperator` for `Lanczos` with `OrthonormalBasisSpec` (M3).
+- **Behaviour change — GPU default allocator (M2)**: `MPSKitCUDAExt` now unconditionally overrides
+  `MPSKit.default_allocator` for `CuArray` storage to return the stateless
+  `TensorOperations.CUDAAllocator{M, M, M}()` under every scheduler, independent of
+  `MPSKit.Defaults.buffering`. GPU temporaries are freed eagerly via `unsafe_free!` instead of
+  retaining multi-GiB `CUDABufferAllocator` buffers. `Defaults.buffering` now only affects CPU
+  (`BufferAllocator`); graph-captured operators use their own dedicated `CUDABufferAllocator`s.
+  Callers that expect buffer reuse on GPU (such as `grouped_gemm` tests) should pass an explicit
+  `CUDABufferAllocator`.
 - The compatibility bounds are raised to TensorOperations 5.8 and BlockTensorKit 0.3.21.
+- Added CPU and GPU residency testsets (`test/internals/residency.jl`, `test/gpu/cuda/residency.jl`)
+  covering eigsolve, linsolve, and 3-build retention, along with GPU allocator release tests
+  (`test/gpu/cuda/allocator_release.jl`), and bumped the `KrylovKit` source pin to `af599f7`
+  (v0.10.7).
 
 - `VUMPS` with `sequential = false` and `GradientGrassmann` with a non-serial scheduler, which use
   the environments of all sites at once, now copy environments that are passed in as `DiskStorage`
@@ -82,6 +97,21 @@ When releasing a new version, move the "Unreleased" changes to a new version sec
 
 ### Fixed
 
+- GPU VRAM retention fixes (M1–M5):
+  - **M1**: Environment `BufferAllocator` scratch buffers on device storage (and non-`MemoryStorage`
+    scratch halves) are now released and dropped via `_release_allocator!` /
+    `envs.scratch.halves = nothing` in `finally` blocks of `finite_envs.jl` (`leftenv`/`rightenv`)
+    and `infinite_envs.jl` (`recalculate!`).
+  - **M2**: `MPSKitCUDAExt` unconditionally defaults `CuArray` storage to the stateless
+    `TensorOperations.CUDAAllocator{M, M, M}()` (see **Changed** above — behaviour change).
+  - **M3**: `_run_krylov_direct` only wraps operators in `ScratchOutputOperator` for `Lanczos` with
+    `OrthonormalBasisSpec` (avoiding wasted scratch output allocations with `Arnoldi`, `GMRES`,
+    `MmapBasisSpec`, and `HostStagedBasisSpec`).
+  - **M4**: Identity levels in `InfiniteEnvironments` (`compute_leftenvs!`/`compute_rightenvs!`)
+    use `DefaultAllocator()` instead of a device `BufferAllocator` so regularized solves do not
+    grow/pin device scratch buffers across levels.
+  - **M5**: `HostEnvStorage` device caches are cleared inside `compute_leftenvs!` and
+    `compute_rightenvs!` `finally` blocks.
 - `MmapBasis` copy / `deepcopy` fallback on `SystemError` / `Base.IOError` now returns a
   type-preserving heap-backed `MmapBasis` (`storage === nothing`) instead of a bare
   `KrylovKit.StridedBasis`, restoring the `::typeof(b)` assertion in `Base.deepcopy_internal`.
