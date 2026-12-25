@@ -176,9 +176,14 @@ using Random
         MPSKit.release_environments!(envs_rel)
         @test isempty(parent(envs_rel.GLs)) && isempty(parent(envs_rel.GRs))
         @test !MPSKit.issamespace(envs_rel, ψ_inf, H_ham, ψ_inf)
+        @test_throws ArgumentError("environments have been released (e.g. by release_environments! or changebonds envs_policy=:none); call recalculate!(envs, ψ, H, ψ) first") leftenv(envs_rel, 1, ψ_inf)
+        @test_throws ArgumentError("environments have been released (e.g. by release_environments! or changebonds envs_policy=:none); call recalculate!(envs, ψ, H, ψ) first") rightenv(envs_rel, 1, ψ_inf)
+        @test_throws ArgumentError("environments have been released (e.g. by release_environments! or changebonds envs_policy=:none); call recalculate!(envs, ψ, H, ψ) first") MPSKit.transfer_leftenv!(envs_rel, ψ_inf, H_ham, ψ_inf, 1)
+        @test_throws ArgumentError("environments have been released (e.g. by release_environments! or changebonds envs_policy=:none); call recalculate!(envs, ψ, H, ψ) first") MPSKit.transfer_rightenv!(envs_rel, ψ_inf, H_ham, ψ_inf, 1)
         MPSKit.release_environments!(envs_rel) # idempotent
         MPSKit.recalculate!(envs_rel, ψ_inf, H_ham, ψ_inf)
         @test MPSKit.issamespace(envs_rel, ψ_inf, H_ham, ψ_inf)
+        @test leftenv(envs_rel, 1, ψ_inf) isa MPSKit.GenericMPSTensor
 
         # `_precision_integrator` clamps default tol even when a custom basis spec is attached
         t32 = randn(ComplexF32, ℂ^2 ← ℂ^2)

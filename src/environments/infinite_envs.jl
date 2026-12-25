@@ -80,13 +80,26 @@ end
 
 Base.length(envs::InfiniteEnvironments) = length(envs.GLs)
 
+@inline function _check_slots_live(Gs)
+    isempty(parent(Gs)) && throw(
+        ArgumentError(
+            "environments have been released (e.g. by release_environments! or changebonds envs_policy=:none); call recalculate!(envs, ψ, H, ψ) first"
+        )
+    )
+    return nothing
+end
+
 # `backend`/`allocator` are accepted and ignored here: these environments are already
 # materialised, so there is nothing to contract. They exist so that callers which do have an
 # allocator (the derivatives) can pass it uniformly, without dispatching on environment type.
-leftenv(envs::InfiniteEnvironments, site::Int, state; kwargs...) =
-    getslot(envs.storage, envs.GLs, site, state)
-rightenv(envs::InfiniteEnvironments, site::Int, state; kwargs...) =
-    getslot(envs.storage, envs.GRs, site, state)
+function leftenv(envs::InfiniteEnvironments, site::Int, state; kwargs...)
+    _check_slots_live(envs.GLs)
+    return getslot(envs.storage, envs.GLs, site, state)
+end
+function rightenv(envs::InfiniteEnvironments, site::Int, state; kwargs...)
+    _check_slots_live(envs.GRs)
+    return getslot(envs.storage, envs.GRs, site, state)
+end
 
 function environments(
         below::InfiniteMPS, operator::Union{InfiniteMPO, InfiniteMPOHamiltonian}, above;
@@ -231,6 +244,7 @@ function compute_leftenvs!(
         T = TransferMatrix(above.AL, operator, below.AL; backend, allocator)
         is_dev = _is_device_storage(TensorKit.storagetype(below)) ||
             _is_device_storage(TensorKit.storagetype(above))
+        _check_slots_live(envs.GLs)
         GL_init = getslot(envs.storage, envs.GLs, 1, below)
         λ, GL, info = fixedpoint(flip(T), GL_init, :LM, alg, allocator)
         # Precompute per-element non-aliasing residuals BEFORE `setslot!`:
@@ -266,6 +280,7 @@ function compute_rightenvs!(
         T = TransferMatrix(above.AR, operator, below.AR; backend, allocator)
         is_dev = _is_device_storage(TensorKit.storagetype(below)) ||
             _is_device_storage(TensorKit.storagetype(above))
+        _check_slots_live(envs.GRs)
         GR_init = getslot(envs.storage, envs.GRs, lastindex(envs.GRs), below)
         λ, GR, info = fixedpoint(T, GR_init, :LM, alg, allocator)
         # Precompute per-element non-aliasing residuals BEFORE `setslot!`:
@@ -298,6 +313,10 @@ function TensorKit.normalize!(
         envs::InfiniteEnvironments,
         below::InfiniteMPS, operator::InfiniteMPO, above::InfiniteMPS
     )
+    if !isempty(operator)
+        _check_slots_live(envs.GLs)
+        _check_slots_live(envs.GRs)
+    end
     for i in 1:length(operator)
         GR = getslot(envs.storage, envs.GRs, i, below)
         normalize!(GR)
@@ -430,6 +449,7 @@ function compute_leftenvs!(
     )
     L = check_length(below, above, operator)
     GLs = envs.GLs
+    _check_slots_live(GLs)
     vsize = length(first(GLs))
 
     @assert above === below "not implemented"
@@ -554,6 +574,7 @@ function compute_rightenvs!(
     )
     L = check_length(above, operator, below)
     GRs = envs.GRs
+    _check_slots_live(GRs)
     vsize = length(last(GRs))
 
     @assert above === below "not implemented"
@@ -684,6 +705,7 @@ function transfer_leftenv!(
         envs::InfiniteEnvironments, below, operator, above, site::Int;
         backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator()
     )
+    _check_slots_live(envs.GLs)
     T = TransferMatrix(
         above.AL[site - 1], operator[site - 1], below.AL[site - 1]; backend, allocator
     )
@@ -695,6 +717,7 @@ function transfer_rightenv!(
         envs::InfiniteEnvironments, below, operator, above, site::Int;
         backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator()
     )
+    _check_slots_live(envs.GRs)
     T = TransferMatrix(
         above.AR[site + 1], operator[site + 1], below.AR[site + 1]; backend, allocator
     )
