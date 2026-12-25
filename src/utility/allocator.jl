@@ -149,16 +149,31 @@ function _free_non_aliasing_gpu_tensor_dedup!(t, protected::Tuple, seen::IdDict{
     return nothing
 end
 
+@inline _has_device_storage(::Nothing)::Bool = false
+@inline _has_device_storage(t::TensorKit.AdjointTensorMap)::Bool = _has_device_storage(parent(t))
+@inline _has_device_storage(t::TensorMap)::Bool = _is_device_storage(storagetype(t))
+@inline _has_device_storage(t::AbstractBlockTensorMap)::Bool = _is_device_storage(storagetype(t))
+@inline _has_device_storage(t::AbstractArray{<:Number})::Bool = _is_device_storage(typeof(t))
+@inline _has_device_storage(t::Tuple)::Bool = any(_has_device_storage, t)
+@inline function _has_device_storage(t::AbstractVector)::Bool
+    for e in t
+        _has_device_storage(e) && return true
+    end
+    return false
+end
+@inline _has_device_storage(t)::Bool = false
+
 """
     _free_non_aliasing_gpu_tensor!(t, protected...)
 
 Eagerly free GPU buffers inside `t` (recursing through `AdjointTensorMap`,
 `AbstractBlockTensorMap`, and vectors of tensors) except for any block/element that aliases
 any object in `protected...`. Deduplicates repeated `t.data` objects within a single call.
-No-op on CPU tensors.
+No-op on CPU tensors (returns immediately without allocating `IdDict`).
 """
-function _free_non_aliasing_gpu_tensor!(t, protected...)
+@inline function _free_non_aliasing_gpu_tensor!(t, protected...)
     isnothing(t) && return nothing
+    _has_device_storage(t) || return nothing
     return _free_non_aliasing_gpu_tensor_dedup!(t, protected, IdDict{Any, Nothing}())
 end
 

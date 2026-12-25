@@ -158,6 +158,16 @@ using Random
         @test !MPSKit._tensor_aliases_data(nothing, t_a)
         @test MPSKit._is_freed(view(v_a, 1:4)) == false
         MPSKit._free_non_aliasing_gpu_tensor!([t_a, t_b], t_a) # no-op on CPU, must not throw
+        alloc_free_cpu(t, p) = @allocated MPSKit._free_non_aliasing_gpu_tensor!(t, p)
+        alloc_free_cpu(t_a, t_b) # warmup
+        @test alloc_free_cpu(t_a, t_b) == 0
+        alloc_free_cpu(t_a', t_b) # warmup
+        @test alloc_free_cpu(t_a', t_b) == 0
+        ts_cpu = [t_a, t_b]
+        alloc_free_cpu(ts_cpu, t_a) # warmup
+        @test alloc_free_cpu(ts_cpu, t_a) == 0
+        alloc_free_cpu(nothing, t_a) # warmup
+        @test alloc_free_cpu(nothing, t_a) == 0
 
         # M12: `release_environments!` empties slots, makes `issamespace` false, is idempotent,
         # and `recalculate!` cleanly repopulates the released environments.
