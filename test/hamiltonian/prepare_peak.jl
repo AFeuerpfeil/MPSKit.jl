@@ -23,10 +23,7 @@ using Random
     V_sum = SumSpace(V_triv, V_mid, V_triv)
 
     Ws = map(1:2) do _
-        W = SparseBlockTensorMap(zeros(ComplexF64, V_sum ⊗ P ← P ⊗ V_sum))
-        idP = id(ComplexF64, P)
-        W[1, 1, 1, 1] = MPSKit.add_util_leg(idP)
-        W[3, 1, 1, 3] = MPSKit.add_util_leg(idP)
+        W = MPSKit.JordanMPOTensor{ComplexF64}(undef, V_sum ⊗ P ← P ⊗ V_sum)
         h_loc = randn(rng, ComplexF64, P ← P)
         W[1, 1, 1, 3] = MPSKit.add_util_leg(0.05 * (h_loc + h_loc'))
         W[1, 1, 1, 2] = 0.02 * randn(rng, ComplexF64, V_triv ⊗ P ← P ⊗ V_mid)
@@ -64,10 +61,7 @@ using Random
     # Multi-block SumSpace [1, D1, D2, 1] parity (tests multi-block free-as-you-go path)
     V_sum2 = SumSpace(V_triv, V_mid, V_mid, V_triv)
     Ws2 = map(1:2) do _
-        W = SparseBlockTensorMap(zeros(ComplexF64, V_sum2 ⊗ P ← P ⊗ V_sum2))
-        idP = id(ComplexF64, P)
-        W[1, 1, 1, 1] = MPSKit.add_util_leg(idP)
-        W[4, 1, 1, 4] = MPSKit.add_util_leg(idP)
+        W = MPSKit.JordanMPOTensor{ComplexF64}(undef, V_sum2 ⊗ P ← P ⊗ V_sum2)
         h_loc = randn(rng, ComplexF64, P ← P)
         W[1, 1, 1, 4] = MPSKit.add_util_leg(0.05 * (h_loc + h_loc'))
         for b in 2:3
