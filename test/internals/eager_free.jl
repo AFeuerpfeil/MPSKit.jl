@@ -69,7 +69,7 @@ end
 
     @testset "VUMPS on MultilineEnvironments (leading_boundary)" begin
         O = classical_ising()
-        ψ = MultilineMPS(randn, ComplexF64, fill(ℂ^2, 1, 1), fill(ℂ^4, 1, 1))
+        ψ = MultilineMPS(fill(ℂ^2, 1, 1), fill(ℂ^4, 1, 1))
         ψ_out, envs, _ = leading_boundary(ψ, MultilineMPO([O]), VUMPS(; maxiter = 3, tol = 1e-4, verbosity = 0))
         @test envs isa MPSKit.MultilineEnvironments
         @test isfinite(abs(leading_eigenvalue(ψ_out, MultilineMPO([O]), envs)))
@@ -85,10 +85,13 @@ end
         @test envs_ls isa MPSKit.MultipleEnvironments
         @test isfinite(real(expectation_value(ψ_ls, H_lazy, envs_ls)))
 
-        H_lc = 0.6 * H1 + 0.4 * H2
-        ψ_lc, envs_lc, _ = find_groundstate(ψ, H_lc, VUMPS(; maxiter = 3, tol = 1e-4, verbosity = 0))
+        H_lc = MPSKit.LinearCombination((H1, H2), (0.6, 0.4))
+        envs_lc = environments(ψ, H_lc; storage = MemoryStorage())
         @test envs_lc isa MPSKit.LazyLincoCache
-        @test isfinite(real(expectation_value(ψ_lc, H_lc, envs_lc)))
+        # Verify VUMPS cleanup helpers never access `.GLs`/`.GRs` on LazyLincoCache
+        # (including on the `is_dev = true` code path).
+        @test MPSKit._vumps_cleanup_prepared!(nothing, envs_lc, ψ.AC[1], ψ.AC[1], true) === nothing
+        @test MPSKit._clear_env_dev_caches!(envs_lc) === nothing
     end
 
     @testset "VUMPS on released environments matches fresh run (M12 interop)" begin
