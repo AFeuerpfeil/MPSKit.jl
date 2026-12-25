@@ -51,5 +51,6 @@ default_allocator(::Type, ::Scheduler) = DefaultAllocator()
     _is_device_storage(storagetype(x)) ? SerialScheduler() : scheduler
 @inline _release_allocator!(alloc) = nothing
 @inline _free_temp_gpu_tensor!(x) = nothing
+@inline _is_freed(x) = false
 @inline _scale_tensor!(dst, src, α) = scale!(dst, src, α)
 @inline _add_tensor!(dst, src, α) = add!(dst, src, α)

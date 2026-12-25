@@ -47,6 +47,8 @@ end
     return v.offset != 0 || v.maxsize > length(v) * sizeof(eltype(v))
 end
 
+@inline MPSKit._is_freed(x::CuArray)::Bool = x.data.freed
+
 function MPSKit._free_temp_gpu_tensor!(t::TensorMap{<:Any, <:Any, <:Any, <:Any, <:CuVector})
     # Never free a derived/offset view (e.g. StridedBasis column backed by a shared CuMatrix
     # allocation): `unsafe_free!` would release the entire shared `Managed` buffer!

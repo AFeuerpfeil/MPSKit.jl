@@ -228,15 +228,15 @@ function compute_leftenvs!(
         is_dev = _is_device_storage(TensorKit.storagetype(below))
         GL_init = getslot(envs.storage, envs.GLs, 1, below)
         λ, GL, info = fixedpoint(flip(T), GL_init, :LM, alg, allocator)
+        # Precompute alias flags before `setslot!`: an eager `setslot!(::MemoryStorage)`
+        # may free `GL_init`, after which calling `pointer(GL_init.data)` in `finally` throws.
+        free_res = is_dev && !isnothing(info) && hasproperty(info, :residual) &&
+            !_tensor_aliases_data(info.residual, GL) &&
+            !_tensor_aliases_data(info.residual, GL_init)
         try
             setslot!(envs.storage, envs.GLs, 1, GL)
         finally
-            if is_dev && !isnothing(info) && hasproperty(info, :residual)
-                res = info.residual
-                if !_tensor_aliases_data(res, GL) && !_tensor_aliases_data(res, GL_init)
-                    _free_temp_gpu_tensor!(res)
-                end
-            end
+            free_res && _free_temp_gpu_tensor!(info.residual)
         end
         # push through unitcell
         for i in 2:length(operator)
@@ -263,15 +263,15 @@ function compute_rightenvs!(
         is_dev = _is_device_storage(TensorKit.storagetype(below))
         GR_init = getslot(envs.storage, envs.GRs, lastindex(envs.GRs), below)
         λ, GR, info = fixedpoint(T, GR_init, :LM, alg, allocator)
+        # Precompute alias flags before `setslot!`: an eager `setslot!(::MemoryStorage)`
+        # may free `GR_init`, after which calling `pointer(GR_init.data)` in `finally` throws.
+        free_res = is_dev && !isnothing(info) && hasproperty(info, :residual) &&
+            !_tensor_aliases_data(info.residual, GR) &&
+            !_tensor_aliases_data(info.residual, GR_init)
         try
             setslot!(envs.storage, envs.GRs, lastindex(envs.GRs), GR)
         finally
-            if is_dev && !isnothing(info) && hasproperty(info, :residual)
-                res = info.residual
-                if !_tensor_aliases_data(res, GR) && !_tensor_aliases_data(res, GR_init)
-                    _free_temp_gpu_tensor!(res)
-                end
-            end
+            free_res && _free_temp_gpu_tensor!(info.residual)
         end
         # push through unitcell
         for i in reverse(1:(length(operator) - 1))
@@ -363,10 +363,10 @@ end
 @inline function _tensor_aliases_data(a, b)::Bool
     a === b && return true
     if a isa TensorMap && b isa TensorMap
-        return a.data === b.data || (
-            !isempty(a.data) && !isempty(b.data) &&
-                pointer(a.data) == pointer(b.data)
-        )
+        a.data === b.data && return true
+        (_is_freed(a.data) || _is_freed(b.data)) && return false
+        return !isempty(a.data) && !isempty(b.data) &&
+            pointer(a.data) == pointer(b.data)
     end
     return false
 end
