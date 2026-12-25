@@ -153,10 +153,15 @@ using Random
         @test MPSKit._tensor_aliases_data(t_a, t_a_view)
         @test MPSKit._tensor_aliases_data(t_a', t_a)
         @test MPSKit._tensor_aliases_data([t_b, t_a], t_a_view)
+        @test MPSKit._tensor_aliases_data((t_b, t_a), t_a_view)
+        @test MPSKit._tensor_aliases_data(t_a, (t_b, t_a_view))
+        @test !MPSKit._tensor_aliases_data((t_b,), t_a)
         @test !MPSKit._tensor_aliases_data([t_b], t_a)
         @test !MPSKit._tensor_aliases_data(t_a, t_b)
         @test !MPSKit._tensor_aliases_data(nothing, t_a)
         @test MPSKit._is_freed(view(v_a, 1:4)) == false
+        @test MPSKit._has_device_storage(view(v_a, 1:4)) == false
+        @test MPSKit._collect_unprotected_tensors!(Any[], [[t_a, nothing], t_b], (t_a,)) == Any[t_b]
         MPSKit._free_non_aliasing_gpu_tensor!([t_a, t_b], t_a) # no-op on CPU, must not throw
         alloc_free_cpu(t, p) = @allocated MPSKit._free_non_aliasing_gpu_tensor!(t, p)
         alloc_free_cpu(t_a, t_b) # warmup

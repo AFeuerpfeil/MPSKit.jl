@@ -75,16 +75,18 @@ end
 """
     _tensor_aliases_data(a, b) -> Bool
 
-Conservatively check whether `a` and `b` may share backing storage.
+Check whether `a` and `b` share backing storage across known tensor and container types.
 
 - Returns `true` if `a === b` or (for `TensorMap` / numeric `AbstractArray`) `a.data === b.data`
   or their buffer `dataids` overlap (`MPSKitCUDAExt` overrides `_buffer_dataids(::CuArray)` to
   key on `GPUArrays.DataRef.rc` so offset views are caught without dereferencing freed memory).
 - Unwraps `AdjointTensorMap` via `parent`.
-- Recurses into `AbstractBlockTensorMap` via `nonzero_values` and `AbstractVector`
-  (vector of tensors, e.g. `info.residual` from `eigsolve`/`schursolve`), returning `true`
+- Recurses into `AbstractBlockTensorMap` via `nonzero_values`, `Tuple`, and non-numeric
+  `AbstractVector` (e.g. `info.residual` from `eigsolve`/`schursolve`), returning `true`
   if any pair aliases.
 - Short-circuits to `false` when either side's backing buffer is already freed (`_is_freed`).
+- Returns `false` for unknown types (NOT conservative); callers needing conservative behavior
+  for custom wrapper types must use their own wrapper.
 """
 @inline function _tensor_aliases_data(a, b)::Bool
     a === b && return true
@@ -100,6 +102,16 @@ Conservatively check whether `a` and `b` may share backing storage.
     elseif b isa AbstractBlockTensorMap
         for bb in nonzero_values(b)
             _tensor_aliases_data(a, bb) && return true
+        end
+        return false
+    elseif a isa Tuple
+        for ea in a
+            _tensor_aliases_data(ea, b) && return true
+        end
+        return false
+    elseif b isa Tuple
+        for eb in b
+            _tensor_aliases_data(a, eb) && return true
         end
         return false
     elseif a isa AbstractVector && !(a isa AbstractArray{<:Number})
@@ -133,6 +145,10 @@ function _free_non_aliasing_gpu_tensor_dedup!(t, protected::Tuple, seen::IdDict{
         for b in nonzero_values(t)
             _free_non_aliasing_gpu_tensor_dedup!(b, protected, seen)
         end
+    elseif t isa Tuple
+        for e in t
+            _free_non_aliasing_gpu_tensor_dedup!(e, protected, seen)
+        end
     elseif t isa AbstractVector && !(t isa AbstractArray{<:Number})
         for e in t
             _free_non_aliasing_gpu_tensor_dedup!(e, protected, seen)
@@ -150,6 +166,7 @@ function _free_non_aliasing_gpu_tensor_dedup!(t, protected::Tuple, seen::IdDict{
 end
 
 @inline _has_device_storage(::Nothing)::Bool = false
+@inline _has_device_storage(t::_WrappedArray)::Bool = _has_device_storage(parent(t))
 @inline _has_device_storage(t::TensorKit.AdjointTensorMap)::Bool = _has_device_storage(parent(t))
 @inline _has_device_storage(t::TensorMap)::Bool = _is_device_storage(storagetype(t))
 @inline _has_device_storage(t::AbstractBlockTensorMap)::Bool = _is_device_storage(storagetype(t))
@@ -167,9 +184,10 @@ end
     _free_non_aliasing_gpu_tensor!(t, protected...)
 
 Eagerly free GPU buffers inside `t` (recursing through `AdjointTensorMap`,
-`AbstractBlockTensorMap`, and vectors of tensors) except for any block/element that aliases
-any object in `protected...`. Deduplicates repeated `t.data` objects within a single call.
-No-op on CPU tensors (returns immediately without allocating `IdDict`).
+`AbstractBlockTensorMap`, `Tuple`, and non-numeric `AbstractVector`) except for any
+block/element that aliases any object in `protected...`. Deduplicates repeated `t.data`
+objects within a single call. No-op on CPU tensors (returns immediately without allocating
+`IdDict`).
 """
 @inline function _free_non_aliasing_gpu_tensor!(t, protected...)
     isnothing(t) && return nothing

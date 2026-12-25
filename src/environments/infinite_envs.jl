@@ -401,10 +401,15 @@ function _collect_non_aliasing_residuals(is_dev::Bool, info, protected::Tuple)
 end
 
 function _collect_unprotected_tensors!(out::Vector{Any}, t, protected::Tuple)
+    isnothing(t) && return out
     t = _unwrap_alias_tensor(t)
     if t isa AbstractBlockTensorMap
         for b in nonzero_values(t)
             _collect_unprotected_tensors!(out, b, protected)
+        end
+    elseif t isa AbstractVector && !(t isa AbstractArray{<:Number})
+        for e in t
+            _collect_unprotected_tensors!(out, e, protected)
         end
     elseif !_any_aliases_data(t, protected)
         push!(out, t)
