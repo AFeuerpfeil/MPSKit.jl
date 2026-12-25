@@ -463,7 +463,12 @@ function compute_rightenvs!(
     GBR = right_excitation_transfer_system(GBR_rhs, H, exci; solver = alg, backend = backend_eff, allocator)
     # Note: for `HostEnvStorage`, `GBR_rhs` is cache-resident (must not be freed directly);
     # for `MemoryStorage`, `_setslot_free_old!` frees the overwritten `rBs[end]` tensor.
-    _setslot_free_old!(envs.storage, rBs, lastindex(rBs), GBR)
+    try
+        _setslot_free_old!(envs.storage, rBs, lastindex(rBs), GBR)
+    catch
+        _free_non_aliasing_gpu_tensor!(GBR, GBR_rhs)
+        rethrow()
+    end
 
     # push the solution through the unitcell.
     # `owns_cur` is `false` for the initial cache-resident `getslot` tensor so we never hold an
