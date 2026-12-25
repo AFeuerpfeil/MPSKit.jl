@@ -1,6 +1,6 @@
 module MPSKitAdaptExt
 
-using TensorKit: space, spacetype, scalartype
+using TensorKit: TensorMap, space, spacetype, scalartype
 using MPSKit
 using BlockTensorKit: nonzero_pairs
 using Adapt
@@ -41,5 +41,37 @@ end
     MPOHamiltonian(map(x -> adapt(to, x), mpo.W))
 @inline Adapt.adapt_structure(to, ml::MPSKit.Multiline) = MPSKit.Multiline(map(adapt(to), ml.data))
 @inline Adapt.adapt_structure(to, pa::MPSKit.PeriodicArray) = MPSKit.PeriodicArray(map(adapt(to), pa.data))
+
+function _adapt_qp_xs(to, Xs::Vector{<:TensorMap})
+    isempty(Xs) && return map(adapt(to), Xs)
+    x1 = adapt(to, Xs[1])
+    if x1 isa TensorMap && MPSKit._qp_can_pack_storage(typeof(x1.data), scalartype(x1)) &&
+            MPSKit.TensorKit.InnerProductStyle(x1) === MPSKit.TensorKit.EuclideanInnerProduct()
+        spaces = [space(x) for x in Xs]
+        new_Xs, _ = MPSKit._qp_pack_contiguous_xs(spaces, x1.data, scalartype(x1))
+        @inbounds for i in eachindex(Xs)
+            ni = length(Xs[i].data)
+            ni > 0 && copyto!(new_Xs[i].data, Xs[i].data)
+        end
+        return new_Xs
+    end
+    return map(adapt(to), Xs)
+end
+
+function Adapt.adapt_structure(to, qp::LeftGaugedQP)
+    lgs = adapt(to, qp.left_gs)
+    rgs = qp.right_gs === qp.left_gs ? lgs : adapt(to, qp.right_gs)
+    VLs = map(adapt(to), qp.VLs)
+    Xs = _adapt_qp_xs(to, qp.Xs)
+    return LeftGaugedQP(lgs, rgs, VLs, Xs, qp.momentum)
+end
+
+function Adapt.adapt_structure(to, qp::RightGaugedQP)
+    lgs = adapt(to, qp.left_gs)
+    rgs = qp.right_gs === qp.left_gs ? lgs : adapt(to, qp.right_gs)
+    Xs = _adapt_qp_xs(to, qp.Xs)
+    VRs = map(adapt(to), qp.VRs)
+    return RightGaugedQP(lgs, rgs, Xs, VRs, qp.momentum)
+end
 
 end

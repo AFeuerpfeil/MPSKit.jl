@@ -219,18 +219,31 @@ using Random
             q_cpu = LeftGaugedQP(randn, ψ_cpu, ψ_cpu; sector = sec)
 
             CuV = CuVector{T, CUDA.DeviceMemory}
-            ψ_gpu = Adapt.adapt(CuV, ψ_cpu)
-            ϕ1_gpu = LeftGaugedQP(ψ_gpu, ψ_gpu, Adapt.adapt.(CuV, ϕ1_cpu.VLs), Adapt.adapt.(CuV, ϕ1_cpu.Xs), ϕ1_cpu.momentum)
-            ϕ2_gpu = LeftGaugedQP(ψ_gpu, ψ_gpu, Adapt.adapt.(CuV, ϕ2_cpu.VLs), Adapt.adapt.(CuV, ϕ2_cpu.Xs), ϕ2_cpu.momentum)
-            q_gpu = LeftGaugedQP(ψ_gpu, ψ_gpu, Adapt.adapt.(CuV, q_cpu.VLs), Adapt.adapt.(CuV, q_cpu.Xs), q_cpu.momentum)
+            ϕ1_gpu = Adapt.adapt(CuV, ϕ1_cpu)
+            ϕ2_gpu = Adapt.adapt(CuV, ϕ2_cpu)
+            q_gpu = Adapt.adapt(CuV, q_cpu)
 
             tol = real(T) === Float32 ? 1.0f-4 : 1.0e-11
 
-            # flatstorage returns a CuVector (re-packing separately adapted Xs cleanly)
+            # Adapt.adapt produces a contiguous GPU QP; flatstorage returns a CuVector without mutating
             f1 = KrylovKit.flatstorage(ϕ1_gpu)
             @test f1 isa CuVector{T}
             @test length(f1) == sum(x -> length(x.data), ϕ1_cpu.Xs)
             @test Array(f1) ≈ KrylovKit.flatstorage(ϕ1_cpu) rtol = tol
+
+            # Separately adapted Xs (non-contiguous) safely return `nothing` without mutating
+            ϕ_sep_gpu = LeftGaugedQP(
+                ϕ1_gpu.left_gs, ϕ1_gpu.right_gs, ϕ1_gpu.VLs,
+                [copy(x) for x in ϕ1_gpu.Xs], ϕ1_gpu.momentum
+            )
+            @test KrylovKit.flatstorage(ϕ_sep_gpu) === nothing
+            @test KrylovKit.allocate_basis(HostStagedBasisSpec(; threshold = 0), ϕ_sep_gpu, 4) isa KrylovKit.OrthonormalBasis
+
+            # Disambiguation on GPU types (zero ambiguities)
+            _, x1_k_chk = MPSKit._wrap_krylov_problem(identity, ϕ1_gpu)
+            @test !KrylovKit.flatcompatible(ϕ1_gpu, ϕ1_gpu.Xs[1])
+            @test !KrylovKit.flatcompatible(x1_k_chk, ϕ1_gpu.Xs[1])
+            @test !KrylovKit.flatcompatible(x1_k_chk, ϕ1_gpu)
 
             # StridedBasis on GPU QP
             b_str = KrylovKit.allocate_basis(StridedBasisSpec(), ϕ1_gpu, 4)

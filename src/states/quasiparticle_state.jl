@@ -92,89 +92,96 @@ end
 _quasiparticle_scalartype(gs::InfiniteMPS) = complex(scalartype(gs))
 _quasiparticle_scalartype(gs) = scalartype(gs)
 
-function _qp_slice_buf(buf::Vector{T}, off::Int, n::Int) where {T}
-    if n == 0
-        return Vector{T}(undef, 0)
-    end
-    @static if VERSION >= v"1.11"
-        if off == 1 && n == length(buf) && Base.memoryrefoffset(buf.ref) == 1
-            return buf
-        end
-        mem = GC.@preserve buf unsafe_wrap(Memory{T}, pointer(buf, off), n)
-        return Base.wrap(Array, mem, (n,))
-    else
-        if off == 1 && n == length(buf)
-            return buf
-        end
-        return GC.@preserve buf unsafe_wrap(Array, pointer(buf, off), (n,); own = false)
-    end
-end
-
-function _qp_slice_buf(buf::DenseVector{T}, off::Int, n::Int) where {T}
-    return view(buf, off:(off + n - 1))
-end
-
-# Construct a single contiguous backing buffer for `Xs` and carve each `Xs[i]` as a zero-copy
-# alias into `buf` (zero-offset `Vector{T}` on CPU so `TensorKit.StridedSubblocks` sees
-# `memoryrefoffset == 1`, or contiguous `CuVector` slice on GPU).
+# Refcounted root table for immutable `Memory{T}` owners (Julia >= 1.11) backing zero-offset
+# carved `Vector{T}` slices (`TensorKit.StridedSubblocks` requires `memoryrefoffset == 1`).
 #
-# GC lifetime invariant (CPU Julia >= 1.11):
-#   `unsafe_wrap(Memory{T}, pointer(buf, off), n)` does NOT keep `buf` alive by itself, AND
-#   an object only reachable via a finalizer is finalized in the same GC cycle
-#   (`src/environments/storage.jl:16`). We therefore pin `buf` in the module-global
-#   `_PINNED_QP_BUFS::Dict{UInt, Any}` keyed by a unique `_FlatBufHandle.id`, and decrement
-#   `@atomic h.refs -= 1` in each carved `Memory`'s finalizer, deleting from `_PINNED_QP_BUFS`
-#   once `refs == 0`.
-mutable struct _FlatBufHandle
+# Why a root table is required on Julia 1.11–1.13:
+#   Julia's GC treats `finalizer(f, obj)` closures as weak-ish / finalizer-only roots and can
+#   collect `owner` even while `obj` is still live when `owner` is only captured in `f`.
+#   Pinning the immutable `owner` (`Memory{T}` or immutable `Vector{Memory{T}}` snapshot —
+#   NEVER a mutable `Xs` container or resizable `Vector{T}` header) in `_PINNED_QP_MEMS`
+#   keeps `owner` strongly rooted for the exact lifetime of every carved `Memory`.
+#
+# Why the finalizer is non-blocking (`base/gcutils.jl` finalizer safety):
+#   Finalizers must NEVER call blocking `lock(...)`. `_ReleaseFlatMem` uses `trylock` and
+#   defers cleanup to `Threads.@spawn` only if the lock is contended.
+mutable struct _FlatMemHandle
     const id::UInt
     @atomic refs::Int
 end
 
-const _PINNED_QP_BUFS_LOCK = ReentrantLock()
-const _PINNED_QP_BUFS = Dict{UInt, Any}()
+const _PINNED_QP_MEMS_LOCK = ReentrantLock()
+const _PINNED_QP_MEMS = Dict{UInt, Any}()
 const _PINNED_QP_NEXT_ID = Threads.Atomic{UInt}(UInt(0))
 
-struct _ReleaseFlatBuf
-    handle::_FlatBufHandle
+struct _ReleaseFlatMem
+    handle::_FlatMemHandle
 end
-function (r::_ReleaseFlatBuf)(_)
+function (r::_ReleaseFlatMem)(_)
     h = r.handle
     if (@atomic h.refs -= 1) == 0
-        @lock _PINNED_QP_BUFS_LOCK delete!(_PINNED_QP_BUFS, h.id)
+        if trylock(_PINNED_QP_MEMS_LOCK)
+            try
+                delete!(_PINNED_QP_MEMS, h.id)
+            finally
+                unlock(_PINNED_QP_MEMS_LOCK)
+            end
+        else
+            id = h.id
+            Threads.@spawn @lock _PINNED_QP_MEMS_LOCK delete!(_PINNED_QP_MEMS, id)
+        end
     end
     return nothing
 end
 
-function _pin_flat_buf(buf)::_FlatBufHandle
+function _pin_flat_mem(owner)::_FlatMemHandle
     id = Threads.atomic_add!(_PINNED_QP_NEXT_ID, UInt(1)) + UInt(1)
-    h = _FlatBufHandle(id, 0)
-    @lock _PINNED_QP_BUFS_LOCK _PINNED_QP_BUFS[id] = buf
+    h = _FlatMemHandle(id, 0)
+    @lock _PINNED_QP_MEMS_LOCK _PINNED_QP_MEMS[id] = owner
     return h
 end
 
-function _wrap_pinned_slice(h::_FlatBufHandle, ptr::Ptr{T}, n::Int) where {T}
+function _wrap_pinned_mem_slice(h::_FlatMemHandle, ptr::Ptr{T}, n::Int) where {T}
     @static if VERSION >= v"1.11"
         mem = unsafe_wrap(Memory{T}, ptr, n)
         @atomic h.refs += 1
-        finalizer(_ReleaseFlatBuf(h), mem)
+        finalizer(_ReleaseFlatMem(h), mem)
         return Base.wrap(Array, mem, (n,))
     else
-        arr = unsafe_wrap(Array, ptr, (n,); own = false)
-        @atomic h.refs += 1
-        finalizer(_ReleaseFlatBuf(h), arr)
-        return arr
+        throw(ArgumentError("_wrap_pinned_mem_slice requires Julia >= 1.11"))
     end
 end
 
-function _qp_slice_buf_owned(buf::Vector{T}, h::_FlatBufHandle, off::Int, n::Int) where {T}
-    if n == 0
-        return Vector{T}(undef, 0)
+function _qp_slice_buf_owned(buf::Vector{T}, h::_FlatMemHandle, off::Int, n::Int) where {T}
+    n == 0 && return Vector{T}(undef, 0)
+    @static if VERSION >= v"1.11"
+        owner = buf.ref.mem
+        # Always carve a fresh zero-offset `Memory` pinned to `owner` (even when `off == 1 &&
+        # n == length(buf)`) so we never expose the resizable `buf::Vector{T}` header.
+        return GC.@preserve owner _wrap_pinned_mem_slice(h, pointer(buf, off), n)
+    else
+        return Vector{T}(undef, n)
     end
-    return GC.@preserve buf _wrap_pinned_slice(h, pointer(buf, off), n)
 end
 
 function _qp_slice_buf_owned(buf::DenseVector{T}, ::Nothing, off::Int, n::Int) where {T}
+    n == 0 && return similar(buf, T, 0)
     return view(buf, off:(off + n - 1))
+end
+
+# Whether `QP` contiguous packing is safe and supported for `(V, T)` on this Julia version.
+# Restrict to `isbitstype(T)` so non-bits types (e.g. `BigFloat`) use TensorKit's canonical
+# `similar` initialization rather than uninitialized raw buffers.
+@inline function _qp_can_pack_storage(::Type{V}, ::Type{T})::Bool where {V, T <: Number}
+    isbitstype(T) || return false
+    V <: DenseVector || return false
+    @static if VERSION >= v"1.11"
+        return true
+    else
+        # On Julia 1.10, CPU `Vector` has no immutable `Memory` backing; allow device
+        # `DenseVector`s (e.g. `CuVector` with refcounted `DataRef`), fall back on CPU `Vector`.
+        return !(V <: Vector)
+    end
 end
 
 # Determine exact `TensorMap` data buffer length for a `HomSpace` (matching `TensorKit.blockstructure`).
@@ -192,7 +199,12 @@ function _qp_pack_contiguous_xs(
     lens = Int[_qp_homspace_datalen(sp) for sp in spaces]
     total = sum(lens; init = 0)
     buf = similar(proto_vec, T, total)
-    h = (buf isa Vector{T} && total > 0) ? _pin_flat_buf(buf) : nothing
+    @static if VERSION >= v"1.11"
+        # Pin the immutable `Memory{T}` (`buf.ref.mem`), NOT the resizable `buf::Vector{T}`.
+        h = (buf isa Vector{T} && total > 0) ? _pin_flat_mem(buf.ref.mem) : nothing
+    else
+        h = nothing
+    end
     # Compute concrete element type `T2` so `Xs` is strictly inferred (`Vector{TensorMap{...}}`).
     S = spacetype(H)
     N₁ = numout(H)
@@ -207,9 +219,8 @@ function _qp_pack_contiguous_xs(
         off += ni
         Xs[i] = T2(xi_data, sp)
     end
-    # If every site had `ni == 0`, release the unused pin immediately.
     if h !== nothing && (@atomic h.refs) == 0
-        @lock _PINNED_QP_BUFS_LOCK delete!(_PINNED_QP_BUFS, h.id)
+        @lock _PINNED_QP_MEMS_LOCK delete!(_PINNED_QP_MEMS, h.id)
     end
     return Xs, buf
 end
@@ -224,7 +235,7 @@ function LeftGaugedQP(
     VLs = convert(Vector, map(left_null, left_gs.AL))
     T = _quasiparticle_scalartype(left_gs)
     T1 = eltype(VLs)
-    if T1 <: TensorMap && storagetype(T1) <: DenseVector &&
+    if T1 <: TensorMap && _qp_can_pack_storage(storagetype(T1), T) &&
             TensorKit.InnerProductStyle(spacetype(T1)) === TensorKit.EuclideanInnerProduct() &&
             !isempty(VLs)
         spaces = [
@@ -273,7 +284,7 @@ function RightGaugedQP(
     VRs = convert(Vector, map(x -> right_null!(_transpose_tail(x; copy = true)), right_gs.AR))
     T = _quasiparticle_scalartype(left_gs)
     T1 = eltype(VRs)
-    if T1 <: TensorMap && storagetype(T1) <: DenseVector &&
+    if T1 <: TensorMap && _qp_can_pack_storage(storagetype(T1), T) &&
             TensorKit.InnerProductStyle(spacetype(T1)) === TensorKit.EuclideanInnerProduct() &&
             !isempty(VRs)
         spaces = [
@@ -301,15 +312,16 @@ end
 
 # the same quasiparticle at a different momentum
 function with_momentum(ϕ::LeftGaugedQP, momentum)
+    ϕ′ = copy(ϕ)
     return LeftGaugedQP(
-        ϕ.left_gs, ϕ.right_gs, ϕ.VLs, copy.(ϕ.Xs), convert(typeof(ϕ.momentum), momentum)
+        ϕ′.left_gs, ϕ′.right_gs, ϕ′.VLs, ϕ′.Xs, convert(typeof(ϕ.momentum), momentum)
     )
 end
 with_momentum(ϕ::Multiline, momentum) = Multiline(map(x -> with_momentum(x, momentum), parent(ϕ)))
 
 #gauge dependent code
 function _qp_similar_xs(Xs::Vector{TM}, ::Type{T}) where {TM <: TensorMap, T <: Number}
-    if storagetype(TM) <: DenseVector &&
+    if _qp_can_pack_storage(storagetype(TM), T) &&
             TensorKit.InnerProductStyle(spacetype(TM)) === TensorKit.EuclideanInnerProduct() &&
             !isempty(Xs)
         spaces = [space(x) for x in Xs]
@@ -571,14 +583,12 @@ Base.@constprop :aggressive function Base.getproperty(qp::QP, s::Symbol)
 end
 
 function Base.:-(v::T, w::T) where {T <: QP}
-    t = similar(v)
-    t.Xs[:] = (v.Xs - w.Xs)[:]
-    return t
+    t = copy(v)
+    return axpy!(-1, w, t)
 end
 function Base.:+(v::T, w::T) where {T <: QP}
-    t = similar(v)
-    t.Xs[:] = (v.Xs + w.Xs)[:]
-    return t
+    t = copy(v)
+    return axpy!(1, w, t)
 end
 
 LinearAlgebra.dot(v::T, w::T) where {T <: QP} = sum(dot.(v.Xs, w.Xs))

@@ -402,8 +402,7 @@ KrylovKit.block_reorthogonalize!(R::KrylovKit.Block{T}, V::MmapBasis{T}) where {
     x1 = qp.Xs[1]
     x1 isa TensorMap || return false
     TensorKit.InnerProductStyle(x1) === TensorKit.EuclideanInnerProduct() || return false
-    x1.data isa DenseVector || return false
-    return true
+    return _qp_can_pack_storage(typeof(x1.data), eltype(x1.data))
 end
 
 # Check whether all non-empty `Xs[i].data` are laid out contiguously in memory in site order.
@@ -431,49 +430,33 @@ function _qp_check_contiguous(Xs::Vector{<:TensorMap})
     return (true, first_idx, total)
 end
 
-# Wrap a contiguous host span starting at `first_vec` (length `total`), keeping `Xs` strongly
-# pinned in `_PINNED_QP_BUFS` until the returned `Memory` is finalized.
+# Wrap a contiguous host span starting at `first_vec` (length `total`), pinning an
+# immutable snapshot of every non-empty site's `Memory{T}` (Julia >= 1.11) in
+# `_PINNED_QP_MEMS` (non-blocking `trylock` finalizer). Replacing `qp.Xs[i]` or calling
+# `sizehint!` on a site vector afterward cannot free the memory backing the returned span.
+# On Julia 1.10 (no `Memory`), `_qp_supports_flat` already returns `false` for CPU `Vector`,
+# so `flatstorage` safely returns `nothing`.
 # For device `DenseVector`s (e.g. `CuVector`), `MPSKitCUDAExt` overrides `_qp_wrap_contiguous_flat`.
 function _qp_wrap_contiguous_flat(first_vec::Vector{T}, total::Int, Xs) where {T}
-    if total == 0
-        return Vector{T}(undef, 0)
+    total == 0 && return Vector{T}(undef, 0)
+    @static if VERSION >= v"1.11"
+        mems = Memory{T}[x.data.ref.mem for x in Xs if !isempty(x.data)]
+        h = _pin_flat_mem(mems)
+        return GC.@preserve mems _wrap_pinned_mem_slice(h, pointer(first_vec), total)
+    else
+        return nothing
     end
-    if length(first_vec) == total
-        return first_vec
-    end
-    h = _pin_flat_buf(Xs)
-    return GC.@preserve Xs _wrap_pinned_slice(h, pointer(first_vec), total)
 end
 _qp_wrap_contiguous_flat(::DenseVector, ::Int, ::Any) = nothing
-
-# If `qp.Xs` are not contiguous in memory, re-pack them in place into a single contiguous
-# buffer (preserving all values). This makes `flatstorage(qp)` succeed even for manually
-# constructed `QP`s whose `Xs` were allocated separately (e.g., `adapt.(CuV, ϕ.Xs)`).
-function _qp_ensure_contiguous!(qp::QP)
-    Xs = qp.Xs
-    T = eltype(Xs[1].data)
-    spaces = [space(x) for x in Xs]
-    new_Xs, buf = _qp_pack_contiguous_xs(spaces, Xs[1].data, T)
-    @inbounds for i in eachindex(Xs)
-        ni = length(Xs[i].data)
-        ni > 0 && copyto!(new_Xs[i].data, Xs[i].data)
-        Xs[i] = new_Xs[i]
-    end
-    return buf
-end
 
 function KrylovKit.flatstorage(qp::QP)
     _qp_supports_flat(qp) || return nothing
     is_contig, first_idx, total = _qp_check_contiguous(qp.Xs)
-    if is_contig
-        if first_idx == 0
-            return similar(qp.Xs[1].data, eltype(qp.Xs[1].data), 0)
-        end
-        wrapped = _qp_wrap_contiguous_flat(qp.Xs[first_idx].data, total, qp.Xs)
-        wrapped !== nothing && return wrapped
+    is_contig || return nothing
+    if first_idx == 0
+        return similar(qp.Xs[1].data, eltype(qp.Xs[1].data), 0)
     end
-    # Re-pack into a single contiguous backing buffer in place so subsequent calls are zero-copy.
-    return _qp_ensure_contiguous!(qp)
+    return _qp_wrap_contiguous_flat(qp.Xs[first_idx].data, total, qp.Xs)
 end
 
 function KrylovKit.flatcompatible(proto::QP, x::QP)
@@ -484,18 +467,27 @@ function KrylovKit.flatcompatible(proto::QP, x::QP)
         space(proto.Xs[i]) == space(x.Xs[i]) || return false
         length(proto.Xs[i].data) == length(x.Xs[i].data) || return false
     end
-    return true
+    return _qp_check_contiguous(proto.Xs)[1] && _qp_check_contiguous(x.Xs)[1]
 end
 KrylovKit.flatcompatible(::QP, ::Any) = false
 KrylovKit.flatcompatible(::Any, ::QP) = false
+# Explicit disambiguation against `TensorKitKrylovKitExt`'s `(::TensorMap, ::Any)` / `(::Any, ::TensorMap)`.
+KrylovKit.flatcompatible(::QP, ::TensorMap) = false
+KrylovKit.flatcompatible(::TensorMap, ::QP) = false
 
-function _qp_wrap_col_slice(col::Vector{T}, h::_FlatBufHandle, off::Int, n::Int) where {T}
-    if n == 0
-        return Vector{T}(undef, 0)
+function _qp_wrap_col_slice(col::Vector{T}, h::_FlatMemHandle, off::Int, n::Int) where {T}
+    n == 0 && return Vector{T}(undef, 0)
+    @static if VERSION >= v"1.11"
+        # `h` pins `col.ref.mem` (the immutable `Memory{T}`), NOT the resizable `Vector{T}`,
+        # so `sizehint!(col, ...)` reallocating `col` cannot free the memory backing `Xs[i]`.
+        owner = col.ref.mem
+        return GC.@preserve owner _wrap_pinned_mem_slice(h, pointer(col, off), n)
+    else
+        throw(ArgumentError("wrapflat(::QP, ::Vector) requires Julia >= 1.11 (Memory rooting)"))
     end
-    return GC.@preserve col _wrap_pinned_slice(h, pointer(col, off), n)
 end
 function _qp_wrap_col_slice(col::DenseVector{T}, ::Nothing, off::Int, n::Int) where {T}
+    n == 0 && return similar(col, T, 0)
     return view(col, off:(off + n - 1))
 end
 
@@ -506,7 +498,11 @@ function KrylovKit.wrapflat(proto::LeftGaugedQP, col::AbstractVector)
     total = sum(x -> length(x.data), proto.Xs; init = 0)
     length(col) == total || throw(DimensionMismatch("column length $(length(col)) != QP data length $total"))
     col isa DenseVector{T} || throw(ArgumentError("wrapflat(::LeftGaugedQP, col) requires a DenseVector{$T}, got $(typeof(col))"))
-    h = (col isa Vector{T} && total > 0) ? _pin_flat_buf(col) : nothing
+    @static if VERSION >= v"1.11"
+        h = (col isa Vector{T} && total > 0) ? _pin_flat_mem(col.ref.mem) : nothing
+    else
+        h = nothing
+    end
     off = 1
     Xs = Vector{eltype(proto.Xs)}(undef, length(proto.Xs))
     @inbounds for i in eachindex(proto.Xs)
@@ -517,7 +513,7 @@ function KrylovKit.wrapflat(proto::LeftGaugedQP, col::AbstractVector)
         Xs[i] = KrylovKit.wrapflat(xi, slice)
     end
     if h !== nothing && (@atomic h.refs) == 0
-        @lock _PINNED_QP_BUFS_LOCK delete!(_PINNED_QP_BUFS, h.id)
+        @lock _PINNED_QP_MEMS_LOCK delete!(_PINNED_QP_MEMS, h.id)
     end
     return LeftGaugedQP(proto.left_gs, proto.right_gs, proto.VLs, Xs, proto.momentum)
 end
@@ -529,7 +525,11 @@ function KrylovKit.wrapflat(proto::RightGaugedQP, col::AbstractVector)
     total = sum(x -> length(x.data), proto.Xs; init = 0)
     length(col) == total || throw(DimensionMismatch("column length $(length(col)) != QP data length $total"))
     col isa DenseVector{T} || throw(ArgumentError("wrapflat(::RightGaugedQP, col) requires a DenseVector{$T}, got $(typeof(col))"))
-    h = (col isa Vector{T} && total > 0) ? _pin_flat_buf(col) : nothing
+    @static if VERSION >= v"1.11"
+        h = (col isa Vector{T} && total > 0) ? _pin_flat_mem(col.ref.mem) : nothing
+    else
+        h = nothing
+    end
     off = 1
     Xs = Vector{eltype(proto.Xs)}(undef, length(proto.Xs))
     @inbounds for i in eachindex(proto.Xs)
@@ -540,7 +540,7 @@ function KrylovKit.wrapflat(proto::RightGaugedQP, col::AbstractVector)
         Xs[i] = KrylovKit.wrapflat(xi, slice)
     end
     if h !== nothing && (@atomic h.refs) == 0
-        @lock _PINNED_QP_BUFS_LOCK delete!(_PINNED_QP_BUFS, h.id)
+        @lock _PINNED_QP_MEMS_LOCK delete!(_PINNED_QP_MEMS, h.id)
     end
     return RightGaugedQP(proto.left_gs, proto.right_gs, Xs, proto.VRs, proto.momentum)
 end

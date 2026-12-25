@@ -12,6 +12,7 @@ using TensorKit
 using KrylovKit
 using LinearAlgebra
 using Random
+using Serialization
 
 @testset "QP Krylov flat-storage traits & bases" verbose = true begin
     @testset "Flat-storage traits & weighted inner product ($label, $T)" for (label, P, D, R, sec, T) in (
@@ -45,14 +46,22 @@ using Random
             @test norm(ϕ1_wrapped - ϕ1) == 0
             @test dot(ϕ1_wrapped, ϕ2) ≈ dot(ϕ1, ϕ2) rtol = 1e-13
 
-            # Non-contiguous manually constructed QP still works via flatstorage
+            # Non-contiguous manually constructed QP must NOT be mutated by flatstorage
+            # and must safely return `nothing` (falling back to OrthonormalBasis).
             sep_Xs = [copy(x) for x in ϕ1.Xs]
             ϕ_sep = QPCtor === LeftGaugedQP ?
                 LeftGaugedQP(ϕ1.left_gs, ϕ1.right_gs, ϕ1.VLs, sep_Xs, ϕ1.momentum) :
                 RightGaugedQP(ϕ1.left_gs, ϕ1.right_gs, sep_Xs, ϕ1.VRs, ϕ1.momentum)
-            f_sep = KrylovKit.flatstorage(ϕ_sep)
-            @test f_sep !== nothing
-            @test f_sep == f1
+            first_nz = findfirst(x -> !isempty(x.data), ϕ_sep.Xs)
+            x_orig = ϕ_sep.Xs[first_nz]
+            @test KrylovKit.flatstorage(ϕ_sep) === nothing
+            @test ϕ_sep.Xs[first_nz] === x_orig
+            @test !KrylovKit.flatcompatible(ϕ1, ϕ_sep)
+            @test KrylovKit.allocate_basis(StridedBasisSpec(), ϕ_sep, 4) isa KrylovKit.OrthonormalBasis
+
+            # Disambiguation: flatcompatible(qp, TensorMap) & (TensorMap, qp) are unambiguous `false`
+            @test !KrylovKit.flatcompatible(ϕ1, ϕ1.Xs[first_nz])
+            @test !KrylovKit.flatcompatible(ϕ1.Xs[first_nz], ϕ1)
 
             # Weighted inner product matches dot(ϕ1, ϕ2) and inner(ϕ1, ϕ2) exactly
             w = KrylovKit.innerweights(ϕ1)
@@ -201,6 +210,146 @@ using Random
                     @test abs(inner(vecs_mm[1], vecs_orth[1])) ≈ 1.0 atol = 1e-9
                 end
             end
+        end
+    end
+
+    @testset "GC rooting, non-mutation, zero-channel, non-bits & serialization regressions ($QPCtor)" for QPCtor in (LeftGaugedQP, RightGaugedQP)
+        ψ = FiniteMPS(randn, Float64, 6, ℂ^2, ℂ^6)
+        normalize!(ψ)
+        qp = QPCtor(randn, ψ)
+        idx = findfirst(x -> !isempty(x.data), qp.Xs)
+        @test idx !== nothing
+
+        @static if VERSION >= v"1.11"
+            collectgc() = foreach(_ -> GC.gc(true), 1:4)
+
+            # 1. Retained X stays valid after dropping parent QP
+            @noinline function _detached_x(src, site)
+                q = copy(src)
+                x = q.Xs[site]
+                w = WeakRef(x.data.ref.mem)
+                return (x, w, copy(x.data))
+            end
+            x_det, w_det, ref_det = _detached_x(qp, idx)
+            collectgc()
+            @test w_det.value !== nothing
+            @test x_det.data == ref_det
+            @test copy(x_det).data == ref_det
+            @test deepcopy(x_det).data == ref_det
+
+            # 2. flatstorage span stays rooted even if qp.Xs[idx] is replaced afterward
+            @noinline function _replaced_x_span(src, site)
+                q = copy(src)
+                f = KrylovKit.flatstorage(q)
+                w = WeakRef(q.Xs[site].data.ref.mem)
+                ref = copy(f)
+                q.Xs[site] = copy(q.Xs[site])
+                f2 = KrylovKit.flatstorage(q)
+                return (w, f, ref, f2)
+            end
+            w_rep, f_rep, ref_rep, f2_rep = _replaced_x_span(qp, idx)
+            @test f2_rep === nothing
+            GC.@preserve f_rep begin
+                collectgc()
+                @test w_rep.value !== nothing
+                @test f_rep == ref_rep
+            end
+
+            # 3. wrapflat roots col.ref.mem (not resizable col::Vector), so sizehint! cannot UAF
+            @noinline function _wrapped_col_sizehint(src, site)
+                col = copy(KrylovKit.flatstorage(src))
+                q = KrylovKit.wrapflat(src, col)
+                w = WeakRef(col.ref.mem)
+                old_ptr = pointer(col)
+                ref = copy(q.Xs[site].data)
+                sizehint!(col, 100_000)
+                return (w, q, old_ptr != pointer(col), old_ptr == pointer(q.Xs[site].data), ref)
+            end
+            w_col, q_col, moved, eq_ptr, ref_col = _wrapped_col_sizehint(qp, idx)
+            GC.@preserve q_col begin
+                collectgc()
+                @test moved
+                @test eq_ptr
+                @test w_col.value !== nothing
+                @test q_col.Xs[idx].data == ref_col
+            end
+        end
+
+        # 4. Arithmetic (`+`, `-`, `scale`, `add`, `with_momentum`) yields contiguous QPs,
+        #    and `flatstorage` never detaches an existing X alias.
+        q_sum = qp + qp
+        @test MPSKit._qp_check_contiguous(q_sum.Xs)[1]
+        x_alias = q_sum.Xs[idx]
+        f_sum = KrylovKit.flatstorage(q_sum)
+        @test f_sum !== nothing
+        @test x_alias === q_sum.Xs[idx]
+        x_alias.data[1] += 2.0
+        @test f_sum[1] == x_alias.data[1]
+
+        q_diff = qp - qp
+        @test MPSKit._qp_check_contiguous(q_diff.Xs)[1]
+        @test norm(q_diff) == 0.0
+
+        # 5. copy, deepcopy, serialization & arithmetic
+        io = IOBuffer()
+        serialize(io, qp)
+        seekstart(io)
+        q_ser = deserialize(io)
+        x_axpy = copy(qp)
+        axpy!(2.0, qp, x_axpy)
+        @test norm(copy(qp) - qp) == 0.0
+        @test norm(deepcopy(qp) - qp) == 0.0
+        @test norm(q_ser - qp) == 0.0
+        @test norm(x_axpy - 3 * qp) <= 1e-13 * max(1.0, norm(qp))
+        @test norm(zerovector(qp)) == 0.0
+        @test @inferred(similar(qp)) isa typeof(qp)
+
+        # 6. Zero-channel QP (`U1Irrep(100)`): total == 0 must not fail with SubArray MethodError
+        ψ_u1 = FiniteMPS(randn, ComplexF64, 4, U1Space(0 => 1, 1 => 1), U1Space(0 => 2, 1 => 2); right = U1Space(1 => 1))
+        r_zero = QPCtor(randn, ψ_u1; sector = U1Irrep(100))
+        f_zero = KrylovKit.flatstorage(r_zero)
+        @test f_zero !== nothing
+        @test length(f_zero) == 0
+        @test f_zero isa Vector{ComplexF64}
+        w_zero = KrylovKit.wrapflat(r_zero, f_zero)
+        @test typeof(w_zero) === typeof(r_zero)
+        @test length(w_zero) == length(r_zero)
+
+        # 7. Non-bits scalar type (`BigFloat`): falls back to canonical TensorKit initialization
+        q_big = similar(qp, BigFloat)
+        @test isassigned(q_big.Xs[idx].data, 1)
+        @test KrylovKit.flatstorage(q_big) === nothing
+        @test KrylovKit.allocate_basis(StridedBasisSpec(), q_big, 4) isa KrylovKit.OrthonormalBasis
+
+        # 8. Mixed scalar types (Float32 ground state, ComplexF32 QP)
+        ψ_f32 = FiniteMPS(randn, Float32, 6, ℂ^2, ℂ^6)
+        r_f32 = QPCtor(randn, ψ_f32)
+        c_f32 = similar(r_f32, ComplexF32)
+        f_cf32 = KrylovKit.flatstorage(c_f32)
+        @test f_cf32 !== nothing
+        @test eltype(f_cf32) === ComplexF32
+        f_cf32 .= ComplexF32(1, 1)
+        b_cf32 = KrylovKit.wrapflat(c_f32, f_cf32)
+        @test typeof(b_cf32) === typeof(c_f32)
+        @test dot(b_cf32, b_cf32) ≈ dot(f_cf32, f_cf32) rtol = 1e-6
+        @test b_cf32.momentum == c_f32.momentum
+
+        # 9. Flatcompatible disambiguation against TensorMap
+        @test !KrylovKit.flatcompatible(qp, qp.Xs[idx])
+        @test !KrylovKit.flatcompatible(qp.Xs[idx], qp)
+
+        # 10. Threaded refcount cleanup: `_PINNED_QP_MEMS` returns to baseline after GC
+        @static if VERSION >= v"1.11"
+            collectgc()
+            n_before = @lock MPSKit._PINNED_QP_MEMS_LOCK length(MPSKit._PINNED_QP_MEMS)
+            Threads.@threads for _ in 1:200
+                x = copy(qp)
+                f = KrylovKit.flatstorage(x)
+                @assert KrylovKit.flatstorage(KrylovKit.wrapflat(x, f)) == f
+            end
+            collectgc()
+            n_after = @lock MPSKit._PINNED_QP_MEMS_LOCK length(MPSKit._PINNED_QP_MEMS)
+            @test n_after <= n_before
         end
     end
 end

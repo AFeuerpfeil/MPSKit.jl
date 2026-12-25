@@ -11,6 +11,10 @@
 function KrylovKit.flatcompatible(proto::GPUKrylovVec, x::GPUKrylovVec)
     return KrylovKit.flatcompatible(proto.tensor, x.tensor)
 end
+KrylovKit.flatcompatible(::GPUKrylovVec, ::Any) = false
+KrylovKit.flatcompatible(::Any, ::GPUKrylovVec) = false
+KrylovKit.flatcompatible(::GPUKrylovVec, ::TensorMap) = false
+KrylovKit.flatcompatible(::TensorMap, ::GPUKrylovVec) = false
 
 function KrylovKit.wrapflat(proto::GPUKrylovVec, col::AbstractVector)
     return GPUKrylovVec(KrylovKit.wrapflat(proto.tensor, col), proto.weights)
@@ -62,6 +66,14 @@ function KrylovKit.flatcompatible(proto::GPUKrylovQPVec, x::GPUKrylovQPVec)
 end
 KrylovKit.flatcompatible(::GPUKrylovQPVec, ::Any) = false
 KrylovKit.flatcompatible(::Any, ::GPUKrylovQPVec) = false
+KrylovKit.flatcompatible(::GPUKrylovQPVec, ::TensorMap) = false
+KrylovKit.flatcompatible(::TensorMap, ::GPUKrylovQPVec) = false
+KrylovKit.flatcompatible(::GPUKrylovQPVec, ::MPSKit.QP) = false
+KrylovKit.flatcompatible(::MPSKit.QP, ::GPUKrylovQPVec) = false
+KrylovKit.flatcompatible(::GPUKrylovVec, ::MPSKit.QP) = false
+KrylovKit.flatcompatible(::MPSKit.QP, ::GPUKrylovVec) = false
+KrylovKit.flatcompatible(::GPUKrylovQPVec, ::GPUKrylovVec) = false
+KrylovKit.flatcompatible(::GPUKrylovVec, ::GPUKrylovQPVec) = false
 
 function KrylovKit.wrapflat(proto::GPUKrylovQPVec, col::AbstractVector)
     return GPUKrylovQPVec(KrylovKit.wrapflat(proto.qp, col), proto.weights)
