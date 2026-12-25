@@ -124,20 +124,33 @@ function recalculate!(
     tree_point = timer_treepoint(timeroutput)
     # concurrency depends on scheduler, but each half takes its own dedicated scratch allocator
     sched_eff = _env_scheduler(envs, below, scheduler)
+    release_scratch = _is_device_storage(TensorKit.storagetype(below)) ||
+        !(envs.storage isa MemoryStorage)
     allocators = half_allocators!(envs.scratch, below)
-    tforeach(1:2; scheduler = sched_eff) do half
-        allocator = allocators[half]
-        sub_timeroutput = subtimer(timeroutput)
-        if isone(half)
-            @timeit sub_timeroutput "left_envs" compute_leftenvs!(
-                envs, below, operator, above, alg; backend, allocator
-            )
-        else
-            @timeit sub_timeroutput "right_envs" compute_rightenvs!(
-                envs, below, operator, above, alg; backend, allocator
-            )
+    try
+        tforeach(1:2; scheduler = sched_eff) do half
+            allocator = allocators[half]
+            sub_timeroutput = subtimer(timeroutput)
+            try
+                if isone(half)
+                    @timeit sub_timeroutput "left_envs" compute_leftenvs!(
+                        envs, below, operator, above, alg; backend, allocator
+                    )
+                else
+                    @timeit sub_timeroutput "right_envs" compute_rightenvs!(
+                        envs, below, operator, above, alg; backend, allocator
+                    )
+                end
+            finally
+                release_scratch && _release_allocator!(allocator)
+            end
+            merge_subtimer!(timeroutput, sub_timeroutput; tree_point)
         end
-        merge_subtimer!(timeroutput, sub_timeroutput; tree_point)
+    finally
+        if release_scratch
+            foreach(_release_allocator!, allocators)
+            envs.scratch.halves = nothing
+        end
     end
     normalize!(envs, below, operator, above)
     compact_environments!(envs)
@@ -163,14 +176,20 @@ function compute_leftenvs!(
         alg;
         backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator()
     )
-    # compute eigenvector
-    T = TransferMatrix(above.AL, operator, below.AL; backend, allocator)
-    λ, GL = fixedpoint(flip(T), getslot(envs.storage, envs.GLs, 1, below), :LM, alg, allocator)
-    setslot!(envs.storage, envs.GLs, 1, GL)
-    # push through unitcell
-    for i in 2:length(operator)
-        Tᵢ = TransferMatrix(above.AL[i - 1], operator[i - 1], below.AL[i - 1]; backend, allocator)
-        update_slot!(envs.storage, envs.GLs, i, flip(Tᵢ), getslot(envs.storage, envs.GLs, i - 1, below))
+    local λ
+    try
+        # compute eigenvector
+        T = TransferMatrix(above.AL, operator, below.AL; backend, allocator)
+        λ, GL = fixedpoint(flip(T), getslot(envs.storage, envs.GLs, 1, below), :LM, alg, allocator)
+        setslot!(envs.storage, envs.GLs, 1, GL)
+        # push through unitcell
+        for i in 2:length(operator)
+            Tᵢ = TransferMatrix(above.AL[i - 1], operator[i - 1], below.AL[i - 1]; backend, allocator)
+            update_slot!(envs.storage, envs.GLs, i, flip(Tᵢ), getslot(envs.storage, envs.GLs, i - 1, below))
+        end
+    finally
+        envs.storage isa HostEnvStorage &&
+            _clear_host_env_dev_caches!(tensor_slots(envs.GLs))
     end
     return λ, envs
 end
@@ -181,14 +200,20 @@ function compute_rightenvs!(
         alg;
         backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator()
     )
-    # compute eigenvector
-    T = TransferMatrix(above.AR, operator, below.AR; backend, allocator)
-    λ, GR = fixedpoint(T, getslot(envs.storage, envs.GRs, lastindex(envs.GRs), below), :LM, alg, allocator)
-    setslot!(envs.storage, envs.GRs, lastindex(envs.GRs), GR)
-    # push through unitcell
-    for i in reverse(1:(length(operator) - 1))
-        Tᵢ = TransferMatrix(above.AR[i + 1], operator[i + 1], below.AR[i + 1]; backend, allocator)
-        update_slot!(envs.storage, envs.GRs, i, Tᵢ, getslot(envs.storage, envs.GRs, i + 1, below))
+    local λ
+    try
+        # compute eigenvector
+        T = TransferMatrix(above.AR, operator, below.AR; backend, allocator)
+        λ, GR = fixedpoint(T, getslot(envs.storage, envs.GRs, lastindex(envs.GRs), below), :LM, alg, allocator)
+        setslot!(envs.storage, envs.GRs, lastindex(envs.GRs), GR)
+        # push through unitcell
+        for i in reverse(1:(length(operator) - 1))
+            Tᵢ = TransferMatrix(above.AR[i + 1], operator[i + 1], below.AR[i + 1]; backend, allocator)
+            update_slot!(envs.storage, envs.GRs, i, Tᵢ, getslot(envs.storage, envs.GRs, i + 1, below))
+        end
+    finally
+        envs.storage isa HostEnvStorage &&
+            _clear_host_env_dev_caches!(tensor_slots(envs.GRs))
     end
     return λ, envs
 end
@@ -289,47 +314,56 @@ function compute_leftenvs!(
     # fill_data!(leftutil, one)
     # @plansor backend = backend allocator = allocator GL[1][1][-1 -2; -3] = ρ_left[-1; -3] * leftutil[-2]
 
-    (L > 1) && left_cyclethrough!(1, GLs, below, operator, above; backend, allocator, storage = envs.storage)
+    try
+        (L > 1) && left_cyclethrough!(1, GLs, below, operator, above; backend, allocator, storage = envs.storage)
+        is_dev = _is_device_storage(TensorKit.storagetype(below))
 
-    for i in 2:vsize
-        GL1_init = getslot(envs.storage, GLs, 1, below)
-        with_scratch_copy(GL1_init[i], allocator) do prev
-            zerovector!(GL1_init[i])
-            envs.storage isa HostEnvStorage && setslot!(envs.storage, GLs, 1, GL1_init)
-            left_cyclethrough!(i, GLs, below, operator, above; backend, allocator, storage = envs.storage)
-            GL1 = getslot(envs.storage, GLs, 1, below)
+        for i in 2:vsize
+            GL1_init = getslot(envs.storage, GLs, 1, below)
+            is_id = isidentitylevel(operator, i)
+            level_allocator = (is_id && allocator isa BufferAllocator && is_dev) ?
+                DefaultAllocator() : allocator
+            with_scratch_copy(GL1_init[i], level_allocator) do prev
+                zerovector!(GL1_init[i])
+                envs.storage isa HostEnvStorage && setslot!(envs.storage, GLs, 1, GL1_init)
+                left_cyclethrough!(i, GLs, below, operator, above; backend, allocator = level_allocator, storage = envs.storage)
+                GL1 = getslot(envs.storage, GLs, 1, below)
 
-            if isidentitylevel(operator, i) # identity matrices; do the hacky renormalization
-                T = regularize(TransferMatrix(above.AL, below.AL; backend, allocator), ρ_left, ρ_right)
-                x, convhist = linsolve_scratch(flip(T), GL1[i], prev, alg, 1, -1, allocator)
-                copy!(GL1[i], x)
-                envs.storage isa HostEnvStorage && setslot!(envs.storage, GLs, 1, GL1)
-                convhist.converged == 0 &&
-                    @warn "GL$i failed to converge: normres = $(convhist.normres)"
-
-                (L > 1) && left_cyclethrough!(i, GLs, below, operator, above; backend, allocator, storage = envs.storage)
-
-                # go through the unitcell, again subtracting fixpoints
-                for site in 1:L
-                    GL_s = getslot(envs.storage, GLs, site, above)
-                    @plansor backend = backend allocator = allocator GL_s[i][-1 -2; -3] -= GL_s[i][1 -2; 2] *
-                        r_LL(above, site - 1)[2; 1] * l_LL(above, site)[-1; -3]
-                    envs.storage isa HostEnvStorage && setslot!(envs.storage, GLs, site, GL_s)
-                end
-
-            else
-                if !isemptylevel(operator, i)
-                    diag, λ = _diagonal_entries(operator, i)
-                    T = TransferMatrix(above.AL, diag, below.AL; backend, allocator)
-                    x, convhist = linsolve_scratch(flip(T), GL1[i], prev, alg, 1, -λ, allocator)
+                if is_id # identity matrices; do the hacky renormalization
+                    T = regularize(TransferMatrix(above.AL, below.AL; backend, allocator = level_allocator), ρ_left, ρ_right)
+                    x, convhist = linsolve_scratch(flip(T), GL1[i], prev, alg, 1, -1, level_allocator)
                     copy!(GL1[i], x)
                     envs.storage isa HostEnvStorage && setslot!(envs.storage, GLs, 1, GL1)
                     convhist.converged == 0 &&
                         @warn "GL$i failed to converge: normres = $(convhist.normres)"
+
+                    (L > 1) && left_cyclethrough!(i, GLs, below, operator, above; backend, allocator = level_allocator, storage = envs.storage)
+
+                    # go through the unitcell, again subtracting fixpoints
+                    for site in 1:L
+                        GL_s = getslot(envs.storage, GLs, site, above)
+                        @plansor backend = backend allocator = level_allocator GL_s[i][-1 -2; -3] -= GL_s[i][1 -2; 2] *
+                            r_LL(above, site - 1)[2; 1] * l_LL(above, site)[-1; -3]
+                        envs.storage isa HostEnvStorage && setslot!(envs.storage, GLs, site, GL_s)
+                    end
+
+                else
+                    if !isemptylevel(operator, i)
+                        diag, λ = _diagonal_entries(operator, i)
+                        T = TransferMatrix(above.AL, diag, below.AL; backend, allocator = level_allocator)
+                        x, convhist = linsolve_scratch(flip(T), GL1[i], prev, alg, 1, -λ, level_allocator)
+                        copy!(GL1[i], x)
+                        envs.storage isa HostEnvStorage && setslot!(envs.storage, GLs, 1, GL1)
+                        convhist.converged == 0 &&
+                            @warn "GL$i failed to converge: normres = $(convhist.normres)"
+                    end
+                    (L > 1) && left_cyclethrough!(i, GLs, below, operator, above; backend, allocator = level_allocator, storage = envs.storage)
                 end
-                (L > 1) && left_cyclethrough!(i, GLs, below, operator, above; backend, allocator, storage = envs.storage)
             end
         end
+    finally
+        envs.storage isa HostEnvStorage &&
+            _clear_host_env_dev_caches!(tensor_slots(GLs))
     end
 
     return GLs
@@ -395,48 +429,57 @@ function compute_rightenvs!(
     # fill_data!(rightutil, one)
     # @plansor backend = backend allocator = allocator GR[end][end][-1 -2; -3] = r_RR(state)[-1; -3] * rightutil[-2]
 
-    (L > 1) && right_cyclethrough!(vsize, GRs, below, operator, above; backend, allocator, storage = envs.storage) # populate other sites
+    try
+        (L > 1) && right_cyclethrough!(vsize, GRs, below, operator, above; backend, allocator, storage = envs.storage) # populate other sites
+        is_dev = _is_device_storage(TensorKit.storagetype(below))
 
-    for i in (vsize - 1):-1:1
-        GRend_init = getslot(envs.storage, GRs, lastindex(GRs), below)
-        with_scratch_copy(GRend_init[i], allocator) do prev
-            zerovector!(GRend_init[i])
-            envs.storage isa HostEnvStorage && setslot!(envs.storage, GRs, lastindex(GRs), GRend_init)
-            right_cyclethrough!(i, GRs, below, operator, above; backend, allocator, storage = envs.storage)
-            GRend = getslot(envs.storage, GRs, lastindex(GRs), below)
+        for i in (vsize - 1):-1:1
+            GRend_init = getslot(envs.storage, GRs, lastindex(GRs), below)
+            is_id = isidentitylevel(operator, i)
+            level_allocator = (is_id && allocator isa BufferAllocator && is_dev) ?
+                DefaultAllocator() : allocator
+            with_scratch_copy(GRend_init[i], level_allocator) do prev
+                zerovector!(GRend_init[i])
+                envs.storage isa HostEnvStorage && setslot!(envs.storage, GRs, lastindex(GRs), GRend_init)
+                right_cyclethrough!(i, GRs, below, operator, above; backend, allocator = level_allocator, storage = envs.storage)
+                GRend = getslot(envs.storage, GRs, lastindex(GRs), below)
 
-            if isidentitylevel(operator, i) # identity matrices; do the hacky renormalization
-                # subtract fixpoints
-                T = regularize(TransferMatrix(above.AR, below.AR; backend, allocator), ρ_left, ρ_right)
-                x, convhist = linsolve_scratch(T, GRend[i], prev, alg, 1, -1, allocator)
-                copy!(GRend[i], x)
-                envs.storage isa HostEnvStorage && setslot!(envs.storage, GRs, lastindex(GRs), GRend)
-                convhist.converged == 0 &&
-                    @warn "GR$i failed to converge: normres = $(convhist.normres)"
-
-                L > 1 && right_cyclethrough!(i, GRs, below, operator, above; backend, allocator, storage = envs.storage)
-
-                # go through the unitcell, again subtracting fixpoints
-                for site in 1:L
-                    GR_s = getslot(envs.storage, GRs, site, above)
-                    @plansor backend = backend allocator = allocator GR_s[i][-1 -2; -3] -= GR_s[i][1 -2; 2] *
-                        l_RR(above, site + 1)[2; 1] * r_RR(above, site)[-1; -3]
-                    envs.storage isa HostEnvStorage && setslot!(envs.storage, GRs, site, GR_s)
-                end
-            else
-                if !isemptylevel(operator, i)
-                    diag, λ = _diagonal_entries(operator, i)
-                    T = TransferMatrix(above.AR, diag, below.AR; backend, allocator)
-                    x, convhist = linsolve_scratch(T, GRend[i], prev, alg, 1, -λ, allocator)
+                if is_id # identity matrices; do the hacky renormalization
+                    # subtract fixpoints
+                    T = regularize(TransferMatrix(above.AR, below.AR; backend, allocator = level_allocator), ρ_left, ρ_right)
+                    x, convhist = linsolve_scratch(T, GRend[i], prev, alg, 1, -1, level_allocator)
                     copy!(GRend[i], x)
                     envs.storage isa HostEnvStorage && setslot!(envs.storage, GRs, lastindex(GRs), GRend)
                     convhist.converged == 0 &&
                         @warn "GR$i failed to converge: normres = $(convhist.normres)"
-                end
 
-                (L > 1) && right_cyclethrough!(i, GRs, below, operator, above; backend, allocator, storage = envs.storage)
+                    L > 1 && right_cyclethrough!(i, GRs, below, operator, above; backend, allocator = level_allocator, storage = envs.storage)
+
+                    # go through the unitcell, again subtracting fixpoints
+                    for site in 1:L
+                        GR_s = getslot(envs.storage, GRs, site, above)
+                        @plansor backend = backend allocator = level_allocator GR_s[i][-1 -2; -3] -= GR_s[i][1 -2; 2] *
+                            l_RR(above, site + 1)[2; 1] * r_RR(above, site)[-1; -3]
+                        envs.storage isa HostEnvStorage && setslot!(envs.storage, GRs, site, GR_s)
+                    end
+                else
+                    if !isemptylevel(operator, i)
+                        diag, λ = _diagonal_entries(operator, i)
+                        T = TransferMatrix(above.AR, diag, below.AR; backend, allocator = level_allocator)
+                        x, convhist = linsolve_scratch(T, GRend[i], prev, alg, 1, -λ, level_allocator)
+                        copy!(GRend[i], x)
+                        envs.storage isa HostEnvStorage && setslot!(envs.storage, GRs, lastindex(GRs), GRend)
+                        convhist.converged == 0 &&
+                            @warn "GR$i failed to converge: normres = $(convhist.normres)"
+                    end
+
+                    (L > 1) && right_cyclethrough!(i, GRs, below, operator, above; backend, allocator = level_allocator, storage = envs.storage)
+                end
             end
         end
+    finally
+        envs.storage isa HostEnvStorage &&
+            _clear_host_env_dev_caches!(tensor_slots(GRs))
     end
 
     return GRs

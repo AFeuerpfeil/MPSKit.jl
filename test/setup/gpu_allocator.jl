@@ -31,16 +31,18 @@ using Random
     @test M_dev !== M_cpu
 
     # a device-backed state is never handed a host allocator, whose intermediates would live in
-    # host memory; serial scheduling may use a vendor-provided device buffer allocator, while
-    # spawning schedulers always fall back to `DefaultAllocator`
+    # host memory; a vendor backend may provide a device allocator (e.g. `CUDAAllocator`) for
+    # serial and/or spawning schedulers, otherwise falling back to `DefaultAllocator`
     expected_serial = @isdefined(expected_serial_allocator) ?
         expected_serial_allocator : DefaultAllocator
+    expected_dynamic = @isdefined(expected_dynamic_allocator) ?
+        expected_dynamic_allocator : DefaultAllocator
     @test default_allocator(M_dev, SerialScheduler()) isa expected_serial
     @test !(default_allocator(M_dev, SerialScheduler()) isa ManualAllocator)
     @test typeof(default_allocator(ψ, SerialScheduler())) ===
         typeof(default_allocator(M_dev, SerialScheduler()))
 
-    @test default_allocator(M_dev, DynamicScheduler()) isa DefaultAllocator
+    @test default_allocator(M_dev, DynamicScheduler()) isa expected_dynamic
     @test !(default_allocator(M_dev, DynamicScheduler()) isa Union{BufferAllocator, ManualAllocator})
     @test typeof(default_allocator(ψ, DynamicScheduler())) ===
         typeof(default_allocator(M_dev, DynamicScheduler()))
@@ -50,5 +52,5 @@ using Random
 
     # inference must pin the allocator, or every contraction downstream becomes a dynamic call
     @test @testinferred(default_allocator(ψ, SerialScheduler())) isa expected_serial
-    @test @testinferred(default_allocator(ψ, DynamicScheduler())) isa DefaultAllocator
+    @test @testinferred(default_allocator(ψ, DynamicScheduler())) isa expected_dynamic
 end

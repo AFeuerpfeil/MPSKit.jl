@@ -265,14 +265,24 @@ function rightenv(
     a = isnothing(a) ? nothing : length(state) - a + 1
 
     if !isnothing(a)
-        allocator_eff = isnothing(allocator) ? half_allocators!(ca.scratch, state)[2] : allocator
-        #we need to recalculate
-        for j in a:-1:(ind + 1)
-            above = isnothing(ca.above) ? state.AR[j] : ca.above.AR[j]
-            T = TransferMatrix(above, ca.operator[j], state.AR[j]; backend, allocator = allocator_eff)
-            update_slot!(ca.storage, ca.GRs, j, T, getslot(ca.storage, ca.GRs, j + 1, state))
-            invalidate_righthalves!(ca.halves, j - 1) # `GRs[j]` is `rightenv(ca, j - 1)`
-            ca.rdependencies[j] = state.AR[j]
+        owns_alloc = isnothing(allocator)
+        release_scratch = owns_alloc &&
+            (_is_device_storage(TensorKit.storagetype(state)) || !(ca.storage isa MemoryStorage))
+        allocator_eff = owns_alloc ? half_allocators!(ca.scratch, state)[2] : allocator
+        try
+            #we need to recalculate
+            for j in a:-1:(ind + 1)
+                above = isnothing(ca.above) ? state.AR[j] : ca.above.AR[j]
+                T = TransferMatrix(above, ca.operator[j], state.AR[j]; backend, allocator = allocator_eff)
+                update_slot!(ca.storage, ca.GRs, j, T, getslot(ca.storage, ca.GRs, j + 1, state))
+                invalidate_righthalves!(ca.halves, j - 1) # `GRs[j]` is `rightenv(ca, j - 1)`
+                ca.rdependencies[j] = state.AR[j]
+            end
+        finally
+            if release_scratch
+                _release_allocator!(allocator_eff)
+                ca.scratch.halves = nothing
+            end
         end
     end
 
@@ -296,14 +306,24 @@ function leftenv(
     a = findfirst(i -> !(state.AL[i] === ca.ldependencies[i]), 1:(ind - 1))
 
     if !isnothing(a)
-        allocator_eff = isnothing(allocator) ? half_allocators!(ca.scratch, state)[1] : allocator
-        #we need to recalculate
-        for j in a:(ind - 1)
-            above = isnothing(ca.above) ? state.AL[j] : ca.above.AL[j]
-            T = TransferMatrix(above, ca.operator[j], state.AL[j]; backend, allocator = allocator_eff)
-            update_slot!(ca.storage, ca.GLs, j + 1, flip(T), getslot(ca.storage, ca.GLs, j, state))
-            invalidate_lefthalves!(ca.halves, j + 1)
-            ca.ldependencies[j] = state.AL[j]
+        owns_alloc = isnothing(allocator)
+        release_scratch = owns_alloc &&
+            (_is_device_storage(TensorKit.storagetype(state)) || !(ca.storage isa MemoryStorage))
+        allocator_eff = owns_alloc ? half_allocators!(ca.scratch, state)[1] : allocator
+        try
+            #we need to recalculate
+            for j in a:(ind - 1)
+                above = isnothing(ca.above) ? state.AL[j] : ca.above.AL[j]
+                T = TransferMatrix(above, ca.operator[j], state.AL[j]; backend, allocator = allocator_eff)
+                update_slot!(ca.storage, ca.GLs, j + 1, flip(T), getslot(ca.storage, ca.GLs, j, state))
+                invalidate_lefthalves!(ca.halves, j + 1)
+                ca.ldependencies[j] = state.AL[j]
+            end
+        finally
+            if release_scratch
+                _release_allocator!(allocator_eff)
+                ca.scratch.halves = nothing
+            end
         end
     end
 

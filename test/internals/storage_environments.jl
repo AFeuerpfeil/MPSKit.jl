@@ -969,15 +969,18 @@ if MPSKit.REFCOUNTED_MMAP
         envs_disk = environments(ψ, H, ψ; storage = DiskStorage())
         envs_mem = environments(ψ, H, ψ; storage = MemoryStorage())
 
-        # Scratch is lazily created on first leftenv / rightenv recalculation
+        # Scratch is lazily created on MemoryStorage and dropped on DiskStorage after recalculation
         @test isnothing(envs_disk.scratch.halves)
         for i in 1:L
             @test MPSKit.leftenv(envs_disk, i, ψ) ≈ MPSKit.leftenv(envs_mem, i, ψ)
         end
-        @test !isnothing(envs_disk.scratch.halves)
+        @test isnothing(envs_disk.scratch.halves)
+        @test !isnothing(envs_mem.scratch.halves)
         for i in L:-1:1
             @test MPSKit.rightenv(envs_disk, i, ψ) ≈ MPSKit.rightenv(envs_mem, i, ψ)
         end
+        @test isnothing(envs_disk.scratch.halves)
+        @test !isnothing(envs_mem.scratch.halves)
         # All blocks already live inside DiskStorage buffers before any compaction
         all_blocks = [b for v in (envs_disk.GLs, envs_disk.GRs) for t in v for b in _blocks(t)]
         @test !any(b -> onheap(envs_disk.storage, b), all_blocks)

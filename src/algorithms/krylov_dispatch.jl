@@ -153,7 +153,9 @@ end
 function _run_krylov_direct(solver::F, op::O, vecs, alg, scratch::BufferAllocator) where {F, O}
     cp = allocator_checkpoint!(scratch)
     return try
-        op_s = (_supports_scratch_output(O) && !(op isa ScratchOutputOperator)) ?
+        use_scratch_out = _supports_scratch_output(O) && !(op isa ScratchOutputOperator) &&
+            alg isa KrylovKit.Lanczos && alg.basis isa KrylovKit.OrthonormalBasisSpec
+        op_s = use_scratch_out ?
             ScratchOutputOperator(op, scratch, scratch_outputs(alg)) : op
         op_k, vecs_k = _wrap_krylov_problem(op_s, vecs)
         detach_scratch(_unwrap_krylov_vec(solver(_KrylovRawOp(op_k), vecs_k)), scratch)
