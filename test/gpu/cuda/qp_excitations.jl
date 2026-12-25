@@ -189,4 +189,195 @@ using MPSKit
         @test isempty(ext_cuda._EXCI_ALLOC_POOL)
         @test isempty(ext_cuda._GRAPH_ALLOC_POOL)
     end
+
+    @testset "Repeated excitation matvec VRAM pool growth without forced GC (FiniteQP + InfiniteQP)" begin
+        # 1. FiniteQP + FiniteMPOHamiltonian (MemoryStorage & HostEnvStorage)
+        L = 8
+        P = ℂ^2
+        D = ℂ^8
+        h2 = randn(MersenneTwister(17), Float32, P ⊗ P ← P ⊗ P)
+        h2 = (h2 + h2') / 2.0f0
+        CuV = CuVector{Float32, CUDA.DeviceMemory}
+        H_fin = adapt(CuV, FiniteMPOHamiltonian(fill(P, L), (i, i + 1) => h2 for i in 1:(L - 1)))
+        ψ_fin = adapt(CuV, FiniteMPS(randn, Float32, L, P, D))
+        ϕ_fin_cpu = LeftGaugedQP(randn, adapt(Array, ψ_fin), adapt(Array, ψ_fin))
+        ϕ_fin = LeftGaugedQP(ψ_fin, ψ_fin, adapt.(CuV, ϕ_fin_cpu.VLs), adapt.(CuV, ϕ_fin_cpu.Xs), ϕ_fin_cpu.momentum)
+
+        function _check_matvec_parity(y_gpu, y_ref_cpu; rtol = 1.0f-3, atol = 1.0f-5)
+            max_err = maximum(eachindex(y_ref_cpu)) do i
+                maximum(abs, Array(y_gpu.Xs[i].data) .- y_ref_cpu[i])
+            end
+            scale_ref = max(1.0f-6, maximum(norm, y_ref_cpu))
+            @test max_err / scale_ref < rtol || max_err < atol
+            return nothing
+        end
+
+        for (sname, storage) in (("MemoryStorage", MPSKit.MemoryStorage()), ("HostEnvStorage", MPSKit.HostEnvStorage(; disk = false)))
+            envs_fin = environments(ψ_fin, H_fin, ψ_fin; storage)
+            E_fin = MPSKit.effective_excitation_renormalization_energy(H_fin, ϕ_fin, envs_fin, envs_fin)
+            Heff_fin = MPSKit.EffectiveExcitationHamiltonian(H_fin, envs_fin, envs_fin, E_fin; storage)
+            # Warmup 2 matvecs and capture reference before freeing
+            y_w = Heff_fin(ϕ_fin; scheduler = MPSKit.SerialScheduler())
+            foreach(MPSKit._free_temp_gpu_tensor!, y_w.Xs)
+            y_w = Heff_fin(ϕ_fin; scheduler = MPSKit.SerialScheduler())
+            y_ref_fin = [Array(x.data) for x in y_w.Xs]
+            foreach(MPSKit._free_temp_gpu_tensor!, y_w.Xs)
+            CUDA.synchronize()
+            u0 = Int(CUDA.used_memory())
+            st0 = CUDA.CUDACore.alloc_stats
+            a0, f0 = st0.alloc_count, st0.free_count
+            n_iters = 10
+            for _ in 1:n_iters
+                y_it = Heff_fin(ϕ_fin; scheduler = MPSKit.SerialScheduler())
+                _check_matvec_parity(y_it, y_ref_fin)
+                foreach(MPSKit._free_temp_gpu_tensor!, y_it.Xs)
+            end
+            CUDA.synchronize()
+            u1 = Int(CUDA.used_memory())
+            st1 = CUDA.CUDACore.alloc_stats
+            net_allocs = (st1.alloc_count - a0) - (st1.free_count - f0)
+            mem_growth = u1 - u0
+            @info "FiniteQP $sname repeated matvec ($n_iters iters)" mem_growth net_allocs
+            # Allow small bounded variance, must NOT grow linearly with n_iters * L
+            @test net_allocs <= 4
+            @test mem_growth <= 64 * 1024
+            MPSKit.release!(Heff_fin)
+        end
+
+        # 2. InfiniteQP + InfiniteMPOHamiltonian (exercises _left_sweep, compute_rightenvs!, exci_transfer_system)
+        H_inf_cpu = InfiniteMPOHamiltonian([P, P], (1, 2) => adapt(Array, h2), (2, 3) => adapt(Array, h2))
+        ψ_inf_cpu = InfiniteMPS(randn, Float32, [P, P], [ℂ^4, ℂ^4]; tol = 1.0f-4)
+        H_inf = adapt(CuV, H_inf_cpu)
+        ψ_inf = adapt(CuV, ψ_inf_cpu)
+        ϕ_inf_cpu = LeftGaugedQP(randn, ψ_inf_cpu, ψ_inf_cpu; momentum = Float32(pi / 2))
+        ϕ_inf = LeftGaugedQP(ψ_inf, ψ_inf, adapt.(CuV, ϕ_inf_cpu.VLs), adapt.(CuV, ϕ_inf_cpu.Xs), ϕ_inf_cpu.momentum)
+        env_kw = (; tol = 1.0f-3, maxiter = 15)
+        alg_env = MPSKit.Defaults.alg_environments(; env_kw...)
+
+        for (sname, storage) in (("MemoryStorage", MPSKit.MemoryStorage()), ("HostEnvStorage", MPSKit.HostEnvStorage(; disk = false)))
+            envs_inf = environments(ψ_inf, H_inf, ψ_inf; storage, env_kw...)
+            E_inf = MPSKit.effective_excitation_renormalization_energy(H_inf, ϕ_inf, envs_inf, envs_inf)
+            Heff_inf = MPSKit.EffectiveExcitationHamiltonian(H_inf, envs_inf, envs_inf, E_inf; storage)
+            # Warmup 2 matvecs and capture reference before freeing
+            y_w = Heff_inf(ϕ_inf, alg_env; scheduler = MPSKit.SerialScheduler())
+            foreach(MPSKit._free_temp_gpu_tensor!, y_w.Xs)
+            y_w = Heff_inf(ϕ_inf, alg_env; scheduler = MPSKit.SerialScheduler())
+            y_ref_inf = [Array(x.data) for x in y_w.Xs]
+            foreach(MPSKit._free_temp_gpu_tensor!, y_w.Xs)
+            CUDA.synchronize()
+            u0 = Int(CUDA.used_memory())
+            st0 = CUDA.CUDACore.alloc_stats
+            a0, f0 = st0.alloc_count, st0.free_count
+            n_iters = 6
+            for _ in 1:n_iters
+                y_it = Heff_inf(ϕ_inf, alg_env; scheduler = MPSKit.SerialScheduler())
+                _check_matvec_parity(y_it, y_ref_inf)
+                foreach(MPSKit._free_temp_gpu_tensor!, y_it.Xs)
+            end
+            CUDA.synchronize()
+            u1 = Int(CUDA.used_memory())
+            st1 = CUDA.CUDACore.alloc_stats
+            net_allocs = (st1.alloc_count - a0) - (st1.free_count - f0)
+            mem_growth = u1 - u0
+            @info "InfiniteQP Ham $sname repeated matvec ($n_iters iters)" mem_growth net_allocs
+            @test net_allocs <= 8
+            @test mem_growth <= 128 * 1024
+            MPSKit.release!(Heff_inf)
+        end
+
+        # 2b. InfiniteQP + InfiniteMPOHamiltonian with L = 3 on HostEnvStorage (2-slot cache eviction path)
+        h2_cpu = adapt(Array, h2)
+        H_inf3_cpu = InfiniteMPOHamiltonian([P, P, P], (1, 2) => h2_cpu, (2, 3) => h2_cpu, (3, 4) => h2_cpu)
+        ψ_inf3_cpu = InfiniteMPS(randn, Float32, [P, P, P], [ℂ^4, ℂ^4, ℂ^4]; tol = 1.0f-4)
+        H_inf3 = adapt(CuV, H_inf3_cpu)
+        ψ_inf3 = adapt(CuV, ψ_inf3_cpu)
+        ϕ_inf3_cpu = LeftGaugedQP(randn, ψ_inf3_cpu, ψ_inf3_cpu; momentum = Float32(pi / 3))
+        ϕ_inf3 = LeftGaugedQP(ψ_inf3, ψ_inf3, adapt.(CuV, ϕ_inf3_cpu.VLs), adapt.(CuV, ϕ_inf3_cpu.Xs), ϕ_inf3_cpu.momentum)
+        storage_h3 = MPSKit.HostEnvStorage(; disk = false)
+        envs_inf3_mem = environments(ψ_inf3, H_inf3, ψ_inf3; storage = MPSKit.MemoryStorage(), env_kw...)
+        E_inf3 = MPSKit.effective_excitation_renormalization_energy(H_inf3, ϕ_inf3, envs_inf3_mem, envs_inf3_mem)
+        Heff_inf3_mem = MPSKit.EffectiveExcitationHamiltonian(H_inf3, envs_inf3_mem, envs_inf3_mem, E_inf3; storage = MPSKit.MemoryStorage())
+        y_ref3_t = Heff_inf3_mem(ϕ_inf3, alg_env; scheduler = MPSKit.SerialScheduler())
+        y_ref3 = [Array(x.data) for x in y_ref3_t.Xs]
+        foreach(MPSKit._free_temp_gpu_tensor!, y_ref3_t.Xs)
+        MPSKit.release!(Heff_inf3_mem)
+        envs_inf3 = environments(ψ_inf3, H_inf3, ψ_inf3; storage = storage_h3, env_kw...)
+        Heff_inf3 = MPSKit.EffectiveExcitationHamiltonian(H_inf3, envs_inf3, envs_inf3, E_inf3; storage = storage_h3)
+        for _ in 1:4
+            y_it = Heff_inf3(ϕ_inf3, alg_env; scheduler = MPSKit.SerialScheduler())
+            _check_matvec_parity(y_it, y_ref3; rtol = 1.0f-2, atol = 1.0f-4)
+            foreach(MPSKit._free_temp_gpu_tensor!, y_it.Xs)
+        end
+        MPSKit.release!(Heff_inf3)
+
+        # 2c. len == 1 InfiniteMPOHamiltonian (cur aliases found[j] and must not be freed)
+        H_inf1_cpu = InfiniteMPOHamiltonian([P], (1, 2) => h2_cpu)
+        ψ_inf1_cpu = InfiniteMPS(randn, Float32, [P], [ℂ^4]; tol = 1.0f-4)
+        H_inf1 = adapt(CuV, H_inf1_cpu)
+        ψ_inf1 = adapt(CuV, ψ_inf1_cpu)
+        ϕ_inf1_cpu = LeftGaugedQP(randn, ψ_inf1_cpu, ψ_inf1_cpu; momentum = Float32(pi / 2))
+        ϕ_inf1 = LeftGaugedQP(ψ_inf1, ψ_inf1, adapt.(CuV, ϕ_inf1_cpu.VLs), adapt.(CuV, ϕ_inf1_cpu.Xs), ϕ_inf1_cpu.momentum)
+        envs_inf1 = environments(ψ_inf1, H_inf1, ψ_inf1; storage = MPSKit.MemoryStorage(), env_kw...)
+        E_inf1 = MPSKit.effective_excitation_renormalization_energy(H_inf1, ϕ_inf1, envs_inf1, envs_inf1)
+        Heff_inf1 = MPSKit.EffectiveExcitationHamiltonian(H_inf1, envs_inf1, envs_inf1, E_inf1; storage = MPSKit.MemoryStorage())
+        y1_w = Heff_inf1(ϕ_inf1, alg_env; scheduler = MPSKit.SerialScheduler())
+        y1_ref = [Array(x.data) for x in y1_w.Xs]
+        foreach(MPSKit._free_temp_gpu_tensor!, y1_w.Xs)
+        @test all(x -> all(isfinite, x), y1_ref)
+        y1_it = Heff_inf1(ϕ_inf1, alg_env; scheduler = MPSKit.SerialScheduler())
+        _check_matvec_parity(y1_it, y1_ref)
+        foreach(MPSKit._free_temp_gpu_tensor!, y1_it.Xs)
+        MPSKit.release!(Heff_inf1)
+
+        # 2d. 0-iteration linsolve case (tol = 1.0f0 / zero RHS) must not free returned sol
+        alg_zero_iter = MPSKit.Defaults.alg_environments(; tol = 1.0f0, maxiter = 15)
+        Heff_inf1_zero = MPSKit.EffectiveExcitationHamiltonian(H_inf1, envs_inf1, envs_inf1, E_inf1; storage = MPSKit.MemoryStorage())
+        y_z_out = Heff_inf1_zero(ϕ_inf1, alg_zero_iter; scheduler = MPSKit.SerialScheduler())
+        @test all(x -> all(isfinite, Array(x.data)), y_z_out.Xs)
+        foreach(MPSKit._free_temp_gpu_tensor!, y_z_out.Xs)
+        MPSKit.release!(Heff_inf1_zero)
+
+        # 3. InfiniteQP + InfiniteMPO (exercises MPO _left_sweep & compute_rightenvs! on MemoryStorage & HostEnvStorage)
+        O_inf_cpu = repeat(sixvertex(Float32), 2)
+        ψ_mpo_cpu = InfiniteMPS(randn, Float32, [ℂ^2, ℂ^2], [ℂ^4, ℂ^4]; tol = 1.0f-4)
+        O_inf = adapt(CuV, O_inf_cpu)
+        ψ_mpo = adapt(CuV, ψ_mpo_cpu)
+        ϕ_mpo_cpu = LeftGaugedQP(randn, ψ_mpo_cpu, ψ_mpo_cpu; momentum = Float32(pi / 2))
+        ϕ_mpo = LeftGaugedQP(ψ_mpo, ψ_mpo, adapt.(CuV, ϕ_mpo_cpu.VLs), adapt.(CuV, ϕ_mpo_cpu.Xs), ϕ_mpo_cpu.momentum)
+        for (sname, storage) in (("MemoryStorage", MPSKit.MemoryStorage()), ("HostEnvStorage", MPSKit.HostEnvStorage(; disk = false)))
+            envs_mpo = environments(ψ_mpo, O_inf, ψ_mpo; storage, env_kw...)
+            E_mpo = MPSKit.effective_excitation_renormalization_energy(O_inf, ϕ_mpo, envs_mpo, envs_mpo)
+            Heff_mpo = MPSKit.EffectiveExcitationHamiltonian(O_inf, envs_mpo, envs_mpo, E_mpo; storage)
+            # Warmup & reference
+            y_w = Heff_mpo(ϕ_mpo, alg_env; scheduler = MPSKit.SerialScheduler())
+            foreach(MPSKit._free_temp_gpu_tensor!, y_w.Xs)
+            y_w = Heff_mpo(ϕ_mpo, alg_env; scheduler = MPSKit.SerialScheduler())
+            y_ref_mpo = [Array(x.data) for x in y_w.Xs]
+            foreach(MPSKit._free_temp_gpu_tensor!, y_w.Xs)
+            # Also exercise 0-iteration MPO linsolve path
+            y_mz = Heff_mpo(ϕ_mpo, alg_zero_iter; scheduler = MPSKit.SerialScheduler())
+            @test all(x -> all(isfinite, Array(x.data)), y_mz.Xs)
+            foreach(MPSKit._free_temp_gpu_tensor!, y_mz.Xs)
+            CUDA.synchronize()
+            u0_m = Int(CUDA.used_memory())
+            st0_m = CUDA.CUDACore.alloc_stats
+            a0_m, f0_m = st0_m.alloc_count, st0_m.free_count
+            n_mpo = 6
+            for _ in 1:n_mpo
+                y_it = Heff_mpo(ϕ_mpo, alg_env; scheduler = MPSKit.SerialScheduler())
+                _check_matvec_parity(y_it, y_ref_mpo)
+                foreach(MPSKit._free_temp_gpu_tensor!, y_it.Xs)
+            end
+            CUDA.synchronize()
+            u1_m = Int(CUDA.used_memory())
+            st1_m = CUDA.CUDACore.alloc_stats
+            net_m = (st1_m.alloc_count - a0_m) - (st1_m.free_count - f0_m)
+            mem_m = u1_m - u0_m
+            @info "InfiniteQP MPO $sname repeated matvec ($n_mpo iters)" mem_m net_m
+            @test net_m <= 8
+            @test mem_m <= 128 * 1024
+            MPSKit.release!(Heff_mpo)
+        end
+        ext_cuda.reclaim_gpu_caches!()
+    end
 end

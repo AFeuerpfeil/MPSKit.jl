@@ -185,4 +185,49 @@ verbosity_conv = 1
         n_boxes = count(s -> occursin("Core.Box", string(s)), body_ast.code)
         @test n_boxes == 0
     end
+
+    @testset "explicit OrthonormalBasisSpec preserved in QP environments under MPSKIT_KRYLOV_BASIS_STORAGE=1" begin
+        H = force_planar(transverse_field_ising())
+        ψ = InfiniteMPS([ℙ^2], [ℙ^6])
+        ψ, lenvs = find_groundstate(ψ, H; maxiter = 100, verbosity = 0, tol = 1.0e-8)
+        exci = LeftGaugedQP(rand, ψ, ψ; momentum = 0.0)
+        old_val = MPSKit.Defaults.krylov_basis_storage()
+        mktempdir() do dir
+            ds = MPSKit.DiskStorage(; dir, threshold = 0, fallback = false)
+            withenv("MPSKIT_KRYLOV_BASIS_STORAGE" => "1") do
+                MPSKit.Defaults.set_krylov_basis_storage!(true)
+                try
+                    # Resolving `DefaultAlgorithm(; basis = OrthonormalBasisSpec())` once keeps OrthonormalBasisSpec
+                    alg_def = MPSKit.DefaultAlgorithm(; basis = MPSKit.KrylovKit.OrthonormalBasisSpec())
+                    s_once = MPSKit.resolve_environment_solver(alg_def, exci, H, exci; storage = ds)
+                    @test s_once.basis isa MPSKit.KrylovKit.OrthonormalBasisSpec
+
+                    # Re-resolving the already-resolved GMRES would overwrite OrthonormalBasisSpec -> MmapBasisSpec
+                    # (regression guard for the double-resolve bug in `environments(exci::InfiniteQP, ...)`).
+                    s_twice = MPSKit.resolve_environment_solver(s_once, exci, H, exci; storage = ds)
+                    @test s_twice.basis isa MPSKit.MmapBasisSpec
+
+                    # Outer `environments(exci, H, exci; storage = ds, basis = OrthonormalBasisSpec())`
+                    # must execute cleanly and keep OrthonormalBasisSpec (passing `DefaultAlgorithm` through).
+                    qpenvs_mem = environments(
+                        exci, H, exci; lenvs, renvs = lenvs, storage = MPSKit.MemoryStorage(),
+                        basis = MPSKit.KrylovKit.OrthonormalBasisSpec(),
+                    )
+                    qpenvs_disk = environments(
+                        exci, H, exci; lenvs, renvs = lenvs, storage = ds,
+                        basis = MPSKit.KrylovKit.OrthonormalBasisSpec(),
+                    )
+                    @test qpenvs_disk.storage isa MPSKit.DiskStorage
+                    for i in 1:length(exci)
+                        @test qpenvs_disk.leftBenvs[i] ≈ qpenvs_mem.leftBenvs[i] rtol = 1.0e-7
+                        @test qpenvs_disk.rightBenvs[i] ≈ qpenvs_mem.rightBenvs[i] rtol = 1.0e-7
+                    end
+                    # Verify zero mmap basis files created when explicit OrthonormalBasisSpec is respected
+                    @test isempty(filter(f -> occursin("basis", lowercase(f)), readdir(dir)))
+                finally
+                    MPSKit.Defaults.set_krylov_basis_storage!(old_val)
+                end
+            end
+        end
+    end
 end

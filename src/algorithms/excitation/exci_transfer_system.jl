@@ -73,41 +73,54 @@ function left_excitation_transfer_system(
             start = zerovector(found[i])
         else
             # `found[i]` is zero on entry, so site 1 only reads `1:(i - 1)`.
-            if len == 1
-                cur = [found[j] for j in 1:(i - 1)]
-                src_last = 1:(i - 1)
-            else
-                cur = _exci_transfer_step_left(
-                    [found[j] for j in 1:(i - 1)], H[1], AR[1], AL[1], 1:(i - 1), 1:i, One(), backend, allocator
-                )
-                for site in 2:(len - 1)
-                    cur = _exci_transfer_step_left(cur, H[site], AR[site], AL[site], 1:i, 1:i, One(), backend, allocator)
-                end
-                src_last = 1:i
-            end
-            # final site only needs output channel `i`
-            start = similar(found[i])
-            written = false
-            W = H[len]
-            for (j_idx, j) in enumerate(src_last)
-                K = CartesianIndex(j, 1, 1, i)
-                haskey(W, K) || continue
-                O, c = _jordan_entry(W, K)
-                if written
-                    transfer_left!(start, cur[j_idx], O, AR[len], AL[len], phase * c, One(); backend, allocator)
+            cur = nothing
+            start = try
+                if len == 1
+                    cur = [found[j] for j in 1:(i - 1)]
+                    src_last = 1:(i - 1)
                 else
-                    transfer_left!(start, cur[j_idx], O, AR[len], AL[len], phase * c, Zero(); backend, allocator)
+                    cur = _exci_transfer_step_left(
+                        [found[j] for j in 1:(i - 1)], H[1], AR[1], AL[1], 1:(i - 1), 1:i, One(), backend, allocator
+                    )
+                    for site in 2:(len - 1)
+                        cur_next = _exci_transfer_step_left(cur, H[site], AR[site], AL[site], 1:i, 1:i, One(), backend, allocator)
+                        _free_non_aliasing_gpu_tensor!(cur, cur_next, found)
+                        cur = cur_next
+                    end
+                    src_last = 1:i
                 end
-                written = true
+                # final site only needs output channel `i`
+                dst = similar(found[i])
+                written = false
+                W = H[len]
+                for (j_idx, j) in enumerate(src_last)
+                    K = CartesianIndex(j, 1, 1, i)
+                    haskey(W, K) || continue
+                    O, c = _jordan_entry(W, K)
+                    if written
+                        transfer_left!(dst, cur[j_idx], O, AR[len], AL[len], phase * c, One(); backend, allocator)
+                    else
+                        transfer_left!(dst, cur[j_idx], O, AR[len], AL[len], phase * c, Zero(); backend, allocator)
+                    end
+                    written = true
+                end
+                written || zerovector!(dst)
+                dst
+            finally
+                if !isnothing(cur) && len > 1
+                    _free_non_aliasing_gpu_tensor!(cur, found)
+                end
             end
-            written || zerovector!(start)
         end
 
         if istrivial(exci) && isidentitylevel(H, i)
             regularize!(start, ρ_right, ρ_left)
         end
 
-        found[i] = add!(start, GBL[i])
+        old_fi = found[i]
+        new_fi = add!(start, GBL[i])
+        found[i] = new_fi
+        _free_non_aliasing_gpu_tensor!(old_fi, new_fi, GBL[i], found)
 
         if !isemptylevel(H, i)
             if isidentitylevel(H, i)
@@ -121,11 +134,18 @@ function left_excitation_transfer_system(
                 T = TransferMatrix(AR, diag, AL; backend, allocator)
             end
 
-            found[i], convhist = linsolve(
-                flip(T), found[i], found[i], solver, 1, -λ * phase
+            rhs_i = found[i]
+            sol_i, convhist = linsolve(
+                flip(T), rhs_i, rhs_i, solver, 1, -λ * phase
             )
-            convhist.converged == 0 &&
-                @warn "GBL$i failed to converge: normres = $(convhist.normres)"
+            try
+                convhist.converged == 0 &&
+                    @warn "GBL$i failed to converge: normres = $(convhist.normres)"
+            finally
+                _free_convhist_residual!(convhist, sol_i, rhs_i)
+            end
+            found[i] = sol_i
+            _free_non_aliasing_gpu_tensor!(rhs_i, sol_i, found)
         end
     end
     return found
@@ -153,41 +173,54 @@ function right_excitation_transfer_system(
             start = zerovector(found[i])
         else
             # `found[i]` is zero on entry, so site `len` only reads `(i + 1):odim`.
-            if len == 1
-                cur = [found[j] for j in (i + 1):odim]
-                src_first = (i + 1):odim
-            else
-                cur = _exci_transfer_step_right(
-                    [found[j] for j in (i + 1):odim], H[len], AL[len], AR[len], (i + 1):odim, i:odim, One(), backend, allocator
-                )
-                for site in (len - 1):-1:2
-                    cur = _exci_transfer_step_right(cur, H[site], AL[site], AR[site], i:odim, i:odim, One(), backend, allocator)
-                end
-                src_first = i:odim
-            end
-            # first site only needs output channel `i`
-            start = similar(found[i])
-            written = false
-            W = H[1]
-            for (j_idx, j) in enumerate(src_first)
-                K = CartesianIndex(i, 1, 1, j)
-                haskey(W, K) || continue
-                O, c = _jordan_entry(W, K)
-                if written
-                    transfer_right!(start, cur[j_idx], O, AL[1], AR[1], phase * c, One(); backend, allocator)
+            cur = nothing
+            start = try
+                if len == 1
+                    cur = [found[j] for j in (i + 1):odim]
+                    src_first = (i + 1):odim
                 else
-                    transfer_right!(start, cur[j_idx], O, AL[1], AR[1], phase * c, Zero(); backend, allocator)
+                    cur = _exci_transfer_step_right(
+                        [found[j] for j in (i + 1):odim], H[len], AL[len], AR[len], (i + 1):odim, i:odim, One(), backend, allocator
+                    )
+                    for site in (len - 1):-1:2
+                        cur_next = _exci_transfer_step_right(cur, H[site], AL[site], AR[site], i:odim, i:odim, One(), backend, allocator)
+                        _free_non_aliasing_gpu_tensor!(cur, cur_next, found)
+                        cur = cur_next
+                    end
+                    src_first = i:odim
                 end
-                written = true
+                # first site only needs output channel `i`
+                dst = similar(found[i])
+                written = false
+                W = H[1]
+                for (j_idx, j) in enumerate(src_first)
+                    K = CartesianIndex(i, 1, 1, j)
+                    haskey(W, K) || continue
+                    O, c = _jordan_entry(W, K)
+                    if written
+                        transfer_right!(dst, cur[j_idx], O, AL[1], AR[1], phase * c, One(); backend, allocator)
+                    else
+                        transfer_right!(dst, cur[j_idx], O, AL[1], AR[1], phase * c, Zero(); backend, allocator)
+                    end
+                    written = true
+                end
+                written || zerovector!(dst)
+                dst
+            finally
+                if !isnothing(cur) && len > 1
+                    _free_non_aliasing_gpu_tensor!(cur, found)
+                end
             end
-            written || zerovector!(start)
         end
 
         if istrivial(exci) && isidentitylevel(H, i)
             regularize!(start, ρ_left, ρ_right)
         end
 
-        found[i] = add!(start, GBR[i])
+        old_fi = found[i]
+        new_fi = add!(start, GBR[i])
+        found[i] = new_fi
+        _free_non_aliasing_gpu_tensor!(old_fi, new_fi, GBR[i], found)
 
         if !isemptylevel(H, i)
             if isidentitylevel(H, i)
@@ -201,11 +234,18 @@ function right_excitation_transfer_system(
                 tm = TransferMatrix(AL, diag, AR; backend, allocator)
             end
 
-            found[i], convhist = linsolve(
-                tm, found[i], found[i], solver, 1, -λ * phase
+            rhs_i = found[i]
+            sol_i, convhist = linsolve(
+                tm, rhs_i, rhs_i, solver, 1, -λ * phase
             )
-            convhist.converged < 1 &&
-                @warn "GBR$i failed to converge: normres = $(convhist.normres)"
+            try
+                convhist.converged < 1 &&
+                    @warn "GBR$i failed to converge: normres = $(convhist.normres)"
+            finally
+                _free_convhist_residual!(convhist, sol_i, rhs_i)
+            end
+            found[i] = sol_i
+            _free_non_aliasing_gpu_tensor!(rhs_i, sol_i, found)
         end
     end
     return found
