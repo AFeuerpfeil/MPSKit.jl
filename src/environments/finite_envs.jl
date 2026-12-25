@@ -257,6 +257,23 @@ it directly.
 
 See also [`leftenv`](@ref) and [`environments`](@ref).
 """
+function _safe_free_replaced_gpu_slot!(ca::FiniteEnvironments, old_slot, new_slot, state)
+    old_slot !== nothing && old_slot !== new_slot || return nothing
+    _is_device_storage(TensorKit.storagetype(state)) || return nothing
+    # Skip if any live slot or cached half source still aliases `old_slot`'s backing buffer
+    # (note: `ca.GLs[1]` and `ca.GRs[end]` are never overwritten by `leftenv`/`rightenv`).
+    any(t -> _tensor_aliases_data(t, old_slot), ca.GLs) && return nothing
+    any(t -> _tensor_aliases_data(t, old_slot), ca.GRs) && return nothing
+    if !isnothing(ca.halves)
+        for h in (ca.halves.AC, ca.halves.AC2)
+            any(s -> s !== nothing && _tensor_aliases_data(s, old_slot), h.lsources) && return nothing
+            any(s -> s !== nothing && _tensor_aliases_data(s, old_slot), h.rsources) && return nothing
+        end
+    end
+    _free_temp_gpu_tensor!(old_slot)
+    return nothing
+end
+
 function rightenv(
         ca::FiniteEnvironments, ind, state;
         backend::AbstractBackend = DefaultBackend(), allocator = nothing
@@ -274,8 +291,10 @@ function rightenv(
             for j in a:-1:(ind + 1)
                 above = isnothing(ca.above) ? state.AR[j] : ca.above.AR[j]
                 T = TransferMatrix(above, ca.operator[j], state.AR[j]; backend, allocator = allocator_eff)
-                update_slot!(ca.storage, ca.GRs, j, T, getslot(ca.storage, ca.GRs, j + 1, state))
+                old_slot = ca.storage isa MemoryStorage && j <= length(ca.GRs) ? ca.GRs[j] : nothing
+                new_slot = update_slot!(ca.storage, ca.GRs, j, T, getslot(ca.storage, ca.GRs, j + 1, state))
                 invalidate_righthalves!(ca.halves, j - 1) # `GRs[j]` is `rightenv(ca, j - 1)`
+                _safe_free_replaced_gpu_slot!(ca, old_slot, new_slot, state)
                 ca.rdependencies[j] = state.AR[j]
             end
         finally
@@ -315,8 +334,10 @@ function leftenv(
             for j in a:(ind - 1)
                 above = isnothing(ca.above) ? state.AL[j] : ca.above.AL[j]
                 T = TransferMatrix(above, ca.operator[j], state.AL[j]; backend, allocator = allocator_eff)
-                update_slot!(ca.storage, ca.GLs, j + 1, flip(T), getslot(ca.storage, ca.GLs, j, state))
+                old_slot = ca.storage isa MemoryStorage && (j + 1) <= length(ca.GLs) ? ca.GLs[j + 1] : nothing
+                new_slot = update_slot!(ca.storage, ca.GLs, j + 1, flip(T), getslot(ca.storage, ca.GLs, j, state))
                 invalidate_lefthalves!(ca.halves, j + 1)
+                _safe_free_replaced_gpu_slot!(ca, old_slot, new_slot, state)
                 ca.ldependencies[j] = state.AL[j]
             end
         finally

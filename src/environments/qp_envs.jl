@@ -71,7 +71,7 @@ function environments(
     # `backend` and `scheduler` are named explicitly so that they are not swept into
     # `environment_alg`'s keyword arguments, which describe the linear solver. Same
     # convention as `recalculate!`.
-    alg = environment_alg(exci, operator, above; kwargs...)
+    alg = resolve_environment_solver(DefaultAlgorithm(; kwargs...), exci, operator, above; storage)
     return environments(exci, operator, above, alg; lenvs, renvs, backend, scheduler, storage)
 end
 

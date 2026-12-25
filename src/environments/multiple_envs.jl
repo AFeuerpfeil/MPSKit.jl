@@ -93,3 +93,8 @@ end
 function compact_environments!(envs::MultipleEnvironments; kwargs...)
     return mapreduce(e -> compact_environments!(e; kwargs...), |, envs.envs; init = false)
 end
+
+function release_environments!(envs::MultipleEnvironments)
+    foreach(release_environments!, envs.envs)
+    return nothing
+end

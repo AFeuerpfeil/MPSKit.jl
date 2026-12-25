@@ -746,14 +746,31 @@ function _invalidate_host_env_dev_slot!(slots, i)::Nothing
     return nothing
 end
 
-# Serialize multi-site sweeps on device-backed states using `HostEnvStorage` so the fixed
-# 2-slot per-container GPU staging cache never thrashes or races across concurrent threads.
+# Serialize multi-site sweeps on device-backed states (both `HostEnvStorage` and `MemoryStorage`)
+# so GPU never holds concurrent scratch allocators, Krylov bases, and GMRES temporaries across
+# both halves at once (changebonds audit 842aaba1).
 @inline function _env_scheduler(envs, state, scheduler)
-    return (
-        environment_storage(envs) isa HostEnvStorage &&
-            _is_device_storage(TensorKit.storagetype(state))
-    ) ? SerialScheduler() : scheduler
+    return _is_device_storage(TensorKit.storagetype(state)) ? SerialScheduler() : scheduler
 end
+
+# Release mmap buffers held by a `DiskStorage` (used by `release_environments!`).
+function _reset_disk_storage!(storage::DiskStorage)
+    retired = @lock storage.lock begin
+        r = storage.buffer
+        old_retired = storage.retired
+        old_earlier = copy(storage.earlier)
+        empty!(storage.earlier)
+        storage.buffer = storage.failed ? BufferAllocator{MmapStorage}() : mmap_allocator(storage.dir, 0)
+        storage.retired = nothing
+        storage.live_bytes = 0
+        (r, old_retired, old_earlier)
+    end
+    # Drop references outside `storage.lock` so `ReleaseMmap` finalizers can run.
+    retired = nothing
+    return nothing
+end
+_reset_disk_storage!(storage::HostEnvStorage) = _reset_disk_storage!(storage.backing)
+_reset_disk_storage!(::EnvironmentStorage) = nothing
 
 function _get_dev_slot(::HostEnvStorage, slots, i, ::Type{DT}) where {DT}
     throw(ArgumentError("HostEnvStorage device staging is not implemented for $DT"))

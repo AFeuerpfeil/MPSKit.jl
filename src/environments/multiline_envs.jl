@@ -42,8 +42,22 @@ function recalculate!(
     )
     (rows = size(above, 1)) == size(operator, 1) == size(below, 1) ||
         throw(ArgumentError("Incompatible sizes"))
-    @threads for row in 1:rows
-        recalculate!(envs[row], below[row + 1], operator[row], above[row], alg; kwargs...)
+    # On device-backed states, serialize rows and release any mismatched rows before allocating
+    # new tensors so old and new environments never coexist in VRAM (M12 / audit 842aaba1).
+    is_dev = _is_device_storage(TensorKit.storagetype(below))
+    if is_dev
+        for row in 1:rows
+            if !issamespace(envs[row], below[row + 1], operator[row], above[row])
+                release_environments!(envs[row])
+            end
+        end
+        for row in 1:rows
+            recalculate!(envs[row], below[row + 1], operator[row], above[row], alg; kwargs...)
+        end
+    else
+        @threads for row in 1:rows
+            recalculate!(envs[row], below[row + 1], operator[row], above[row], alg; kwargs...)
+        end
     end
     return envs
 end
@@ -122,4 +136,9 @@ end
 
 function compact_environments!(envs::MultilineEnvironments; kwargs...)
     return mapreduce(e -> compact_environments!(e; kwargs...), |, parent(envs); init = false)
+end
+
+function release_environments!(envs::MultilineEnvironments)
+    foreach(release_environments!, parent(envs))
+    return nothing
 end

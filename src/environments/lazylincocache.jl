@@ -21,3 +21,8 @@ end
 function compact_environments!(envs::LazyLincoCache; kwargs...)
     return mapreduce(e -> compact_environments!(e; kwargs...), |, envs.envs; init = false)
 end
+
+function release_environments!(envs::LazyLincoCache)
+    foreach(release_environments!, envs.envs)
+    return nothing
+end
