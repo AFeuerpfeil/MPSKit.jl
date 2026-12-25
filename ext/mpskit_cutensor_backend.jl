@@ -2,24 +2,28 @@
 # CachedCuTENSORBackend Execution Shims, cuBLAS GEMM & Operator Backend Plumbing
 # -----------------------------------------------------------------------------
 
-# Execute cuTENSOR contraction/reduction passing the plan workspace via raw `CuPtr{Cvoid}`
+# Execute cuTENSOR contraction/reduction passing the workspace via raw `CuPtr{Cvoid}`
 # inside `GC.@preserve plan ws` so `CUDACore.take_ownership!` never pins temporary capture streams.
-function _cut_exec_contract!(ct, plan, α, svA, svB, β, svC)
-    st, ws = plan.scalar_type, plan.workspace
-    ws_ptr = convert(CuPtr{Cvoid}, _raw_cu_ptr(ws))
+function _cut_exec_contract!(ct, plan, ws, α, svA, svB, β, svC)
+    st = plan.scalar_type
+    ws_ptr = isnothing(ws) ? CUDA.CU_NULL : convert(CuPtr{Cvoid}, _raw_cu_ptr(ws))
+    ws_bytes = isnothing(ws) ? UInt64(0) : UInt64(sizeof(ws))
+    plan_handle = plan isa _SharedCuTensorPlan ? plan.handle : plan
     GC.@preserve plan ws ct.cutensorContract(
-        ct.handle(), plan, Ref{st}(_gemm_scalar(st, α)), svA, svB,
-        Ref{st}(_gemm_scalar(st, β)), svC, svC, ws_ptr, UInt64(sizeof(ws)), _cut_stream(ct),
+        ct.handle(), plan_handle, Ref{st}(_gemm_scalar(st, α)), svA, svB,
+        Ref{st}(_gemm_scalar(st, β)), svC, svC, ws_ptr, ws_bytes, _cut_stream(ct),
     )
     return svC
 end
 
-function _cut_exec_reduce!(ct, plan, α, svA, β, svC)
-    st, ws = plan.scalar_type, plan.workspace
-    ws_ptr = convert(CuPtr{Cvoid}, _raw_cu_ptr(ws))
+function _cut_exec_reduce!(ct, plan, ws, α, svA, β, svC)
+    st = plan.scalar_type
+    ws_ptr = isnothing(ws) ? CUDA.CU_NULL : convert(CuPtr{Cvoid}, _raw_cu_ptr(ws))
+    ws_bytes = isnothing(ws) ? UInt64(0) : UInt64(sizeof(ws))
+    plan_handle = plan isa _SharedCuTensorPlan ? plan.handle : plan
     GC.@preserve plan ws ct.cutensorReduce(
-        ct.handle(), plan, Ref{st}(_gemm_scalar(st, α)), svA,
-        Ref{st}(_gemm_scalar(st, β)), svC, svC, ws_ptr, UInt64(sizeof(ws)), _cut_stream(ct),
+        ct.handle(), plan_handle, Ref{st}(_gemm_scalar(st, α)), svA,
+        Ref{st}(_gemm_scalar(st, β)), svC, svC, ws_ptr, ws_bytes, _cut_stream(ct),
     )
     return svC
 end
@@ -346,11 +350,11 @@ function _cached_tensorcontract_aligned!(
     szA, szB, szC = map(Int64, size(svA)), map(Int64, size(svB)), map(Int64, size(svC))
     stA, stB, stC = map(Int64, strides(svA)), map(Int64, strides(svB)), map(Int64, strides(svC))
     key = (ctx_id, stream_id, _OP_TAG_CONTRACT, (tA, tB, tC), (szA, szB, szC), (stA, stB, stC), (alA, alB, alC), (UInt32(opA), UInt32(opB)), (map(Int8, Ainds), map(Int8, Binds), map(Int8, Cinds)))
-    _with_cutensor_plan(
+    _with_cutensor_exec(
         () -> _build_contract_plan(ct, szA, stA, TA, Ainds, opA, alA, szB, stB, TB, Binds, opB, alB, szC, stC, TC, Cinds, alC),
         backend.cache, key, ct,
-    ) do plan
-        _cut_exec_contract!(ct, plan, α, svA, svB, β, svC)
+    ) do plan, ws
+        _cut_exec_contract!(ct, plan, ws, α, svA, svB, β, svC)
     end
     return svC
 end
@@ -435,11 +439,11 @@ function _cached_tensortrace_aligned!(
     ctx_id, stream_id = _cut_ctx_stream(ct)
     szA, szC, stA, stC = map(Int64, size(svA)), map(Int64, size(svC)), map(Int64, strides(svA)), map(Int64, strides(svC))
     key = (ctx_id, stream_id, _OP_TAG_TRACE, (tA, tC), (szA, szC), (stA, stC), (alA, alC), UInt32(opA), (map(Int8, Ainds), map(Int8, Cinds), map(Int8, q[1]), map(Int8, q[2])))
-    _with_cutensor_plan(
+    _with_cutensor_exec(
         () -> _build_trace_plan(ct, szA, stA, TA, Ainds, q, opA, alA, szC, stC, TC, Cinds, alC),
         backend.cache, key, ct,
-    ) do plan
-        _cut_exec_reduce!(ct, plan, α, svA, β, svC)
+    ) do plan, ws
+        _cut_exec_reduce!(ct, plan, ws, α, svA, β, svC)
     end
     return svC
 end

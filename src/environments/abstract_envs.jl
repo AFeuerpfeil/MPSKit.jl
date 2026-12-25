@@ -176,6 +176,13 @@ end
     end
 end
 
+@inline function _default_env_tol(below, operator, above)
+    T = promote_type(scalartype(below), scalartype(operator), scalartype(above))
+    R = real(T)
+    return (R <: AbstractFloat && eps(R) > eps(Float64)) ?
+        max(Defaults.tol, Defaults.default_tol(T)) : Defaults.tol
+end
+
 """
     environment_alg(below, operator, above; kwargs...)
 
@@ -184,11 +191,14 @@ Defaults to `KrylovKit.OrthonormalBasisSpec()` on both CPU and device-backed sta
 `KrylovKit.StridedBasisSpec()` on device-backed states via `MPSKIT_DEVICE_KRYLOV_BASIS=strided` /
 [`Defaults.set_device_krylov_basis!`](@ref MPSKit.Defaults.set_device_krylov_basis!)), with
 `Defaults.krylovdim` (`30`) on CPU and `Defaults.device_krylovdim` (`10`) on device-backed states.
+When `tol` is omitted, `Float64`/`ComplexF64` (and higher precision) use `Defaults.tol` (`1e-10`),
+while lower-precision scalar types (e.g. `Float32`/`ComplexF32`) use
+`max(Defaults.tol, Defaults.default_tol(T))` so iterative solves do not stall at unreachable tolerances.
 """
 function environment_alg(
-        below::Union{InfiniteMPS, MultilineMPS}, ::Union{InfiniteMPO, MultilineMPO},
+        below::Union{InfiniteMPS, MultilineMPS}, operator::Union{InfiniteMPO, MultilineMPO},
         above::Union{InfiniteMPS, MultilineMPS};
-        tol = Defaults.tol, maxiter = Defaults.maxiter,
+        tol = _default_env_tol(below, operator, above), maxiter = Defaults.maxiter,
         krylovdim = _default_env_krylovdim(below, above),
         verbosity = Defaults.VERBOSE_NONE, eager = true,
         basis = _default_env_basis(below, above), kwargs...
@@ -196,8 +206,8 @@ function environment_alg(
     return Arnoldi(; tol, maxiter, krylovdim, verbosity, eager, basis)
 end
 function environment_alg(
-        below, ::InfiniteMPOHamiltonian, above;
-        tol = Defaults.tol, maxiter = Defaults.maxiter,
+        below, operator::InfiniteMPOHamiltonian, above;
+        tol = _default_env_tol(below, operator, above), maxiter = Defaults.maxiter,
         krylovdim = _default_env_krylovdim(below, above),
         verbosity = Defaults.VERBOSE_NONE,
         basis = _default_env_basis(below, above), kwargs...
@@ -206,9 +216,9 @@ function environment_alg(
     return GMRES(; tol, maxiter, krylovdim = min(max_krylovdim, krylovdim), verbosity, basis)
 end
 function environment_alg(
-        below::Union{InfiniteQP, MultilineQP}, ::Union{InfiniteMPO, MultilineMPO},
+        below::Union{InfiniteQP, MultilineQP}, operator::Union{InfiniteMPO, MultilineMPO},
         above::Union{InfiniteQP, MultilineQP};
-        tol = Defaults.tol, maxiter = Defaults.maxiter,
+        tol = _default_env_tol(below, operator, above), maxiter = Defaults.maxiter,
         krylovdim = _default_env_krylovdim(below, above),
         verbosity = Defaults.VERBOSE_NONE,
         basis = _default_env_basis(below, above), kwargs...

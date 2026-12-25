@@ -84,6 +84,26 @@ using Random
         @test alg_qp.krylovdim == 11
         @test alg_qp.basis === spec
 
+        # Precision-aware default `tol` in `environment_alg`: Float64/ComplexF64 stay bit-identical
+        # (`Defaults.tol === 1e-10`), while Float32/ComplexF32 use `Defaults.default_tol(T)`.
+        @test MPSKit.environment_alg(ψ_inf, H_ham, ψ_inf).tol === MPSKit.Defaults.tol
+        @test MPSKit.environment_alg(ψ_mpo, O_mpo, ψ_mpo).tol === MPSKit.Defaults.tol
+        @test MPSKit.environment_alg(qp_inf, O_mpo, qp_inf).tol === MPSKit.Defaults.tol
+        H_ham32 = transverse_field_ising(ComplexF32; g = 1.5f0)
+        ψ_inf32 = InfiniteMPS(rand, ComplexF32, [ℂ^2], [ℂ^4])
+        @test MPSKit.environment_alg(ψ_inf32, H_ham32, ψ_inf32).tol == MPSKit.Defaults.default_tol(ComplexF32)
+        @test MPSKit.environment_alg(ψ_inf32, H_ham32, ψ_inf32; tol = 1e-9).tol === 1e-9
+        O_mpo32 = InfiniteMPO([TensorMap(ComplexF32.(O_mpo[1].data), space(O_mpo[1]))])
+        @test MPSKit.environment_alg(ψ_inf32, O_mpo32, ψ_inf32).tol == MPSKit.Defaults.default_tol(ComplexF32)
+        qp_inf32 = LeftGaugedQP(rand, ψ_inf32, ψ_inf32)
+        @test MPSKit.environment_alg(qp_inf32, O_mpo32, qp_inf32).tol == MPSKit.Defaults.default_tol(ComplexF32)
+
+        # KrylovKit.release! on CPU TensorMap stays a no-op and preserves data verbatim
+        t_cpu_rel = randn(MersenneTwister(99), ComplexF64, ℂ^4 ⊗ ℂ^2 ← ℂ^4)
+        t_cpu_copy = copy(t_cpu_rel)
+        @test KrylovKit.release!(t_cpu_rel) === nothing
+        @test t_cpu_rel == t_cpu_copy
+
         # Precedence: explicit basis > MPSKIT_KRYLOV_BASIS_STORAGE > default (CPU stays Orthonormal)
         alg_env_def_cpu = resolve_environment_solver(alg_env_def, ψ_inf, H_ham, ψ_inf; storage = MemoryStorage())
         @test alg_env_def_cpu.basis isa KrylovKit.OrthonormalBasisSpec

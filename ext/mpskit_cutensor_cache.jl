@@ -150,12 +150,66 @@ function _default_cutensor_max_workspace_bytes()::Int
     return _CUTENSOR_DEFAULT_MAX_WORKSPACE_BYTES
 end
 
+# Plan handle without a private device workspace: contractions and reductions on the same
+# `(ctx, stream)` serialize on the GPU, so they reuse one shared workspace buffer per
+# `(ctx, stream)` in `CuTensorPlanCache.shared_workspaces` instead of allocating a separate
+# 32 MiB workspace per cached contraction shape.
+mutable struct _SharedCuTensorPlan
+    ctx::CUDA.CuContext
+    handle::Any
+    required_bytes::Int
+    scalar_type::DataType
+    destroy_fn::Any
+end
+
+function _destroy_shared_cutensor_plan!(p::_SharedCuTensorPlan)::Nothing
+    h = p.handle
+    h == C_NULL && return nothing
+    p.handle = C_NULL
+    if CUDA.CUDACore.isvalid(p.ctx)
+        try
+            CUDA.context!(p.ctx) do
+                p.destroy_fn(h)
+            end
+        catch err
+            err isa CUDA.CuError || rethrow()
+        end
+    end
+    return nothing
+end
+
 @inline function _cutensor_plan_workspace_bytes(plan)::Int
+    plan isa _SharedCuTensorPlan && return 0
     if hasproperty(plan, :workspace)
         ws = plan.workspace
         return ws isa AbstractArray ? Int(sizeof(ws)) : 0
     end
     return 0
+end
+
+@inline function _cutensor_plan_required_bytes(plan)::Int
+    plan isa _SharedCuTensorPlan && return plan.required_bytes
+    return _cutensor_plan_workspace_bytes(plan)
+end
+
+mutable struct _SharedCuTensorWorkspace
+    ctx::CUDA.CuContext
+    stream_id::UInt64
+    buf::CuVector{UInt8, CUDA.DeviceMemory}
+    in_use::Int
+    pinned_for_graph::Bool
+    pinned_stream::Union{Nothing, WeakRef}
+    const retired_bufs::Vector{CuVector{UInt8, CUDA.DeviceMemory}}
+end
+
+@inline function _is_ws_pinned(w::_SharedCuTensorWorkspace)::Bool
+    w.pinned_for_graph || return false
+    if !_is_stream_live(w.pinned_stream)
+        w.pinned_for_graph = false
+        w.pinned_stream = nothing
+        return false
+    end
+    return true
 end
 
 mutable struct _CuTensorPlanEntry
@@ -196,6 +250,7 @@ end
 mutable struct CuTensorPlanCache
     const plans::Dict{Any, _CuTensorPlanEntry}
     const retired::Vector{_CuTensorPlanEntry}
+    const shared_workspaces::Dict{Tuple{UInt, UInt64}, _SharedCuTensorWorkspace}
     const lock::ReentrantLock
     max_entries::Int
     max_workspace_bytes::Int
@@ -224,7 +279,8 @@ function CuTensorPlanCache(
     max_workspace_bytes >= 0 ||
         throw(ArgumentError("cuTENSOR cache max_workspace_bytes must be >= 0, got $max_workspace_bytes"))
     c = CuTensorPlanCache(
-        Dict{Any, _CuTensorPlanEntry}(), _CuTensorPlanEntry[], ReentrantLock(),
+        Dict{Any, _CuTensorPlanEntry}(), _CuTensorPlanEntry[],
+        Dict{Tuple{UInt, UInt64}, _SharedCuTensorWorkspace}(), ReentrantLock(),
         max_entries, max_workspace_bytes, 0, UInt64(0), 0, 0, 0,
     )
     return _register_cutensor_cache!(c)
@@ -269,6 +325,9 @@ function _evict_lru_locked!(
     end
     return victims
 end
+
+_free_cutensor_plan_handle!(plan::_SharedCuTensorPlan)::Nothing =
+    _destroy_shared_cutensor_plan!(plan)
 
 function _free_cutensor_plan_handle!(plan)::Nothing
     # NOTE: caller MUST have synchronized every stream/context that used `plan`
@@ -422,9 +481,26 @@ function _set_cutensor_cache_bytes!(c::CuTensorPlanCache, max_bytes::Int)::Nothi
     end
     victims = lock(c.lock) do
         c.max_workspace_bytes = max_bytes
-        capturing ? _CuTensorPlanEntry[] : _evict_lru_locked!(c, c.max_entries, max_bytes)
+        if capturing
+            _CuTensorPlanEntry[]
+        else
+            out = _evict_lru_locked!(c, c.max_entries, max_bytes)
+            for (k, e) in collect(c.plans)
+                if !_is_entry_pinned(e) && e.in_use == 0 && _cutensor_plan_required_bytes(e.plan) > max_bytes
+                    delete!(c.plans, k)
+                    e.evicted = true
+                    c.workspace_bytes = max(0, c.workspace_bytes - e.workspace_bytes)
+                    push!(out, e)
+                    c.evictions += 1
+                end
+            end
+            out
+        end
     end
-    capturing || _free_cutensor_entries!(victims)
+    if !capturing
+        _free_cutensor_entries!(victims)
+        _reclaim_shared_workspaces!(c, false; max_keep_bytes = max_bytes)
+    end
     return nothing
 end
 
@@ -477,6 +553,7 @@ function _acquire_cutensor_plan_entry!(creator::F, c::CuTensorPlanCache, key, ct
     _drain_retired_cutensor_entries!(c)
     new_plan = _alloc_on_helper_stream(creator, ctx)
     new_ws_bytes = _cutensor_plan_workspace_bytes(new_plan)
+    new_req_bytes = _cutensor_plan_required_bytes(new_plan)
     entry, plan, victims, is_dup = lock(c.lock) do
         existing = get(c.plans, key, nothing)
         if existing !== nothing && CUDA.CUDACore.isvalid(existing.ctx) && existing.plan.handle != C_NULL
@@ -500,7 +577,7 @@ function _acquire_cutensor_plan_entry!(creator::F, c::CuTensorPlanCache, key, ct
         # If this single plan exceeds the entire byte budget (or max_entries == 0), return it
         # uncached without evicting live entries. Wrap in a temporary entry so `_release_cutensor_plan_entry!`
         # frees it deterministically after synchronizing the enqueue stream.
-        if cap == 0 || (max_b >= 0 && new_ws_bytes > max_b)
+        if cap == 0 || (max_b >= 0 && (new_ws_bytes > max_b || new_req_bytes > max_b))
             tmp = _CuTensorPlanEntry(ctx, stream_id, new_plan, new_ws_bytes, UInt64(0), 1, true, false, false, nothing)
             return (tmp, new_plan, nothing, false)
         end
@@ -541,6 +618,155 @@ function _release_cutensor_plan_entry!(c::CuTensorPlanCache, entry::Union{Nothin
     return nothing
 end
 
+function _acquire_shared_workspace!(
+        c::CuTensorPlanCache, entry::_CuTensorPlanEntry, plan::_SharedCuTensorPlan, ct = nothing,
+    )
+    req = plan.required_bytes
+    req == 0 && return (nothing, nothing, false)
+    ctx = _cuda_ctx()
+    st = _cut_stream(ct)
+    capturing = CUDA.CUDACore.is_capturing(st)
+    if entry.evicted
+        capturing && throw(ErrorException(_CUTENSOR_CAP_MISS_MSG))
+        ws = CuVector{UInt8, CUDA.DeviceMemory}(undef, req)
+        return (ws, nothing, true)
+    end
+    wkey = (_gemm_ctx_id(ctx), _gemm_stream_id(st))
+    fast = lock(c.lock) do
+        w = get(c.shared_workspaces, wkey, nothing)
+        if w !== nothing && CUDA.CUDACore.isvalid(w.ctx) && !w.buf.data.freed && sizeof(w.buf) >= req
+            w.in_use += 1
+            if capturing
+                w.pinned_for_graph = true
+                w.pinned_stream = WeakRef(st)
+            elseif w.pinned_stream !== nothing && !_is_stream_live(w.pinned_stream)
+                w.pinned_for_graph = false
+                w.pinned_stream = nothing
+            end
+            return (w.buf, w)
+        end
+        return nothing
+    end
+    fast !== nothing && return (fast[1], fast[2], false)
+    capturing && throw(ErrorException(_CUTENSOR_CAP_MISS_MSG))
+    new_buf = _alloc_on_helper_stream(() -> CuVector{UInt8, CUDA.DeviceMemory}(undef, req), ctx)
+    ws_buf, ws_entry, to_free, need_sync = lock(c.lock) do
+        w = get(c.shared_workspaces, wkey, nothing)
+        if w !== nothing && CUDA.CUDACore.isvalid(w.ctx) && !w.buf.data.freed && sizeof(w.buf) >= req
+            w.in_use += 1
+            return (w.buf, w, new_buf, false)
+        elseif w === nothing || !CUDA.CUDACore.isvalid(w.ctx) || w.buf.data.freed
+            w_new = _SharedCuTensorWorkspace(
+                ctx, wkey[2], new_buf, 1, false, nothing, CuVector{UInt8, CUDA.DeviceMemory}[],
+            )
+            c.shared_workspaces[wkey] = w_new
+            return (new_buf, w_new, nothing, false)
+        else
+            old_buf = w.buf
+            w.buf = new_buf
+            free_now = !_is_ws_pinned(w) && w.in_use == 0
+            free_now || push!(w.retired_bufs, old_buf)
+            w.in_use += 1
+            return (new_buf, w, free_now ? old_buf : nothing, free_now)
+        end
+    end
+    if to_free !== nothing
+        need_sync && CUDA.synchronize(st)
+        _safe_unsafe_free!(to_free)
+    end
+    return (ws_buf, ws_entry, false)
+end
+
+function _release_shared_workspace!(
+        c::CuTensorPlanCache, ws_buf, ws_entry::Union{Nothing, _SharedCuTensorWorkspace},
+        ws_temp::Bool, ct = nothing,
+    )::Nothing
+    if ws_temp
+        if ws_buf !== nothing
+            CUDA.synchronize(_cut_stream(ct))
+            _safe_unsafe_free!(ws_buf)
+        end
+    elseif ws_entry !== nothing
+        lock(c.lock) do
+            ws_entry.in_use = max(0, ws_entry.in_use - 1)
+        end
+    end
+    return nothing
+end
+
+function _with_cutensor_exec(use::U, creator::F, c::CuTensorPlanCache, key, ct = nothing) where {U, F}
+    entry, plan = _acquire_cutensor_plan_entry!(creator, c, key, ct)
+    return try
+        if plan isa _SharedCuTensorPlan
+            ws_buf, ws_entry, ws_temp = _acquire_shared_workspace!(c, entry, plan, ct)
+            try
+                use(plan, ws_buf)
+            finally
+                _release_shared_workspace!(c, ws_buf, ws_entry, ws_temp, ct)
+            end
+        else
+            use(plan, plan.workspace)
+        end
+    finally
+        _release_cutensor_plan_entry!(c, entry)
+    end
+end
+
+function _reclaim_shared_workspaces!(
+        c::CuTensorPlanCache, include_pinned::Bool;
+        max_keep_bytes::Int = -1,
+    )::Nothing
+    CUDA.functional() && _is_cut_capturing() && return nothing
+    to_free = Tuple{CUDA.CuContext, UInt64, CuVector{UInt8, CUDA.DeviceMemory}}[]
+    lock(c.lock) do
+        for (k, w) in collect(c.shared_workspaces)
+            if !CUDA.CUDACore.isvalid(w.ctx)
+                delete!(c.shared_workspaces, k)
+                continue
+            end
+            pinned = _is_ws_pinned(w)
+            can_touch = include_pinned || !pinned
+            if can_touch && w.in_use == 0
+                if !isempty(w.retired_bufs)
+                    for rb in w.retired_bufs
+                        push!(to_free, (w.ctx, w.stream_id, rb))
+                    end
+                    empty!(w.retired_bufs)
+                end
+                if max_keep_bytes < 0 || sizeof(w.buf) > max_keep_bytes
+                    delete!(c.shared_workspaces, k)
+                    push!(to_free, (w.ctx, w.stream_id, w.buf))
+                end
+            end
+        end
+    end
+    isempty(to_free) && return nothing
+    cur_ctx, cur_st = _cuda_ctx(), _cut_stream()
+    cur_sid = _gemm_stream_id(cur_st)
+    all_cur = !include_pinned && all(t -> t[1] == cur_ctx && t[2] == cur_sid, to_free)
+    synced = CUDA.CuContext[]
+    if all_cur
+        CUDA.synchronize(cur_st)
+        push!(synced, cur_ctx)
+    else
+        ctxs = CUDA.CuContext[]
+        for (ctx, _, _) in to_free
+            CUDA.CUDACore.isvalid(ctx) && !any(x -> x == ctx, ctxs) && push!(ctxs, ctx)
+        end
+        for ctx in ctxs
+            _sync_context!(ctx) && push!(synced, ctx)
+        end
+    end
+    for (ctx, _, buf) in to_free
+        if CUDA.CUDACore.isvalid(ctx) && any(x -> x == ctx, synced)
+            _with_valid_ctx(ctx) do
+                _safe_unsafe_free!(buf)
+            end
+        end
+    end
+    return nothing
+end
+
 function _with_cutensor_plan(use::U, creator::F, c::CuTensorPlanCache, key, ct = nothing) where {U, F}
     entry, plan = _acquire_cutensor_plan_entry!(creator, c, key, ct)
     return try
@@ -558,6 +784,13 @@ function _unpin_cutensor_graph_stream!(sid::UInt64, stream::Union{Nothing, CUDA.
                         (stream !== nothing && e.pinned_stream !== nothing && e.pinned_stream.value === stream)
                     e.pinned_for_graph = false
                     e.pinned_stream = nothing
+                end
+            end
+            for (_, w) in c.shared_workspaces
+                if (sid != UInt64(0) && w.stream_id == sid) ||
+                        (stream !== nothing && w.pinned_stream !== nothing && w.pinned_stream.value === stream)
+                    w.pinned_for_graph = false
+                    w.pinned_stream = nothing
                 end
             end
         end
@@ -580,7 +813,7 @@ function _unpin_mpskit_graph_stream!(stream::CUDA.CuStream)::Nothing
 end
 
 function _reclaim_cutensor_cache!(c::CuTensorPlanCache, include_pinned::Bool)::Nothing
-    has_work = lock(() -> !isempty(c.plans) || !isempty(c.retired), c.lock)
+    has_work = lock(() -> !isempty(c.plans) || !isempty(c.retired) || !isempty(c.shared_workspaces), c.lock)
     has_work || return nothing
     CUDA.functional() && _is_cut_capturing() && return nothing
     _drain_retired_streams!()
@@ -607,6 +840,7 @@ function _reclaim_cutensor_cache!(c::CuTensorPlanCache, include_pinned::Bool)::N
         out
     end
     _free_cutensor_entries!(entries; allow_pinned = include_pinned)
+    _reclaim_shared_workspaces!(c, include_pinned)
     return nothing
 end
 
@@ -639,14 +873,24 @@ CachedCuTENSORBackend(;
 
 function cache_stats(backend::CachedCuTENSORBackend)
     c = backend.cache
-    return @lock c.lock (;
-        hits = c.hits,
-        misses = c.misses,
-        evictions = c.evictions,
-        size = length(c.plans),
-        workspace_bytes = c.workspace_bytes,
-        max_workspace_bytes = c.max_workspace_bytes,
-    )
+    return @lock c.lock begin
+        shared_ws = 0
+        for w in values(c.shared_workspaces)
+            w.buf.data.freed || (shared_ws += Int(sizeof(w.buf)))
+            for rb in w.retired_bufs
+                rb.data.freed || (shared_ws += Int(sizeof(rb)))
+            end
+        end
+        (;
+            hits = c.hits,
+            misses = c.misses,
+            evictions = c.evictions,
+            size = length(c.plans),
+            workspace_bytes = c.workspace_bytes,
+            shared_workspace_bytes = shared_ws,
+            max_workspace_bytes = c.max_workspace_bytes,
+        )
+    end
 end
 
 function MPSKit.release!(backend::CachedCuTENSORBackend)
@@ -695,12 +939,48 @@ function _finalize_cut_plan(ct, desc)
     return plan
 end
 
+function _finalize_cut_plan_shared(ct, desc)
+    pref = Ref{ct.cutensorPlanPreference_t}()
+    ct.cutensorCreatePlanPreference(ct.handle(), pref, ct.ALGO_DEFAULT, ct.JIT_MODE_NONE)
+    try
+        if isdefined(ct, :cutensorEstimateWorkspaceSize) &&
+                isdefined(ct, :cutensorOperationDescriptorGetAttribute) &&
+                isdefined(ct, :CUTENSOR_OPERATION_DESCRIPTOR_SCALAR_TYPE) &&
+                isdefined(ct, :cutensorCreatePlan) &&
+                isdefined(ct, :cutensorPlanGetAttribute) &&
+                isdefined(ct, :CUTENSOR_PLAN_REQUIRED_WORKSPACE) &&
+                isdefined(ct, :cutensorDestroyPlan)
+            ws_est = Ref{UInt64}()
+            ct.cutensorEstimateWorkspaceSize(ct.handle(), desc[], pref[], ct.WORKSPACE_DEFAULT, ws_est)
+            req_st = isdefined(ct, :cutensorDataType_t) ? Ref{ct.cutensorDataType_t}() : Ref{CUDA.cudaDataType}()
+            ct.cutensorOperationDescriptorGetAttribute(
+                ct.handle(), desc[], ct.CUTENSOR_OPERATION_DESCRIPTOR_SCALAR_TYPE, req_st, sizeof(req_st),
+            )
+            plan_ref = Ref{ct.cutensorPlan_t}()
+            ct.cutensorCreatePlan(ct.handle(), plan_ref, desc[], pref[], ws_est[])
+            actual_ws = Ref{UInt64}()
+            ct.cutensorPlanGetAttribute(
+                ct.handle(), plan_ref[], ct.CUTENSOR_PLAN_REQUIRED_WORKSPACE, actual_ws, sizeof(actual_ws),
+            )
+            p = _SharedCuTensorPlan(
+                CUDA.context(), plan_ref[], Int(actual_ws[]), Type(req_st[]), ct.cutensorDestroyPlan,
+            )
+            finalizer(_destroy_shared_cutensor_plan!, p)
+            return p
+        end
+        return ct.CuTensorPlan(desc[], pref[]; workspacePref = ct.WORKSPACE_DEFAULT)
+    finally
+        ct.cutensorDestroyOperationDescriptor(desc[])
+        ct.cutensorDestroyPlanPreference(pref[])
+    end
+end
+
 function _build_contract_plan(ct, szA, stA, TA, Ainds, opA, alA, szB, stB, TB, Binds, opB, alB, szC, stC, TC, Cinds, alC)
     descA, descB, descC = _make_cut_desc(ct, szA, stA, TA, alA), _make_cut_desc(ct, szB, stB, TB, alB), _make_cut_desc(ct, szC, stC, TC, alC)
     ctype = ct.contraction_compute_types[(TA, TB, TC)]
     desc = Ref{ct.cutensorOperationDescriptor_t}()
     ct.cutensorCreateContraction(ct.handle(), desc, descA, collect(Cint, Ainds), opA, descB, collect(Cint, Binds), opB, descC, collect(Cint, Cinds), ct.OP_IDENTITY, descC, collect(Cint, Cinds), ctype)
-    return _finalize_cut_plan(ct, desc)
+    return _finalize_cut_plan_shared(ct, desc)
 end
 
 function _build_permute_plan(ct, szA, stA, TA, Ainds, opA, alA, szC, stC, TC, Cinds, alC)
@@ -725,5 +1005,5 @@ function _build_trace_plan(ct, szA, stA, TA, Ainds, q, opA, alA, szC, stC, TC, C
     descC, modeC = _make_cut_desc(ct, szC, stC, TC, alC), collect(Cint, Cinds)
     desc = Ref{ct.cutensorOperationDescriptor_t}()
     ct.cutensorCreateReduction(ct.handle(), desc, descA, Cint[Ainds[i] for i in keep], opA, descC, modeC, ct.OP_IDENTITY, descC, modeC, ct.OP_ADD, ct.reduction_compute_types[(TA, TC)])
-    return _finalize_cut_plan(ct, desc)
+    return _finalize_cut_plan_shared(ct, desc)
 end

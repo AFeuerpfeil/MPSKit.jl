@@ -467,9 +467,41 @@ TensorKit.codomain(op::GPUKrylovOperator) = TensorKit.codomain(op.op)
 VectorInterface.scalartype(op::GPUKrylovOperator) = VectorInterface.scalartype(op.op)
 MPSKit.release!(op::GPUKrylovOperator) = (MPSKit.release!(op.op); op)
 
+@inline function _free_owned_cu_vec!(d::CuVector)
+    # Mirror `KrylovKitCUDAExt._free_owned_cuarray!`: free only when `d` is live, non-empty,
+    # starts at offset 0, spans its full backing allocation, and has sole ownership (`rc == 1`).
+    # Never frees derived/offset views (e.g. `StridedBasis` columns, `BufferAllocator` slices)
+    # or shared tensors referenced by callers or other wrappers.
+    if !d.data.freed && sizeof(d) > 0 && d.offset == 0 &&
+            sizeof(d) == d.maxsize && d.data.rc.count[] == 1
+        _safe_unsafe_free!(d)
+    end
+    return nothing
+end
+
+@inline function _release_derived_cu_vec!(d::CuVector)
+    # Release only derived views (e.g. `StridedBasis` column views sharing a backing `CuMatrix`
+    # `DataRef`); never free an independently owned full-span vector (`rc == 1`).
+    if !d.data.freed && sizeof(d) > 0 &&
+            (d.offset != 0 || sizeof(d) < d.maxsize || d.data.rc.count[] > 1)
+        _safe_unsafe_free!(d)
+    end
+    return nothing
+end
+
 TensorKit.space(v::GPUKrylovVec) = TensorKit.space(v.tensor)
 TensorKit.storagetype(::Type{GPUKrylovVec{T, W}}) where {T, W} = TensorKit.storagetype(T)
 VectorInterface.scalartype(::Type{GPUKrylovVec{T, W}}) where {T, W} = VectorInterface.scalartype(T)
+
+# Release only the owned device buffer of `v.tensor`; never free `v.weights` (shared/cached).
+function KrylovKit.release!(v::GPUKrylovVec)
+    _free_owned_cu_vec!(v.tensor.data)
+    return nothing
+end
+function KrylovKit._release_colview!(v::GPUKrylovVec)
+    _release_derived_cu_vec!(v.tensor.data)
+    return nothing
+end
 
 Base.similar(v::GPUKrylovVec) = GPUKrylovVec(similar(v.tensor), v.weights)
 Base.similar(v::GPUKrylovVec, ::Type{S}) where {S <: Number} = GPUKrylovVec(similar(v.tensor, S), v.weights)
@@ -1182,6 +1214,25 @@ end
 
 TensorKit.storagetype(::Type{GPUKrylovQPVec{Q, W}}) where {Q, W} = TensorKit.storagetype(Q)
 VectorInterface.scalartype(::Type{GPUKrylovQPVec{Q, W}}) where {Q, W} = VectorInterface.scalartype(Q)
+
+# Release exclusively owned site buffers of `v.qp` via the canonical `_free_temp_qp_xs!`
+# helper (which enforces `_OWNED_QP_PACKS` ownership for packed GPU QPs and skips derived or
+# unregistered shared buffers); never free `v.weights` (shared/cached).
+function KrylovKit.release!(v::GPUKrylovQPVec)
+    MPSKit._free_temp_qp_xs!(v.qp)
+    return nothing
+end
+function KrylovKit._release_colview!(v::GPUKrylovQPVec)
+    # Only release unregistered derived views (e.g. `StridedBasis` column views created via
+    # `wrapflat`); never touch an independently owned pack registered in `_OWNED_QP_PACKS`.
+    @inbounds for x in v.qp.Xs
+        d = x.data
+        (d.data.freed || sizeof(d) == 0) && continue
+        is_owned_pack = @lock _OWNED_QP_PACKS_LOCK haskey(_OWNED_QP_PACKS, d.data.rc)
+        is_owned_pack || _release_derived_cu_vec!(d)
+    end
+    return nothing
+end
 
 Base.similar(v::GPUKrylovQPVec) = GPUKrylovQPVec(similar(v.qp), v.weights)
 Base.similar(v::GPUKrylovQPVec, ::Type{S}) where {S <: Number} = GPUKrylovQPVec(similar(v.qp, S), v.weights)
