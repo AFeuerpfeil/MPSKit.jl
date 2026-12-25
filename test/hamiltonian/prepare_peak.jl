@@ -19,7 +19,7 @@ using Random
     P = U1Space(0 => 1, 1 => 1)
     V = U1Space(-1 => 4, 0 => 6, 1 => 4)
     V_mid = U1Space(-1 => 2, 0 => 4, 1 => 2)
-    V_triv = one(P)
+    V_triv = U1Space(0 => 1)
     V_sum = SumSpace(V_triv, V_mid, V_triv)
 
     Ws = map(1:2) do _
