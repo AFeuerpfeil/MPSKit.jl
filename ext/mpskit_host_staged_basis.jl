@@ -151,8 +151,9 @@ function MPSKit._fill_data_storage!(d::CuVector, a::TensorMap, dfun)
 end
 # Free the variational `Xs` buffers of an OWNED `CuVector`-backed `QP` deterministically.
 # - Ownership is tracked explicitly via `_OWNED_QP_PACKS` (populated by `_qp_pack_contiguous_xs`
-#   and unregistered when a QP is borrowed into `HostStagedBasis` as `proto` or a stage-ring slot;
-#   `wrapflat` views into `StridedBasis` matrices are never registered).
+#   for non-`AllocCache` buffers, and unregistered when a QP is borrowed into `HostStagedBasis`
+#   as `proto` or a stage-ring slot; `wrapflat` views into `StridedBasis` matrices and
+#   `GPUArrays.AllocCache` (`@cached`) buffers are never registered).
 # - If all non-empty sites share a single `DataRef.rc` and match contiguous pack geometry
 #   (`first.offset == 0`, contiguous in site order, `total_bytes == maxsize`) AND that `rc` is
 #   registered in `_OWNED_QP_PACKS`, unregister `rc` and release every non-empty site's own
