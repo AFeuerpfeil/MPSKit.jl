@@ -226,10 +226,12 @@ using Random
             tol = real(T) === Float32 ? 1.0f-4 : 1.0e-11
 
             # Adapt.adapt produces a contiguous GPU QP; flatstorage returns a CuVector without mutating
+            # (compare against concatenated CPU Xs.data so this test works on Julia 1.10 too).
             f1 = KrylovKit.flatstorage(ϕ1_gpu)
             @test f1 isa CuVector{T}
             @test length(f1) == sum(x -> length(x.data), ϕ1_cpu.Xs)
-            @test Array(f1) ≈ KrylovKit.flatstorage(ϕ1_cpu) rtol = tol
+            f1_cpu_ref = reduce(vcat, (x.data for x in ϕ1_cpu.Xs); init = T[])
+            @test Array(f1) ≈ f1_cpu_ref rtol = tol
 
             # Separately adapted Xs (non-contiguous) safely return `nothing` without mutating
             ϕ_sep_gpu = LeftGaugedQP(
@@ -269,7 +271,8 @@ using Random
             z_hs = zerovector(q_gpu)
             KrylovKit.unproject!!(z_hs, b_hs, y_hs)
             z_ref = y_hs[1] * ϕ1_cpu + y_hs[2] * ϕ2_cpu
-            @test Array(KrylovKit.flatstorage(z_hs)) ≈ KrylovKit.flatstorage(z_ref) rtol = tol
+            z_ref_flat = reduce(vcat, (x.data for x in z_ref.Xs); init = T[])
+            @test Array(KrylovKit.flatstorage(z_hs)) ≈ z_ref_flat rtol = tol
 
             # HostStagedBasis on GPUKrylovQPVec (what `excitations` wraps GPU QP into)
             _, x1_k = MPSKit._wrap_krylov_problem(identity, ϕ1_gpu)

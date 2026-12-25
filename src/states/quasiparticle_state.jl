@@ -92,15 +92,18 @@ end
 _quasiparticle_scalartype(gs::InfiniteMPS) = complex(scalartype(gs))
 _quasiparticle_scalartype(gs) = scalartype(gs)
 
-# Refcounted root table for immutable `Memory{T}` owners (Julia >= 1.11) backing zero-offset
+# Refcounted root table for fixed-backing `Memory{T}` owners (Julia >= 1.11) backing zero-offset
 # carved `Vector{T}` slices (`TensorKit.StridedSubblocks` requires `memoryrefoffset == 1`).
 #
 # Why a root table is required on Julia 1.11–1.13:
-#   Julia's GC treats `finalizer(f, obj)` closures as weak-ish / finalizer-only roots and can
-#   collect `owner` even while `obj` is still live when `owner` is only captured in `f`.
-#   Pinning the immutable `owner` (`Memory{T}` or immutable `Vector{Memory{T}}` snapshot —
-#   NEVER a mutable `Xs` container or resizable `Vector{T}` header) in `_PINNED_QP_MEMS`
-#   keeps `owner` strongly rooted for the exact lifetime of every carved `Memory`.
+#   A finalizer closure attached to `carved` does not prevent `owner` from being finalized
+#   earlier than `carved` (or collected/marked dead in `WeakRef` probes) when `owner` is only
+#   reachable through the finalizer closure; physical reclamation is distinct from early
+#   finalization, and we need `owner` strongly rooted until every carved `Memory` is gone.
+#   Pinning the fixed-backing `owner` (`Memory{T}` or a snapshot `Vector{Memory{T}}` —
+#   NEVER a mutable `Xs` container or resizable `Vector{T}` header, whose backing can move on
+#   `sizehint!`/`resize!`) in `_PINNED_QP_MEMS` keeps `owner` strongly rooted for the exact
+#   lifetime of every carved `Memory`.
 #
 # Why the finalizer is non-blocking (`base/gcutils.jl` finalizer safety):
 #   Finalizers must NEVER call blocking `lock(...)`. `_ReleaseFlatMem` uses `trylock` and
@@ -170,17 +173,17 @@ function _qp_slice_buf_owned(buf::DenseVector{T}, ::Nothing, off::Int, n::Int) w
 end
 
 # Whether `QP` contiguous packing is safe and supported for `(V, T)` on this Julia version.
-# Restrict to `isbitstype(T)` so non-bits types (e.g. `BigFloat`) use TensorKit's canonical
-# `similar` initialization rather than uninitialized raw buffers.
-@inline function _qp_can_pack_storage(::Type{V}, ::Type{T})::Bool where {V, T <: Number}
-    isbitstype(T) || return false
-    V <: DenseVector || return false
+# Opt-in only: defaults to `false` so unknown custom `DenseVector` types (which may not have a
+# zero-copy same-type slicing path) fall back cleanly to canonical per-site `similar`.
+# Enabled for CPU `Vector` on Julia >= 1.11 (immutable `Memory` rooting) and for `CuVector`
+# in `MPSKitCUDAExt`, restricted to `isbitstype(T)` so non-bits types (e.g. `BigFloat`) use
+# TensorKit's canonical `similar` initialization rather than uninitialized raw buffers.
+@inline _qp_can_pack_storage(::Type, ::Type{<:Number})::Bool = false
+@inline function _qp_can_pack_storage(::Type{<:Vector}, ::Type{T})::Bool where {T <: Number}
     @static if VERSION >= v"1.11"
-        return true
+        return isbitstype(T)
     else
-        # On Julia 1.10, CPU `Vector` has no immutable `Memory` backing; allow device
-        # `DenseVector`s (e.g. `CuVector` with refcounted `DataRef`), fall back on CPU `Vector`.
-        return !(V <: Vector)
+        return false
     end
 end
 
@@ -582,11 +585,22 @@ Base.@constprop :aggressive function Base.getproperty(qp::QP, s::Symbol)
     end
 end
 
+function _check_qp_compat(v::T, w::T) where {T <: QP}
+    length(v.Xs) == length(w.Xs) ||
+        throw(DimensionMismatch("QP length mismatch: $(length(v.Xs)) != $(length(w.Xs))"))
+    @inbounds for (xv, xw) in zip(v.Xs, w.Xs)
+        space(xv) == space(xw) || throw(SpaceMismatch("$(space(xv)) != $(space(xw))"))
+    end
+    return nothing
+end
+
 function Base.:-(v::T, w::T) where {T <: QP}
+    _check_qp_compat(v, w)
     t = copy(v)
     return axpy!(-1, w, t)
 end
 function Base.:+(v::T, w::T) where {T <: QP}
+    _check_qp_compat(v, w)
     t = copy(v)
     return axpy!(1, w, t)
 end

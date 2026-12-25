@@ -24,6 +24,9 @@ function KrylovKit.innerweights(v::GPUKrylovVec)
     return KrylovKit.innerweights(v.tensor)
 end
 
+# Opt-in contiguous packing for `CuVector` (works on Julia >= 1.10 via refcounted `DataRef`).
+@inline MPSKit._qp_can_pack_storage(::Type{<:CuVector}, ::Type{T}) where {T <: Number} = isbitstype(T)
+
 # GPU contiguous-span wrapper for CuVector-backed `QP` (`MPSKit._qp_wrap_contiguous_flat`).
 # All `Xs[i].data` are derived `CuVector` views into the same `CUDA.DataRef` (`v.data`),
 # laid out contiguously from `first_vec`'s byte offset, so we build a single refcounted
