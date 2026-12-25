@@ -147,15 +147,3 @@ function _free_gpu_if_unaliased!(x, protected...)
     end
     return _free_non_aliasing_gpu_tensor!(x, protected...)
 end
-
-# Clear HostEnvStorage's transient device staging caches for `envs` (no-op for other storages).
-@inline function _clear_env_dev_caches!(envs)
-    if envs isa InfiniteEnvironments && envs.storage isa HostEnvStorage
-        try
-            _clear_host_env_dev_caches!(tensor_slots(envs.GLs, envs.GRs))
-        catch err
-            @warn "Failed to clear HostEnvStorage transient device caches" exception = (err, catch_backtrace()) _group = :mpskit_warning
-        end
-    end
-    return nothing
-end

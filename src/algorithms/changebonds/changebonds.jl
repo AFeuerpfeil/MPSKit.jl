@@ -197,8 +197,13 @@ end
 
 _clear_env_dev_caches!(envs) = nothing
 function _clear_env_dev_caches!(envs::InfiniteEnvironments)
-    envs.storage isa HostEnvStorage &&
-        _clear_host_env_dev_caches!(tensor_slots(envs.GLs, envs.GRs))
+    if envs.storage isa HostEnvStorage
+        try
+            _clear_host_env_dev_caches!(tensor_slots(envs.GLs, envs.GRs))
+        catch err
+            @warn "Failed to clear HostEnvStorage transient device caches" exception = (err, catch_backtrace()) _group = :mpskit_warning
+        end
+    end
     return nothing
 end
 _clear_env_dev_caches!(envs::MultilineEnvironments) =
