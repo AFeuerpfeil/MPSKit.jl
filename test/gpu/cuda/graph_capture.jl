@@ -307,11 +307,11 @@ end
             C = CUDA.zeros(Float32, m, n)
             C_ref = CUDA.zeros(Float32, m, n)
             TensorOperations.tensorcontract!(
-                C_ref, A, ((1,), (2, 3)), false, B, ((1, 2), (3,)), false, ((1, 2), ()),
+                C_ref, A, ((1,), (2, 3)), false, B, ((2, 1), (3,)), false, ((1, 2), ()),
                 1.0f0, 0.0f0, TensorOperations.cuTENSORBackend(), TensorOperations.DefaultAllocator()
             )
             TensorOperations.tensorcontract!(
-                C, A, ((1,), (2, 3)), false, B, ((1, 2), (3,)), false, ((1, 2), ()),
+                C, A, ((1,), (2, 3)), false, B, ((2, 1), (3,)), false, ((1, 2), ()),
                 1.0f0, 0.0f0, backend, TensorOperations.DefaultAllocator()
             )
             @test maximum(abs, Array(C) .- Array(C_ref)) < 1.0f-3
