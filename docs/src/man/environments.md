@@ -128,6 +128,18 @@ explicit `basis` specification passed by the user is always preserved.
   `"false"`, `"1"`, `"0"`, `"yes"`, `"no"`, `"on"`, `"off"`, case-insensitive and trimmed).
 - Preference key: `"krylov_basis_storage"` in `LocalPreferences.toml` (accepts `Bool` or the same
   `String` forms; invalid values throw an `ArgumentError`).
+
+## Device `MemoryStorage` slot lifetime
+
+On device-backed states (e.g. `CuArray`), [`MPSKit.MemoryStorage`](@ref) adopts the same tensor
+lifetime contract as [`MPSKit.HostEnvStorage`](@ref): tensors returned by `leftenv`, `rightenv`,
+or direct `GLs`/`GRs` indexing are valid only until the next mutating operation on that
+environments object (`recalculate!`, `leftenv`/`rightenv` after a state change, `changebonds!`, or
+`release_environments!`). Replacing a slot via `setslot!`/`update_slot!` writes in place when
+compatible or eagerly frees the unaliased previous GPU tensor to avoid holding two environment sets
+in VRAM at once. Copy a returned tensor explicitly if it must outlive a subsequent mutation, or
+set `MPSKIT_ENV_EAGER_FREE=false` (preference `"env_eager_free"`) to revert to plain rebinding.
+CPU `MemoryStorage` never frees or mutates replaced slots in place.
 - Runtime setter / getter: `MPSKit.Defaults.set_krylov_basis_storage!(true)` and
   `MPSKit.Defaults.krylov_basis_storage()`.
 

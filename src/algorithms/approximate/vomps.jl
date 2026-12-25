@@ -14,19 +14,26 @@ Base.@deprecate(
 )
 
 function approximate(
-        mps::MultilineMPS, toapprox::Tuple{<:MultilineMPO, <:MultilineMPS}, alg::VOMPS,
-        envs = environments(mps, toapprox...; storage = MemoryStorage())
+        mps::MultilineMPS, toapprox::Tuple{<:MultilineMPO, <:MultilineMPS}, alg::VOMPS
     )
-    return _approximate_vomps(mps, toapprox, alg, envs)
+    envs = environments(mps, toapprox..., alg.alg_environments; storage = MemoryStorage())
+    return _approximate_vomps(mps, toapprox, alg, envs; fresh_envs = true)
+end
+function approximate(
+        mps::MultilineMPS, toapprox::Tuple{<:MultilineMPO, <:MultilineMPS}, alg::VOMPS, envs
+    )
+    return _approximate_vomps(mps, toapprox, alg, envs; fresh_envs = false)
 end
 
-function _approximate_vomps(mps, toapprox, alg::VOMPS, envs)
+function _approximate_vomps(mps, toapprox, alg::VOMPS, envs; fresh_envs::Bool)
     log = IterLog(alg)
     iter = 0
     scratch = default_allocator(mps, SerialScheduler())
     ϵ = calc_galerkin(mps, toapprox..., envs; alg.backend, allocator = scratch)
-    alg_environments = adapt_solver(alg.alg_environments; iter, g_global = ϵ)
-    recalculate!(envs, mps, toapprox..., alg_environments)
+    if !fresh_envs
+        alg_environments = adapt_solver(alg.alg_environments; iter, g_global = ϵ)
+        recalculate!(envs, mps, toapprox..., alg_environments)
+    end
 
     state = VOMPSState(mps, toapprox, envs, iter, ϵ, scratch)
     it = IterativeSolver(alg, state)

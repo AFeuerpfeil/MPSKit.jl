@@ -4,10 +4,10 @@
 Environment manager for `FiniteMPS` and `WindowMPS`. This structure is responsible for automatically checking
 if the queried environment is still correctly cached and if not recalculates.
 
-In `MemoryStorage`, the prepared halves of the effective Hamiltonians are cached as well, see
+In CPU `MemoryStorage`, the prepared halves of the effective Hamiltonians are cached as well, see
 `lefthalf`, and the finite sweeps release those that became outdated, see
-`release_outdated_halves!`. In `DiskStorage` they are not cached, as they would live on the heap
-and can be several times larger than the environments.
+`release_outdated_halves!`. In `DiskStorage`, `HostEnvStorage`, and device-backed `MemoryStorage`
+they are not cached, as they can be several times larger than the environments.
 """
 struct FiniteEnvironments{A, B, C, D, H, S <: EnvironmentStorage} <: AbstractMPSEnvironments
     above::A
@@ -66,6 +66,10 @@ halves would take up heap memory that `DiskStorage` is meant to save.
 environment_halves(operator, G, N) = nothing
 environment_halves(::EnvironmentStorage, operator, ::Type{G}, N) where {G} =
     environment_halves(operator, G, N)
+# On device-backed `MemoryStorage`, do not cache full-chain prepared AC/AC2 halves (which can
+# consume 2-4x the environment VRAM), matching `DiskStorage` and `HostEnvStorage`.
+environment_halves(::MemoryStorage, operator, ::Type{G}, N) where {G} =
+    _is_device_storage(TensorKit.storagetype(G)) ? nothing : environment_halves(operator, G, N)
 environment_halves(::DiskStorage, operator, ::Type{G}, N) where {G} = nothing
 environment_halves(::HostEnvStorage, operator, ::Type{G}, N) where {G} = nothing
 
@@ -170,14 +174,77 @@ environment_storage(envs::FiniteEnvironments) = envs.storage
 compact_environments!(envs::FiniteEnvironments; kwargs...) =
     compact!(envs.storage, tensor_slots(envs.GLs, envs.GRs); kwargs...)
 
+function release_environments!(envs::FiniteEnvironments)
+    slots = tensor_slots(envs.GLs, envs.GRs)
+    _clear_host_env_dev_caches!(slots)
+    # Drop halves before freeing `GLs`/`GRs` so alias checks against `lsources`/`rsources`
+    # never inspect already-freed environment tensors.
+    if !isnothing(envs.halves)
+        for h in (envs.halves.AC, envs.halves.AC2)
+            for i in eachindex(h.left)
+                drop_lefthalf!(h, i)
+                drop_righthalf!(h, i)
+            end
+        end
+        hasproperty(envs.halves, :pairs) && fill!(envs.halves.pairs, nothing)
+    end
+    seen = IdDict{Any, Nothing}()
+    for Gs in (envs.GLs, envs.GRs)
+        try
+            for i in eachindex(Gs)
+                isassigned(Gs, i) || continue
+                _free_non_aliasing_gpu_tensor_dedup!(Gs[i], (), seen)
+            end
+        finally
+            empty!(Gs)
+        end
+    end
+    _reset_disk_storage!(envs.storage)
+    if !isnothing(envs.scratch.halves)
+        foreach(_release_allocator!, envs.scratch.halves)
+        envs.scratch.halves = nothing
+    end
+    return nothing
+end
+
+function _free_half_gpu!(h, src)
+    isnothing(h) && return nothing
+    if h isa AbstractTensorMap
+        _free_non_aliasing_gpu_tensor!(h, src)
+    elseif hasproperty(h, :continuing)
+        c = getfield(h, :continuing)
+        ismissing(c) || _free_non_aliasing_gpu_tensor!(c, src)
+    end
+    return nothing
+end
+
+function _halves_alias_tensor(halves, target)::Bool
+    isnothing(halves) && return false
+    for h in (halves.AC, halves.AC2)
+        for s in h.lsources
+            !isnothing(s) && _tensor_aliases_data(s, target) && return true
+        end
+        for s in h.rsources
+            !isnothing(s) && _tensor_aliases_data(s, target) && return true
+        end
+    end
+    return false
+end
+
 function drop_lefthalf!(halves::PreparedHalves, site)
+    old_h = halves.left[site]
+    old_s = halves.lsources[site]
     halves.left[site] = nothing
     halves.lsources[site] = nothing
+    _free_half_gpu!(old_h, old_s)
     return nothing
 end
 function drop_righthalf!(halves::PreparedHalves, site)
+    old_h = halves.right[site]
+    old_s = halves.rsources[site]
     halves.right[site] = nothing
     halves.rsources[site] = nothing
+    _free_half_gpu!(old_h, old_s)
     return nothing
 end
 
@@ -255,25 +322,14 @@ of everything to the right of `site` in the network the environments were built 
 The result is gauge-compatible with the tensor of `state` at `site` and can be contracted onto
 it directly.
 
+On device-backed storage (both [`MemoryStorage`](@ref MPSKit.MemoryStorage) and
+[`HostEnvStorage`](@ref MPSKit.HostEnvStorage)), the returned tensor is valid only until the next
+mutating operation on `envs` (`recalculate!`, `leftenv`/`rightenv` after a state change,
+`changebonds!`, or `release_environments!`), unless `MPSKIT_ENV_EAGER_FREE=false` is set. Copy the
+tensor if it must outlive such an operation.
+
 See also [`leftenv`](@ref) and [`environments`](@ref).
 """
-function _safe_free_replaced_gpu_slot!(ca::FiniteEnvironments, old_slot, new_slot, state)
-    old_slot !== nothing && old_slot !== new_slot || return nothing
-    _is_device_storage(TensorKit.storagetype(state)) || return nothing
-    # Skip if any live slot or cached half source still aliases `old_slot`'s backing buffer
-    # (note: `ca.GLs[1]` and `ca.GRs[end]` are never overwritten by `leftenv`/`rightenv`).
-    any(t -> _tensor_aliases_data(t, old_slot), ca.GLs) && return nothing
-    any(t -> _tensor_aliases_data(t, old_slot), ca.GRs) && return nothing
-    if !isnothing(ca.halves)
-        for h in (ca.halves.AC, ca.halves.AC2)
-            any(s -> s !== nothing && _tensor_aliases_data(s, old_slot), h.lsources) && return nothing
-            any(s -> s !== nothing && _tensor_aliases_data(s, old_slot), h.rsources) && return nothing
-        end
-    end
-    _free_temp_gpu_tensor!(old_slot)
-    return nothing
-end
-
 function rightenv(
         ca::FiniteEnvironments, ind, state;
         backend::AbstractBackend = DefaultBackend(), allocator = nothing
@@ -283,18 +339,24 @@ function rightenv(
 
     if !isnothing(a)
         owns_alloc = isnothing(allocator)
-        release_scratch = owns_alloc &&
-            (_is_device_storage(TensorKit.storagetype(state)) || !(ca.storage isa MemoryStorage))
+        is_dev = _is_device_storage(TensorKit.storagetype(state))
+        release_scratch = owns_alloc && (is_dev || !(ca.storage isa MemoryStorage))
         allocator_eff = owns_alloc ? half_allocators!(ca.scratch, state)[2] : allocator
         try
             #we need to recalculate
             for j in a:-1:(ind + 1)
                 above = isnothing(ca.above) ? state.AR[j] : ca.above.AR[j]
                 T = TransferMatrix(above, ca.operator[j], state.AR[j]; backend, allocator = allocator_eff)
-                old_slot = ca.storage isa MemoryStorage && j <= length(ca.GRs) ? ca.GRs[j] : nothing
-                new_slot = update_slot!(ca.storage, ca.GRs, j, T, getslot(ca.storage, ca.GRs, j + 1, state))
                 invalidate_righthalves!(ca.halves, j - 1) # `GRs[j]` is `rightenv(ca, j - 1)`
-                _safe_free_replaced_gpu_slot!(ca, old_slot, new_slot, state)
+                if ca.storage isa MemoryStorage && is_dev
+                    free_old = !_slot_assigned(ca.GRs, j) || let old_slot = ca.GRs[j]
+                        !_aliases_any_slot(ca.GLs, old_slot) &&
+                            !_halves_alias_tensor(ca.halves, old_slot)
+                    end
+                    update_slot!(ca.storage, ca.GRs, j, T, getslot(ca.storage, ca.GRs, j + 1, state); free_old)
+                else
+                    update_slot!(ca.storage, ca.GRs, j, T, getslot(ca.storage, ca.GRs, j + 1, state))
+                end
                 ca.rdependencies[j] = state.AR[j]
             end
         finally
@@ -316,6 +378,12 @@ of everything to the left of `site` in the network the environments were built f
 The result is gauge-compatible with the tensor of `state` at `site` and can be contracted onto
 it directly.
 
+On device-backed storage (both [`MemoryStorage`](@ref MPSKit.MemoryStorage) and
+[`HostEnvStorage`](@ref MPSKit.HostEnvStorage)), the returned tensor is valid only until the next
+mutating operation on `envs` (`recalculate!`, `leftenv`/`rightenv` after a state change,
+`changebonds!`, or `release_environments!`), unless `MPSKIT_ENV_EAGER_FREE=false` is set. Copy the
+tensor if it must outlive such an operation.
+
 See also [`rightenv`](@ref) and [`environments`](@ref).
 """
 function leftenv(
@@ -326,18 +394,24 @@ function leftenv(
 
     if !isnothing(a)
         owns_alloc = isnothing(allocator)
-        release_scratch = owns_alloc &&
-            (_is_device_storage(TensorKit.storagetype(state)) || !(ca.storage isa MemoryStorage))
+        is_dev = _is_device_storage(TensorKit.storagetype(state))
+        release_scratch = owns_alloc && (is_dev || !(ca.storage isa MemoryStorage))
         allocator_eff = owns_alloc ? half_allocators!(ca.scratch, state)[1] : allocator
         try
             #we need to recalculate
             for j in a:(ind - 1)
                 above = isnothing(ca.above) ? state.AL[j] : ca.above.AL[j]
                 T = TransferMatrix(above, ca.operator[j], state.AL[j]; backend, allocator = allocator_eff)
-                old_slot = ca.storage isa MemoryStorage && (j + 1) <= length(ca.GLs) ? ca.GLs[j + 1] : nothing
-                new_slot = update_slot!(ca.storage, ca.GLs, j + 1, flip(T), getslot(ca.storage, ca.GLs, j, state))
                 invalidate_lefthalves!(ca.halves, j + 1)
-                _safe_free_replaced_gpu_slot!(ca, old_slot, new_slot, state)
+                if ca.storage isa MemoryStorage && is_dev
+                    free_old = !_slot_assigned(ca.GLs, j + 1) || let old_slot = ca.GLs[j + 1]
+                        !_aliases_any_slot(ca.GRs, old_slot) &&
+                            !_halves_alias_tensor(ca.halves, old_slot)
+                    end
+                    update_slot!(ca.storage, ca.GLs, j + 1, flip(T), getslot(ca.storage, ca.GLs, j, state); free_old)
+                else
+                    update_slot!(ca.storage, ca.GLs, j + 1, flip(T), getslot(ca.storage, ca.GLs, j, state))
+                end
                 ca.ldependencies[j] = state.AL[j]
             end
         finally
@@ -371,6 +445,7 @@ function lefthalf(
     GL = leftenv(envs, site, state; backend, allocator)
     halves = halfstorage(envs, n)
     if halves.lsources[site] !== GL
+        drop_lefthalf!(halves, site)
         halves.left[site] = prepare_operator_left(n, envs.operator, envs, GL, site, backend, allocator)
         halves.lsources[site] = GL
     end
@@ -383,6 +458,7 @@ function righthalf(
     GR = rightenv(envs, site, state; backend, allocator)
     halves = halfstorage(envs, n)
     if halves.rsources[site] !== GR
+        drop_righthalf!(halves, site)
         halves.right[site] = prepare_operator_right(n, envs.operator, envs, GR, site, backend, allocator)
         halves.rsources[site] = GR
     end

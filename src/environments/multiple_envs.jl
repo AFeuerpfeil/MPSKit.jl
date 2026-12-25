@@ -31,9 +31,22 @@ function environments(
     )
 end
 
+function _release_mismatched_multiple!(envs::MultipleEnvironments, below, operator::LazySum, above)
+    is_dev = _is_device_storage(TensorKit.storagetype(below)) ||
+        _is_device_storage(TensorKit.storagetype(above))
+    (is_dev || environment_storage(envs) isa DiskStorage) || return nothing
+    for (subenvs, subO) in zip(envs.envs, operator)
+        if subenvs isa InfiniteEnvironments && !issamespace(subenvs, below, subO, above)
+            release_environments!(subenvs)
+        end
+    end
+    return nothing
+end
+
 function recalculate!(
         envs::MultipleEnvironments, below, operator::LazySum, above = below; kwargs...
     )
+    _release_mismatched_multiple!(envs, below, operator, above)
     for (subenvs, subO) in zip(envs.envs, operator)
         recalculate!(subenvs, below, subO, above; kwargs...)
     end
@@ -42,6 +55,7 @@ end
 function recalculate!(
         envs::MultipleEnvironments, below, operator::LazySum, above, alg; kwargs...
     )
+    _release_mismatched_multiple!(envs, below, operator, above)
     for (subenvs, subO) in zip(envs.envs, operator)
         recalculate!(subenvs, below, subO, above, alg; kwargs...)
     end

@@ -51,9 +51,24 @@ When releasing a new version, move the "Unreleased" changes to a new version sec
 - `_env_scheduler` now forces `SerialScheduler()` for all device-backed states (including
   `MemoryStorage`, not only `HostEnvStorage`) so `recalculate!` never runs left and right solves
   concurrently with two scratch allocators and two Krylov bases live at once.
-- `FiniteEnvironments` `leftenv`/`rightenv` eagerly free replaced GPU `MemoryStorage` slots via
-  `_free_temp_gpu_tensor!` after invalidating halves and checking that no other slot or cached half
-  source aliases the tensor.
+- `MPSKit.setslot!`/`MPSKit.update_slot!` on device-backed `MemoryStorage` now overwrite in place
+  via `_apply_inplace!` when compatible or eagerly free unaliased replaced GPU slot tensors (opt
+  out via `MPSKIT_ENV_EAGER_FREE=false` or the `"env_eager_free"` preference; CPU `MemoryStorage`
+  remains plain rebinding). On device storage, tensors returned by `leftenv`/`rightenv` are valid
+  only until the next mutating operation on that environments object (matching `HostEnvStorage`).
+- `FiniteEnvironments` no longer caches full-chain `PreparedHalves` on device-backed
+  `MemoryStorage` (matching `DiskStorage`/`HostEnvStorage`), adds `release_environments!`, and
+  calls `release_outdated_halves!` during finite `approximate!`, `linear_solve!`, and
+  `GrassmannMPS.fg`.
+- `MPSKit.release_retired!(storage; gc = false)` and `compact!(...; release_retired = false)` for
+  `DiskStorage` / `HostEnvStorage` to drop previous-generation retired mmap buffers immediately at
+  owned sweep boundaries while preserving refcounted live views.
+- `MultilineEnvironments` (both 4- and 5-arg) and `MultipleEnvironments` `recalculate!` pre-release
+  mismatched environments on device/disk storage before allocating; `MultilineEnvironments` uses
+  `tforeach` with `_env_scheduler`. `VOMPS` skips the redundant `iter = 0` `recalculate!` when
+  environments are freshly constructed, `variance(::InfiniteQP)` reuses `environment_storage(envs)`
+  and releases `rescaled_envs`, and `time_evolve` releases owned real environments after
+  real-to-complex promotion.
 - Changed default `pool_slots` on `MPSKit.HostStagedBasisSpec` from `8` to `2` (sufficient for all
   single-vector KrylovKit recurrences; `push!(b, ::KrylovKit.Block)` already grows the ring to
   `>= 2 * length(blk) + 2` slots for block solvers).

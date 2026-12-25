@@ -183,10 +183,14 @@ function variance(state::InfiniteQP, H::InfiniteMPOHamiltonian, envs = environme
     # TODO: this is probably broken
     E_ex = dot(state, effective_excitation_hamiltonian(H, state, envs))
 
-    rescaled_envs = environments(gs, H_regularized, gs; storage = MemoryStorage())
-    GL = leftenv(rescaled_envs, 1, gs)
-    GR = rightenv(rescaled_envs, 0, gs)
-    E_f = @plansor GL[5 3; 1] * gs.C[0][1; 4] * conj(gs.C[0][5; 2]) * GR[4 3; 2]
+    rescaled_envs = environments(gs, H_regularized, gs; storage = environment_storage(envs))
+    E_f = try
+        GL = leftenv(rescaled_envs, 1, gs)
+        GR = rightenv(rescaled_envs, 0, gs)
+        @plansor GL[5 3; 1] * gs.C[0][1; 4] * conj(gs.C[0][5; 2]) * GR[4 3; 2]
+    finally
+        release_environments!(rescaled_envs)
+    end
 
     H2 = H_regularized^2
 

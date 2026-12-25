@@ -71,17 +71,24 @@ function leading_boundary(
     return dominant_eigsolve(O, ψ, alg, envs...; which = :LM)
 end
 
-function dominant_eigsolve(
-        operator, mps, alg::VOMPS, envs = environments(mps, operator, mps, alg.alg_environments; storage = MemoryStorage());
-        which
-    )
+function dominant_eigsolve(operator, mps, alg::VOMPS; which)
+    envs = environments(mps, operator, mps, alg.alg_environments; storage = MemoryStorage())
+    return _dominant_eigsolve_vomps(operator, mps, alg, envs; which, fresh_envs = true)
+end
+function dominant_eigsolve(operator, mps, alg::VOMPS, envs; which)
+    return _dominant_eigsolve_vomps(operator, mps, alg, envs; which, fresh_envs = false)
+end
+
+function _dominant_eigsolve_vomps(operator, mps, alg::VOMPS, envs; which, fresh_envs::Bool)
     @assert which === :LM "VOMPS only supports the LM eigenvalue problem"
     log = IterLog(alg)
     iter = 0
     scratch = default_allocator(mps, SerialScheduler())
     ϵ = calc_galerkin(mps, operator, mps, envs; alg.backend, allocator = scratch)
-    alg_environments = adapt_solver(alg.alg_environments; iter, g_global = ϵ)
-    recalculate!(envs, mps, operator, mps, alg_environments)
+    if !fresh_envs
+        alg_environments = adapt_solver(alg.alg_environments; iter, g_global = ϵ)
+        recalculate!(envs, mps, operator, mps, alg_environments)
+    end
 
     state = VOMPSState(mps, operator, envs, iter, ϵ, scratch)
     it = IterativeSolver(alg, state)

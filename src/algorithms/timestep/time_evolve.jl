@@ -46,6 +46,7 @@ struct TimeEvolveState{S, O, E, T, F, K, P}
     stepper::F
     kwargs::K
     step::P
+    owns_envs::Bool
 end
 
 # one iteration is a single time step followed by `finalize`, which receives the step's start time
@@ -59,7 +60,8 @@ function Base.iterate(it::IterativeSolver{<:Any, <:TimeEvolveState}, state::Time
     ψ, envs = it.finalize(t, ψ, state.operator, envs)::Tuple{typeof(ψ), typeof(envs)}
 
     it.state = TimeEvolveState(
-        ψ, state.operator, envs, iter, state.t_span, state.stepper, state.kwargs, step
+        ψ, state.operator, envs, iter, state.t_span, state.stepper, state.kwargs, step,
+        state.owns_envs
     )
     return (ψ, envs, info), it.state
 end
@@ -72,7 +74,8 @@ function _evolve_step(alg, state::TimeEvolveState, t, dt)
         ψ, envs = state.stepper === timestep ?
             _timestep_copy(
                 state.mps, H, (state.envs,),
-                _promotes_to_complex(state.mps, H, dt, alg; imaginary_evolution)
+                _promotes_to_complex(state.mps, H, dt, alg; imaginary_evolution);
+                release_old = state.owns_envs
             ) : (state.mps, state.envs)
         TimeStepState(ψ, H, envs, t, dt; imaginary_evolution, normalize)
     else
@@ -87,12 +90,21 @@ end
 
 for (timestep, time_evolve) in zip((:timestep, :timestep!), (:time_evolve, :time_evolve!))
     @eval function $time_evolve(
-            ψ, H, t_span::AbstractVector{<:Number}, alg,
-            envs = algorithm_environments(ψ, H, ψ);
+            ψ, H, t_span::AbstractVector{<:Number}, alg;
+            verbosity::Int = 0, imaginary_evolution::Bool = false, normalize::Bool = false
+        )
+        envs = algorithm_environments(ψ, H, ψ)
+        state = TimeEvolveState(
+            ψ, H, envs, 0, t_span, $timestep, (; imaginary_evolution, normalize), nothing, true
+        )
+        return _time_evolve(alg, state; verbosity)
+    end
+    @eval function $time_evolve(
+            ψ, H, t_span::AbstractVector{<:Number}, alg, envs;
             verbosity::Int = 0, imaginary_evolution::Bool = false, normalize::Bool = false
         )
         state = TimeEvolveState(
-            ψ, H, envs, 0, t_span, $timestep, (; imaginary_evolution, normalize), nothing
+            ψ, H, envs, 0, t_span, $timestep, (; imaginary_evolution, normalize), nothing, false
         )
         return _time_evolve(alg, state; verbosity)
     end
@@ -216,11 +228,13 @@ end
 
 # Copy of `ψ` to step out of place, promoted to complex when the evolution leaves the reals,
 # together with environments for that copy.
-function _timestep_copy(ψ, H, envs, promote::Bool)
+function _timestep_copy(ψ, H, envs, promote::Bool; release_old::Bool = false)
     ψ′ = promote ? complex(ψ) : copy(ψ)
     if length(envs) != 0 && promote
+        old_env = only(envs)
         @warn "Currently cannot reuse real environments for complex evolution"
         envs′ = environments(ψ′, H, ψ′; storage = environment_storage(envs))
+        release_old && release_environments!(old_env)
     elseif length(envs) == 1
         envs′ = only(envs)
     else
