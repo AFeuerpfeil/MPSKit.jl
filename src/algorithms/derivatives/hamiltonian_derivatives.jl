@@ -156,6 +156,9 @@ end
 # Never frees `D` (owned by the MPO), `I`/`E`/`GL_I`/`GR_E` (slices of `envs`), or anything
 # aliasing `keep...` (including `H.A.rightenv` when Rank-6 reuses `only(GR)` from `envs.GRs`,
 # or `leftenv`/`rightenv` when `free_lr == false`, e.g. `HostEnvStorage` in VUMPS).
+# WARNING: Never call `_free_prepared!` on a `JordanMPO_AC_Hamiltonian` assembled from
+# cached `FiniteEnvironments` prepared halves (`PreparedHalves`), as those halves are
+# shared across sweeps and owned by the environment cache, not by `H`.
 # Uses the canonical freed-safe helpers from `src/utility/eager_free.jl` / `allocator.jl`.
 # No-op on CPU.
 function _free_prepared!(H::JordanMPO_AC_Hamiltonian, free_lr::Bool, keep...)

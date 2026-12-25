@@ -205,6 +205,7 @@ end
         H_g = Adapt.adapt(CuArray, H_c)
         envs_g = Adapt.adapt(CuArray, envs_c)
         alloc_g = MPSKit.default_allocator(ψ_g, MPSKit.SerialScheduler())
+        y_skip = nothing
         withenv("MPSKIT_PREPARE_VRAM_FRACTION" => "0") do
             H_skip = MPSKit.AC_hamiltonian(1, ψ_g, H_g, ψ_g, envs_g; prepare = true, allocator = alloc_g)
             @test !(H_skip.A isa MPSKit.PrecomputedDerivative)
@@ -214,6 +215,11 @@ end
         end
         H_prep = MPSKit.AC_hamiltonian(1, ψ_g, H_g, ψ_g, envs_g; prepare = true, allocator = alloc_g)
         @test H_prep.A isa MPSKit.PrecomputedDerivative
+        y_prep = H_prep(ψ_g.AC[1])
+        CUDA.synchronize()
+        rel_skip = norm(Adapt.adapt(Array, y_skip) - Adapt.adapt(Array, y_prep)) /
+            norm(Adapt.adapt(Array, y_prep))
+        @test rel_skip < 1e-11
         MPSKit._free_prepared!(H_prep, false, envs_g.GLs, envs_g.GRs)
         @test isfinite(norm(Adapt.adapt(Array, envs_g.GRs[1])))
         @test isfinite(norm(Adapt.adapt(Array, envs_g.GLs[1])))
