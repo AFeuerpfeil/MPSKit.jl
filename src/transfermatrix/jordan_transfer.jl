@@ -207,7 +207,7 @@ end
     if _iszero_scalar(β)
         zerovector!(dst)
     elseif !isone(β)
-        scale!(dst, β)
+        _scale_tensor!(dst, β)
     end
     return dst
 end
@@ -307,9 +307,9 @@ function _jordan_apply_scalar_edge!(
     else
         acc = @inbounds accs[k]
         if @inbounds acc_written[k]
-            add!(acc, T_s, c)
+            _add_tensor!(acc, T_s, c)
         else
-            isone(c) ? copy!(acc, T_s) : scale!(acc, T_s, c)
+            isone(c) ? copy!(acc, T_s) : _scale_tensor!(acc, T_s, c)
             @inbounds acc_written[k] = true
         end
     end

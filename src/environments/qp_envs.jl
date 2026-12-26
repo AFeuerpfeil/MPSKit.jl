@@ -177,21 +177,23 @@ function environments(
 end
 
 # regularization of trivial excitations
-function regularize_GBL!(GBL, exci::InfiniteQP, ids, pos::Int)
+function regularize_GBL!(GBL, exci::InfiniteQP, ids, pos::Int; allocator = DefaultAllocator())
     (istrivial(exci) && !isempty(ids)) || return GBL
     ρ_left = l_RL(exci.left_gs, pos + 1)
     ρ_right = r_RL(exci.left_gs, pos)
+    reg_alloc = _has_device_storage(GBL) ? allocator : DefaultAllocator()
     for i in ids
-        regularize!(GBL[i], ρ_right, ρ_left)
+        regularize!(GBL[i], ρ_right, ρ_left; allocator = reg_alloc)
     end
     return GBL
 end
-function regularize_GBR!(GBR, exci::InfiniteQP, ids, pos::Int)
+function regularize_GBR!(GBR, exci::InfiniteQP, ids, pos::Int; allocator = DefaultAllocator())
     (istrivial(exci) && !isempty(ids)) || return GBR
     ρ_left = l_LR(exci.left_gs, pos)
     ρ_right = r_LR(exci.left_gs, pos - 1)
+    reg_alloc = _has_device_storage(GBR) ? allocator : DefaultAllocator()
     for i in ids
-        regularize!(GBR[i], ρ_left, ρ_right)
+        regularize!(GBR[i], ρ_left, ρ_right; allocator = reg_alloc)
     end
     return GBR
 end
@@ -357,7 +359,7 @@ end
 function _add_to_slot!(storage::EnvironmentStorage, slots, idx, delta)
     dst = getslot(storage, slots, idx, delta)
     if promote_type(scalartype(dst), scalartype(delta)) === scalartype(dst)
-        add!(dst, delta)
+        _add_tensor!(dst, delta, One())
         return storage isa HostEnvStorage ? setslot!(storage, slots, idx, dst) : dst
     end
     sum_t = dst + delta
@@ -387,7 +389,7 @@ function _left_sweep(
         GBL′ = _with_qp_site(exci, pos, backend_eff, allocator) do B
             _qp_transfer_left(GBL, GL, H[pos], AR[pos], B, AL[pos], phase; backend = backend_eff, allocator)
         end
-        return regularize_GBL!(GBL′, exci, ids, pos)
+        return regularize_GBL!(GBL′, exci, ids, pos; allocator)
     end
 
     # push through unitcell to obtain the inhomogeneity (free intermediate step tensors on GPU)
@@ -453,7 +455,7 @@ function compute_rightenvs!(
             )
         end
         if istrivial(exci) && !isempty(ids)
-            regularize_GBR!(GBR, exci, ids, pos)
+            regularize_GBR!(GBR, exci, ids, pos; allocator)
             envs.storage isa HostEnvStorage && setslot!(envs.storage, rBs, pos - 1, GBR)
         end
     end
@@ -500,7 +502,7 @@ function compute_rightenvs!(
                 end
             end
             try
-                regularize_GBR!(rB_next, exci, ids, i)
+                regularize_GBR!(rB_next, exci, ids, i; allocator)
                 _add_to_slot!(envs.storage, rBs, i - 1, rB_next)
             catch
                 _free_non_aliasing_gpu_tensor!(rB_next)
@@ -654,23 +656,41 @@ function _left_sweep(
 
         # solve the fixed point equation
         T_RL = TransferMatrix(right_gs.AR, O, left_gs.AL; backend = backend_eff, allocator)
-        if istrivial(exci)
-            @plansor rvec[-1 -2; -3] := rightenv(lenvs, 0, left_gs)[-1 -2; 1] *
-                conj(left_gs.C[0][-3; 1])
-            @plansor lvec[-1 -2; -3] := leftenv(lenvs, 1, left_gs)[-1 -2; 1] *
-                left_gs.C[0][1; -3]
-            T_RL = regularize(T_RL, lvec, rvec)
-        end
-
-        sol, convhist = linsolve(
-            flip(T_RL), gbl, gbl, alg, 1,
-            -cis(-length(exci) * exci.momentum) * prod(regularization)
-        )
+        lvec = nothing
+        rvec = nothing
         try
-            convhist.converged == 0 &&
-                @warn "GBL failed to converge: normres = $(convhist.normres)"
+            if istrivial(exci)
+                if _has_device_storage(left_gs.C[0])
+                    @plansor backend = backend_eff allocator = allocator r_reg[-1 -2; -3] :=
+                        rightenv(lenvs, 0, left_gs)[-1 -2; 1] * conj(left_gs.C[0][-3; 1])
+                    @plansor backend = backend_eff allocator = allocator l_reg[-1 -2; -3] :=
+                        leftenv(lenvs, 1, left_gs)[-1 -2; 1] * left_gs.C[0][1; -3]
+                    rvec = r_reg
+                    lvec = l_reg
+                else
+                    @plansor r_reg[-1 -2; -3] := rightenv(lenvs, 0, left_gs)[-1 -2; 1] *
+                        conj(left_gs.C[0][-3; 1])
+                    @plansor l_reg[-1 -2; -3] := leftenv(lenvs, 1, left_gs)[-1 -2; 1] *
+                        left_gs.C[0][1; -3]
+                    rvec = r_reg
+                    lvec = l_reg
+                end
+                T_RL = regularize(T_RL, lvec, rvec)
+            end
+
+            sol, convhist = linsolve(
+                flip(T_RL), gbl, gbl, alg, 1,
+                -cis(-length(exci) * exci.momentum) * prod(regularization)
+            )
+            try
+                convhist.converged == 0 &&
+                    @warn "GBL failed to converge: normres = $(convhist.normres)"
+            finally
+                _free_convhist_residual!(convhist, sol, gbl)
+            end
         finally
-            _free_convhist_residual!(convhist, sol, gbl)
+            _free_non_aliasing_gpu_tensor!(lvec, sol, gbl)
+            _free_non_aliasing_gpu_tensor!(rvec, sol, gbl)
         end
         sol
     finally
@@ -711,24 +731,43 @@ function compute_rightenvs!(
 
     # solve the fixed point equation
     T_LR = TransferMatrix(left_gs.AL, O, right_gs.AR; backend = backend_eff, allocator)
-    if istrivial(exci)
-        @plansor rvec[-1 -2; -3] := rightenv(renvs, 0, right_gs)[1 -2; -3] *
-            right_gs.C[0][-1; 1]
-        @plansor lvec[-1 -2; -3] := conj(right_gs.C[0][-3; 1]) *
-            leftenv(renvs, 1, right_gs)[-1 -2; 1]
-        T_LR = regularize(T_LR, lvec, rvec)
-    end
-
+    lvec = nothing
+    rvec = nothing
     gbr = getslot(envs.storage, GBR, lastindex(GBR), exci)
-    GBRₙ, convhist = linsolve(
-        T_LR, gbr, gbr, alg, 1,
-        -cis(length(exci) * exci.momentum) * prod(regularization)
-    )
+    GBRₙ = nothing
     try
-        convhist.converged == 0 &&
-            @warn "GBR failed to converge: normres = $(convhist.normres)"
+        if istrivial(exci)
+            if _has_device_storage(right_gs.C[0])
+                @plansor backend = backend_eff allocator = allocator r_reg[-1 -2; -3] :=
+                    rightenv(renvs, 0, right_gs)[1 -2; -3] * right_gs.C[0][-1; 1]
+                @plansor backend = backend_eff allocator = allocator l_reg[-1 -2; -3] :=
+                    conj(right_gs.C[0][-3; 1]) * leftenv(renvs, 1, right_gs)[-1 -2; 1]
+                rvec = r_reg
+                lvec = l_reg
+            else
+                @plansor r_reg[-1 -2; -3] := rightenv(renvs, 0, right_gs)[1 -2; -3] *
+                    right_gs.C[0][-1; 1]
+                @plansor l_reg[-1 -2; -3] := conj(right_gs.C[0][-3; 1]) *
+                    leftenv(renvs, 1, right_gs)[-1 -2; 1]
+                rvec = r_reg
+                lvec = l_reg
+            end
+            T_LR = regularize(T_LR, lvec, rvec)
+        end
+
+        GBRₙ, convhist = linsolve(
+            T_LR, gbr, gbr, alg, 1,
+            -cis(length(exci) * exci.momentum) * prod(regularization)
+        )
+        try
+            convhist.converged == 0 &&
+                @warn "GBR failed to converge: normres = $(convhist.normres)"
+        finally
+            _free_convhist_residual!(convhist, GBRₙ, gbr)
+        end
     finally
-        _free_convhist_residual!(convhist, GBRₙ, gbr)
+        _free_non_aliasing_gpu_tensor!(lvec, GBRₙ, gbr)
+        _free_non_aliasing_gpu_tensor!(rvec, GBRₙ, gbr)
     end
     try
         _setslot_free_old!(envs.storage, GBR, lastindex(GBR), GBRₙ)

@@ -295,7 +295,7 @@ function regularize!(
         return add!(v, r_ins, -λ)
     end
     try
-        return add!(v, r_ins, -λ)
+        return _add_tensor!(v, r_ins, -λ)
     finally
         (_may_alias_conservative(v, r_ins) || _may_alias_conservative(rvec, r_ins)) ||
             _free_non_aliasing_gpu_tensor!(r_ins, v, rvec)

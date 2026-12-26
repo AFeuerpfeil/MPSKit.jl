@@ -114,11 +114,12 @@ function left_excitation_transfer_system(
         end
 
         if istrivial(exci) && isidentitylevel(H, i)
-            regularize!(start, ρ_right, ρ_left)
+            reg_alloc = _has_device_storage(start) ? allocator : DefaultAllocator()
+            regularize!(start, ρ_right, ρ_left; allocator = reg_alloc)
         end
 
         old_fi = found[i]
-        new_fi = add!(start, GBL[i])
+        new_fi = _add_tensor!(start, GBL[i], One())
         found[i] = new_fi
         _free_non_aliasing_gpu_tensor!(old_fi, new_fi, GBL[i], found)
 
@@ -214,11 +215,12 @@ function right_excitation_transfer_system(
         end
 
         if istrivial(exci) && isidentitylevel(H, i)
-            regularize!(start, ρ_left, ρ_right)
+            reg_alloc = _has_device_storage(start) ? allocator : DefaultAllocator()
+            regularize!(start, ρ_left, ρ_right; allocator = reg_alloc)
         end
 
         old_fi = found[i]
-        new_fi = add!(start, GBR[i])
+        new_fi = _add_tensor!(start, GBR[i], One())
         found[i] = new_fi
         _free_non_aliasing_gpu_tensor!(old_fi, new_fi, GBR[i], found)
 

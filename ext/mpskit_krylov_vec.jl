@@ -527,28 +527,59 @@ VectorInterface.zerovector(v::GPUKrylovVec, ::Type{S}) where {S <: Number} = GPU
 VectorInterface.zerovector!(v::GPUKrylovVec) = (zerovector!(v.tensor); v)
 VectorInterface.zerovector!!(v::GPUKrylovVec) = (zerovector!(v.tensor); v)
 
-VectorInterface.scale(v::GPUKrylovVec, α::Number) = GPUKrylovVec(scale(v.tensor, α), v.weights)
-VectorInterface.scale!(v::GPUKrylovVec, α::Number) = (scale!(v.tensor, α); v)
-VectorInterface.scale!(y::GPUKrylovVec, x::GPUKrylovVec, α::Number) = (scale!(y.tensor, x.tensor, α); y)
+function VectorInterface.scale(v::GPUKrylovVec, α::Number)
+    T = VectorInterface.promote_scale(v.tensor, α)
+    dst = similar(v.tensor, T)
+    _gpu_tensor_scale!(dst, v.tensor, α)
+    return GPUKrylovVec(dst, v.weights)
+end
+function VectorInterface.scale!(v::GPUKrylovVec, α::Number)
+    _gpu_tensor_scale!(v.tensor, v.tensor, α)
+    return v
+end
+function VectorInterface.scale!(y::GPUKrylovVec, x::GPUKrylovVec, α::Number)
+    _gpu_tensor_scale!(y.tensor, x.tensor, α)
+    return y
+end
 function VectorInterface.scale!!(v::GPUKrylovVec, α::Number)
-    t = scale!!(v.tensor, α)
-    return t === v.tensor ? v : GPUKrylovVec(t, v.weights)
+    α === One() && return v
+    T = VectorInterface.promote_scale(v.tensor, α)
+    if T <: VectorInterface.scalartype(v.tensor)
+        _gpu_tensor_scale!(v.tensor, v.tensor, α)
+        return v
+    end
+    return VectorInterface.scale(v, α)
 end
 function VectorInterface.scale!!(y::GPUKrylovVec, x::GPUKrylovVec, α::Number)
-    t = scale!!(y.tensor, x.tensor, α)
-    return t === y.tensor ? y : GPUKrylovVec(t, y.weights)
+    T = VectorInterface.promote_scale(x.tensor, α)
+    if T <: VectorInterface.scalartype(y.tensor)
+        _gpu_tensor_scale!(y.tensor, x.tensor, α)
+        return y
+    end
+    dst = similar(x.tensor, T)
+    _gpu_tensor_scale!(dst, x.tensor, α)
+    return GPUKrylovVec(dst, y.weights)
 end
 
 function VectorInterface.add(y::GPUKrylovVec, x::GPUKrylovVec, α::Number = One(), β::Number = One())
-    return GPUKrylovVec(add(y.tensor, x.tensor, α, β), y.weights)
+    TensorKit.space(y.tensor) == TensorKit.space(x.tensor) ||
+        throw(TensorKit.SpaceMismatch("$(TensorKit.space(y.tensor)) ≠ $(TensorKit.space(x.tensor))"))
+    T = VectorInterface.promote_add(y.tensor, x.tensor, α, β)
+    dst = similar(y.tensor, T)
+    _gpu_tensor_axpby!(dst, y.tensor, x.tensor, α, β)
+    return GPUKrylovVec(dst, y.weights)
 end
 function VectorInterface.add!(y::GPUKrylovVec, x::GPUKrylovVec, α::Number = One(), β::Number = One())
-    add!(y.tensor, x.tensor, α, β)
+    _gpu_tensor_axpby!(y.tensor, y.tensor, x.tensor, α, β)
     return y
 end
 function VectorInterface.add!!(y::GPUKrylovVec, x::GPUKrylovVec, α::Number = One(), β::Number = One())
-    t = add!!(y.tensor, x.tensor, α, β)
-    return t === y.tensor ? y : GPUKrylovVec(t, y.weights)
+    T = VectorInterface.promote_add(y.tensor, x.tensor, α, β)
+    if T <: VectorInterface.scalartype(y.tensor)
+        _gpu_tensor_axpby!(y.tensor, y.tensor, x.tensor, α, β)
+        return y
+    end
+    return VectorInterface.add(y, x, α, β)
 end
 
 function VectorInterface.inner(x::GPUKrylovVec, y::GPUKrylovVec)
@@ -751,28 +782,32 @@ function _gpu_vec_scale_kernel!(dst, src, α, n::Int)
     return nothing
 end
 
-function _gpu_vec_axpby_kernel!(dst, src, α, β, n::Int, ::Val{BetaMode}) where {BetaMode}
+function _gpu_vec_axpby_kernel!(dst, y, x, α, β, n::Int, ::Val{BetaMode}) where {BetaMode}
     idx = (Int(blockIdx().x) - 1) * Int(blockDim().x) + Int(threadIdx().x)
     stride = Int(gridDim().x) * Int(blockDim().x)
     @inbounds while idx <= n
-        if BetaMode == 0
-            dst[idx] = α * src[idx]
-        elseif BetaMode == 1
-            dst[idx] = dst[idx] + α * src[idx]
+        if BetaMode == 1
+            dst[idx] = y[idx] + α * x[idx]
         else
-            dst[idx] = β * dst[idx] + α * src[idx]
+            dst[idx] = β * y[idx] + α * x[idx]
         end
         idx += stride
     end
     return nothing
 end
 
-function _gpu_tensor_scale!(dst::_CuKrylovTensorMap, src::_CuKrylovTensorMap, α::Number)
+@inline function _gpu_scalar_fits(::Type{T}, α::Number)::Bool where {T <: _GPUKrylovScalar}
+    return T <: Complex || !(α isa Complex) || iszero(imag(α))
+end
+
+function _gpu_tensor_scale!(dst::TensorMap, src::TensorMap, α::Number)
     TensorKit.space(dst) == TensorKit.space(src) ||
         throw(TensorKit.SpaceMismatch("$(TensorKit.space(dst)) ≠ $(TensorKit.space(src))"))
     T = TensorKit.scalartype(dst)
-    if !(T <: _GPUKrylovScalar && TensorKit.scalartype(src) <: _GPUKrylovScalar &&
-            promote_type(T, TensorKit.scalartype(src), typeof(α)) <: T)
+    Ts = TensorKit.scalartype(src)
+    if !(dst.data isa CuVector && src.data isa CuVector &&
+            T <: _GPUKrylovScalar && Ts <: _GPUKrylovScalar &&
+            (T <: Complex || Ts <: Real) && _gpu_scalar_fits(T, α))
         return scale!(dst, src, α)
     end
     n = length(dst.data)
@@ -781,7 +816,7 @@ function _gpu_tensor_scale!(dst::_CuKrylovTensorMap, src::_CuKrylovTensorMap, α
     if iszero(α_T)
         zerovector!(dst)
         return dst
-    elseif isone(α_T)
+    elseif isone(α_T) && T === Ts
         dst === src || copyto!(dst.data, src.data)
         return dst
     end
@@ -791,37 +826,79 @@ function _gpu_tensor_scale!(dst::_CuKrylovTensorMap, src::_CuKrylovTensorMap, α
     return dst
 end
 
-function _gpu_tensor_axpby!(dst::_CuKrylovTensorMap, src::_CuKrylovTensorMap, α::Number, β::Number)
-    TensorKit.space(dst) == TensorKit.space(src) ||
-        throw(TensorKit.SpaceMismatch("$(TensorKit.space(dst)) ≠ $(TensorKit.space(src))"))
+function _gpu_tensor_axpby!(
+        dst::TensorMap, y::TensorMap, x::TensorMap, α::Number, β::Number
+    )
+    TensorKit.space(dst) == TensorKit.space(y) ||
+        throw(TensorKit.SpaceMismatch("$(TensorKit.space(dst)) ≠ $(TensorKit.space(y))"))
+    TensorKit.space(dst) == TensorKit.space(x) ||
+        throw(TensorKit.SpaceMismatch("$(TensorKit.space(dst)) ≠ $(TensorKit.space(x))"))
     T = TensorKit.scalartype(dst)
-    if !(T <: _GPUKrylovScalar && TensorKit.scalartype(src) <: _GPUKrylovScalar &&
-            promote_type(T, TensorKit.scalartype(src), typeof(α), typeof(β)) <: T)
-        return add!(dst, src, α, β)
+    Ty = TensorKit.scalartype(y)
+    Tx = TensorKit.scalartype(x)
+    if !(dst.data isa CuVector && y.data isa CuVector && x.data isa CuVector &&
+            T <: _GPUKrylovScalar && Ty <: _GPUKrylovScalar && Tx <: _GPUKrylovScalar &&
+            (T <: Complex || (Ty <: Real && Tx <: Real)) &&
+            _gpu_scalar_fits(T, α) && _gpu_scalar_fits(T, β))
+        return dst === y ? add!(dst, x, α, β) : add!(scale!(dst, y, β), x, α)
     end
     n = length(dst.data)
     n == 0 && return dst
     α_T = convert(T, α)
     β_T = convert(T, β)
     if iszero(α_T)
-        return _gpu_tensor_scale!(dst, dst, β_T)
+        return _gpu_tensor_scale!(dst, y, β_T)
+    elseif iszero(β_T)
+        return _gpu_tensor_scale!(dst, x, α_T)
     end
     threads = 256
     blocks = min(cld(n, threads), 4096)
-    if iszero(β_T)
-        CUDA.@cuda threads = threads blocks = blocks _gpu_vec_axpby_kernel!(dst.data, src.data, α_T, β_T, n, Val(0))
-    elseif isone(β_T)
-        CUDA.@cuda threads = threads blocks = blocks _gpu_vec_axpby_kernel!(dst.data, src.data, α_T, β_T, n, Val(1))
+    if isone(β_T)
+        CUDA.@cuda threads = threads blocks = blocks _gpu_vec_axpby_kernel!(dst.data, y.data, x.data, α_T, β_T, n, Val(1))
     else
-        CUDA.@cuda threads = threads blocks = blocks _gpu_vec_axpby_kernel!(dst.data, src.data, α_T, β_T, n, Val(2))
+        CUDA.@cuda threads = threads blocks = blocks _gpu_vec_axpby_kernel!(dst.data, y.data, x.data, α_T, β_T, n, Val(2))
     end
     return dst
 end
+@inline _gpu_tensor_axpby!(dst::TensorMap, src::TensorMap, α::Number, β::Number) =
+    _gpu_tensor_axpby!(dst, dst, src, α, β)
 
+const _CuKrylovBlockTensorMap = BlockTensorMap{<:_CuKrylovTensorMap}
+
+MPSKit._scale_tensor!(dst::_CuKrylovTensorMap, α::Number) =
+    _gpu_tensor_scale!(dst, dst, α)
 MPSKit._scale_tensor!(dst::_CuKrylovTensorMap, src::_CuKrylovTensorMap, α::Number) =
     _gpu_tensor_scale!(dst, src, α)
 MPSKit._add_tensor!(dst::_CuKrylovTensorMap, src::_CuKrylovTensorMap, α::Number) =
-    _gpu_tensor_axpby!(dst, src, α, One())
+    _gpu_tensor_axpby!(dst, dst, src, α, One())
+MPSKit._add_tensor!(dst::_CuKrylovTensorMap, src::_CuKrylovTensorMap, α::Number, β::Number) =
+    _gpu_tensor_axpby!(dst, dst, src, α, β)
+
+function MPSKit._scale_tensor!(dst::_CuKrylovBlockTensorMap, α::Number)
+    for b in parent(dst)
+        _gpu_tensor_scale!(b, b, α)
+    end
+    return dst
+end
+function MPSKit._scale_tensor!(dst::_CuKrylovBlockTensorMap, src::_CuKrylovBlockTensorMap, α::Number)
+    TensorKit.space(dst) == TensorKit.space(src) ||
+        throw(TensorKit.SpaceMismatch("$(TensorKit.space(dst)) ≠ $(TensorKit.space(src))"))
+    for (bd, bs) in zip(parent(dst), parent(src))
+        _gpu_tensor_scale!(bd, bs, α)
+    end
+    return dst
+end
+function MPSKit._add_tensor!(dst::_CuKrylovBlockTensorMap, src::_CuKrylovBlockTensorMap, α::Number)
+    return MPSKit._add_tensor!(dst, src, α, One())
+end
+function MPSKit._add_tensor!(dst::_CuKrylovBlockTensorMap, src::_CuKrylovBlockTensorMap, α::Number, β::Number)
+    TensorKit.space(dst) == TensorKit.space(src) ||
+        throw(TensorKit.SpaceMismatch("$(TensorKit.space(dst)) ≠ $(TensorKit.space(src))"))
+    for (bd, bs) in zip(parent(dst), parent(src))
+        _gpu_tensor_axpby!(bd, bd, bs, α, β)
+    end
+    return dst
+end
 
 function VectorInterface.scale!(ϕ::_CuKrylovQP, α::Number)
     for x in ϕ.Xs

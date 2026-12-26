@@ -1098,7 +1098,7 @@ function _effective_excitation_local_apply(
         _free_non_aliasing_gpu_tensor!(T, dst)
         return dst
     end
-    return scale!(T, inv(E))
+    return _scale_tensor!(T, inv(E))
 end
 
 function effective_excitation_renormalization_energy(H, ϕ, lenvs, renvs)

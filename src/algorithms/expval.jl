@@ -153,9 +153,9 @@ function _expval_apply_scalar_edge!(out, accs, acc_written, in_count, k::Int, c,
     else
         acc = @inbounds accs[k]
         if @inbounds acc_written[k]
-            add!(acc, T_s, c)
+            _add_tensor!(acc, T_s, c)
         else
-            isone(c) ? copy!(acc, T_s) : scale!(acc, T_s, c)
+            isone(c) ? copy!(acc, T_s) : _scale_tensor!(acc, T_s, c)
             @inbounds acc_written[k] = true
         end
     end

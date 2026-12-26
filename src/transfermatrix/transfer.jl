@@ -254,7 +254,7 @@ macro _tensor_inplace(backend, allocator, α, β, ex)
             if $(GlobalRef(MPSKit, :_iszero_scalar))($β)
                 @tensor backend = $backend allocator = $allocator $lhs = $α * $rhs
             else
-                isone($β) || scale!($y, $β)
+                isone($β) || $(GlobalRef(MPSKit, :_scale_tensor!))($y, $β)
                 @tensor backend = $backend allocator = $allocator $lhs += $α * $rhs
             end
             $y
@@ -272,7 +272,7 @@ macro _plansor_inplace(backend, allocator, α, β, ex)
             if $(GlobalRef(MPSKit, :_iszero_scalar))($β)
                 @plansor backend = $backend allocator = $allocator $lhs = $α * $rhs
             else
-                isone($β) || scale!($y, $β)
+                isone($β) || $(GlobalRef(MPSKit, :_scale_tensor!))($y, $β)
                 @plansor backend = $backend allocator = $allocator $lhs += $α * $rhs
             end
             $y
@@ -434,7 +434,7 @@ function transfer_right!(y, v, O, A, Ab, α::Number, β::Number; kwargs...)
             _free_non_aliasing_gpu_tensor!(x, y, v)
     end
 end
-_accumulate!(y, x, α, β) = _iszero_scalar(β) ? scale!(y, x, α) : add!(y, x, α, β)
+_accumulate!(y, x, α, β) = _iszero_scalar(β) ? _scale_tensor!(y, x, α) : _add_tensor!(y, x, α, β)
 
 function transfer_left!(y, v, ::Nothing, A, Ab, α::Number, β::Number; kwargs...)
     return transfer_left!(y, v, A, Ab, α, β; kwargs...)
