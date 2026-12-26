@@ -13,14 +13,99 @@ module GrassmannMPS
 using ..MPSKit
 using ..MPSKit: AbstractMPSEnvironments, InfiniteEnvironments, MultilineEnvironments, site_type, width,
     AC_projection, recalculate!, compact_environments!, release_outdated_halves!,
-    NoTimerOutput, @timeit, default_allocator, _env_scheduler
+    NoTimerOutput, @timeit, default_allocator, _env_scheduler,
+    _is_device_storage, _resolve_svd_alg, _resolve_exact_svd_alg
 using TensorOperations: AbstractBackend, DefaultBackend
 using TensorKit
+using MatrixAlgebraKit: MatrixAlgebraKit, DefaultAlgorithm, PolarViaSVD
 using OhMyThreads
+import TensorKitManifolds
 import TensorKitManifolds.Grassmann
 using TensorKitManifolds.Grassmann: GrassmannTangent, checkbase
 using VectorInterface: VectorInterface, One
 using OptimKit: OptimKit
+
+# Device-storage helpers for Grassmann manifold operations
+# --------------------------------------------------------
+# TensorKitManifolds.Grassmann._sincosSV / _lmul! iterate over diagonal entries with scalar
+# indexing (`bS[i, i]`), which throws under `CUDA.allowscalar(false)`. On device-backed tensors,
+# we perform the SVD via MPSKit's device-aware `_resolve_svd_alg` and apply diagonal cos/sin
+# scalings via `DiagonalTensorMap` broadcasts and `lmul!`/`*` (zero scalar indexing, no piracy).
+
+@inline _is_device_tensor(t::AbstractTensorMap)::Bool = _is_device_storage(TensorKit.storagetype(t))
+@inline _is_device_state(state)::Bool = _is_device_storage(TensorKit.storagetype(state))
+@inline _grassmann_scheduler(state) =
+    _is_device_state(state) ? SerialScheduler() : MPSKit.Defaults.scheduler[]
+
+function _grassmann_svd_device(Δ::GrassmannTangent)
+    U = Base.getfield(Δ, :U)
+    S = Base.getfield(Δ, :S)
+    V = Base.getfield(Δ, :V)
+    if U === nothing || S === nothing || V === nothing
+        svd_alg = _resolve_svd_alg(DefaultAlgorithm(), Δ.Z)
+        U, S, V = svd_compact(Δ.Z; alg = svd_alg)
+        Base.setfield!(Δ, :U, U)
+        Base.setfield!(Δ, :S, S)
+        Base.setfield!(Δ, :V, V)
+    end
+    return U, S, V
+end
+
+# Broadcast sin(α * S) and cos(α * S) on device without scalar indexing.
+function _sincos_diag_device(α::Real, S::DiagonalTensorMap)
+    αT = convert(eltype(S.data), α)
+    s_data = sin.(αT .* S.data)
+    c_data = cos.(αT .* S.data)
+    return DiagonalTensorMap(s_data, S.domain), DiagonalTensorMap(c_data, S.domain)
+end
+
+function _sincosSV_device(α::Real, S::DiagonalTensorMap, V::AbstractTensorMap)
+    sS, cS = _sincos_diag_device(α, S)
+    return sS * V, cS * V
+end
+
+function _grassmann_project_isometric_device!(W::AbstractTensorMap)
+    svd_alg = _resolve_exact_svd_alg(DefaultAlgorithm(), W)
+    return project_isometric!(W, PolarViaSVD(svd_alg))
+end
+
+function _grassmann_retract_device(W::AbstractTensorMap, Δ::GrassmannTangent, α::Real)
+    W == Grassmann.base(Δ) || throw(ArgumentError("not a valid tangent vector at base point"))
+    U, S, V = _grassmann_svd_device(Δ)
+    WVd = W * V'
+    sSV, cSV = _sincosSV_device(α, S, V)
+    W′ = _grassmann_project_isometric_device!(WVd * cSV + U * sSV)
+    sSSV = lmul!(S, sSV)
+    cSSV = lmul!(S, cSV)
+    Z′ = TensorKitManifolds.projectcomplement!(-WVd * sSSV + U * cSSV, W′)
+    return W′, GrassmannTangent(W′, Z′)
+end
+
+function _grassmann_transport_device!(
+        Θ::GrassmannTangent, W::AbstractTensorMap, Δ::GrassmannTangent, α::Real, W′::AbstractTensorMap
+    )
+    W == checkbase(Δ, Θ) || throw(ArgumentError("not a valid tangent vector at base point"))
+    U, S, V = _grassmann_svd_device(Δ)
+    WVd = W * V'
+    UdΘ = U' * Θ.Z
+    sSUdθ, cSUdθ = _sincosSV_device(α, S, UdΘ)
+    cSm1UdΘ = axpy!(-1, UdΘ, cSUdθ)
+    Z′ = axpy!(true, U * cSm1UdΘ - WVd * sSUdθ, Θ.Z)
+    Z′ = TensorKitManifolds.projectcomplement!(Z′, W′)
+    return GrassmannTangent(W′, Z′)
+end
+
+@inline function _grassmann_retract_site(W::AbstractTensorMap, Δ::GrassmannTangent, α::Real)
+    return _is_device_tensor(W) ? _grassmann_retract_device(W, Δ, α) : Grassmann.retract(W, Δ, α)
+end
+
+@inline function _grassmann_transport_site!(
+        Θ::GrassmannTangent, W::AbstractTensorMap, Δ::GrassmannTangent, α::Real, W′::AbstractTensorMap
+    )
+    return _is_device_tensor(W) ?
+        _grassmann_transport_device!(Θ, W, Δ, α, W′) :
+        Grassmann.transport!(Θ, W, Δ, α, W′)
+end
 
 # utility
 # -------
@@ -80,7 +165,7 @@ matrix.
 function precondition(state, g)
     g′ = similar(g)
     rtolmin = eps(real(scalartype(state)))^(3 / 4)
-    tforeach(keys(g); scheduler = MPSKit.Defaults.scheduler[]) do i
+    tforeach(keys(g); scheduler = _grassmann_scheduler(state)) do i
         rtol = max(rtolmin, norm(g[i]))
         g′[i] = rmul_rho_inv_regularized(g[i], state.C[i]; rtol)
         return nothing
@@ -96,7 +181,7 @@ Retract a state a distance `α` along a direction `g`, obtaining a new state and
 function retract(state::FiniteMPS, g, α::Real)
     state′ = copy(state)
     h = map(eachindex(state)) do i
-        AL′, ξ = Grassmann.retract(state.AL[i], g[i], α)
+        AL′, ξ = _grassmann_retract_site(state.AL[i], g[i], α)
         state′.AC[i] = (AL′, state.C[i])
         return ξ
     end
@@ -106,8 +191,8 @@ end
 function retract(state::InfiniteMPS, g, α::Real)
     AL′ = similar(state.AL)
     g′ = similar(g)
-    tforeach(eachindex(state); scheduler = MPSKit.Defaults.scheduler[]) do i
-        AL′[i], g′[i] = Grassmann.retract(state.AL[i], g[i], α)
+    tforeach(eachindex(state); scheduler = _grassmann_scheduler(state)) do i
+        AL′[i], g′[i] = _grassmann_retract_site(state.AL[i], g[i], α)
         return nothing
     end
     state′ = InfiniteMPS(AL′, state.C[end])
@@ -116,8 +201,8 @@ end
 function retract(state::MultilineMPS, g, α::Real)
     AL′ = similar(state.AL)
     g′ = similar(g)
-    tforeach(keys(g); scheduler = MPSKit.Defaults.scheduler[]) do i
-        AL′[i], g′[i] = Grassmann.retract(state.AL[i], g[i], α)
+    tforeach(keys(g); scheduler = _grassmann_scheduler(state)) do i
+        AL′[i], g′[i] = _grassmann_retract_site(state.AL[i], g[i], α)
         return nothing
     end
     state′ = MultilineMPS(AL′, state.C[:, end])
@@ -130,8 +215,8 @@ end
 In-place transport of a tangent vector `g` at a point `state`, to a new point `state′`.
 """
 function transport!(h, state, g, α::Real, state′)
-    tforeach(keys(g); scheduler = MPSKit.Defaults.scheduler[]) do i
-        h[i] = Grassmann.transport!(h[i], state.AL[i], g[i], α, state′.AL[i])
+    tforeach(keys(g); scheduler = _grassmann_scheduler(state)) do i
+        h[i] = _grassmann_transport_site!(h[i], state.AL[i], g[i], α, state′.AL[i])
         return nothing
     end
     return h
@@ -267,13 +352,21 @@ explicit matrix `U * inv(S² + δ²) * U'` is no longer numerically positive def
 the preconditioned gradient need not be a descent direction.
 """
 function rmul_rho_inv_regularized(Δ::GrassmannTangent, C; rtol = eps(real(scalartype(C)))^(3 / 4))
-    U, S, _ = svd_compact(C)
+    U, S, _ = _is_device_tensor(C) ?
+        svd_compact(C; alg = _resolve_svd_alg(DefaultAlgorithm(), C)) :
+        svd_compact(C)
     # the diagonal scaling has to happen before mixing back with U' to preserve definiteness
     Z′ = (Δ.Z * U) * pinv_tikhonov!!(S; rtol)
     return GrassmannTangent(Δ.W, Z′ * U')
 end
 
 function pinv_tikhonov!!(S::DiagonalTensorMap{<:Real}; rtol = zero(scalartype(S)))
+    if _is_device_tensor(S)
+        smax = isempty(S.data) ? zero(scalartype(S)) : maximum(S.data)
+        δ² = (rtol * smax)^2
+        S.data .= inv.(S.data .^ 2 .+ δ²)
+        return S
+    end
     smax = zero(scalartype(S))
     TensorKit._foreachblock(S) do _, (b,)
         isempty(b.diag) || (smax = max(smax, maximum(b.diag)))
