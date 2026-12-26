@@ -96,7 +96,7 @@ end
     # Warmup compilation before measuring
     let ψw = adapt(CuArray{T}, ψ_cpu),
         ew = environments(ψw, H, ψw; storage = MemoryStorage())
-        ψw_b, ew_b = changebonds(ψw, H, alg, ew)
+        ψw_b, ew_b = changebonds(ψw, H, alg, ew; envs_policy = :build)
         release_environments!(ew_b)
         release_environments!(ew)
         ew2 = environments(ψw, H, ψw; storage = MemoryStorage())
@@ -123,7 +123,7 @@ end
     _settle_gpu!()
     base_b = Int64(CUDA.used_memory())
     _reset_pool_high_water!()
-    ψ_b_out, envs_b_out = changebonds(ψ_b, H, alg, envs_b_in)
+    ψ_b_out, envs_b_out = changebonds(ψ_b, H, alg, envs_b_in; envs_policy = :build)
     peak_build = _read_pool_high_water()
     E_new = _m12_env_bytes(envs_b_out)
     @test dim(left_virtualspace(ψ_b_out, 1)) == χ + add_χ
@@ -197,7 +197,7 @@ end
             RandExpand(; trunc = truncrank(2)),
             OptimalExpand(; trunc = truncrank(2)) & SvdCut(; trunc = truncrank(6)),
         )
-        ψ_b, envs_b = changebonds(ψ₀, H, alg, envs₀)
+        ψ_b, envs_b = changebonds(ψ₀, H, alg, envs₀; envs_policy = :build)
         @test real(sum(expectation_value(ψ₀, H, envs₀))) ≈ E₀ rtol = 1.0e-4
         @test real(sum(expectation_value(ψ_b, H, envs_b))) ≈
             real(sum(expectation_value(ψ_b, H))) rtol = 1.0e-4
@@ -219,7 +219,7 @@ end
             (SVD3SExpand(; add_rank = 2, oversampling = 1, noisefactor = 1.0e-4), NamedTuple()),
             (SketchedExpand(; trunc = truncrank(2)), (; style = :three_s, noisefactor = 1.0e-4)),
         )
-        ψ_b, envs_b = changebonds(ψ₀, H, alg, envs₀; kw...)
+        ψ_b, envs_b = changebonds(ψ₀, H, alg, envs₀; envs_policy = :build, kw...)
         @test real(sum(expectation_value(ψ₀, H, envs₀))) ≈ E₀ rtol = 1.0e-4
         for i in 1:2
             @test adapt(Array, envs₀.GLs[i]) ≈ gl_ref[i] rtol = 1.0e-5
@@ -245,5 +245,17 @@ end
     @test real(sum(expectation_value(ψ_hi, H, envs_h))) ≈
         real(sum(expectation_value(ψ_hi, H))) rtol = 1.0e-4
     release_environments!(envs_h)
+    _settle_gpu!()
+
+    # E6 default on GPU: 4-arg changebonds defaults to :reuse_inplace (single env set)
+    ψ_d = copy(ψ₀)
+    envs_d = environments(ψ_d, H, ψ_d; storage = MemoryStorage())
+    @test MPSKit._default_envs_policy(ψ_d, envs_d) === :reuse_inplace
+    ψ_d_out, envs_d_out = changebonds(ψ_d, H, OptimalExpand(; trunc = truncrank(2)), envs_d)
+    @test envs_d_out === envs_d
+    @test MPSKit.issamespace(envs_d_out, ψ_d_out, H, ψ_d_out)
+    @test real(sum(expectation_value(ψ_d_out, H, envs_d_out))) ≈
+        real(sum(expectation_value(ψ_d_out, H))) rtol = 1.0e-4
+    release_environments!(envs_d_out)
     _settle_gpu!()
 end

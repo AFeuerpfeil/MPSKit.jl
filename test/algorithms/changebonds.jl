@@ -987,4 +987,50 @@ struct _M12BoomBackend <: MPSKit.AbstractBackend end
         changebonds!(copy(ψ₀), H, alg, envs_empty; envs_policy = :none)
         @test_throws Union{ArgumentError, DivideError} leftenv(envs_empty, 1, ψ₀)
     end
+
+    @testset "E6 _default_envs_policy and MPSKIT_AUTO_RECLAIM" begin
+        struct _E6FakeDevStorage end
+        struct _E6FakeDevState end
+        TensorKit.storagetype(::_E6FakeDevState) = _E6FakeDevStorage
+        MPSKit._is_device_storage(::Type{_E6FakeDevStorage}) = true
+
+        H = repeat(transverse_field_ising(; g = 1.5), 2)
+        ψ₀ = InfiniteMPS(fill(ℂ^2, 2), fill(ℂ^4, 2))
+        envs_mem = environments(ψ₀, H, ψ₀; storage = MPSKit.MemoryStorage())
+        envs_disk = environments(ψ₀, H, ψ₀; storage = MPSKit.DiskStorage())
+        envs_host = environments(ψ₀, H, ψ₀; storage = MPSKit.HostEnvStorage(MPSKit.MemoryStorage()))
+        H_lc = MPSKit.LinearCombination((H,), (1.0,))
+        envs_lc = MPSKit.LazyLincoCache(H_lc, (envs_mem,))
+        E₀ = sum(expectation_value(ψ₀, H, envs_mem))
+
+        # CPU default stays :build and keeps caller envs intact with valid returned envs
+        @test MPSKit._default_envs_policy(ψ₀, envs_mem) === :build
+        ψ_def, envs_def = changebonds(ψ₀, H, OptimalExpand(; trunc = truncrank(2)), envs_mem)
+        @test envs_def !== envs_mem
+        @test MPSKit.issamespace(envs_def, ψ_def, H, ψ_def)
+        @test MPSKit.issamespace(envs_mem, ψ₀, H, ψ₀)
+        @test sum(expectation_value(ψ₀, H, envs_mem)) ≈ E₀ atol = 1.0e-12
+
+        # Device-backed default is :reuse_inplace (except nothing / LazyLincoCache -> :build)
+        fake = _E6FakeDevState()
+        @test MPSKit._default_envs_policy(fake, envs_mem) === :reuse_inplace
+        @test MPSKit._default_envs_policy(fake, envs_disk) === :reuse_inplace
+        @test MPSKit._default_envs_policy(fake, envs_host) === :reuse_inplace
+        @test MPSKit._default_envs_policy(fake, nothing) === :build
+        @test MPSKit._default_envs_policy(fake, envs_lc) === :build
+
+        # MPSKIT_AUTO_RECLAIM parsing
+        withenv("MPSKIT_AUTO_RECLAIM" => nothing) do
+            @test MPSKit._auto_reclaim_mode() === :auto
+        end
+        withenv("MPSKIT_AUTO_RECLAIM" => "auto") do
+            @test MPSKit._auto_reclaim_mode() === :auto
+        end
+        withenv("MPSKIT_AUTO_RECLAIM" => "off") do
+            @test MPSKit._auto_reclaim_mode() === :off
+        end
+        withenv("MPSKIT_AUTO_RECLAIM" => "bogus") do
+            @test_throws ArgumentError MPSKit._auto_reclaim_mode()
+        end
+    end
 end

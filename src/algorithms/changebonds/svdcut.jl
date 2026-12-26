@@ -197,7 +197,10 @@ function changebonds(ψ::AbstractFiniteMPS, H, alg::SvdCut, envs = nothing)
     newψ = changebonds(ψ, alg)
     return newψ, environments(newψ, H, newψ; storage = environment_storage(envs))
 end
-function changebonds(ψ, H, alg::SvdCut, envs = nothing; envs_policy::Symbol = :build)
+function changebonds(
+        ψ, H, alg::SvdCut, envs = nothing;
+        envs_policy::Symbol = _default_envs_policy(ψ, envs)
+    )
     _validate_envs_policy(envs_policy)
     newψ = changebonds(ψ, alg)
     return newψ, _finish_changebonds_envs(

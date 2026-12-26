@@ -264,7 +264,7 @@ end
 
 function changebonds(
         ψ::InfiniteMPS, H::InfiniteMPOHamiltonian, alg::SVD3SExpand, envs;
-        envs_policy::Symbol = :build
+        envs_policy::Symbol = _default_envs_policy(ψ, envs)
     )
     _validate_envs_policy(envs_policy)
     if envs_policy === :reuse_inplace

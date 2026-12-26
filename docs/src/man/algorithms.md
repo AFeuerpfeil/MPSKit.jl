@@ -370,15 +370,21 @@ state.
 changebonds
 ```
 
-For infinite and multiline states on a GPU, prefer the in-place `changebonds!` (default
-`envs_policy = :reuse_inplace`), which releases the old-bond-dimension environments before
-rebuilding the new ones, or pass `envs_policy = :none` to skip the trailing rebuild when the
-caller immediately recomputes environments (e.g. `find_groundstate(ψ, H, VUMPS())` without
-passing `envs`, or calling `recalculate!(envs, ψ, H, ψ)` first). The non-mutating 4-argument
-`changebonds` keeps the caller's `envs` intact (`envs_policy = :build`), which requires holding
-both the old and new environments simultaneously (and copies input environment slot tensors for
-two-pass methods [`SVD3SExpand`](@ref) and infinite [`SketchedExpand`](@ref) to preserve caller
-isolation) unless `:reuse_inplace` or `:none` is passed.
+For infinite and multiline states on a GPU (device-backed storage), 4-argument
+`changebonds(ψ, H, alg, envs)` now defaults to `envs_policy = :reuse_inplace` (except for
+`LazyLincoCache`, which stays `:build`) so only one environment set is resident at a time: the
+passed `envs` is recycled in place for `ψ′` (no longer valid for the old `ψ`). CPU storage keeps
+`envs_policy = :build` (leaving caller `envs` untouched). Pass `envs_policy = :build` explicitly
+on GPU to preserve the old environments, or `envs_policy = :none` to skip the trailing rebuild
+when the caller immediately recomputes environments (e.g. `find_groundstate(ψ, H, VUMPS())` without
+passing `envs`, or calling `recalculate!(envs, ψ, H, ψ)` first).
+
+At the end of device-backed `changebonds`/`changebonds!` calls, lightweight cache/pool
+reclamation (`reclaim_gpu_caches!()` + `CUDA.reclaim()`, no full GC) runs automatically unless
+`MPSKIT_AUTO_RECLAIM=off` is set. Between heavy bond-dimension (`χ`) rounds, you can also call
+`MPSKit.reclaim_device_memory!()` (which adds full GC and optional host cache clearing) after
+dropping old states and environments and calling `MPSKit.release!` on any held
+`GraphCapturedOperator` or `LazyGraphCapturedOperator` wrappers.
 
 All of these are controlled by a `trunc`, and the weight they discard is measured the same way as the `truncation_errors` of an [`AlgorithmInfo`](@ref).
 `changebonds` does not report it, since every algorithm has its own interpretation of the discarded singular values.
@@ -478,7 +484,7 @@ The policy is controlled by:
 - Environment variable `MPSKIT_PREPARE=auto|never|always` (takes precedence over
   `Defaults.prepare[]`).
 - Memory budget environment variables: `MPSKIT_PREPARE_VRAM_FRACTION` (GPU, default `0.25`) and
-  `MPSKIT_PREPARE_RAM_FRACTION` (CPU, default `Inf`). Set to `0` to always skip preparing the
+  `MPSKIT_PREPARE_RAM_FRACTION` (CPU, default `0.25`). Set to `0` to always skip preparing the
   continuing bulk environment, or `Inf` to ignore the budget.
 - Per-algorithm keyword/field `prepare = Defaults.prepare_mode()` on `VUMPS`, `IDMRG`, `IDMRG2`,
   `DMRG`, `DMRG2`, `TDVP`, `TDVP2`, and `VUMPSSvdCut`:

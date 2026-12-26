@@ -366,10 +366,10 @@ end
 
 # Device-aware / RAM-aware policy for skipping `prepare_operator!!` when the prepared environment
 # would exceed a fraction of free device VRAM (`ENV["MPSKIT_PREPARE_VRAM_FRACTION"]`, default `0.25`)
-# or free CPU RAM (`ENV["MPSKIT_PREPARE_RAM_FRACTION"]`, default `Inf` = always prepare on CPU).
+# or free CPU RAM (`ENV["MPSKIT_PREPARE_RAM_FRACTION"]`, default `0.25`).
 # Set the fraction to `0` to always skip preparing the bulk environment, or `>= 1` / `Inf` to always prepare.
 const _DEFAULT_PREPARE_VRAM_FRACTION = 0.25
-const _DEFAULT_PREPARE_RAM_FRACTION = Inf
+const _DEFAULT_PREPARE_RAM_FRACTION = 0.25
 
 @inline _device_free_vram_bytes(::Type) = nothing
 

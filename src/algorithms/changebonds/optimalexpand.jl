@@ -150,7 +150,7 @@ function changebonds(
 end
 function changebonds(
         ψ::InfiniteMPS, operator::InfiniteMPO, alg::OptimalExpand, envs;
-        envs_policy::Symbol = :build
+        envs_policy::Symbol = _default_envs_policy(ψ, envs)
     )
     ψ′, envs′ = changebonds(
         convert(MultilineMPS, ψ), convert(MultilineMPO, operator), alg, Multiline([envs]);
@@ -198,8 +198,9 @@ function changebonds(
 end
 function changebonds(
         ψ::InfiniteMPS, H::InfiniteMPOHamiltonian, alg::OptimalExpand, envs;
-        envs_policy::Symbol = :build
+        envs_policy::Symbol = _default_envs_policy(ψ, envs)
     )
+    _validate_envs_policy(envs_policy)
     return _optimal_expand_infinite!(
         copy(ψ), H, alg, envs, envs_policy; invalidate_on_none = false
     )
@@ -242,8 +243,9 @@ function changebonds(
 end
 function changebonds(
         ψ::InfiniteMultilineMPS, H, alg::OptimalExpand, envs;
-        envs_policy::Symbol = :build
+        envs_policy::Symbol = _default_envs_policy(ψ, envs)
     )
+    _validate_envs_policy(envs_policy)
     return _optimal_expand_infinite!(
         copy(ψ), H, alg, envs, envs_policy; invalidate_on_none = false
     )

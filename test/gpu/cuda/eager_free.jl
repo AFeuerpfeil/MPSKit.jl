@@ -276,7 +276,9 @@ end
         ψ_exp_cpu, envs_exp_cpu = changebonds(ψ_cpu, H_cpu, OptimalExpand(; trunc = truncrank(4)), envs_cpu)
         e_exp_cpu = real(expectation_value(ψ_exp_cpu, H_cpu, envs_exp_cpu))
 
-        ψ_exp_gpu, envs_exp_gpu = changebonds(ψ, H, OptimalExpand(; trunc = truncrank(4)), envs_gpu)
+        ψ_exp_gpu, envs_exp_gpu = changebonds(
+            ψ, H, OptimalExpand(; trunc = truncrank(4)), envs_gpu; envs_policy = :build
+        )
         e_exp_gpu = real(expectation_value(ψ_exp_gpu, H, envs_exp_gpu))
         @test isapprox(e_exp_gpu, e_exp_cpu; rtol = 1.0f-3, atol = 1.0f-3)
         @test isapprox(norm(ψ), ψ_norm_before; rtol = 1.0f-5)

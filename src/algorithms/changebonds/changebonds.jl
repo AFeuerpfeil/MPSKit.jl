@@ -5,23 +5,29 @@
 
 Change the bond dimension of `ψ` using the algorithm `alg`, and return the new `ψ` and the new `envs`.
 For `InfiniteMPS` and `MultilineMPS`, `changebonds` with an explicit `envs` leaves both `ψ` and
-`envs` unmodified (with the default `envs_policy = :build`). Because keeping the caller's `envs`
-alive forces the old and new environments to be resident simultaneously during the rebuild,
-**GPU users should prefer `changebonds!`** (or pass `envs_policy = :reuse_inplace` / `:none`),
-which releases the old environments before allocating the new ones.
+`envs` unmodified on CPU (default `envs_policy = :build`). On **device-backed states** (e.g. CUDA),
+4-argument `changebonds` defaults to `envs_policy = :reuse_inplace` (except for `LazyLincoCache`,
+which stays `:build`) so only one environment set is resident at a time: the passed `envs` is
+**recycled in place for `ψ′`** and is no longer valid for the old state `ψ` (pass
+`envs_policy = :build` explicitly if you must preserve the old environments). At the end of
+device-backed `changebonds`/`changebonds!` calls, lightweight cache/pool reclamation
+(`reclaim_gpu_caches!()` + `CUDA.reclaim()`, no full GC) runs automatically unless
+`MPSKIT_AUTO_RECLAIM=off` is set.
 
 `changebonds!` modifies both the provided state and environments in place where supported.
 For `FiniteMPS`, `changebonds` also modifies the provided environments.
 
 # Environment policy (`envs_policy`, infinite / multiline states)
 
-* `:build` (default for 4-arg `changebonds`): leave the caller's `envs` untouched and construct
-  a fresh environment object for `ψ′` in `environment_storage(envs)`. Any refetchable
-  `HostEnvStorage` device caches on the caller's `envs` are cleared first.
-* `:reuse_inplace` (default for `changebonds!`, and used internally by 3-arg `changebonds` when
-  no `envs` is supplied): release the old environment buffers via `MPSKit.release_environments!`
-  and recalculate `envs` in place for `ψ′`, avoiding double environment residency. The passed
-  `envs` is invalidated for the old state `ψ`.
+* `:build` (default for 4-arg `changebonds` on CPU and for `LazyLincoCache`): leave the caller's
+  `envs` untouched and construct a fresh environment object for `ψ′` in `environment_storage(envs)`.
+  Any refetchable `HostEnvStorage` device caches on the caller's `envs` are cleared first.
+* `:reuse_inplace` (default for `changebonds!`, default for 4-arg `changebonds` on device-backed
+  states with supported containers, and used internally by 3-arg `changebonds` when no `envs` is
+  supplied): release the old environment buffers via `MPSKit.release_environments!` and recalculate
+  `envs` in place for `ψ′`, avoiding double environment residency. When passed to (or defaulted by)
+  4-argument `changebonds`, `envs_policy = :reuse_inplace` **recycles and mutates `envs` in place**
+  (invalidating it for the old state `ψ`).
 * `:none`: skip the trailing environment rebuild altogether. For `changebonds!`, the passed
   `envs` is released (emptied) and returned; for `changebonds`, the caller's `envs` is left
   untouched and a fresh empty environment container of the same type and storage is returned
@@ -106,6 +112,31 @@ const _ENVS_POLICIES = (:build, :reuse_inplace, :none)
         "Unknown `envs_policy` $(repr(policy)); expected one of :build, :reuse_inplace, or :none."
     ))
     return policy
+end
+
+@inline function _supports_reuse_inplace(envs)::Bool
+    return !isnothing(envs) && !(envs isa LazyLincoCache)
+end
+
+"""
+    _default_envs_policy(ψ, envs) -> Symbol
+
+Return the default `envs_policy` for 4-argument `changebonds(ψ, H, alg, envs)`:
+`:build` on CPU storage (preserving caller's `envs`), and `:reuse_inplace` on device-backed
+storage when `envs` supports in-place reuse (falling back to `:build` for `nothing` or
+`LazyLincoCache`).
+"""
+@inline function _default_envs_policy(ψ, envs)::Symbol
+    if _is_device_storage(TensorKit.storagetype(ψ)) && _supports_reuse_inplace(envs)
+        @debug(
+            "`changebonds(ψ, H, alg, envs)` defaulting to `envs_policy = :reuse_inplace` on " *
+            "device-backed storage (single environment residency; passed `envs` are recycled for " *
+            "`ψ′`). Pass `envs_policy = :build` to preserve the old `envs`.",
+            _group = :mpskit_changebonds
+        )
+        return :reuse_inplace
+    end
+    return :build
 end
 
 # GPU eager-free helpers delegating all alias and freed-buffer checks to the canonical
@@ -264,19 +295,20 @@ function _finish_changebonds_envs(
         backend = nothing, invalidate_on_none::Bool = false
     )
     _validate_envs_policy(envs_policy)
-    if envs_policy === :none
-        isnothing(envs) && return nothing
-        if invalidate_on_none
+    out_envs = if envs_policy === :none
+        if isnothing(envs)
+            nothing
+        elseif invalidate_on_none
             _release_changebonds_envs!(envs)
-            return envs
+            envs
         else
             _clear_env_dev_caches!(envs)
-            return _empty_envs_like(envs)
+            _empty_envs_like(envs)
         end
     elseif envs_policy === :reuse_inplace && !isnothing(envs)
         _check_reuse_inplace_supported(envs)
         _release_changebonds_envs!(envs)
-        return try
+        try
             isnothing(backend) ?
                 recalculate!(envs, newψ, H, newψ, DefaultAlgorithm()) :
                 recalculate!(envs, newψ, H, newψ, DefaultAlgorithm(); backend)
@@ -287,10 +319,12 @@ function _finish_changebonds_envs(
     else
         isnothing(envs) || _clear_env_dev_caches!(envs)
         storage = environment_storage(envs)
-        return isnothing(backend) ?
+        isnothing(backend) ?
             environments(newψ, H, newψ; storage) :
             environments(newψ, H, newψ; backend, storage)
     end
+    _maybe_auto_reclaim!(newψ)
+    return out_envs
 end
 
 # Query whether `alg` inspects the passed `envs` (used by `UnionAlg` to skip intermediate

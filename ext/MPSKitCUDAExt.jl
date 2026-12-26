@@ -240,6 +240,20 @@ function reclaim_gpu_caches!(; include_pinned::Bool = false)::Nothing
     return nothing
 end
 
+@inline function _is_cuda_stream_capturing()::Bool
+    CUDA.functional() || return false
+    st = CUDA.stream()
+    CUDA.CUDACore.is_capturing(st) && return true
+    ds = CUDA.default_stream()
+    return st != ds && CUDA.CUDACore.is_capturing(ds)
+end
+
+function _cuda_reclaim_pool!()::Nothing
+    CUDA.functional() || return nothing
+    CUDA.reclaim()
+    return nothing
+end
+
 const _ALLOC_PAIR_POOL_MAX_PER_KEY = 4
 const _ALLOC_PAIR_POOL_MAX_TOTAL = 16
 const _EXCI_ALLOC_POOL = Dict{Tuple{UInt, DataType}, Vector{Tuple{Any, Any}}}()

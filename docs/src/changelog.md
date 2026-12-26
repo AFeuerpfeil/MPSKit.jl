@@ -23,7 +23,7 @@ When releasing a new version, move the "Unreleased" changes to a new version sec
 
 - Operator-preparation opt-out via `MPSKit.Defaults.prepare` (`Ref{Symbol}(:auto)`),
   `Defaults.prepare_mode()`, `Defaults.set_prepare!`, env vars `MPSKIT_PREPARE=auto|never|always`
-  and `MPSKIT_PREPARE_RAM_FRACTION` (default `Inf`, mirroring `MPSKIT_PREPARE_VRAM_FRACTION`), and
+  and `MPSKIT_PREPARE_RAM_FRACTION` (default `0.25`, mirroring `MPSKIT_PREPARE_VRAM_FRACTION`), and
   a `prepare` keyword/field on `VUMPS`, `IDMRG`, `IDMRG2`, `DMRG`, `DMRG2`, `TDVP`, `TDVP2`, and
   `VUMPSSvdCut` (plus `Symbol` support on `C_hamiltonian`/`AC_hamiltonian`/`AC2_hamiltonian` and
   `calc_galerkin`). `:auto` preserves the existing behavior bit-identically; `:never` disables
@@ -105,8 +105,30 @@ When releasing a new version, move the "Unreleased" changes to a new version sec
   temporaries), plus `release_outdated_halves!` calls inside finite `OptimalExpand` and
   `SketchedExpand` `changebonds!` sweeps.
 
+- `MPSKit.reclaim_device_memory!(; include_pinned = false, gc = true, clear_host_caches = false)`
+  (`@compat public`): full between-round cleanup helper (optional `GC.gc(true)`/`GC.gc(false)`,
+  `reclaim_gpu_caches!`, optional `TensorKit.empty_globalcaches!()`, and `CUDA.reclaim()` via
+  `MPSKitCUDAExt`, skipped during active CUDA stream capture).
+- `MPSKit.fixedpoint` now accepts `DynamicTol` and `AdaptiveKrylov` wrappers (both 4-arg and
+  5-arg `BufferAllocator` scratch variants), lowering them via `adapt_solver(alg)` (`tol_min`
+  without iteration context; cold-start dims for `AdaptiveKrylov`), and throws an informative
+  `ArgumentError` for unsupported `alg` types.
+
 ### Changed
 
+- **Active-by-default GPU memory improvements**:
+  - 4-argument `changebonds(ψ, H, alg, envs)` now defaults `envs_policy` to `:reuse_inplace` on
+    device-backed states (recycling and mutating the passed `envs` for `ψ′` to keep only one
+    environment set resident; falls back to `:build` for `nothing` or `LazyLincoCache`). CPU
+    storage remains `:build` (non-mutating). Pass `envs_policy = :build` explicitly on GPU to
+    preserve the old environments.
+  - Lightweight GPU cache and pool reclamation (`reclaim_gpu_caches!()` + `CUDA.reclaim()`, no
+    full GC) now runs automatically at the end of device-backed `changebonds`/`changebonds!`
+    rounds, gated by `MPSKIT_AUTO_RECLAIM=auto|off` (default `auto`; skipped during active stream
+    capture).
+  - Default `MPSKIT_PREPARE_RAM_FRACTION` changed from `Inf` to `0.25` (matching
+    `MPSKIT_PREPARE_VRAM_FRACTION`), skipping CPU bulk operator preparation when it would exceed
+    25% of free RAM.
 - `environments` now constructs its environments in `MPSKit.DiskStorage` by default (a new one for every
   environments object) wherever that is supported (Julia 1.11 or later on Unix), and in `MemoryStorage`
   elsewhere. Switch back with `MPSKit.Defaults.set_environment_storage!(:memory)`, the environment variable

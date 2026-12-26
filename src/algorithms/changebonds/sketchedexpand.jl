@@ -494,7 +494,7 @@ end
 
 function changebonds(
         ψ::InfiniteMPS, H::InfiniteMPOHamiltonian, alg::SketchedExpand, envs;
-        envs_policy::Symbol = :build, kwargs...
+        envs_policy::Symbol = _default_envs_policy(ψ, envs), kwargs...
     )
     _validate_envs_policy(envs_policy)
     if envs_policy === :reuse_inplace

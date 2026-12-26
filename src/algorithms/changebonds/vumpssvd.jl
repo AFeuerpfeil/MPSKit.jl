@@ -228,7 +228,7 @@ end
 
 function changebonds(
         state::InfiniteMPS, H, alg::VUMPSSvdCut, envs;
-        envs_policy::Symbol = :build
+        envs_policy::Symbol = _default_envs_policy(state, envs)
     )
     _validate_envs_policy(envs_policy)
     mutate_envs_inplace = (envs_policy === :reuse_inplace)

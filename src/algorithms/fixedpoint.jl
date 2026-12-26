@@ -13,7 +13,9 @@ Compute the fixed point of a given linear operator `A` with initial guess `x₀`
 The dominant eigenvector is assumed to be unique.
 
 When supplying `alg` explicitly, pass a concrete `KrylovKit.Lanczos` or `KrylovKit.Arnoldi`
-instance (`DynamicTol` / `AdaptiveKrylov` wrappers must be lowered with `adapt_solver` first).
+instance, or a `DynamicTol` / `AdaptiveKrylov` wrapper (which is lowered via
+`adapt_solver(alg)`; without iteration context `DynamicTol` lowers to `tol_min` and
+`AdaptiveKrylov` uses cold-start dimensions `krylovdim_min`/`iter_min` and `tol_min`).
 """
 function _fixedpoint(A, x₀, which::Symbol, alg::Lanczos)
     vals, vecs, info = eigsolve(A, x₀, 1, which, alg)
@@ -29,6 +31,18 @@ function fixedpoint(A, x₀, which::Symbol, alg::Union{Lanczos, Arnoldi})
     return _with_krylov_context(A, x₀, alg) do op, x
         _fixedpoint(op, x, which, alg)
     end
+end
+function fixedpoint(A, x₀, which::Symbol, alg::Union{DynamicTol, AdaptiveKrylov})
+    return fixedpoint(A, x₀, which, adapt_solver(alg))
+end
+function fixedpoint(A, x₀, which::Symbol, alg)
+    throw(
+        ArgumentError(
+            "Unsupported eigensolver `alg` of type $(typeof(alg)) for `fixedpoint`. " *
+            "Expected `KrylovKit.Lanczos`, `KrylovKit.Arnoldi`, `MPSKit.DynamicTol`, " *
+            "or `MPSKit.AdaptiveKrylov` (or lower custom solver wrappers with `adapt_solver(alg)` first)."
+        )
+    )
 end
 
 # Scratch-backed local solves
@@ -103,6 +117,11 @@ function fixedpoint(A, x₀, which::Symbol, alg::Union{Lanczos, Arnoldi}, scratc
     return _with_krylov_context(A, x₀, alg; scratch) do op, x
         _fixedpoint(op, x, which, alg)
     end
+end
+function fixedpoint(
+        A, x₀, which::Symbol, alg::Union{DynamicTol, AdaptiveKrylov}, scratch::BufferAllocator
+    )
+    return fixedpoint(A, x₀, which, adapt_solver(alg), scratch)
 end
 
 """

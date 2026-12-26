@@ -37,7 +37,7 @@ function changebonds(state, H, alg::UnionAlg, envs = algorithm_environments(stat
 end
 function changebonds(
         state::Union{InfiniteMPS, MultilineMPS}, H, alg::UnionAlg, envs;
-        envs_policy::Symbol = :build
+        envs_policy::Symbol = _default_envs_policy(state, envs)
     )
     _validate_envs_policy(envs_policy)
     if !_changebonds_uses_envs(alg.alg2)

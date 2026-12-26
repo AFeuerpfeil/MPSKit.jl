@@ -25,7 +25,7 @@ using Random
             @test MPSKit.Defaults.prepare_mode() === :always
             @test_throws ArgumentError MPSKit.Defaults.set_prepare!(:bogus)
             @test MPSKit.Defaults.set_prepare!(:auto) === :auto
-            @test MPSKit._prepare_ram_fraction() === Inf
+            @test MPSKit._prepare_ram_fraction() === 0.25
         end
 
         withenv("MPSKIT_PREPARE" => "never") do

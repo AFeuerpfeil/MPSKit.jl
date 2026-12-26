@@ -333,6 +333,70 @@ function reclaim_gpu_caches!(; include_pinned::Bool = false)::Nothing
 end
 
 """
+    reclaim_device_memory!(;
+        include_pinned::Bool = false,
+        gc::Bool = true,
+        clear_host_caches::Bool = false,
+    )::Nothing
+
+Reclaim idle GPU caches, run optional garbage collection, optionally clear TensorKit's global
+host caches (`TensorKit.empty_globalcaches!()`), and return freed blocks to the CUDA memory
+pool via `CUDA.reclaim()`.
+
+Intended to be called **between** bond-dimension (`χ`) rounds after dropping old states,
+environments, and any held `GraphCapturedOperator` / `LazyGraphCapturedOperator` wrappers
+(call `MPSKit.release!(op)` on those first).
+
+When `MPSKitCUDAExt` is loaded and the active or default CUDA stream is currently capturing,
+this function is a no-op so stream capture is never disrupted. Without `MPSKitCUDAExt`, only
+the requested garbage collection and optional host cache clearing run.
+"""
+function reclaim_device_memory!(;
+        include_pinned::Bool = false,
+        gc::Bool = true,
+        clear_host_caches::Bool = false,
+    )::Nothing
+    ext = Base.get_extension(@__MODULE__, :MPSKitCUDAExt)
+    if !isnothing(ext) && ext._is_cuda_stream_capturing()
+        return nothing
+    end
+    gc && GC.gc(true)
+    reclaim_gpu_caches!(; include_pinned)
+    if clear_host_caches && isdefined(TensorKit, :empty_globalcaches!)
+        TensorKit.empty_globalcaches!()
+    end
+    gc && GC.gc(false)
+    isnothing(ext) || ext._cuda_reclaim_pool!()
+    return nothing
+end
+
+function _auto_reclaim_mode()::Symbol
+    raw = get(ENV, "MPSKIT_AUTO_RECLAIM", "")
+    isempty(raw) && return :auto
+    s = lowercase(strip(raw))
+    s in ("auto", "on", "true", "1") && return :auto
+    s in ("off", "false", "0") && return :off
+    throw(
+        ArgumentError(
+            "invalid MPSKIT_AUTO_RECLAIM=$(repr(raw)), expected \"auto\" or \"off\""
+        )
+    )
+end
+
+# Lightweight per-round device cache/pool reclaim (no full GC). Called automatically at the
+# end of device-backed `changebonds`/`changebonds!` rounds unless `MPSKIT_AUTO_RECLAIM=off`.
+@inline function _maybe_auto_reclaim!(x)::Nothing
+    _is_device_storage(TensorKit.storagetype(x)) || return nothing
+    _auto_reclaim_mode() === :auto || return nothing
+    ext = Base.get_extension(@__MODULE__, :MPSKitCUDAExt)
+    isnothing(ext) && return nothing
+    ext._is_cuda_stream_capturing() && return nothing
+    reclaim_gpu_caches!()
+    ext._cuda_reclaim_pool!()
+    return nothing
+end
+
+"""
     gpu_fp32_to_fp64_ratio()::Float64
 
 Return the active CUDA device's FP32-to-FP64 throughput ratio (`t_fp64 / t_fp32`),
