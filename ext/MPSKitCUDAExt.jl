@@ -15,6 +15,7 @@ using VectorInterface
 const _MAK = MPSKit.MatrixAlgebraKit
 
 @inline MPSKit._is_device_storage(::Type{<:CuArray}) = true
+@inline MPSKit._propagate_operator_allocator(::TensorOperations.CUDAAllocator) = true
 @inline function MPSKit._device_default_basis_spec(::Type{<:CuArray})
     return MPSKit.Defaults.device_krylov_basis_kind() === :strided ?
         KrylovKit.StridedBasisSpec() : KrylovKit.OrthonormalBasisSpec()

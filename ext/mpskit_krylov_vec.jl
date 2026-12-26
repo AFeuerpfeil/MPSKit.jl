@@ -243,6 +243,7 @@ end
 
 function _reclaim_reduce_scratch!()::Nothing
     _reclaim_krylov_weights_cache!()
+    _reclaim_bond_meta_cache!()
     CUDA.functional() && _is_gemm_capturing() && return nothing
     entries = @lock _KRYLOV_REDUCE_LOCK begin
         out = Tuple{Tuple{UInt, UInt}, _KrylovReduceScratch}[]
@@ -286,6 +287,16 @@ end
 @inline _f64_dot_im(x::Real, y::Complex) = Float64(x) * Float64(imag(y))
 @inline _f64_dot_im(x::Complex, y::Real) = -Float64(imag(x)) * Float64(y)
 @inline _f64_dot_im(x::Complex, y::Complex) = Float64(real(x)) * Float64(imag(y)) - Float64(imag(x)) * Float64(real(y))
+
+@inline _f64_mul_re(a::Real, b::Real) = Float64(a) * Float64(b)
+@inline _f64_mul_re(a::Real, b::Complex) = Float64(a) * Float64(real(b))
+@inline _f64_mul_re(a::Complex, b::Real) = Float64(real(a)) * Float64(b)
+@inline _f64_mul_re(a::Complex, b::Complex) = Float64(real(a)) * Float64(real(b)) - Float64(imag(a)) * Float64(imag(b))
+
+@inline _f64_mul_im(a::Real, b::Real) = 0.0
+@inline _f64_mul_im(a::Real, b::Complex) = Float64(a) * Float64(imag(b))
+@inline _f64_mul_im(a::Complex, b::Real) = Float64(imag(a)) * Float64(b)
+@inline _f64_mul_im(a::Complex, b::Complex) = Float64(real(a)) * Float64(imag(b)) + Float64(imag(a)) * Float64(real(b))
 
 @inline function _warp_sum_f64(val::Float64)
     offset = UInt32(1)
@@ -1399,3 +1410,442 @@ end
 MPSKit._unwrap_krylov_leaf(v::GPUKrylovQPVec) = v.qp
 MPSKit._map_krylov_result(::typeof(MPSKit._unwrap_krylov_leaf), x::AbstractVector{<:GPUKrylovQPVec{Q}}) where {Q} =
     Q[v.qp for v in x]
+
+# -----------------------------------------------------------------------------
+# Zero-Alloc GPU Bond Regularization (`regularize!(v::MPOTensor, lvec::MPSBondTensor, rvec::MPSBondTensor)`)
+# -----------------------------------------------------------------------------
+# Eliminates 0-D contraction cuBLAS CuRefValue allocations and AdjointTensorMap `insertrightunit`
+# temporary/geam allocations in `RegTransferMatrix` / `regularize_GBL!` / `regularize_GBR!`.
+
+struct _BondTransposeMeta
+    nb::Int
+    total_n::Int
+    d_meta::CuVector{Int64, CUDA.DeviceMemory}
+    d_weights::Union{Nothing, CuVector{Float64, CUDA.DeviceMemory}}
+end
+
+mutable struct _BondMetaEntry
+    const meta::_BondTransposeMeta
+    last_used::Int
+end
+
+const _BOND_META_CACHE = Dict{Tuple{UInt, Any, Any}, _BondMetaEntry}()
+const _BOND_META_TICK = Ref(0)
+const _BOND_META_LOCK = ReentrantLock()
+
+function _reclaim_bond_meta_cache!()::Nothing
+    @lock _BOND_META_LOCK begin
+        empty!(_BOND_META_CACHE)
+        _BOND_META_TICK[] = 0
+    end
+    return nothing
+end
+
+function _bond_meta_upload(meta_host::Vector{Int64}, weights_host::Union{Nothing, Vector{Float64}})
+    if isdefined(CUDA, :is_capturing) && CUDA.is_capturing()
+        d_m = CuVector{Int64, CUDA.DeviceMemory}(meta_host)
+        d_w = isnothing(weights_host) ? nothing : CuVector{Float64, CUDA.DeviceMemory}(weights_host)
+        return d_m, d_w
+    end
+    return CUDA.stream!(CUDA.default_stream()) do
+        d_m = CuVector{Int64, CUDA.DeviceMemory}(undef, length(meta_host))
+        copyto!(d_m, meta_host)
+        d_w = if isnothing(weights_host)
+            nothing
+        else
+            dw = CuVector{Float64, CUDA.DeviceMemory}(undef, length(weights_host))
+            copyto!(dw, weights_host)
+            dw
+        end
+        CUDA.synchronize(CUDA.default_stream())
+        (d_m, d_w)
+    end
+end
+
+function _bond_transpose_meta_for(v_rem::TensorMap, other::TensorMap)::_BondTransposeMeta
+    ctx_id = _cuda_ctx_id()
+    sp_v = TensorKit.space(v_rem)
+    sp_o = TensorKit.space(other)
+    key = (ctx_id, sp_v, sp_o)
+    cached = @lock _BOND_META_LOCK begin
+        entry = get(_BOND_META_CACHE, key, nothing)
+        if !isnothing(entry)
+            _BOND_META_TICK[] += 1
+            entry.last_used = _BOND_META_TICK[]
+            entry.meta
+        else
+            nothing
+        end
+    end
+    !isnothing(cached) && return cached
+
+    bs_v = TensorKit.blockstructure(sp_v)
+    bs_o = TensorKit.blockstructure(sp_o)
+    entries = Tuple{Int64, Int64, Int64, Int64, Float64}[]
+    for (c, (dims_v, r_v)) in pairs(bs_v)
+        isempty(r_v) && continue
+        found, tok = TensorKit.gettoken(bs_o, c)
+        found || continue
+        (_, r_o) = TensorKit.gettokenvalue(bs_o, tok)
+        isempty(r_o) && continue
+        push!(entries, (Int64(first(r_v) - 1), Int64(first(r_o) - 1), Int64(dims_v[1]), Int64(dims_v[2]), Float64(TensorKit.dim(c))))
+    end
+    nb = length(entries)
+    meta_host = Vector{Int64}(undef, 5 * nb)
+    all_one = all(e -> e[5] == 1.0, entries)
+    weights_host = all_one ? nothing : Vector{Float64}(undef, nb)
+    total_n = Int64(0)
+    @inbounds for b in 1:nb
+        ov, oo, m, n, wc = entries[b]
+        total_n += m * n
+        meta_host[b] = total_n
+        meta_host[nb + b] = ov
+        meta_host[2 * nb + b] = oo
+        meta_host[3 * nb + b] = m
+        meta_host[4 * nb + b] = n
+        isnothing(weights_host) || (weights_host[b] = wc)
+    end
+    d_m, d_w = _bond_meta_upload(meta_host, weights_host)
+    meta = _BondTransposeMeta(nb, Int(total_n), d_m, d_w)
+    return @lock _BOND_META_LOCK begin
+        existing = get(_BOND_META_CACHE, key, nothing)
+        if !isnothing(existing)
+            _BOND_META_TICK[] += 1
+            existing.last_used = _BOND_META_TICK[]
+            return existing.meta
+        end
+        if length(_BOND_META_CACHE) >= _KRYLOV_WEIGHTS_MAX
+            oldest_key = nothing
+            oldest_tick = typemax(Int)
+            for (k, ent) in _BOND_META_CACHE
+                if ent.last_used < oldest_tick
+                    oldest_tick = ent.last_used
+                    oldest_key = k
+                end
+            end
+            isnothing(oldest_key) || pop!(_BOND_META_CACHE, oldest_key)
+        end
+        _BOND_META_TICK[] += 1
+        _BOND_META_CACHE[key] = _BondMetaEntry(meta, _BOND_META_TICK[])
+        meta
+    end
+end
+
+@inline function _find_bond_block(idx::Int64, meta::CUDA.CuDeviceVector{Int64}, nb::Int)::Int
+    lo = 1
+    hi = nb
+    @inbounds while lo < hi
+        mid = (lo + hi) >>> 1
+        if idx <= meta[mid]
+            hi = mid
+        else
+            lo = mid + 1
+        end
+    end
+    return lo
+end
+
+function _gpu_bond_trace_1_kernel!(
+        partial::CUDA.CuDeviceVector{Float64},
+        v_data, l_data,
+        off_v::Int, off_l::Int, m::Int, n::Int, wc::Float64,
+        ::Val{IsComplex},
+    ) where {IsComplex}
+    tid = Int(threadIdx().x)
+    bdim = Int(blockDim().x)
+    idx = (Int(blockIdx().x) - 1) * bdim + tid
+    stride = Int(gridDim().x) * bdim
+    total = m * n
+    acc_re = 0.0
+    acc_im = 0.0
+    @inbounds while idx <= total
+        p = idx - 1
+        j0, i0 = divrem(p, m)
+        vv = v_data[off_v + idx]
+        vl = l_data[off_l + i0 * n + j0 + 1]
+        acc_re += wc * _f64_mul_re(vl, vv)
+        if IsComplex
+            acc_im += wc * _f64_mul_im(vl, vv)
+        end
+        idx += stride
+    end
+    _block_reduce_write_f64!(partial, tid, bdim, acc_re, acc_im, Val(IsComplex))
+    return nothing
+end
+
+function _gpu_bond_trace_multi_kernel!(
+        partial::CUDA.CuDeviceVector{Float64},
+        v_data, l_data,
+        meta::CUDA.CuDeviceVector{Int64},
+        weights::Union{Nothing, CUDA.CuDeviceVector{Float64}},
+        nb::Int, total_n::Int,
+        ::Val{IsComplex},
+    ) where {IsComplex}
+    tid = Int(threadIdx().x)
+    bdim = Int(blockDim().x)
+    idx = Int64((Int(blockIdx().x) - 1) * bdim + tid)
+    stride = Int64(Int(gridDim().x) * bdim)
+    total64 = Int64(total_n)
+    acc_re = 0.0
+    acc_im = 0.0
+    @inbounds while idx <= total64
+        b = _find_bond_block(idx, meta, nb)
+        prev = b == 1 ? Int64(0) : meta[b - 1]
+        p = Int(idx - prev - Int64(1))
+        ov = Int(meta[nb + b])
+        ol = Int(meta[2 * nb + b])
+        m = Int(meta[3 * nb + b])
+        n = Int(meta[4 * nb + b])
+        j0, i0 = divrem(p, m)
+        vv = v_data[ov + p + 1]
+        vl = l_data[ol + i0 * n + j0 + 1]
+        w = isnothing(weights) ? 1.0 : weights[b]
+        acc_re += w * _f64_mul_re(vl, vv)
+        if IsComplex
+            acc_im += w * _f64_mul_im(vl, vv)
+        end
+        idx += stride
+    end
+    _block_reduce_write_f64!(partial, tid, bdim, acc_re, acc_im, Val(IsComplex))
+    return nothing
+end
+
+function _gpu_bond_axpy_adj_1_kernel!(
+        v_data, p_data, α,
+        off_v::Int, off_p::Int, m::Int, n::Int,
+    )
+    idx = (Int(blockIdx().x) - 1) * Int(blockDim().x) + Int(threadIdx().x)
+    stride = Int(gridDim().x) * Int(blockDim().x)
+    total = m * n
+    @inbounds while idx <= total
+        p = idx - 1
+        j0, i0 = divrem(p, m)
+        vi = off_v + idx
+        pi = off_p + i0 * n + j0 + 1
+        v_data[vi] = v_data[vi] + α * conj(p_data[pi])
+        idx += stride
+    end
+    return nothing
+end
+
+function _gpu_bond_axpy_adj_multi_kernel!(
+        v_data, p_data, α,
+        meta::CUDA.CuDeviceVector{Int64},
+        nb::Int, total_n::Int,
+    )
+    idx = Int64((Int(blockIdx().x) - 1) * Int(blockDim().x) + Int(threadIdx().x))
+    stride = Int64(Int(gridDim().x) * Int(blockDim().x))
+    total64 = Int64(total_n)
+    @inbounds while idx <= total64
+        b = _find_bond_block(idx, meta, nb)
+        prev = b == 1 ? Int64(0) : meta[b - 1]
+        p = Int(idx - prev - Int64(1))
+        ov = Int(meta[nb + b])
+        op = Int(meta[2 * nb + b])
+        m = Int(meta[3 * nb + b])
+        n = Int(meta[4 * nb + b])
+        j0, i0 = divrem(p, m)
+        vi = ov + p + 1
+        pi = op + i0 * n + j0 + 1
+        v_data[vi] = v_data[vi] + α * conj(p_data[pi])
+        idx += stride
+    end
+    return nothing
+end
+
+function _gpu_tensor_inner_direct(x::_CuKrylovTensorMap, y::_CuKrylovTensorMap, ::Type{T_out}) where {T_out}
+    n = length(x.data)
+    n == 0 && return zero(T_out)
+    is_complex = T_out <: Complex
+    threads = 256
+    nblocks = clamp(cld(n, threads * 4), 1, _KRYLOV_REDUCE_MAX_BLOCKS)
+    n_scalars = is_complex ? 2 * nblocks : nblocks
+    w = _krylov_weights_for(y)
+    block_ends, block_weights = isnothing(w) ? (nothing, nothing) : w
+    key, sc = _checkout_reduce_scratch()
+    try
+        CUDA.@cuda threads = threads blocks = nblocks _gpu_krylov_inner_kernel!(
+            sc.dev, x.data, y.data, block_ends, block_weights, n, Val(is_complex)
+        )
+        copyto!(sc.host, 1, sc.dev, 1, n_scalars)
+        if is_complex
+            s_re = 0.0
+            s_im = 0.0
+            @inbounds for b in 1:nblocks
+                s_re += sc.host[2 * b - 1]
+                s_im += sc.host[2 * b]
+            end
+            return convert(T_out, complex(s_re, s_im))
+        else
+            s_re = 0.0
+            @inbounds for b in 1:nblocks
+                s_re += sc.host[b]
+            end
+            return convert(T_out, s_re)
+        end
+    finally
+        _checkin_reduce_scratch!(key, sc)
+    end
+end
+
+function MPSKit._inner_tensor(x::TensorMap, y::TensorMap)
+    if x.data isa CuVector && y.data isa CuVector &&
+            TensorKit.space(x) == TensorKit.space(y) &&
+            TensorKit.InnerProductStyle(x) === TensorKit.EuclideanInnerProduct() &&
+            VectorInterface.scalartype(x) <: _GPUKrylovScalar &&
+            VectorInterface.scalartype(y) <: _GPUKrylovScalar
+        return _gpu_tensor_inner_direct(x, y, VectorInterface.promote_inner(x, y))
+    end
+    return VectorInterface.inner(x, y)
+end
+
+function _gpu_bond_trace(v_rem::_CuKrylovTensorMap, l_mat::_CuKrylovTensorMap, ::Type{T_out}) where {T_out}
+    bs_v = TensorKit.blockstructure(TensorKit.space(v_rem))
+    isempty(bs_v) && return zero(T_out)
+    is_complex = T_out <: Complex
+    threads = 256
+    if length(bs_v) == 1
+        c, (dims_v, r_v) = first(pairs(bs_v))
+        isempty(r_v) && return zero(T_out)
+        bs_l = TensorKit.blockstructure(TensorKit.space(l_mat))
+        found, tok = TensorKit.gettoken(bs_l, c)
+        found || return zero(T_out)
+        (_, r_l) = TensorKit.gettokenvalue(bs_l, tok)
+        isempty(r_l) && return zero(T_out)
+        m, n = dims_v[1], dims_v[2]
+        total = m * n
+        nblocks = clamp(cld(total, threads * 4), 1, _KRYLOV_REDUCE_MAX_BLOCKS)
+        n_scalars = is_complex ? 2 * nblocks : nblocks
+        wc = Float64(TensorKit.dim(c))
+        key, sc = _checkout_reduce_scratch()
+        try
+            CUDA.@cuda threads = threads blocks = nblocks _gpu_bond_trace_1_kernel!(
+                sc.dev, v_rem.data, l_mat.data,
+                first(r_v) - 1, first(r_l) - 1, m, n, wc, Val(is_complex)
+            )
+            copyto!(sc.host, 1, sc.dev, 1, n_scalars)
+            if is_complex
+                s_re = 0.0
+                s_im = 0.0
+                @inbounds for b in 1:nblocks
+                    s_re += sc.host[2 * b - 1]
+                    s_im += sc.host[2 * b]
+                end
+                return convert(T_out, complex(s_re, s_im))
+            else
+                s_re = 0.0
+                @inbounds for b in 1:nblocks
+                    s_re += sc.host[b]
+                end
+                return convert(T_out, s_re)
+            end
+        finally
+            _checkin_reduce_scratch!(key, sc)
+        end
+    end
+
+    meta = _bond_transpose_meta_for(v_rem, l_mat)
+    meta.total_n == 0 && return zero(T_out)
+    nblocks = clamp(cld(meta.total_n, threads * 4), 1, _KRYLOV_REDUCE_MAX_BLOCKS)
+    n_scalars = is_complex ? 2 * nblocks : nblocks
+    key, sc = _checkout_reduce_scratch()
+    try
+        CUDA.@cuda threads = threads blocks = nblocks _gpu_bond_trace_multi_kernel!(
+            sc.dev, v_rem.data, l_mat.data,
+            meta.d_meta, meta.d_weights, meta.nb, meta.total_n, Val(is_complex)
+        )
+        copyto!(sc.host, 1, sc.dev, 1, n_scalars)
+        if is_complex
+            s_re = 0.0
+            s_im = 0.0
+            @inbounds for b in 1:nblocks
+                s_re += sc.host[2 * b - 1]
+                s_im += sc.host[2 * b]
+            end
+            return convert(T_out, complex(s_re, s_im))
+        else
+            s_re = 0.0
+            @inbounds for b in 1:nblocks
+                s_re += sc.host[b]
+            end
+            return convert(T_out, s_re)
+        end
+    finally
+        _checkin_reduce_scratch!(key, sc)
+    end
+end
+
+function MPSKit._gpu_regularize_bond!(
+        v::TensorMap, lvec::AbstractTensorMap, rvec::AbstractTensorMap
+    )
+    v.data isa CuVector || return nothing
+    TensorKit.BraidingStyle(TensorKit.sectortype(v)) isa TensorKit.Bosonic || return nothing
+    TensorKit.InnerProductStyle(v) === TensorKit.EuclideanInnerProduct() || return nothing
+    l_adj = lvec isa TensorKit.AdjointTensorMap
+    r_adj = rvec isa TensorKit.AdjointTensorMap
+    lp = l_adj ? parent(lvec) : lvec
+    rp = r_adj ? parent(rvec) : rvec
+    (lp isa TensorMap && lp.data isa CuVector && rp isa TensorMap && rp.data isa CuVector) || return nothing
+
+    Tv = TensorKit.scalartype(v)
+    Tl = TensorKit.scalartype(lp)
+    Tr = TensorKit.scalartype(rp)
+    (Tv <: _GPUKrylovScalar && Tl <: _GPUKrylovScalar && Tr <: _GPUKrylovScalar) || return nothing
+    T_λ = promote_type(Tv, Tl)
+    promote_type(Tv, T_λ, Tr) <: Tv || return nothing
+
+    r_adj && (v.data === rp.data) && return nothing
+
+    v_rem = TensorKit.removeunit(TensorKit.removeunit(v, 3), 2)
+    (TensorKit.codomain(lvec) == TensorKit.domain(v_rem) &&
+        TensorKit.domain(lvec) == TensorKit.codomain(v_rem) &&
+        TensorKit.space(rvec) == TensorKit.space(v_rem) &&
+        TensorKit.insertleftunit(
+            TensorKit.insertrightunit(
+                TensorKit.space(rvec), 1; dual = TensorKit.isdual(TensorKit.space(v, 2))
+            ), 3
+        ) == TensorKit.space(v)) || return nothing
+
+    n_v = length(v.data)
+    n_v == 0 && return v
+
+    λ = l_adj ? _gpu_tensor_inner_direct(lp, v_rem, T_λ) : _gpu_bond_trace(v_rem, lp, T_λ)
+    α = convert(Tv, -λ)
+    iszero(α) && return v
+
+    threads = 256
+    if !r_adj
+        blocks = min(cld(n_v, threads), 4096)
+        CUDA.@cuda threads = threads blocks = blocks _gpu_vec_axpby_kernel!(
+            v.data, v.data, rp.data, α, one(Tv), n_v, Val(1)
+        )
+        return v
+    end
+
+    bs_v = TensorKit.blockstructure(TensorKit.space(v_rem))
+    isempty(bs_v) && return v
+    if length(bs_v) == 1
+        c, (dims_v, r_v) = first(pairs(bs_v))
+        isempty(r_v) && return v
+        bs_p = TensorKit.blockstructure(TensorKit.space(rp))
+        found, tok = TensorKit.gettoken(bs_p, c)
+        found || return v
+        (_, r_p) = TensorKit.gettokenvalue(bs_p, tok)
+        isempty(r_p) && return v
+        m, n = dims_v[1], dims_v[2]
+        total = m * n
+        blocks = min(cld(total, threads), 4096)
+        CUDA.@cuda threads = threads blocks = blocks _gpu_bond_axpy_adj_1_kernel!(
+            v.data, rp.data, α, first(r_v) - 1, first(r_p) - 1, m, n
+        )
+        return v
+    end
+
+    meta = _bond_transpose_meta_for(v_rem, rp)
+    meta.total_n == 0 && return v
+    blocks = min(cld(meta.total_n, threads), 4096)
+    CUDA.@cuda threads = threads blocks = blocks _gpu_bond_axpy_adj_multi_kernel!(
+        v.data, rp.data, α, meta.d_meta, meta.nb, meta.total_n
+    )
+    return v
+end

@@ -68,7 +68,7 @@ _wrap_krylov_problem(op, x) = (op, x)
 @inline function _operator_allocator(op::ProductTransferMatrix)
     isempty(op.tms) && return DefaultAllocator()
     alloc = _operator_allocator(last(op.tms))
-    alloc isa BufferAllocator || return DefaultAllocator()
+    _propagate_operator_allocator(alloc) || return DefaultAllocator()
     for tm in op.tms
         _operator_allocator(tm) === alloc || return DefaultAllocator()
     end

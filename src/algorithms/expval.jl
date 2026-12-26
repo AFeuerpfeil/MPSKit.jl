@@ -342,7 +342,7 @@ function _contract_mpo_expval_bosonic(
             end
         end
 
-        val = convert(T_res, dot(ACbar, out))
+        val = convert(T_res, _is_device_tensor(AC) ? _inner_tensor(ACbar, out) : dot(ACbar, out))
     finally
         for k in 1:n_dst
             acc = @inbounds accs[k]
@@ -360,6 +360,17 @@ function contract_mpo_expval(
         backend::AbstractBackend = Defaults.backend(), allocator = DefaultAllocator(),
     )
     backend_eff = backend isa DefaultBackend ? _with_cached_cutensor(backend, AC) : backend
+    if _is_device_tensor(AC) && _is_device_tensor(ACbar)
+        @plansor backend = backend_eff allocator = allocator begin
+            tmp[-1 -2; -3] ≔ GL[-1 2; 3] * AC[3 7; 5] * GR[5 8; -3] * O[2 -2; 7 8]
+        end
+        tmp_t = tmp isa AbstractBlockTensorMap ? only(tmp) : tmp
+        return try
+            _inner_tensor(ACbar, tmp_t)
+        finally
+            _free_non_aliasing_gpu_tensor!(tmp, AC, GL, O, GR, ACbar)
+        end
+    end
     return @plansor backend = backend_eff allocator = allocator GL[1 2; 3] * AC[3 7; 5] * GR[5 8; 6] * O[2 4; 7 8] * conj(ACbar[1 4; 6])
 end
 # generic fallback

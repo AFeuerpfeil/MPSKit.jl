@@ -289,6 +289,10 @@ function regularize!(
         v::MPOTensor, lvec::MPSBondTensor, rvec::MPSBondTensor;
         allocator = DefaultAllocator(),
     )
+    if _is_device_tensor(v)
+        res = _gpu_regularize_bond!(v, lvec, rvec)
+        !isnothing(res) && return res
+    end
     λ = @plansor allocator = allocator lvec[2; 1] * removeunit(removeunit(v, 3), 2)[1; 2]
     r_ins = insertleftunit(insertrightunit(rvec, 1; dual = isdual(space(v, 2))), 3)
     if !_is_device_tensor(v)

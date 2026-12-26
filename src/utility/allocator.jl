@@ -216,6 +216,9 @@ no-op.
   Idempotent on sequential repeated calls.
 """
 @inline _free_temp_qp_xs!(qp) = nothing
+@inline _propagate_operator_allocator(alloc) = alloc isa BufferAllocator
+@inline _gpu_regularize_bond!(v, lvec, rvec) = nothing
+@inline _inner_tensor(x, y) = inner(x, y)
 @inline _scale_tensor!(dst, α) = scale!(dst, α)
 @inline _scale_tensor!(dst, src, α) = scale!(dst, src, α)
 @inline _add_tensor!(dst, src, α) = add!(dst, src, α)
