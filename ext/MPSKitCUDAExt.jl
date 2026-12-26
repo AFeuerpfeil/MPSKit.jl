@@ -179,6 +179,7 @@ include("mpskit_cutensor_cache.jl")
 include("mpskit_cutensor_backend.jl")
 include("mpskit_gpu_gemm.jl")
 include("mpskit_gpu_contract.jl")
+include("mpskit_blockwise_transfer.jl")
 
 # Reusable page-locked host scratch buffers backed by CUDA.CUDACore.HostMemory
 mutable struct _PinnedHostBuf{T}
@@ -230,6 +231,7 @@ function _reclaim_idle_gpu_caches!(; include_pinned::Bool = false, include_share
     if include_shared_caches
         TensorKit._reclaim_gpu_gemm_caches!(; include_pinned)
         _reclaim_all_cutensor_caches!(include_pinned)
+        _reclaim_blockwise_plans!(; include_pinned)
     end
     return nothing
 end

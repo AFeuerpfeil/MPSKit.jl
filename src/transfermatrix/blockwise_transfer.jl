@@ -408,6 +408,13 @@ end
 # Graded (UniqueFusion, Bosonic) Option B+A: left & right
 # -----------------------------------------------------------------------------
 
+# Extension hook implemented by `MPSKitCUDAExt` (`ext/mpskit_blockwise_transfer.jl`)
+# for cached-plan, ping-pong-scratch GPU blockwise transfer on graded `UniqueFusion`
+# bosonic `CuVector`-backed `TensorMap`s. Returns `true` if handled.
+@inline _blockwise_transfer_gpu!(
+    ::Val, y, x, O, A, Ab, α::Number, β::Number, backend::AbstractBackend, allocator, chunks::Int,
+)::Bool = false
+
 function _blockwise_transfer_left!(
         y::TensorMap{Ty, S, 2, 1}, x::TensorMap{Tx, S, 2, 1},
         O::TensorMap{To, S, 2, 2}, A::TensorMap{Ta, S, 2, 1}, Ab::TensorMap{Tb, S, 2, 1},
@@ -417,6 +424,7 @@ function _blockwise_transfer_left!(
     if sectortype(S) === Trivial
         return _blockwise_transfer_trivial!(Val(:left), y, x, O, A, Ab, α, β, backend, allocator; chunks)
     end
+    _blockwise_transfer_gpu!(Val(:left), y, x, O, A, Ab, α, β, backend, allocator, chunks) && return y
     _prepare_blockwise_output!(y, α, β) && return y
 
     V1 = space(x, 1)
@@ -574,6 +582,7 @@ function _blockwise_transfer_right!(
     if sectortype(S) === Trivial
         return _blockwise_transfer_trivial!(Val(:right), y, v, O, A, Ab, α, β, backend, allocator; chunks)
     end
+    _blockwise_transfer_gpu!(Val(:right), y, v, O, A, Ab, α, β, backend, allocator, chunks) && return y
     _prepare_blockwise_output!(y, α, β) && return y
 
     # transfer_right!: y[-1 -2; -3] := A[-1 2; 1] * O[-2 4; 2 3] * conj(Ab[-3 4; 5]) * v[1 3; 5]

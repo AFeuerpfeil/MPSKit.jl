@@ -345,4 +345,67 @@ end
             end
         end
     end
+
+    @testset "GPU cached-plan parity: duals, d=3, U1xZ2, Float32/64, α/β+NaN, reclaim" begin
+        rng = MersenneTwister(777)
+        ext_cuda = Base.get_extension(MPSKit, :MPSKitCUDAExt)
+        Va = U1Space(-2 => 2, -1 => 3, 0 => 5, 1 => 3, 2 => 2)
+        Vb = U1Space(-2 => 1, -1 => 4, 0 => 4, 1 => 2, 2 => 3)
+        Wu = U1Space(-1 => 2, 0 => 3, 1 => 2)
+        Pu = U1Space(0 => 1, 1 => 1)
+        Pd3 = U1Space(0 => 2, 1 => 1)
+        Vz = Vect[U1Irrep ⊠ Z2Irrep]((0, 0) => 3, (0, 1) => 2, (1, 0) => 2, (1, 1) => 3, (-1, 0) => 2, (-1, 1) => 2)
+        Wz = Vect[U1Irrep ⊠ Z2Irrep]((0, 0) => 2, (0, 1) => 2, (1, 0) => 1, (-1, 0) => 1)
+        Pz = Vect[U1Irrep ⊠ Z2Irrep]((0, 0) => 1, (1, 1) => 1)
+
+        cases = (
+            ("U1 duals CF64", ComplexF64, Va', Wu, Vb', Vb', Wu', Va', Pu', Pu', 1.0e-12),
+            ("U1 d=3 CF64", ComplexF64, Va, Wu', Vb, Vb, Wu, Va, Pd3, Pd3, 1.0e-12),
+            ("U1xZ2 CF64", ComplexF64, Vz, Wz', Vz, Vz, Wz, Vz, Pz, Pz, 1.0e-12),
+            ("U1xZ2 duals CF64", ComplexF64, Vz', Wz, Vz', Vz', Wz', Vz', Pz', Pz', 1.0e-12),
+            ("U1 F32", Float32, Va, Wu', Vb, Vb, Wu, Va, Pu, Pu, 1.0f-5),
+            ("U1 F64", Float64, Va, Wu', Vb, Vb, Wu, Va, Pu, Pu, 1.0e-12),
+        )
+        for (_, Ts, V1, V2, V4, Vm1, Vm2, Vm3, Pin, Pout, tol) in cases
+            xL = adapt(CuArray{Ts}, randn(rng, Ts, V1 ⊗ V2 ← V4))
+            AL = adapt(CuArray{Ts}, randn(rng, Ts, V4 ⊗ Pin ← Vm3))
+            OL = adapt(CuArray{Ts}, randn(rng, Ts, V2' ⊗ Pout ← Pin ⊗ Vm2))
+            AbL = adapt(CuArray{Ts}, randn(rng, Ts, V1 ⊗ Pout ← Vm1))
+            yL0 = adapt(CuArray{Ts}, randn(rng, Ts, Vm1 ⊗ Vm2' ← Vm3))
+
+            xR = adapt(CuArray{Ts}, randn(rng, Ts, V1 ⊗ V2 ← V4))
+            AR = adapt(CuArray{Ts}, randn(rng, Ts, Vm1 ⊗ Pin ← V1))
+            OR = adapt(CuArray{Ts}, randn(rng, Ts, Vm2 ⊗ Pout ← Pin ⊗ V2))
+            AbR = adapt(CuArray{Ts}, randn(rng, Ts, Vm3 ⊗ Pout ← V4))
+            yR0 = adapt(CuArray{Ts}, randn(rng, Ts, Vm1 ⊗ Vm2 ← Vm3))
+
+            alloc = MPSKit.default_allocator(xL, MPSKit.SerialScheduler())
+            bk = MPSKit.cached_cutensor_backend()
+            ab_grid = Ts <: Complex ?
+                ((One(), Zero()), (Zero(), One()), (Zero(), Zero()), (Ts(0.3 - 0.2im), Ts(0.7 + 0.1im)), (Ts(0.4 + 0.5im), One())) :
+                ((One(), Zero()), (Zero(), One()), (Zero(), Zero()), (Ts(0.3), Ts(0.7)), (Ts(0.4), One()))
+            for (α, β) in ab_grid, K in (1, 3, 8)
+                yLo, yLb = copy(yL0), copy(yL0)
+                yRo, yRb = copy(yR0), copy(yR0)
+                if MPSKit._iszero_scalar(β)
+                    fill!(yLb.data, Ts(NaN)); fill!(yRb.data, Ts(NaN))
+                end
+                _with_bw(:off) do
+                    transfer_left!(yLo, xL, OL, AL, AbL, α, β; backend = bk, allocator = alloc)
+                    transfer_right!(yRo, xR, OR, AR, AbR, α, β; backend = bk, allocator = alloc)
+                end
+                _with_bw(:always; chunks = K) do
+                    transfer_left!(yLb, xL, OL, AL, AbL, α, β; backend = bk, allocator = alloc)
+                    transfer_right!(yRb, xR, OR, AR, AbR, α, β; backend = bk, allocator = alloc)
+                end
+                hLo, hLb = Array(yLo.data), Array(yLb.data)
+                hRo, hRb = Array(yRo.data), Array(yRb.data)
+                @test all(isfinite, hLb) && isapprox(hLb, hLo; rtol = tol, atol = tol)
+                @test all(isfinite, hRb) && isapprox(hRb, hRo; rtol = tol, atol = tol)
+            end
+        end
+        # Verify cache reclaim runs cleanly without errors
+        ext_cuda.reclaim_gpu_caches!(; include_pinned = false)
+        @test true
+    end
 end

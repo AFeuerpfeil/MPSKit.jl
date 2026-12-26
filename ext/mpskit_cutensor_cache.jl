@@ -803,12 +803,14 @@ function _unpin_mpskit_graph_stream!(stream_id::Unsigned)::Nothing
     sid = UInt64(stream_id)
     TensorKit._unpin_gpu_gemm_stream!(sid)
     _unpin_cutensor_graph_stream!(sid)
+    _unpin_blockwise_stream!(sid)
     return nothing
 end
 function _unpin_mpskit_graph_stream!(stream::CUDA.CuStream)::Nothing
     sid = _gemm_stream_id(stream)
     TensorKit._unpin_gpu_gemm_stream!(sid, stream)
     _unpin_cutensor_graph_stream!(sid, stream)
+    _unpin_blockwise_stream!(sid, stream)
     return nothing
 end
 
