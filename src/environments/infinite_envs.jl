@@ -507,6 +507,117 @@ function _solve_env_level!(
     end
 end
 
+# Propagate only the boundary update `Δ = G_new - G_old` (with `G_old = 0` at the seed site
+# after pass 1) along the diagonal `(index, 1, 1, index)` of `H`, accumulating into `G[site ± 1][index]`.
+# Because all off-diagonal terms `j ≠ index` were already accumulated during pass 1, this produces
+# the exact same environments as a second full `left_cyclethrough!`/`right_cyclethrough!` while:
+# - stopping at the first site missing `(index, 1, 1, index)` (often 0 sites for sparse Jordan levels),
+# - never overwriting the seed site (`site = L` for left, `site = 1` for right), and
+# - performing zero off-diagonal MPO contractions (even on identity levels `index == vsize` / `1`).
+function _left_cyclethrough_delta!(
+        index::Int, GL,
+        below::InfiniteMPS, H::InfiniteMPOHamiltonian, above::InfiniteMPS = below;
+        backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator(),
+        storage::EnvironmentStorage = MemoryStorage(), is_dev::Bool = false,
+    )
+    L = length(GL)
+    L > 1 || return GL
+    backend = backend isa DefaultBackend ? _with_cached_cutensor(backend, above.AL[1]) : backend
+    K = CartesianIndex(index, 1, 1, index)
+    haskey(H[1], K) || return GL
+    src1 = getslot(storage, GL, 1, above)
+    Δ = copy(src1[index])
+    try
+        for site in 1:(L - 1)
+            W = H[site]
+            haskey(W, K) || break
+            O, c = _jordan_entry(W, K)
+            dst_full = getslot(storage, GL, site + 1, above)
+            if site < L - 1 && haskey(H[site + 1], K)
+                Δ_next = similar(dst_full[index])
+                try
+                    transfer_left!(
+                        Δ_next, Δ, O, above.AL[site], below.AL[site], c, Zero();
+                        backend, allocator
+                    )
+                    add!(dst_full[index], Δ_next)
+                    storage isa HostEnvStorage &&
+                        _set_slot_block!(storage, GL, site + 1, index, dst_full[index])
+                catch
+                    is_dev && _free_temp_gpu_tensor!(Δ_next)
+                    rethrow()
+                end
+                is_dev && _free_temp_gpu_tensor!(Δ)
+                Δ = Δ_next
+            else
+                # Final active site: accumulate directly into destination with no extra buffer.
+                transfer_left!(
+                    dst_full[index], Δ, O, above.AL[site], below.AL[site], c, One();
+                    backend, allocator
+                )
+                storage isa HostEnvStorage &&
+                    _set_slot_block!(storage, GL, site + 1, index, dst_full[index])
+                break
+            end
+        end
+    finally
+        is_dev && _free_temp_gpu_tensor!(Δ)
+    end
+    return GL
+end
+
+function _right_cyclethrough_delta!(
+        index::Int, GR,
+        below::InfiniteMPS, H::InfiniteMPOHamiltonian, above::InfiniteMPS = below;
+        backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator(),
+        storage::EnvironmentStorage = MemoryStorage(), is_dev::Bool = false,
+    )
+    L = length(GR)
+    L > 1 || return GR
+    backend = backend isa DefaultBackend ? _with_cached_cutensor(backend, above.AR[1]) : backend
+    K = CartesianIndex(index, 1, 1, index)
+    haskey(H[L], K) || return GR
+    srcL = getslot(storage, GR, L, above)
+    Δ = copy(srcL[index])
+    try
+        for site in L:-1:2
+            W = H[site]
+            haskey(W, K) || break
+            O, c = _jordan_entry(W, K)
+            dst_full = getslot(storage, GR, site - 1, above)
+            if site > 2 && haskey(H[site - 1], K)
+                Δ_next = similar(dst_full[index])
+                try
+                    transfer_right!(
+                        Δ_next, Δ, O, above.AR[site], below.AR[site], c, Zero();
+                        backend, allocator
+                    )
+                    add!(dst_full[index], Δ_next)
+                    storage isa HostEnvStorage &&
+                        _set_slot_block!(storage, GR, site - 1, index, dst_full[index])
+                catch
+                    is_dev && _free_temp_gpu_tensor!(Δ_next)
+                    rethrow()
+                end
+                is_dev && _free_temp_gpu_tensor!(Δ)
+                Δ = Δ_next
+            else
+                # Final active site: accumulate directly into destination with no extra buffer.
+                transfer_right!(
+                    dst_full[index], Δ, O, above.AR[site], below.AR[site], c, One();
+                    backend, allocator
+                )
+                storage isa HostEnvStorage &&
+                    _set_slot_block!(storage, GR, site - 1, index, dst_full[index])
+                break
+            end
+        end
+    finally
+        is_dev && _free_temp_gpu_tensor!(Δ)
+    end
+    return GR
+end
+
 function compute_leftenvs!(
         envs::InfiniteEnvironments,
         below::InfiniteMPS, operator::InfiniteMPOHamiltonian, above::InfiniteMPS,
@@ -553,7 +664,10 @@ function compute_leftenvs!(
                     convhist.converged == 0 &&
                         @warn "GL$i failed to converge: normres = $(convhist.normres)"
 
-                    (L > 1) && left_cyclethrough!(i, GLs, below, operator, above; backend, allocator = level_allocator, storage = envs.storage)
+                    (L > 1) && _left_cyclethrough_delta!(
+                        i, GLs, below, operator, above;
+                        backend, allocator = level_allocator, storage = envs.storage, is_dev
+                    )
 
                     # go through the unitcell, again subtracting fixpoints
                     for site in 1:L
@@ -573,7 +687,10 @@ function compute_leftenvs!(
                         convhist.converged == 0 &&
                             @warn "GL$i failed to converge: normres = $(convhist.normres)"
                     end
-                    (L > 1) && left_cyclethrough!(i, GLs, below, operator, above; backend, allocator = level_allocator, storage = envs.storage)
+                    (L > 1) && _left_cyclethrough_delta!(
+                        i, GLs, below, operator, above;
+                        backend, allocator = level_allocator, storage = envs.storage, is_dev
+                    )
                 end
             end
         end
@@ -672,7 +789,10 @@ function compute_rightenvs!(
                     convhist.converged == 0 &&
                         @warn "GR$i failed to converge: normres = $(convhist.normres)"
 
-                    L > 1 && right_cyclethrough!(i, GRs, below, operator, above; backend, allocator = level_allocator, storage = envs.storage)
+                    L > 1 && _right_cyclethrough_delta!(
+                        i, GRs, below, operator, above;
+                        backend, allocator = level_allocator, storage = envs.storage, is_dev
+                    )
 
                     # go through the unitcell, again subtracting fixpoints
                     for site in 1:L
@@ -692,7 +812,10 @@ function compute_rightenvs!(
                             @warn "GR$i failed to converge: normres = $(convhist.normres)"
                     end
 
-                    (L > 1) && right_cyclethrough!(i, GRs, below, operator, above; backend, allocator = level_allocator, storage = envs.storage)
+                    (L > 1) && _right_cyclethrough_delta!(
+                        i, GRs, below, operator, above;
+                        backend, allocator = level_allocator, storage = envs.storage, is_dev
+                    )
                 end
             end
         end

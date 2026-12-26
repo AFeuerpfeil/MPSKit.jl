@@ -1474,6 +1474,56 @@ function set_tk_cache_trim_bytes!(bytes::Integer)
 end
 
 """
+    const vumps_tol_schedule = Ref{Symbol}(:auto)
+
+Default VUMPS subproblem tolerance schedule:
+- `:auto` (default): preserve the legacy `eigs_tolfactor`/`envs_tolfactor` convergence quality in
+  the tail (`g_global < 1e-2`), damp extreme over-solving in the coarse transient (`g_global >= 1e-2`,
+  `tol_floor = min(max(default_tol_min(T), 1e-2 * g_global), 1e-4)` for `alg_eigsolve`/`alg_environments`)
+  and in gauging (`tol_floor = min(max(default_tol_min(T), 1e-4 * g_global), 1e-6)`), and skip the
+  redundant initial `recalculate!` when `VUMPS` builds fresh environments internally.
+- `:legacy`: restore the exact pre-E5b tolerance behavior and unconditional initial
+  `recalculate!`.
+
+Controlled by `MPSKIT_VUMPS_TOL_SCHEDULE` (`auto|legacy`, takes precedence) or
+[`set_vumps_tol_schedule!`](@ref).
+"""
+const vumps_tol_schedule = Ref{Symbol}(:auto)
+
+function _parse_vumps_tol_schedule(raw, source::AbstractString)::Symbol
+    raw === :auto && return :auto
+    raw === :legacy && return :legacy
+    s = lowercase(strip(String(raw)))
+    s in ("auto", "legacy") ||
+        throw(ArgumentError("invalid $source value $(repr(raw)), expected :auto or :legacy"))
+    return Symbol(s)
+end
+
+"""
+    vumps_tol_schedule_mode() -> Symbol
+
+Return the effective VUMPS tolerance schedule policy (`:auto` or `:legacy`). Reads
+`ENV["MPSKIT_VUMPS_TOL_SCHEDULE"]` if set and non-empty (validating it), otherwise
+`Defaults.vumps_tol_schedule[]`.
+"""
+function vumps_tol_schedule_mode()::Symbol
+    env = get(ENV, "MPSKIT_VUMPS_TOL_SCHEDULE", "")
+    isempty(env) && return _parse_vumps_tol_schedule(vumps_tol_schedule[], "`Defaults.vumps_tol_schedule`")
+    return _parse_vumps_tol_schedule(env, "`MPSKIT_VUMPS_TOL_SCHEDULE`")
+end
+
+"""
+    set_vumps_tol_schedule!(mode::Union{Symbol, AbstractString}) -> Symbol
+
+Set the session default VUMPS tolerance schedule policy (`:auto` or `:legacy`).
+"""
+function set_vumps_tol_schedule!(mode::Union{Symbol, AbstractString})
+    m = _parse_vumps_tol_schedule(mode, "vumps_tol_schedule")
+    vumps_tol_schedule[] = m
+    return m
+end
+
+"""
     tk_device_cache_trim_threshold_bytes() -> Int
 
 Byte threshold above which TensorKit's GPU device tree-transformer caches are cleared when

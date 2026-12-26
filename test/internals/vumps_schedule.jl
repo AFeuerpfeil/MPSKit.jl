@@ -1,0 +1,172 @@
+println("
+------------------------------------
+|   VUMPS schedule & env delta     |
+------------------------------------
+")
+
+using .TestSetup
+using Test
+using MPSKit
+using TensorKit
+using TensorKit: ℙ
+using KrylovKit
+using Random
+
+@testset "Defaults.vumps_tol_schedule & env var validation" begin
+    old = MPSKit.Defaults.vumps_tol_schedule[]
+    try
+        withenv("MPSKIT_VUMPS_TOL_SCHEDULE" => nothing) do
+            @test MPSKit.Defaults.vumps_tol_schedule[] === :auto
+            @test MPSKit.Defaults.vumps_tol_schedule_mode() === :auto
+            @test MPSKit.Defaults.set_vumps_tol_schedule!(:legacy) === :legacy
+            @test MPSKit.Defaults.vumps_tol_schedule_mode() === :legacy
+            @test MPSKit.Defaults.set_vumps_tol_schedule!("AUTO") === :auto
+            @test MPSKit.Defaults.vumps_tol_schedule_mode() === :auto
+            @test_throws ArgumentError MPSKit.Defaults.set_vumps_tol_schedule!(:bogus)
+        end
+        withenv("MPSKIT_VUMPS_TOL_SCHEDULE" => "legacy") do
+            @test MPSKit.Defaults.vumps_tol_schedule_mode() === :legacy
+        end
+        withenv("MPSKIT_VUMPS_TOL_SCHEDULE" => " Auto ") do
+            @test MPSKit.Defaults.vumps_tol_schedule_mode() === :auto
+        end
+        withenv("MPSKIT_VUMPS_TOL_SCHEDULE" => "invalid") do
+            @test_throws ArgumentError MPSKit.Defaults.vumps_tol_schedule_mode()
+        end
+    finally
+        MPSKit.Defaults.vumps_tol_schedule[] = old
+    end
+end
+
+@testset "VUMPS tol floor schedule (:auto vs :legacy)" begin
+    old = MPSKit.Defaults.vumps_tol_schedule[]
+    try
+        MPSKit.Defaults.set_vumps_tol_schedule!(:legacy)
+        @test MPSKit._vumps_gauge_tol_floor(1.0e-1, ComplexF64) == 0.0
+        @test MPSKit._vumps_eigs_tol_floor(1.0e-1, ComplexF64) == 0.0
+        @test MPSKit._vumps_envs_tol_floor(1.0e-1, ComplexF64) == 0.0
+
+        MPSKit.Defaults.set_vumps_tol_schedule!(:auto)
+        # Coarse transient avoids extreme over-solving
+        @test MPSKit._vumps_gauge_tol_floor(1.0e-1, ComplexF64) == 1.0e-6
+        @test MPSKit._vumps_gauge_tol_floor(1.0e-2, ComplexF64) == 1.0e-6
+        @test MPSKit._vumps_gauge_tol_floor(1.0e-4, ComplexF64) == 1.0e-8
+        @test MPSKit._vumps_gauge_tol_floor(1.0e-12, ComplexF64) == 1.0e-14
+        @test MPSKit._vumps_eigs_tol_floor(1.0e-1, ComplexF64) == 1.0e-4
+        @test MPSKit._vumps_eigs_tol_floor(1.0e-2, ComplexF64) == 1.0e-4
+        @test MPSKit._vumps_envs_tol_floor(1.0e-1, ComplexF64) == 1.0e-4
+        # Tail (g < 1e-2) returns exact legacy behavior (floor == 0.0) for eigs/envs
+        @test MPSKit._vumps_eigs_tol_floor(9.9e-3, ComplexF64) == 0.0
+        @test MPSKit._vumps_envs_tol_floor(9.9e-3, ComplexF64) == 0.0
+        @test MPSKit._vumps_eigs_tol_floor(1.0e-6, ComplexF64) == 0.0
+        @test MPSKit._vumps_envs_tol_floor(1.0e-6, ComplexF64) == 0.0
+        # Non-finite / zero safety
+        @test MPSKit._vumps_gauge_tol_floor(0.0, ComplexF64) == 0.0
+        @test MPSKit._vumps_gauge_tol_floor(NaN, ComplexF64) == 0.0
+        @test MPSKit._vumps_eigs_tol_floor(Inf, ComplexF64) == 0.0
+        # Float32 respects default_tol_min(Float32)
+        f32_min = MPSKit.Defaults.default_tol_min(ComplexF32)
+        @test MPSKit._vumps_gauge_tol_floor(1.0f-4, ComplexF32) ≈ f32_min
+    finally
+        MPSKit.Defaults.vumps_tol_schedule[] = old
+    end
+end
+
+@testset "InfiniteMPOHamiltonian diagonal delta cyclethrough exactness" begin
+    # 4-site unit cell with sparse diagonal Jordan levels (mixed empty, non-empty, identity)
+    pspace = U1Space(-1 // 2 => 1, 1 // 2 => 1)
+    P = pspace ⊗ pspace
+    h2 = zeros(ComplexF64, P ← P)
+    for (_, b) in blocks(h2)
+        if size(b) == (1, 1)
+            b[1, 1] = 0.25
+        else
+            b[1, 1] = -0.25; b[2, 2] = -0.25; b[1, 2] = 0.5; b[2, 1] = 0.5
+        end
+    end
+    L = 4
+    terms = Pair[]
+    for y in 1:L
+        jv = mod1(y + 1, L)
+        push!(terms, (jv > y ? (y, jv) : (jv, y)) => h2)
+        push!(terms, (y, y + L) => h2)
+        push!(terms, (y, mod1(y + 1, L) + L) => 0.3 * h2)
+    end
+    H = InfiniteMPOHamiltonian(fill(pspace, L), terms...)
+    Random.seed!(2026)
+    vs = [U1Space(-1 => 2, 0 => 4, 1 => 2), U1Space(-1 // 2 => 4, 1 // 2 => 4),
+          U1Space(-1 => 2, 0 => 4, 1 => 2), U1Space(-1 // 2 => 4, 1 // 2 => 4)]
+    ψ = InfiniteMPS(randn, ComplexF64, fill(pspace, L), vs)
+
+    # Compare `_left_cyclethrough_delta!`/`_right_cyclethrough_delta!` against a brute-force second
+    # full `left_cyclethrough!`/`right_cyclethrough!` starting from the exact same post-solve
+    # boundary tensor `x` (so GMRES tolerance jitter cannot mask a pass-2 discrepancy).
+    envs_d = environments(ψ, H, ψ; storage = MPSKit.MemoryStorage())
+    vsize = length(first(envs_d.GLs))
+    for i in 2:vsize
+        g_delta = deepcopy(envs_d.GLs)
+        g_full = deepcopy(envs_d.GLs)
+        for s in 2:L
+            zerovector!(g_delta[s][i])
+            zerovector!(g_full[s][i])
+        end
+        x = copy(g_delta[1][i])
+        zerovector!(g_delta[1][i])
+        zerovector!(g_full[1][i])
+        MPSKit.left_cyclethrough!(i, g_delta, ψ, H, ψ)
+        MPSKit.left_cyclethrough!(i, g_full, ψ, H, ψ)
+        copy!(g_delta[1][i], x)
+        copy!(g_full[1][i], x)
+        MPSKit._left_cyclethrough_delta!(i, g_delta, ψ, H, ψ)
+        MPSKit.left_cyclethrough!(i, g_full, ψ, H, ψ)
+        for s in 2:L
+            @test norm(g_delta[s][i] - g_full[s][i]) ≤ 1.0e-12 * max(norm(g_full[s][i]), 1.0)
+        end
+        # Seed site (s = 1) must never be overwritten by `_left_cyclethrough_delta!`.
+        @test norm(g_delta[1][i] - x) == 0.0
+    end
+    for i in (vsize - 1):-1:1
+        g_delta = deepcopy(envs_d.GRs)
+        g_full = deepcopy(envs_d.GRs)
+        for s in 1:(L - 1)
+            zerovector!(g_delta[s][i])
+            zerovector!(g_full[s][i])
+        end
+        x = copy(g_delta[L][i])
+        zerovector!(g_delta[L][i])
+        zerovector!(g_full[L][i])
+        MPSKit.right_cyclethrough!(i, g_delta, ψ, H, ψ)
+        MPSKit.right_cyclethrough!(i, g_full, ψ, H, ψ)
+        copy!(g_delta[L][i], x)
+        copy!(g_full[L][i], x)
+        MPSKit._right_cyclethrough_delta!(i, g_delta, ψ, H, ψ)
+        MPSKit.right_cyclethrough!(i, g_full, ψ, H, ψ)
+        for s in 1:(L - 1)
+            @test norm(g_delta[s][i] - g_full[s][i]) ≤ 1.0e-12 * max(norm(g_full[s][i]), 1.0)
+        end
+        # Seed site (s = L) must never be overwritten by `_right_cyclethrough_delta!`.
+        @test norm(g_delta[L][i] - x) == 0.0
+    end
+end
+
+@testset "VUMPS :auto vs :legacy agreement & init recalculate skip" begin
+    H = force_planar(transverse_field_ising(; g = 4.0))
+    ψ0 = repeat(InfiniteMPS(ℙ^2, ℙ^4), 2)
+    H2 = repeat(H, 2)
+    old = MPSKit.Defaults.vumps_tol_schedule[]
+    try
+        MPSKit.Defaults.set_vumps_tol_schedule!(:legacy)
+        ψ_l, envs_l, info_l = find_groundstate(copy(ψ0), H2, VUMPS(; tol = 1.0e-9, maxiter = 30, verbosity = 0))
+        E_l = real(sum(expectation_value(ψ_l, H2, envs_l))) / length(ψ_l)
+
+        MPSKit.Defaults.set_vumps_tol_schedule!(:auto)
+        ψ_a, envs_a, info_a = find_groundstate(copy(ψ0), H2, VUMPS(; tol = 1.0e-9, maxiter = 30, verbosity = 0))
+        E_a = real(sum(expectation_value(ψ_a, H2, envs_a))) / length(ψ_a)
+
+        @test info_a.converged
+        @test info_l.converged
+        @test isapprox(E_a, E_l; rtol = 1.0e-10)
+    finally
+        MPSKit.Defaults.vumps_tol_schedule[] = old
+    end
+end

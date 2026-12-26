@@ -140,7 +140,8 @@ function dominant_eigsolve(
     )
     return _with_decision_log_scope() do
         _with_verbosity_hint(alg.verbosity) do
-            envs_eff = isnothing(envs) ?
+            envs_fresh = isnothing(envs)
+            envs_eff = envs_fresh ?
                 environments(
                     mps, operator, mps, alg.alg_environments;
                     storage = alg.sequential ? default_storage(mps, operator, mps) : MemoryStorage(),
@@ -153,20 +154,49 @@ function dominant_eigsolve(
                     "all sites are updated at the same time (`sequential = false`)"
                 )
             end
-            return _dominant_eigsolve_impl(operator, mps, alg, envs_in; which)
+            return _dominant_eigsolve_impl(operator, mps, alg, envs_in; which, envs_fresh)
         end
     end
 end
 
-function _dominant_eigsolve(operator, mps, alg::VUMPS, envs; which)
+@inline function _vumps_gauge_tol_floor(g_global::Real, ::Type{T}) where {T <: Number}
+    Defaults.vumps_tol_schedule_mode() === :auto || return 0.0
+    g = Float64(g_global)
+    (isfinite(g) && g > 0) || return 0.0
+    tol_min = Defaults.default_tol_min(T)
+    return clamp(1.0e-4 * g, tol_min, max(tol_min, 1.0e-6))
+end
+
+@inline function _vumps_eigs_tol_floor(g_global::Real, ::Type{T}) where {T <: Number}
+    Defaults.vumps_tol_schedule_mode() === :auto || return 0.0
+    g = Float64(g_global)
+    (isfinite(g) && g > 0) || return 0.0
+    # E5a showed aggressive loosening (eigs=1e-1) worsens the tail on frustrated YC4.
+    # Keep exact legacy behavior once `g < 1e-2` (tail), and only avoid 3000× over-solving in
+    # the very coarse transient (`g >= 1e-2`, floor = min(1e-2 * g, 1e-4) -> capped at 1e-4).
+    g >= 1.0e-2 || return 0.0
+    tol_min = Defaults.default_tol_min(T)
+    return clamp(1.0e-2 * g, tol_min, max(tol_min, 1.0e-4))
+end
+
+@inline function _vumps_envs_tol_floor(g_global::Real, ::Type{T}) where {T <: Number}
+    Defaults.vumps_tol_schedule_mode() === :auto || return 0.0
+    g = Float64(g_global)
+    (isfinite(g) && g > 0) || return 0.0
+    g >= 1.0e-2 || return 0.0
+    tol_min = Defaults.default_tol_min(T)
+    return clamp(1.0e-2 * g, tol_min, max(tol_min, 1.0e-4))
+end
+
+function _dominant_eigsolve(operator, mps, alg::VUMPS, envs; which, envs_fresh::Bool = false)
     return _with_decision_log_scope() do
         _with_verbosity_hint(alg.verbosity) do
-            _dominant_eigsolve_impl(operator, mps, alg, envs; which)
+            _dominant_eigsolve_impl(operator, mps, alg, envs; which, envs_fresh)
         end
     end
 end
 
-function _dominant_eigsolve_impl(operator, mps, alg::VUMPS, envs; which)
+function _dominant_eigsolve_impl(operator, mps, alg::VUMPS, envs; which, envs_fresh::Bool = false)
     log = IterLog(alg)
     timeroutput = alg.verbosity > 3 ? TimerOutput("VUMPS") : NoTimerOutput()
     iter = 0
@@ -193,12 +223,16 @@ function _dominant_eigsolve_impl(operator, mps, alg::VUMPS, envs; which)
         finally
             _clear_env_dev_caches!(envs)
         end
-        alg_environments = adapt_solver(alg.alg_environments; iter, g_global = ϵ)
-        _with_memlog(:vumps_env_init; iter, is_dev, v_bytes = Defaults.memlog_enabled() ? _memlog_v_bytes(envs, mps) : Int64(0)) do
-            recalculate!(
-                envs, mps, operator, mps, alg_environments;
-                timeroutput, alg.backend
-            )
+        # Skip the redundant initial `recalculate!` when `VUMPS` just built `envs` internally
+        # (unless `MPSKIT_VUMPS_TOL_SCHEDULE=legacy` is explicitly requested).
+        if !(envs_fresh && Defaults.vumps_tol_schedule_mode() === :auto)
+            alg_environments = adapt_solver(alg.alg_environments; iter, g_global = ϵ)
+            _with_memlog(:vumps_env_init; iter, is_dev, v_bytes = Defaults.memlog_enabled() ? _memlog_v_bytes(envs, mps) : Int64(0)) do
+                recalculate!(
+                    envs, mps, operator, mps, alg_environments;
+                    timeroutput, alg.backend
+                )
+            end
         end
     end
 
@@ -356,8 +390,10 @@ function localupdate_step!(
         it::IterativeSolver{<:VUMPS}, state, scheduler = Defaults.scheduler[];
         sites = eachsite(state.mps)
     )
-    alg_gauge = adapt_solver(it.alg_gauge; iter = state.iter, g_global = state.ϵ)
-    alg_eigsolve = adapt_solver(it.alg_eigsolve; iter = state.iter, g_global = state.ϵ)
+    g_floor = _vumps_gauge_tol_floor(state.ϵ, scalartype(state.mps))
+    e_floor = _vumps_eigs_tol_floor(state.ϵ, scalartype(state.mps))
+    alg_gauge = adapt_solver(it.alg_gauge; iter = state.iter, g_global = state.ϵ, tol_floor = g_floor)
+    alg_eigsolve = adapt_solver(it.alg_eigsolve; iter = state.iter, g_global = state.ϵ, tol_floor = e_floor)
     alg_orth = alg_gauge.alg_orth
 
     mps = state.mps
@@ -500,7 +536,8 @@ function gauge_step!(it::IterativeSolver{<:VUMPS}, state, ACs::AbstractVector)
         :vumps_gauge; iter = state.iter, is_dev,
         v_bytes = Defaults.memlog_enabled() ? _memlog_v_bytes(state.envs, state.mps) : Int64(0),
     ) do
-        alg_gauge = adapt_solver(it.alg_gauge; iter = state.iter, g_global = state.ϵ)
+        tol_floor = _vumps_gauge_tol_floor(state.ϵ, scalartype(state.mps))
+        alg_gauge = adapt_solver(it.alg_gauge; iter = state.iter, g_global = state.ϵ, tol_floor)
         # the gauge sweep is serial, so it uses the serial slot of the scratch pool
         allocator = state.scratch.serial
         mps = gaugefix!(
@@ -512,7 +549,8 @@ function gauge_step!(it::IterativeSolver{<:VUMPS}, state, ACs::AbstractVector)
     end
 end
 function gauge_step!(it::IterativeSolver{<:VUMPS}, state, ACs::AbstractMatrix)
-    alg_gauge = adapt_solver(it.alg_gauge; iter = state.iter, g_global = state.ϵ)
+    tol_floor = _vumps_gauge_tol_floor(state.ϵ, scalartype(state.mps))
+    alg_gauge = adapt_solver(it.alg_gauge; iter = state.iter, g_global = state.ϵ, tol_floor)
     return MultilineMPS(ACs, @view(state.mps.C[:, end]); alg_gauge.tol, alg_gauge.maxiter, alg_gauge.alg_orth)
 end
 
@@ -522,7 +560,10 @@ function envs_step!(it::IterativeSolver{<:VUMPS}, state, mps)
         :vumps_env; iter = state.iter, is_dev,
         v_bytes = Defaults.memlog_enabled() ? _memlog_v_bytes(state.envs, mps) : Int64(0),
     ) do
-        alg_environments = adapt_solver(it.alg_environments; iter = state.iter, g_global = state.ϵ)
+        n_floor = _vumps_envs_tol_floor(state.ϵ, scalartype(mps))
+        alg_environments = adapt_solver(
+            it.alg_environments; iter = state.iter, g_global = state.ϵ, tol_floor = n_floor
+        )
         return recalculate!(
             state.envs, mps, state.operator, mps, alg_environments;
             state.timeroutput, it.backend
