@@ -641,11 +641,17 @@ function _estimated_env_vec_bytes(below, operator, above)::Int
                 vl = left_virtualspace(below, i)
                 vm = left_virtualspace(operator, i)
                 vk = left_virtualspace(above, i)
-                # `TensorKit.dim(V)` works for both `TensorMapSpace` and `TensorMapSumSpace`
-                # (for an `InfiniteMPOHamiltonian` with SumSpace `[1, D, 1]`, the largest Krylov
-                # vector is the middle level `GL[2]`, which is `dim(vl ⊗ vm_mid' ← vk)`).
-                V = vl ⊗ vm' ← vk
-                nb = TensorKit.dim(V) * esz
+                nb = if vm isa BlockTensorKit.SumSpace
+                    # For an `InfiniteMPOHamiltonian` with SumSpace `[1, D, 1]`, the largest Krylov
+                    # vector is the largest single virtual block (e.g. the middle level `GL[2]`).
+                    s = 0
+                    for vmi in vm.spaces
+                        s = max(s, TensorKit.dim(vl ⊗ vmi' ← vk))
+                    end
+                    s * esz
+                else
+                    TensorKit.dim(vl ⊗ vm' ← vk) * esz
+                end
                 nb > max_bytes && (max_bytes = nb)
             end
             return max_bytes
