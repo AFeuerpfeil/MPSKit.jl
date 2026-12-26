@@ -1017,4 +1017,84 @@ function set_cpu_temp_allocator!(mode::Union{Symbol, AbstractString})
     return m
 end
 
+"""
+    const tk_cache_trim = Ref{Symbol}(:auto)
+
+Default policy for trimming TensorKit's KrylovKit inner-product weights cache
+(`TensorKitKrylovKitExt._WEIGHTS_CACHE`) at [`MPSKit.reclaim_device_memory!`](@ref),
+`_maybe_auto_reclaim!`, and CPU phase-boundary [`MPSKit._release_allocator!`](@ref) calls:
+- `:auto` (default): clear only the weights cache when its tracked bytes strictly exceed
+  [`tk_cache_trim_threshold_bytes`](@ref) (default `256 MiB`), leaving `MemoizationKit`
+  structure and tree-transformer caches intact.
+- `:off`: never automatically trim TensorKit's weights cache (explicit `clear_host_caches = true`
+  in `reclaim_device_memory!` still clears all TensorKit global caches).
+
+Controlled by `MPSKIT_TK_CACHE_TRIM` (`auto|off`, takes precedence) or
+[`set_tk_cache_trim!`](@ref), and `MPSKIT_TK_CACHE_TRIM_BYTES` (default `256 * 1024 * 1024`).
+"""
+const tk_cache_trim = Ref{Symbol}(:auto)
+const tk_cache_trim_bytes = Ref{Int}(256 * 1024 * 1024)
+
+function _parse_tk_cache_trim_mode(raw, source::AbstractString)::Symbol
+    raw === :auto && return :auto
+    raw === :off && return :off
+    s = lowercase(strip(String(raw)))
+    s in ("auto", "off") ||
+        throw(ArgumentError("invalid $source value $(repr(raw)), expected :auto or :off"))
+    return Symbol(s)
+end
+
+"""
+    tk_cache_trim_mode() -> Symbol
+
+Return the effective TensorKit weights-cache trimming policy (`:auto` or `:off`). Reads
+`ENV["MPSKIT_TK_CACHE_TRIM"]` if set and non-empty (validating it), otherwise
+`Defaults.tk_cache_trim[]`.
+"""
+function tk_cache_trim_mode()::Symbol
+    env = get(ENV, "MPSKIT_TK_CACHE_TRIM", "")
+    isempty(env) && return _parse_tk_cache_trim_mode(tk_cache_trim[], "`Defaults.tk_cache_trim`")
+    return _parse_tk_cache_trim_mode(env, "`MPSKIT_TK_CACHE_TRIM`")
+end
+
+"""
+    set_tk_cache_trim!(mode::Union{Symbol, AbstractString}) -> Symbol
+
+Set the session default TensorKit weights-cache trimming policy (`:auto` or `:off`).
+"""
+function set_tk_cache_trim!(mode::Union{Symbol, AbstractString})
+    m = _parse_tk_cache_trim_mode(mode, "tk_cache_trim")
+    tk_cache_trim[] = m
+    return m
+end
+
+"""
+    tk_cache_trim_threshold_bytes() -> Int
+
+Byte threshold above which TensorKit's KrylovKit inner-product weights cache is cleared when
+[`tk_cache_trim_mode`](@ref) is `:auto`. Reads `ENV["MPSKIT_TK_CACHE_TRIM_BYTES"]` if set and
+non-empty (validating it), otherwise `Defaults.tk_cache_trim_bytes[]` (default `256 MiB`).
+Setting `0` clears the weights cache whenever it is non-empty; to disable trimming completely,
+set `MPSKIT_TK_CACHE_TRIM=off`.
+"""
+function tk_cache_trim_threshold_bytes()::Int
+    raw = strip(get(ENV, "MPSKIT_TK_CACHE_TRIM_BYTES", ""))
+    val = isempty(raw) ? tk_cache_trim_bytes[] : tryparse(Int, raw)
+    if val === nothing || val < 0
+        throw(ArgumentError("invalid MPSKIT_TK_CACHE_TRIM_BYTES=$(repr(raw)), expected non-negative Int"))
+    end
+    return val
+end
+
+"""
+    set_tk_cache_trim_bytes!(bytes::Integer) -> Int
+
+Set the session default byte threshold for bounded TensorKit weights-cache trimming.
+"""
+function set_tk_cache_trim_bytes!(bytes::Integer)
+    bytes >= 0 || throw(ArgumentError("invalid tk_cache_trim_bytes=$(repr(bytes)), expected non-negative Int"))
+    tk_cache_trim_bytes[] = Int(bytes)
+    return tk_cache_trim_bytes[]
+end
+
 end

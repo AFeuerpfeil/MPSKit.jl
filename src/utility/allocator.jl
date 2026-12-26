@@ -55,12 +55,14 @@ const _HostByteBuffer = @static isdefined(Core, :Memory) ?
     _is_device_storage(storagetype(x)) ? SerialScheduler() : scheduler
 @inline _release_allocator!(alloc) = nothing
 function _release_allocator!(alloc::BufferAllocator{<:_HostByteBuffer})
-    Defaults.cpu_buffer_trim_mode() === :auto || return nothing
     isempty(alloc) || return nothing
-    if !isempty(alloc.buffer)
-        resize!(alloc, 0)
+    if Defaults.cpu_buffer_trim_mode() === :auto
+        if !isempty(alloc.buffer)
+            resize!(alloc, 0)
+        end
+        alloc.max_offset = 0
     end
-    alloc.max_offset = 0
+    _maybe_trim_tk_weights_cache!()
     return nothing
 end
 @inline _free_temp_gpu_tensor!(x) = nothing

@@ -332,6 +332,21 @@ function reclaim_gpu_caches!(; include_pinned::Bool = false)::Nothing
     return nothing
 end
 
+# Trim TensorKit's KrylovKit inner-product weights cache when its tracked bytes strictly
+# exceed `Defaults.tk_cache_trim_threshold_bytes()` (default 256 MiB, `MPSKIT_TK_CACHE_TRIM_BYTES`),
+# unless opted out via `MPSKIT_TK_CACHE_TRIM=off` / `Defaults.set_tk_cache_trim!(:off)`.
+# Leaves `MemoizationKit` structure and tree-transformer caches intact so steady-state
+# performance is unchanged.
+function _maybe_trim_tk_weights_cache!()::Nothing
+    Defaults.tk_cache_trim_mode() === :auto || return nothing
+    isdefined(TensorKit, :cache_bytes) && isdefined(TensorKit, :empty_caches!) || return nothing
+    threshold = Defaults.tk_cache_trim_threshold_bytes()
+    if TensorKit.cache_bytes(; weights_only = true) > threshold
+        TensorKit.empty_caches!(; weights_only = true)
+    end
+    return nothing
+end
+
 """
     reclaim_device_memory!(;
         include_pinned::Bool = false,
@@ -339,9 +354,13 @@ end
         clear_host_caches::Bool = false,
     )::Nothing
 
-Reclaim idle GPU caches, run optional garbage collection, optionally clear TensorKit's global
-host caches (`TensorKit.empty_globalcaches!()`), and return freed blocks to the CUDA memory
-pool via `CUDA.reclaim()`.
+Reclaim idle GPU caches, run optional garbage collection, trim or clear TensorKit's global
+host caches, and return freed blocks to the CUDA memory pool via `CUDA.reclaim()`.
+
+When `clear_host_caches = true`, all TensorKit global caches are emptied via
+`TensorKit.empty_globalcaches!()`. When `clear_host_caches = false` (default), TensorKit's
+KrylovKit inner-product weights cache is still trimmed if its size exceeds
+`MPSKIT_TK_CACHE_TRIM_BYTES` (default `256 MiB`), unless disabled via `MPSKIT_TK_CACHE_TRIM=off`.
 
 Intended to be called **between** bond-dimension (`χ`) rounds after dropping old states,
 environments, and any held `GraphCapturedOperator` / `LazyGraphCapturedOperator` wrappers
@@ -349,7 +368,7 @@ environments, and any held `GraphCapturedOperator` / `LazyGraphCapturedOperator`
 
 When `MPSKitCUDAExt` is loaded and the active or default CUDA stream is currently capturing,
 this function is a no-op so stream capture is never disrupted. Without `MPSKitCUDAExt`, only
-the requested garbage collection and optional host cache clearing run.
+the requested garbage collection and host cache trimming/clearing run.
 """
 function reclaim_device_memory!(;
         include_pinned::Bool = false,
@@ -364,6 +383,8 @@ function reclaim_device_memory!(;
     reclaim_gpu_caches!(; include_pinned)
     if clear_host_caches && isdefined(TensorKit, :empty_globalcaches!)
         TensorKit.empty_globalcaches!()
+    else
+        _maybe_trim_tk_weights_cache!()
     end
     gc && GC.gc(false)
     isnothing(ext) || ext._cuda_reclaim_pool!()
@@ -392,6 +413,7 @@ end
     isnothing(ext) && return nothing
     ext._is_cuda_stream_capturing() && return nothing
     reclaim_gpu_caches!()
+    _maybe_trim_tk_weights_cache!()
     ext._cuda_reclaim_pool!()
     return nothing
 end

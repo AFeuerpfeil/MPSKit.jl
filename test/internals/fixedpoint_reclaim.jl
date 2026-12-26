@@ -91,3 +91,124 @@ end
     @test err_wrap isa ArgumentError
     @test occursin("adapt_solver", sprint(showerror, err_wrap))
 end
+
+@testset "TensorKit _WEIGHTS_CACHE bounded trim" begin
+    old_mode = Defaults.tk_cache_trim[]
+    old_bytes = Defaults.tk_cache_trim_bytes[]
+    try
+        @test Defaults.tk_cache_trim_mode() === :auto
+        @test Defaults.tk_cache_trim_threshold_bytes() == 256 * 1024 * 1024
+
+        @test Defaults.set_tk_cache_trim!(:off) === :off
+        @test Defaults.tk_cache_trim_mode() === :off
+        @test Defaults.set_tk_cache_trim!("AUTO") === :auto
+        @test Defaults.tk_cache_trim_mode() === :auto
+        @test_throws ArgumentError Defaults.set_tk_cache_trim!(:invalid)
+
+        withenv("MPSKIT_TK_CACHE_TRIM" => "off") do
+            @test Defaults.tk_cache_trim_mode() === :off
+        end
+        withenv("MPSKIT_TK_CACHE_TRIM" => "bogus") do
+            @test_throws ArgumentError Defaults.tk_cache_trim_mode()
+        end
+
+        @test Defaults.set_tk_cache_trim_bytes!(1024) == 1024
+        @test Defaults.tk_cache_trim_threshold_bytes() == 1024
+        @test_throws ArgumentError Defaults.set_tk_cache_trim_bytes!(-1)
+        Defaults.set_tk_cache_trim_bytes!(256 * 1024 * 1024)
+
+        withenv("MPSKIT_TK_CACHE_TRIM_BYTES" => "0") do
+            @test Defaults.tk_cache_trim_threshold_bytes() == 0
+        end
+        withenv("MPSKIT_TK_CACHE_TRIM_BYTES" => "-5") do
+            @test_throws ArgumentError Defaults.tk_cache_trim_threshold_bytes()
+        end
+        withenv("MPSKIT_TK_CACHE_TRIM_BYTES" => "notanint") do
+            @test_throws ArgumentError Defaults.tk_cache_trim_threshold_bytes()
+        end
+
+        @test isdefined(TensorKit, :cache_bytes)
+        @test isdefined(TensorKit, :empty_caches!)
+        TensorKit.empty_caches!(; weights_only = true)
+        @test TensorKit.cache_bytes(; weights_only = true) == 0
+
+        rng = MersenneTwister(12345)
+        V = SU2Space(0 => 2, 1 // 2 => 2, 1 => 1)
+        W = V ⊗ V ← V ⊗ V
+        x = randn(rng, Float64, W)
+        w_ref = KrylovKit.innerweights(x)
+        @test w_ref isa Vector{Float64}
+        wb = TensorKit.cache_bytes(; weights_only = true)
+        @test wb == sizeof(w_ref)
+        ss_cache = only(TensorKit.MemoizationKit.cache_info(TensorKit.sectorstructure)).second
+        @test !isempty(ss_cache)
+
+        # At or below threshold: reclaim keeps _WEIGHTS_CACHE
+        withenv("MPSKIT_TK_CACHE_TRIM" => "auto", "MPSKIT_TK_CACHE_TRIM_BYTES" => string(wb)) do
+            reclaim_device_memory!(; gc = false)
+            @test TensorKit.cache_bytes(; weights_only = true) == wb
+        end
+
+        # Above threshold with opt-out: reclaim keeps _WEIGHTS_CACHE
+        withenv("MPSKIT_TK_CACHE_TRIM" => "off", "MPSKIT_TK_CACHE_TRIM_BYTES" => string(wb - 1)) do
+            reclaim_device_memory!(; gc = false)
+            @test TensorKit.cache_bytes(; weights_only = true) == wb
+        end
+
+        # Above threshold with :auto: reclaim clears _WEIGHTS_CACHE, preserves MemoizationKit caches
+        withenv("MPSKIT_TK_CACHE_TRIM" => "auto", "MPSKIT_TK_CACHE_TRIM_BYTES" => string(wb - 1)) do
+            reclaim_device_memory!(; gc = false)
+            @test TensorKit.cache_bytes(; weights_only = true) == 0
+            @test !isempty(ss_cache)
+        end
+
+        # Recompute yields bit-identical weights
+        w_re = KrylovKit.innerweights(x)
+        @test all(a === b for (a, b) in zip(w_re, w_ref))
+        @test TensorKit.cache_bytes(; weights_only = true) == wb
+
+        # CPU _release_allocator! respects threshold, opt-out, and active-buffer guard
+        buf = BufferAllocator()
+        buf.offset = 64
+        withenv("MPSKIT_TK_CACHE_TRIM" => "auto", "MPSKIT_TK_CACHE_TRIM_BYTES" => "0") do
+            MPSKit._release_allocator!(buf)
+            @test TensorKit.cache_bytes(; weights_only = true) == wb
+        end
+        buf.offset = 0
+        withenv("MPSKIT_TK_CACHE_TRIM" => "auto", "MPSKIT_TK_CACHE_TRIM_BYTES" => string(wb)) do
+            MPSKit._release_allocator!(buf)
+            @test TensorKit.cache_bytes(; weights_only = true) == wb
+        end
+        withenv("MPSKIT_TK_CACHE_TRIM" => "off", "MPSKIT_TK_CACHE_TRIM_BYTES" => "0") do
+            MPSKit._release_allocator!(buf)
+            @test TensorKit.cache_bytes(; weights_only = true) == wb
+        end
+        withenv("MPSKIT_TK_CACHE_TRIM" => "auto", "MPSKIT_TK_CACHE_TRIM_BYTES" => string(wb - 1)) do
+            MPSKit._release_allocator!(buf)
+            @test TensorKit.cache_bytes(; weights_only = true) == 0
+        end
+
+        # Explicit clear_host_caches = true clears even when opted out
+        @test all(a === b for (a, b) in zip(KrylovKit.innerweights(x), w_ref))
+        withenv("MPSKIT_TK_CACHE_TRIM" => "off", "MPSKIT_TK_CACHE_TRIM_BYTES" => string(wb + 1024)) do
+            reclaim_device_memory!(; gc = false, clear_host_caches = true)
+            @test TensorKit.cache_bytes(; weights_only = true) == 0
+        end
+
+        # CPU SU(2) Krylov eigsolve is bit-identical before and after reclaim
+        op(v) = v + v'
+        x0 = randn(MersenneTwister(99), Float64, W)
+        x0 = x0 + x0'
+        alg = Lanczos(; tol = 1.0e-12, krylovdim = 12, maxiter = 30)
+        vals1, vecs1, _ = eigsolve(op, copy(x0), 1, :LR, alg)
+        withenv("MPSKIT_TK_CACHE_TRIM" => "auto", "MPSKIT_TK_CACHE_TRIM_BYTES" => "0") do
+            reclaim_device_memory!(; gc = false)
+        end
+        vals2, vecs2, _ = eigsolve(op, copy(x0), 1, :LR, alg)
+        @test vals1[1] === vals2[1]
+        @test all(a === b for (a, b) in zip(vecs1[1].data, vecs2[1].data))
+    finally
+        Defaults.tk_cache_trim[] = old_mode
+        Defaults.tk_cache_trim_bytes[] = old_bytes
+    end
+end
