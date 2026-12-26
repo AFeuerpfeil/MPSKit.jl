@@ -710,6 +710,8 @@ or [`set_krylov_scratch!`](@ref).
 const krylov_scratch = Ref{Symbol}(:auto)
 
 function _parse_krylov_scratch_mode(raw, source::AbstractString)::Symbol
+    raw === :auto && return :auto
+    raw === :off && return :off
     s = lowercase(strip(String(raw)))
     s in ("auto", "off") ||
         throw(ArgumentError("invalid $source value $(repr(raw)), expected :auto or :off"))
@@ -872,6 +874,104 @@ function set_transfer_blockwise_vram_fraction!(frac::Real)
     end
     transfer_blockwise_vram_fraction[] = val
     return val
+end
+
+"""
+    const cpu_buffer_trim = Ref{Symbol}(:auto)
+
+Default policy for releasing CPU [`BufferAllocator`](@ref) backing storage at phase boundaries
+(end of environment solves, VUMPS iterations, and `changebonds!`):
+- `:auto` (default): shrink idle CPU `BufferAllocator` buffers back to zero length and reset
+  `max_offset = 0` via [`MPSKit._release_allocator!`](@ref) so peak-sized scratch buffers are
+  not retained across phases.
+- `:off`: retain CPU `BufferAllocator` backing buffers across phases (legacy behavior).
+
+Controlled by the `MPSKIT_CPU_BUFFER_TRIM` environment variable (`auto|off`, takes precedence)
+or [`set_cpu_buffer_trim!`](@ref).
+"""
+const cpu_buffer_trim = Ref{Symbol}(:auto)
+
+function _parse_cpu_buffer_trim_mode(raw, source::AbstractString)::Symbol
+    raw === :auto && return :auto
+    raw === :off && return :off
+    s = lowercase(strip(String(raw)))
+    s in ("auto", "off") ||
+        throw(ArgumentError("invalid $source value $(repr(raw)), expected :auto or :off"))
+    return Symbol(s)
+end
+
+"""
+    cpu_buffer_trim_mode() -> Symbol
+
+Return the effective CPU buffer trimming policy (`:auto` or `:off`). Reads
+`ENV["MPSKIT_CPU_BUFFER_TRIM"]` if set and non-empty (validating it), otherwise
+`Defaults.cpu_buffer_trim[]`. See [`cpu_buffer_trim`](@ref) and [`set_cpu_buffer_trim!`](@ref).
+"""
+function cpu_buffer_trim_mode()::Symbol
+    env = get(ENV, "MPSKIT_CPU_BUFFER_TRIM", "")
+    isempty(env) && return _parse_cpu_buffer_trim_mode(cpu_buffer_trim[], "`Defaults.cpu_buffer_trim`")
+    return _parse_cpu_buffer_trim_mode(env, "`MPSKIT_CPU_BUFFER_TRIM`")
+end
+
+"""
+    set_cpu_buffer_trim!(mode::Union{Symbol, AbstractString}) -> Symbol
+
+Set the session default CPU buffer trimming policy (`:auto` or `:off`).
+See [`cpu_buffer_trim`](@ref) and [`cpu_buffer_trim_mode`](@ref).
+"""
+function set_cpu_buffer_trim!(mode::Union{Symbol, AbstractString})
+    m = _parse_cpu_buffer_trim_mode(mode, "cpu_buffer_trim")
+    cpu_buffer_trim[] = m
+    return m
+end
+
+"""
+    const cpu_temp_allocator = Ref{Symbol}(:auto)
+
+Default policy for CPU contraction-temporary allocator selection:
+- `:auto` (default): preserve type-stable [`MPSKit.default_allocator`](@ref) (`BufferAllocator`
+  for `SerialScheduler`, `ManualAllocator` for spawning schedulers) with phase-boundary trimming
+  controlled by [`cpu_buffer_trim`](@ref).
+- `:gc`: use `DefaultAllocator()` (Julia GC).
+- `:manual`: use `ManualAllocator()` (`Libc.malloc`/`Libc.free` for temporaries).
+
+Controlled by the `MPSKIT_CPU_TEMP_ALLOCATOR` environment variable (`auto|gc|manual`, takes
+precedence) or [`set_cpu_temp_allocator!`](@ref).
+"""
+const cpu_temp_allocator = Ref{Symbol}(:auto)
+
+function _parse_cpu_temp_allocator_mode(raw, source::AbstractString)::Symbol
+    raw === :auto && return :auto
+    raw === :gc && return :gc
+    raw === :manual && return :manual
+    s = lowercase(strip(String(raw)))
+    s in ("auto", "gc", "manual") ||
+        throw(ArgumentError("invalid $source value $(repr(raw)), expected :auto, :gc, or :manual"))
+    return Symbol(s)
+end
+
+"""
+    cpu_temp_allocator_mode() -> Symbol
+
+Return the effective CPU temporary-allocator policy (`:auto`, `:gc`, or `:manual`). Reads
+`ENV["MPSKIT_CPU_TEMP_ALLOCATOR"]` if set and non-empty (validating it), otherwise
+`Defaults.cpu_temp_allocator[]`.
+"""
+function cpu_temp_allocator_mode()::Symbol
+    env = get(ENV, "MPSKIT_CPU_TEMP_ALLOCATOR", "")
+    isempty(env) && return _parse_cpu_temp_allocator_mode(cpu_temp_allocator[], "`Defaults.cpu_temp_allocator`")
+    return _parse_cpu_temp_allocator_mode(env, "`MPSKIT_CPU_TEMP_ALLOCATOR`")
+end
+
+"""
+    set_cpu_temp_allocator!(mode::Union{Symbol, AbstractString}) -> Symbol
+
+Set the session default CPU temporary-allocator policy (`:auto`, `:gc`, or `:manual`).
+"""
+function set_cpu_temp_allocator!(mode::Union{Symbol, AbstractString})
+    m = _parse_cpu_temp_allocator_mode(mode, "cpu_temp_allocator")
+    cpu_temp_allocator[] = m
+    return m
 end
 
 end

@@ -270,6 +270,130 @@ function _apply_inplace!(y, tm::SingleTransferMatrix, x)
         )
     end
 end
+
+# KrylovKit solve-local vector recycling hooks (`src/apply.jl`).
+function KrylovKit._supports_inplace_apply(
+        tm::SingleTransferMatrix, x::Union{TensorMap, BlockTensorMap}
+    )
+    return !isnothing(_transfer_space(tm, space(x)))
+end
+function KrylovKit._apply_inplace!(
+        y::Union{TensorMap, BlockTensorMap}, tm::SingleTransferMatrix, x::Union{TensorMap, BlockTensorMap}
+    )
+    V = _transfer_space(tm, space(x))
+    isnothing(V) && return nothing
+    T = _transfer_scalartype(x, tm.middle, tm.above, tm.below)
+    (space(y) == V && scalartype(y) === T) || return nothing
+    _apply_inplace!(y, tm, x)
+    return y
+end
+
+function KrylovKit._supports_inplace_apply(
+        d::ProductTransferMatrix, x::Union{TensorMap, BlockTensorMap}
+    )
+    isempty(d.tms) && return false
+    all(tm -> tm isa SingleTransferMatrix, d.tms) || return false
+    V = space(x)
+    for k in reverse(eachindex(d.tms))
+        V = _transfer_space(d.tms[k], V)
+        isnothing(V) && return false
+    end
+    return true
+end
+function KrylovKit._apply_inplace!(
+        dst::Union{TensorMap, BlockTensorMap}, d::ProductTransferMatrix, vec::Union{TensorMap, BlockTensorMap}
+    )
+    tms = d.tms
+    isempty(tms) && return nothing
+    if length(tms) == 1
+        return KrylovKit._apply_inplace!(dst, only(tms), vec)
+    end
+    all(tm -> tm isa SingleTransferMatrix, tms) || return nothing
+    T = scalartype(vec)
+    V = space(vec)
+    for k in reverse(eachindex(tms))
+        tm = tms[k]
+        V = _transfer_space(tm, V)
+        isnothing(V) && return nothing
+        T = promote_type(
+            T, scalartype(tm.above), scalartype(tm.below), _scalartype(tm.middle)
+        )
+    end
+    T = TensorKit.promote_permute(T, sectortype(vec))
+    (space(dst) == V && scalartype(dst) === T) || return nothing
+
+    allocator = last(tms).allocator
+    M = TensorKit.similarstoragetype(storagetype(vec), T)
+    TT(W) = _transfer_tensortype(W, M)
+    cp = allocator_checkpoint!(allocator)
+    x = vec
+    y = nothing
+    spare = nothing
+    try
+        for k in reverse(eachindex(tms))
+            tm = tms[k]
+            if k == firstindex(tms)
+                if !isnothing(spare)
+                    old_spare = spare
+                    spare = nothing
+                    _free_temp_tensor!(old_spare, allocator)
+                end
+                y = dst
+            else
+                W = _transfer_space(tm, space(x))
+                WT = TT(W)
+                if !isnothing(spare) && typeof(spare) === WT && space(spare) == W
+                    y = spare
+                    spare = nothing
+                else
+                    if !isnothing(spare)
+                        old_spare = spare
+                        spare = nothing
+                        _free_temp_tensor!(old_spare, allocator)
+                    end
+                    y = TensorOperations.tensoralloc(WT, W, Val(true), allocator)
+                end
+            end
+            _apply_inplace!(y, tm, x)
+            if x !== vec
+                old = x
+                x = y
+                y = nothing
+                if k != firstindex(tms)
+                    spare = old
+                else
+                    _free_temp_tensor!(old, allocator)
+                end
+            else
+                x = y
+                y = nothing
+            end
+        end
+        return dst
+    finally
+        if !isnothing(spare) && spare !== vec && spare !== dst
+            _free_temp_tensor!(spare, allocator)
+        end
+        if !isnothing(y) && y !== dst && y !== vec && y !== spare
+            _free_temp_tensor!(y, allocator)
+        end
+        if x !== vec && x !== dst && x !== spare && x !== y
+            _free_temp_tensor!(x, allocator)
+        end
+        allocator_reset!(allocator, cp)
+    end
+end
+
+function KrylovKit._supports_inplace_apply(d::RegTransferMatrix, x::Union{TensorMap, BlockTensorMap})
+    return KrylovKit._supports_inplace_apply(d.tm, x)
+end
+function KrylovKit._apply_inplace!(
+        y::Union{TensorMap, BlockTensorMap}, d::RegTransferMatrix, x::Union{TensorMap, BlockTensorMap}
+    )
+    w = KrylovKit._apply_inplace!(y, d.tm, x)
+    isnothing(w) && return nothing
+    return regularize!(w, d.lvec, d.rvec; allocator = _operator_allocator(d.tm))
+end
 function (d::SingleTransferMatrix)(vec)
     return if d.isflipped
         transfer_left(vec, d.middle, d.above, d.below; d.backend, d.allocator)

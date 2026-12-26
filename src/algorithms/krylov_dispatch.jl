@@ -14,6 +14,16 @@ end
 @inline (w::_KrylovRawOp)(x) = w.op(x)
 @inline (w::_KrylovRawOp)(x, t::Number) = w.op(x, t)
 @inline (w::_KrylovRawOp)(x, flag::Val) = w.op(x, flag)
+@inline KrylovKit._supports_inplace_apply(w::_KrylovRawOp, x::Union{TensorMap, BlockTensorMap}) =
+    KrylovKit._supports_inplace_apply(w.op, x)
+@inline KrylovKit._apply_inplace!(
+    y::Union{TensorMap, BlockTensorMap}, w::_KrylovRawOp, x::Union{TensorMap, BlockTensorMap}
+) = KrylovKit._apply_inplace!(y, w.op, x)
+@inline KrylovKit._supports_inplace_apply(S::ScratchOutputOperator, x::Union{TensorMap, BlockTensorMap}) =
+    KrylovKit._supports_inplace_apply(S.op, x)
+@inline KrylovKit._apply_inplace!(
+    y::Union{TensorMap, BlockTensorMap}, S::ScratchOutputOperator, x::Union{TensorMap, BlockTensorMap}
+) = KrylovKit._apply_inplace!(y, S.op, x)
 
 """
     graph_captured_operator(op, x_template; kwargs...) -> op′

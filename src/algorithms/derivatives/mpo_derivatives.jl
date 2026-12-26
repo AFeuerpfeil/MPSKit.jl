@@ -777,6 +777,72 @@ _precomputed_apply(H::PrecomputedACDerivative, x::MPSTensor, out) =
 _precomputed_apply(H::PrecomputedAC2Derivative, x::MPOTensor, out) =
     _precomputed_apply_with_plan(H, _fused_x(H, x), out)
 
+function _precomputed_apply_into_with_plan!(
+        y::TensorMap,
+        H::PrecomputedDerivative{T, S, M, N₁, N₂, N₃, N₄},
+        x_fused::TensorMap,
+    ) where {T, S, M, N₁, N₂, N₃, N₄}
+    plan = H.plan
+    backend, allocator = H.backend, H.allocator
+    L_fused, R_fused = H.leftenv_fused, H.rightenv_fused
+    Tx = scalartype(x_fused)
+    (Tx === T && scalartype(y) === T) || return nothing
+    (space(x_fused) == plan.V_x_fused && space(y) == plan.V_y) || return nothing
+    y_data = y.data
+    if plan.cpu_gemm_ready && backend isa DefaultBackend && x_fused.data isa HostStorage &&
+            y_data isa HostStorage
+        cp = allocator_checkpoint!(allocator)
+        xR_data = TensorOperations.tensoralloc(M, plan.dim_xR, Val(true), allocator)
+        try
+            _run_gemm_descs_cpu!(xR_data, x_fused.data, R_fused.data, plan.mul_front_descs)
+            _run_gemm_descs_cpu!(y_data, L_fused.data, xR_data, plan.block_mul_descs)
+        finally
+            TensorOperations.tensorfree!(xR_data, allocator)
+            allocator_reset!(allocator, cp)
+        end
+        return y
+    end
+    cp = allocator_checkpoint!(allocator)
+    xR_data = TensorOperations.tensoralloc(M, plan.dim_xR, Val(true), allocator)
+    xR = TensorMap{T, S, 2, 1, typeof(xR_data)}(xR_data, plan.V_xR)
+    try
+        mul_front!(xR, x_fused, R_fused, One(), Zero(), backend, allocator)
+        if plan.block_mul_ready && backend isa DefaultBackend &&
+                x_fused.data isa HostStorage && y_data isa HostStorage
+            _run_gemm_descs_cpu!(y_data, L_fused.data, xR_data, plan.block_mul_descs)
+        else
+            y_fused = TensorMap{T, S, 1, 1, typeof(y_data)}(y_data, plan.V_LxR_fused)
+            _block_mul!(y_fused, L_fused, xR, backend)
+        end
+    finally
+        TensorOperations.tensorfree!(xR, allocator)
+        allocator_reset!(allocator, cp)
+    end
+    return y
+end
+
+@inline function KrylovKit._supports_inplace_apply(
+        H::PrecomputedDerivative{T, S, M, N₁, N₂, N₃, N₄}, x::TensorMap
+    ) where {T, S, M, N₁, N₂, N₃, N₄}
+    return scalartype(x) === T &&
+        (H isa PrecomputedCDerivative || H isa PrecomputedACDerivative || H isa PrecomputedAC2Derivative)
+end
+function KrylovKit._apply_inplace!(
+        y::TensorMap, H::PrecomputedCDerivative, x::MPSBondTensor
+    )
+    return _precomputed_apply_into_with_plan!(y, H, x)
+end
+function KrylovKit._apply_inplace!(
+        y::TensorMap, H::PrecomputedACDerivative, x::MPSTensor
+    )
+    return _precomputed_apply_into_with_plan!(y, H, _fused_x(H, x))
+end
+function KrylovKit._apply_inplace!(
+        y::TensorMap, H::PrecomputedAC2Derivative, x::MPOTensor
+    )
+    return _precomputed_apply_into_with_plan!(y, H, _fused_x(H, x))
+end
+
 # TODO: these contractions are annoying and could be better if the input structure was different
 # TODO: allocator things
 function (H::PrecomputedACDerivative)(x::AbstractTensorMap{<:Any, <:Any, 3, 1})

@@ -488,6 +488,49 @@ function _jordan_apply(H::JordanMPO_AC_Hamiltonian, x::MPSTensor, out)
         _jordan_apply_planar(H, x, out)
 end
 
+function KrylovKit._supports_inplace_apply(H::JordanMPO_AC_Hamiltonian, x::MPSTensor)
+    BraidingStyle(sectortype(x)) isa Bosonic || return false
+    return ismissing(H.A) || KrylovKit._supports_inplace_apply(H.A, x)
+end
+function KrylovKit._apply_inplace!(y::MPSTensor, H::JordanMPO_AC_Hamiltonian, x::MPSTensor)
+    BraidingStyle(sectortype(x)) isa Bosonic || return nothing
+    backend, allocator = H.backend, H.allocator
+    GL_I, GR_E, A = H.GL_I, H.GR_E, H.A
+    D, E, I, C_perm, C, B = H.D, H.E, H.I, H._C_perm, H.C, H.B
+    if !ismissing(A)
+        w = KrylovKit._apply_inplace!(y, A, x)
+        isnothing(w) && return nothing
+    else
+        cod_y = ismissing(GL_I) ? codomain(x)[1] : codomain(GL_I)[1]
+        dom_y = ismissing(GR_E) ? domain(x)[1] : dual(codomain(GR_E)[1])
+        space(y) == (cod_y ⊗ space(x, 2) ← dom_y) || return nothing
+        zerovector!(y)
+    end
+    xL = ismissing(GL_I) ? x : _apply_left_boundary_bosonic(GL_I, x, backend, allocator)
+    xR = x
+    xLR = xL
+    try
+        xR = ismissing(GR_E) ? x : _apply_right_boundary_bosonic(x, GR_E, backend, allocator)
+        if !ismissing(D)
+            xLR = ismissing(GR_E) ? xL : _apply_right_boundary_bosonic(xL, GR_E, backend, allocator)
+            _jordan_ac_D_bosonic!(y, xLR, D, backend, allocator)
+        end
+        ismissing(E) || _jordan_ac_E_bosonic!(y, xR, E, backend, allocator)
+        ismissing(I) || _jordan_ac_I_bosonic!(y, xL, I, backend, allocator)
+        if !ismissing(C_perm)
+            _jordan_ac_C_perm!(y, xL, C_perm, backend, allocator)
+        elseif !ismissing(C)
+            _jordan_ac_C_bosonic!(y, xL, C, backend, allocator)
+        end
+        ismissing(B) || _jordan_ac_B_bosonic!(y, xR, B, backend, allocator)
+        return y
+    finally
+        (xLR === xL || xLR === x) || _free_jordan_boundary_tmp!(xLR, allocator)
+        xL === x || _free_jordan_boundary_tmp!(xL, allocator)
+        xR === x || _free_jordan_boundary_tmp!(xR, allocator)
+    end
+end
+
 function _jordan_apply_bosonic(H::JordanMPO_AC_Hamiltonian, x::MPSTensor, out)
     backend, allocator = H.backend, H.allocator
     GL_I, GR_E, A = H.GL_I, H.GR_E, H.A

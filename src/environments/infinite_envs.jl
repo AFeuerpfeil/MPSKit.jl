@@ -204,7 +204,8 @@ function recalculate!(
                     )
                 end
             finally
-                release_scratch && _release_allocator!(allocator)
+                (release_scratch || Defaults.cpu_buffer_trim_mode() === :auto) &&
+                    _release_allocator!(allocator)
             end
             merge_subtimer!(timeroutput, sub_timeroutput; tree_point)
         end
@@ -212,6 +213,8 @@ function recalculate!(
         if release_scratch
             foreach(_release_allocator!, allocators)
             envs.scratch.halves = nothing
+        elseif Defaults.cpu_buffer_trim_mode() === :auto
+            foreach(_release_allocator!, allocators)
         end
     end
     normalize!(envs, below, operator, above)

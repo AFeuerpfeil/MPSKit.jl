@@ -239,6 +239,22 @@ function Base.iterate(it::IterativeSolver{<:VUMPS}, state::VUMPSState)
         )
     finally
         _clear_env_dev_caches!(envs)
+        if Defaults.cpu_buffer_trim_mode() === :auto
+            _release_allocator!(scratch.serial)
+            npairs = Base.n_avail(scratch.pairs)
+            for _ in 1:npairs
+                pair = take!(scratch.pairs)
+                try
+                    _release_allocator!(pair[1])
+                    _release_allocator!(pair[2])
+                finally
+                    put!(scratch.pairs, pair)
+                end
+            end
+            if hasproperty(envs, :scratch) && !isnothing(envs.scratch.halves)
+                foreach(_release_allocator!, envs.scratch.halves)
+            end
+        end
     end
 
     # update state

@@ -92,12 +92,17 @@ function expectation_value(ψ::AbstractMPS, (inds, O)::Pair)
     Vl = insertrightunit(l_LL(ψ, sites[1]), 1; dual = true)
 
     # middle
-    M = foldl(zip(sites, local_mpo); init = Vl) do v, (site, o)
-        if o isa Number
-            return scale!(v * TransferMatrix(ψ.AL[site], ψ.AL[site]), o)
-        else
-            return v * TransferMatrix(ψ.AL[site], o, ψ.AL[site])
+    allocator = default_allocator(ψ, SerialScheduler())
+    M = try
+        foldl(zip(sites, local_mpo); init = Vl) do v, (site, o)
+            if o isa Number
+                return scale!(v * TransferMatrix(ψ.AL[site], ψ.AL[site]; allocator), o)
+            else
+                return v * TransferMatrix(ψ.AL[site], o, ψ.AL[site]; allocator)
+            end
         end
+    finally
+        _release_allocator!(allocator)
     end
 
     # right side

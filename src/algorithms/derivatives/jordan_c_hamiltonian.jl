@@ -108,6 +108,59 @@ _free_prepared!(H::JordanMPO_C_Hamiltonian, keep...) = _free_prepared!(H, false,
 (H::JordanMPO_C_Hamiltonian)(x::MPSBondTensor) = _jordan_apply(H, x, nothing)
 apply_into_scratch(H::JordanMPO_C_Hamiltonian, x::MPSBondTensor, out) = _jordan_apply(H, x, out)
 
+function KrylovKit._supports_inplace_apply(H::JordanMPO_C_Hamiltonian, x::MPSBondTensor)
+    return ismissing(H.A) || KrylovKit._supports_inplace_apply(H.A, x)
+end
+function KrylovKit._apply_inplace!(y::MPSBondTensor, H::JordanMPO_C_Hamiltonian, x::MPSBondTensor)
+    backend, allocator = H.backend, H.allocator
+    cod_y = ismissing(H.GL_I) ? codomain(x) : codomain(H.GL_I)
+    dom_y = ismissing(H.GR_E) ? (ismissing(H.I) ? domain(x) : domain(H.I)) : domain(H.GR_E)
+    space(y) == (cod_y ← dom_y) || return nothing
+    written = false
+    if !ismissing(H.A)
+        w = KrylovKit._apply_inplace!(y, H.A, x)
+        isnothing(w) && return nothing
+        written = true
+    end
+    cp = allocator_checkpoint!(allocator)
+    try
+        xL = if ismissing(H.GL_I)
+            x
+        else
+            VxL = codomain(H.GL_I) ← domain(x)
+            TxL = TensorOperations.promote_contract(scalartype(H.GL_I), scalartype(x))
+            MxL = TensorKit.promote_storagetype(TxL, H.GL_I, x)
+            buf = TensorOperations.tensoralloc(tensormaptype(spacetype(x), 1, 1, MxL), VxL, Val(true), allocator)
+            _block_mul!(buf, H.GL_I, x, true, false, backend)
+            buf
+        end
+        xR = if ismissing(H.GR_E)
+            x
+        else
+            VxR = codomain(x) ← domain(H.GR_E)
+            TxR = TensorOperations.promote_contract(scalartype(x), scalartype(H.GR_E))
+            MxR = TensorKit.promote_storagetype(TxR, x, H.GR_E)
+            buf = TensorOperations.tensoralloc(tensormaptype(spacetype(x), 1, 1, MxR), VxR, Val(true), allocator)
+            _block_mul!(buf, x, H.GR_E, true, false, backend)
+            buf
+        end
+        if !ismissing(H.I)
+            _block_mul!(y, xL, H.I, true, written, backend)
+            written = true
+        end
+        if !ismissing(H.E)
+            _block_mul!(y, H.E, xR, true, written, backend)
+            written = true
+        end
+        written || zerovector!(y)
+        xL === x || TensorOperations.tensorfree!(xL, allocator)
+        xR === x || TensorOperations.tensorfree!(xR, allocator)
+    finally
+        allocator_reset!(allocator, cp)
+    end
+    return y
+end
+
 function _jordan_apply(H::JordanMPO_C_Hamiltonian, x::MPSBondTensor, out)
     backend, allocator = H.backend, H.allocator
     y = ismissing(H.A) ? nothing : _apply_bulk(H.A, x, out)

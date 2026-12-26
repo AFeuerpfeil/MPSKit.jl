@@ -45,12 +45,34 @@ if Defaults.buffering
 end
 default_allocator(::Type, ::Scheduler) = DefaultAllocator()
 
+# Host byte-buffer storage used by CPU `TensorOperations.BufferAllocator`.
+const _HostByteBuffer = @static isdefined(Core, :Memory) ?
+    Union{Memory{UInt8}, Vector{UInt8}} : Vector{UInt8}
+
 # Device-storage execution traits and cleanup hooks (overridden in `MPSKitCUDAExt`).
 @inline _is_device_storage(::Type) = false
 @inline _excitation_scheduler(x, scheduler) =
     _is_device_storage(storagetype(x)) ? SerialScheduler() : scheduler
 @inline _release_allocator!(alloc) = nothing
+function _release_allocator!(alloc::BufferAllocator{<:_HostByteBuffer})
+    Defaults.cpu_buffer_trim_mode() === :auto || return nothing
+    isempty(alloc) || return nothing
+    if !isempty(alloc.buffer)
+        resize!(alloc, 0)
+    end
+    alloc.max_offset = 0
+    return nothing
+end
 @inline _free_temp_gpu_tensor!(x) = nothing
+@inline function _free_temp_tensor!(x, allocator)
+    isnothing(x) && return nothing
+    if _has_device_storage(x)
+        return _free_temp_gpu_tensor!(x)
+    elseif allocator isa ManualAllocator
+        return TensorOperations.tensorfree!(x, allocator)
+    end
+    return nothing
+end
 @inline _is_freed(x) = false
 const _WrappedArray = Union{
     SubArray, Base.ReshapedArray, Base.ReinterpretArray, PermutedDimsArray,
@@ -138,29 +160,52 @@ end
 @inline _any_aliases_data(t, protected::Tuple)::Bool =
     any(p -> _tensor_aliases_data(t, p), protected)
 
-function _free_non_aliasing_gpu_tensor_dedup!(t, protected::Tuple, seen::IdDict{Any, Nothing})
+function _free_non_aliasing_tensor_dedup!(t, allocator, protected::Tuple, seen::IdDict{Any, Nothing})
     isnothing(t) && return nothing
     t = _unwrap_alias_tensor(t)
     if t isa AbstractBlockTensorMap
         for b in nonzero_values(t)
-            _free_non_aliasing_gpu_tensor_dedup!(b, protected, seen)
+            _free_non_aliasing_tensor_dedup!(b, allocator, protected, seen)
         end
     elseif t isa Tuple
         for e in t
-            _free_non_aliasing_gpu_tensor_dedup!(e, protected, seen)
+            _free_non_aliasing_tensor_dedup!(e, allocator, protected, seen)
         end
     elseif t isa AbstractVector && !(t isa AbstractArray{<:Number})
         for e in t
-            _free_non_aliasing_gpu_tensor_dedup!(e, protected, seen)
+            _free_non_aliasing_tensor_dedup!(e, allocator, protected, seen)
         end
     elseif t isa TensorMap
         haskey(seen, t.data) && return nothing
         _any_aliases_data(t, protected) && return nothing
         seen[t.data] = nothing
-        _free_temp_gpu_tensor!(t)
+        isnothing(allocator) ? _free_temp_gpu_tensor!(t) : _free_temp_tensor!(t, allocator)
     else
         _any_aliases_data(t, protected) && return nothing
-        _free_temp_gpu_tensor!(t)
+        isnothing(allocator) ? _free_temp_gpu_tensor!(t) : _free_temp_tensor!(t, allocator)
+    end
+    return nothing
+end
+
+_free_non_aliasing_gpu_tensor_dedup!(t, protected::Tuple, seen::IdDict{Any, Nothing}) =
+    _free_non_aliasing_tensor_dedup!(t, nothing, protected, seen)
+
+"""
+    _free_non_aliasing_tensor!(t, allocator, protected...)
+
+Allocator-aware eager free for exclusively owned non-aliasing temporaries.
+On device-backed tensors, delegates to [`_free_non_aliasing_gpu_tensor!`](@ref).
+On CPU with `ManualAllocator`, recursively calls `TensorOperations.tensorfree!(leaf, allocator)`
+(which frees `PtrArray`-backed malloc temporaries immediately and is a no-op for GC-managed
+`Array`/`Memory` tensors). With `DefaultAllocator` or `BufferAllocator`, this is a zero-cost
+no-op on CPU (`BufferAllocator` memory is reclaimed by `allocator_reset!` / `_release_allocator!`).
+"""
+@inline function _free_non_aliasing_tensor!(t, allocator, protected...)
+    isnothing(t) && return nothing
+    if _has_device_storage(t)
+        return _free_non_aliasing_gpu_tensor_dedup!(t, protected, IdDict{Any, Nothing}())
+    elseif allocator isa ManualAllocator
+        return _free_non_aliasing_tensor_dedup!(t, allocator, protected, IdDict{Any, Nothing}())
     end
     return nothing
 end
