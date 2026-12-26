@@ -88,15 +88,17 @@ end
     @test ismissing(Hac_never._C_perm)
 
     # RAM budget = 0 skips bulk preparation on :auto, bypassed by :always
+    # Site 2 carries the continuing (1, 3) => -ZZ channel, so H.A is non-missing.
     H_lr = long_range_ising_infinite(Float64; g = 1.5, L = 3)
     ψ_lr = InfiniteMPS(Float64, fill(ℂ^2, 3), fill(ℂ^6, 3))
     envs_lr = environments(ψ_lr, H_lr, ψ_lr; storage = MPSKit.MemoryStorage())
     withenv("MPSKIT_PREPARE_RAM_FRACTION" => "0") do
-        H_skip = MPSKit.AC_hamiltonian(1, ψ_lr, H_lr, ψ_lr, envs_lr; prepare = :auto)
-        H_force = MPSKit.AC_hamiltonian(1, ψ_lr, H_lr, ψ_lr, envs_lr; prepare = :always)
+        H_skip = MPSKit.AC_hamiltonian(2, ψ_lr, H_lr, ψ_lr, envs_lr; prepare = :auto)
+        H_force = MPSKit.AC_hamiltonian(2, ψ_lr, H_lr, ψ_lr, envs_lr; prepare = :always)
+        @test !ismissing(H_force.A)
         @test !(H_skip.A isa MPSKit.PrecomputedDerivative)
         @test H_force.A isa MPSKit.PrecomputedDerivative
-        @test H_skip(ψ_lr.AC[1]) ≈ H_force(ψ_lr.AC[1]) atol = 1e-12
+        @test H_skip(ψ_lr.AC[2]) ≈ H_force(ψ_lr.AC[2]) atol = 1e-12
     end
 
     # Finite PreparedHalves must NOT be used/populated when prepare=:never
@@ -110,7 +112,8 @@ end
           !ismissing(Hac2_never.CB) || !ismissing(Hac2_never.CA) || !ismissing(Hac2_never.AB) ||
           !ismissing(Hac2_never.BE) || !ismissing(Hac2_never.DE) || !ismissing(Hac2_never.EE)
     @test ismissing(Hac2_never._CA_perm) && ismissing(Hac2_never._AB_perm)
-    @test !any(i -> isassigned(envs_fin.halves.AC2.left, i), 1:L)
+    @test all(isnothing, envs_fin.halves.AC2.left)
+    @test all(isnothing, envs_fin.halves.AC2.right)
     Hac2_auto = MPSKit.AC2_hamiltonian(2, ψ_fin, H_fin, ψ_fin, envs_fin; prepare = :auto)
     ac2 = MPSKit.AC2(ψ_fin, 2)
     @test Hac2_never(ac2) ≈ Hac2_auto(ac2) atol = 1e-12
