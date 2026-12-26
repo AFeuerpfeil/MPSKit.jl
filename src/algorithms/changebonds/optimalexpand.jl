@@ -91,22 +91,25 @@ function _optimal_expand_infinite!(
         envs_policy::Symbol; invalidate_on_none::Bool
     )
     _validate_envs_policy(envs_policy)
-    allocator = default_allocator(ψ, SerialScheduler())
-    T = eltype(ψ.AL)
-    AL′ = similar(ψ.AL)
-    AR′ = similar(ψ.AR, tensormaptype(spacetype(T), 1, numind(T) - 1, storagetype(T)))
-    try
-        for i in 1:length(ψ)
-            AL′[i], AR′[i + 1] = _optimal_expand_bond(
-                ψ, H, envs, i, ψ.AL[i], ψ.AR[i + 1], alg, allocator
-            )
+    is_dev = _is_device_storage(TensorKit.storagetype(ψ))
+    return _with_memlog(:expand_optimal; is_dev, v_bytes = Defaults.memlog_enabled() ? _memlog_v_bytes(envs, ψ) : Int64(0)) do
+        allocator = default_allocator(ψ, SerialScheduler())
+        T = eltype(ψ.AL)
+        AL′ = similar(ψ.AL)
+        AR′ = similar(ψ.AR, tensormaptype(spacetype(T), 1, numind(T) - 1, storagetype(T)))
+        try
+            for i in 1:length(ψ)
+                AL′[i], AR′[i + 1] = _optimal_expand_bond(
+                    ψ, H, envs, i, ψ.AL[i], ψ.AR[i + 1], alg, allocator
+                )
+            end
+            _expand!(ψ, AL′, AR′)
+        finally
+            _free_expand_buffers!(AL′, AR′, ψ)
         end
-        _expand!(ψ, AL′, AR′)
-    finally
-        _free_expand_buffers!(AL′, AR′, ψ)
+        envs′ = _finish_changebonds_envs(ψ, H, envs, envs_policy; alg.backend, invalidate_on_none)
+        return ψ, envs′
     end
-    envs′ = _finish_changebonds_envs(ψ, H, envs, envs_policy; alg.backend, invalidate_on_none)
-    return ψ, envs′
 end
 
 function _optimal_expand_infinite!(

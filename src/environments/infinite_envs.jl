@@ -168,6 +168,21 @@ function recalculate!(
         timeroutput = NoTimerOutput(),
         backend::AbstractBackend = DefaultBackend(), scheduler = Defaults.scheduler[],
     )
+    is_dev = _is_device_storage(TensorKit.storagetype(below)) ||
+        _is_device_storage(TensorKit.storagetype(above))
+    return _with_memlog(:recalculate; is_dev, v_bytes = Defaults.memlog_enabled() ? _memlog_v_bytes(envs, below) : Int64(0)) do
+        _recalculate_impl!(envs, below, operator, above, alg; timeroutput, backend, scheduler, is_dev)
+    end
+end
+
+function _recalculate_impl!(
+        envs::InfiniteEnvironments, below::InfiniteMPS,
+        operator::Union{InfiniteMPO, InfiniteMPOHamiltonian},
+        above::InfiniteMPS, alg;
+        timeroutput = NoTimerOutput(),
+        backend::AbstractBackend = DefaultBackend(), scheduler = Defaults.scheduler[],
+        is_dev::Bool = false,
+    )
     alg = resolve_environment_solver(alg, below, operator, above; storage = envs.storage)
     if !issamespace(envs, below, operator, above)
         # Release old slots (and HostEnvStorage caches) before allocating new tensors so
@@ -185,9 +200,7 @@ function recalculate!(
     tree_point = timer_treepoint(timeroutput)
     # concurrency depends on scheduler, but each half takes its own dedicated scratch allocator
     sched_eff = _env_scheduler(envs, below, scheduler)
-    release_scratch = _is_device_storage(TensorKit.storagetype(below)) ||
-        _is_device_storage(TensorKit.storagetype(above)) ||
-        !(envs.storage isa MemoryStorage)
+    release_scratch = is_dev || !(envs.storage isa MemoryStorage)
     allocators = half_allocators!(envs.scratch, below)
     try
         tforeach(1:2; scheduler = sched_eff) do half

@@ -295,36 +295,39 @@ function _finish_changebonds_envs(
         backend = nothing, invalidate_on_none::Bool = false
     )
     _validate_envs_policy(envs_policy)
-    out_envs = if envs_policy === :none
-        if isnothing(envs)
-            nothing
-        elseif invalidate_on_none
+    is_dev = _is_device_storage(TensorKit.storagetype(newψ))
+    return _with_memlog(:changebonds_envs; is_dev, v_bytes = Defaults.memlog_enabled() ? _memlog_v_bytes(envs, newψ) : Int64(0)) do
+        out_envs = if envs_policy === :none
+            if isnothing(envs)
+                nothing
+            elseif invalidate_on_none
+                _release_changebonds_envs!(envs)
+                envs
+            else
+                _clear_env_dev_caches!(envs)
+                _empty_envs_like(envs)
+            end
+        elseif envs_policy === :reuse_inplace && !isnothing(envs)
+            _check_reuse_inplace_supported(envs)
             _release_changebonds_envs!(envs)
-            envs
+            try
+                isnothing(backend) ?
+                    recalculate!(envs, newψ, H, newψ, DefaultAlgorithm()) :
+                    recalculate!(envs, newψ, H, newψ, DefaultAlgorithm(); backend)
+            catch
+                _release_changebonds_envs!(envs)
+                rethrow()
+            end
         else
-            _clear_env_dev_caches!(envs)
-            _empty_envs_like(envs)
-        end
-    elseif envs_policy === :reuse_inplace && !isnothing(envs)
-        _check_reuse_inplace_supported(envs)
-        _release_changebonds_envs!(envs)
-        try
+            isnothing(envs) || _clear_env_dev_caches!(envs)
+            storage = environment_storage(envs)
             isnothing(backend) ?
-                recalculate!(envs, newψ, H, newψ, DefaultAlgorithm()) :
-                recalculate!(envs, newψ, H, newψ, DefaultAlgorithm(); backend)
-        catch
-            _release_changebonds_envs!(envs)
-            rethrow()
+                environments(newψ, H, newψ; storage) :
+                environments(newψ, H, newψ; backend, storage)
         end
-    else
-        isnothing(envs) || _clear_env_dev_caches!(envs)
-        storage = environment_storage(envs)
-        isnothing(backend) ?
-            environments(newψ, H, newψ; storage) :
-            environments(newψ, H, newψ; backend, storage)
+        _maybe_auto_reclaim!(newψ)
+        return out_envs
     end
-    _maybe_auto_reclaim!(newψ)
-    return out_envs
 end
 
 # Query whether `alg` inspects the passed `envs` (used by `UnionAlg` to skip intermediate

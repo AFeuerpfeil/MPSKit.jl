@@ -152,9 +152,13 @@ function local_update!(
         iter, timeroutput, allocator
     )
     # 1. expand
-    ϵ_local = @timeit timeroutput "expand" galerkin_expand!(
-        site, direction, ψ, O, alg.alg_expand, envs; alg.backend, allocator, alg.prepare
-    )
+    is_dev = _is_device_storage(TensorKit.storagetype(ψ))
+    v_b = Defaults.memlog_enabled() ? _memlog_v_bytes(envs, ψ) : Int64(0)
+    ϵ_local = @timeit timeroutput "expand" _with_memlog(:dmrg_expand; iter, site, is_dev, v_bytes = v_b) do
+        galerkin_expand!(
+            site, direction, ψ, O, alg.alg_expand, envs; alg.backend, allocator, alg.prepare
+        )
+    end
 
     # 2. local update
     tol_floor = Float64(10 * eps(real(scalartype(ψ))))
@@ -163,7 +167,7 @@ function local_update!(
         eps_trunc = ϵ_trunc, tol_floor
     )
     ac_old = ψ.AC[site]
-    λ, AC′, info = @timeit timeroutput "AC_eigsolve" begin
+    λ, AC′, info = @timeit timeroutput "AC_eigsolve" _with_memlog(:dmrg_ac; iter, site, is_dev, v_bytes = v_b) do
         H_effective = AC_hamiltonian(site, ψ, O, ψ, envs; alg.prepare, alg.backend, allocator)
         fixedpoint(H_effective, ac_old, :SR, alg_eigsolve, allocator)
     end
@@ -325,7 +329,11 @@ function local_update!(
         alg.alg_eigsolve; decay_rate, g_local = ϵ_local, g_global = ϵ_global,
         eps_trunc = ϵ_trunc, tol_floor
     )
-    newA2center, info = @timeit timeroutput "AC2_eigsolve" begin
+    newA2center, info = @timeit timeroutput "AC2_eigsolve" _with_memlog(
+        :dmrg2_ac2; iter, site = pos,
+        is_dev = _is_device_storage(TensorKit.storagetype(ψ)),
+        v_bytes = Defaults.memlog_enabled() ? _memlog_v_bytes(envs, ψ) : Int64(0),
+    ) do
         _, newA2center, info = fixedpoint(Heff, ac2, :SR, alg_eigsolve, allocator)
         (newA2center, info)
     end
@@ -451,6 +459,16 @@ sweep_converged(alg, state::DMRGState) =
     state.ϵ <= max(alg.tol, maximum(state.truncation_errors))
 
 function find_groundstate_sweep!(
+        ψ::AbstractFiniteMPS, H, alg::Union{DMRG, DMRG2}, envs, allocator, timeroutput
+    )
+    return _with_decision_log_scope() do
+        _with_verbosity_hint(alg.verbosity) do
+            _find_groundstate_sweep_impl!(ψ, H, alg, envs, allocator, timeroutput)
+        end
+    end
+end
+
+function _find_groundstate_sweep_impl!(
         ψ::AbstractFiniteMPS, H, alg::Union{DMRG, DMRG2}, envs, allocator, timeroutput
     )
     log = IterLog(alg)

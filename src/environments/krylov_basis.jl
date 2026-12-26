@@ -796,13 +796,59 @@ function _storage_basis_spec(storage::HostEnvStorage, below, operator, above)
     return _storage_basis_spec(storage.backing, below, operator, above)
 end
 
+function _maybe_warn_krylov_basis_off_override(
+        kdim::Int, vbytes::Int, free_vram_bytes::Union{Nothing, Integer},
+        hfrac::Float64;
+        free_ram_bytes::Union{Nothing, Integer} = nothing,
+        ram_fraction::Float64 = Defaults._DEFAULT_KRYLOV_BASIS_RAM_FRACTION,
+        env_dir_set::Bool = !isempty(get(ENV, "MPSKIT_ENV_DIR", "")),
+        env_is_disk::Bool = false,
+    )::Bool
+    raw = get(ENV, "MPSKIT_KRYLOV_BASIS_STORAGE", "")
+    isempty(raw) && return false
+    auto_tier = _select_krylov_basis_tier(
+        :auto, kdim, vbytes, free_vram_bytes, hfrac;
+        free_ram_bytes, ram_fraction, env_dir_set, env_is_disk,
+    )
+    auto_tier === :device && return false
+    @warn(
+        "MPSKIT_KRYLOV_BASIS_STORAGE=$(repr(raw)) explicitly disables automatic host-staged Krylov basis selection (overrides `:auto`, which would have chosen :$(auto_tier) for this solve because the basis exceeds the VRAM budget). This solve may OOM; unset MPSKIT_KRYLOV_BASIS_STORAGE or set it to `auto` to enable automatic offloading.",
+        _id = :mpskit_krylov_basis_off_override,
+        maxlog = 1,
+    )
+    return true
+end
+
 function _attach_storage_basis(
         alg, storage::EnvironmentStorage, below, operator, above;
         explicit_basis::Bool = false, allow_strided_override::Bool = false
     )
     explicit_basis && return alg
     mode = Defaults.krylov_basis_storage_mode()
-    mode === :off && return alg
+    if mode === :off
+        is_dev_off = _state_uses_device_storage(below) || _state_uses_device_storage(above)
+        if is_dev_off && !isempty(get(ENV, "MPSKIT_KRYLOV_BASIS_STORAGE", "")) && hasproperty(alg, :basis)
+            M = _state_uses_device_storage(below) ? TensorKit.storagetype(below) :
+                TensorKit.storagetype(above)
+            free_vram = _device_free_vram_bytes(M)
+            free_ram = try
+                Int(Sys.free_memory())
+            catch
+                nothing
+            end
+            kdim = hasproperty(alg, :krylovdim) ? Int(alg.krylovdim) : Defaults.device_krylovdim
+            vbytes = _estimated_env_vec_bytes(below, operator, above)
+            hfrac = Defaults.krylov_basis_host_fraction()
+            rfrac = Defaults.krylov_basis_ram_fraction()
+            env_dir_set = !isempty(get(ENV, "MPSKIT_ENV_DIR", ""))
+            env_is_disk = _storage_uses_disk_backing(storage)
+            _maybe_warn_krylov_basis_off_override(
+                kdim, vbytes, free_vram, hfrac;
+                free_ram_bytes = free_ram, ram_fraction = rfrac, env_dir_set, env_is_disk,
+            )
+        end
+        return alg
+    end
     hasproperty(alg, :basis) || return alg
     # Only replace the default `OrthonormalBasisSpec`, or the implicit device default
     # (`StridedBasisSpec` chosen by `environment_alg` when `allow_strided_override = true`).
@@ -815,7 +861,15 @@ function _attach_storage_basis(
         # Adaptive 3-tier default applies strictly to device-backed solves; CPU and small/medium
         # GPU runs remain unchanged.
         is_dev = _state_uses_device_storage(below) || _state_uses_device_storage(above)
-        is_dev || return alg
+        if !is_dev
+            _log_tier_decision(
+                :krylov_basis_tier, (:device, :cpu, mode, typeof(alg.basis)),
+                "Krylov basis tier";
+                tier = :device, reason = :cpu_default, mode,
+                spec = typeof(alg.basis), is_device = false,
+            )
+            return alg
+        end
         M = _state_uses_device_storage(below) ? TensorKit.storagetype(below) :
             TensorKit.storagetype(above)
         free_vram = _device_free_vram_bytes(M)
@@ -835,15 +889,33 @@ function _attach_storage_basis(
             free_ram_bytes = free_ram, ram_fraction = rfrac,
             env_dir_set, env_is_disk,
         )
+        out_spec = tier === :device ? alg.basis : _device_host_staged_spec(
+            storage; disk = (tier === :host_disk)
+        )
+        _log_tier_decision(
+            :krylov_basis_tier, (tier, kdim, vbytes, mode, env_is_disk),
+            "Krylov basis tier";
+            tier, mode, spec = typeof(out_spec), is_device = true,
+            krylovdim = kdim, vec_bytes = vbytes,
+            free_vram_bytes = free_vram, free_ram_bytes = free_ram,
+            host_fraction = hfrac, ram_fraction = rfrac,
+            env_is_disk, env_dir_set,
+        )
         tier === :device && return alg
         if tier === :host_ram_warn
             @warn "Krylov basis exceeds MPSKIT_KRYLOV_BASIS_RAM_FRACTION ($(rfrac)) of free host RAM, but MPSKIT_ENV_DIR is not set; staying on pinned host RAM. Set MPSKIT_ENV_DIR to a node-local disk (or MPSKIT_KRYLOV_BASIS_STORAGE=disk) to enable mmap backing." _id = :mpskit_host_staged_ram_tight maxlog = 1
         end
-        return Accessors.@set alg.basis = _device_host_staged_spec(
-            storage; disk = (tier === :host_disk)
-        )
+        return Accessors.@set alg.basis = out_spec
     end
     spec = _storage_basis_spec(storage, below, operator, above)
+    tier_explicit = spec isa KrylovKit.OrthonormalBasisSpec ? :device :
+        (spec isa MmapBasisSpec ? :host_mmap : (spec.disk ? :host_disk : :host_ram))
+    is_dev_exp = _state_uses_device_storage(below) || _state_uses_device_storage(above)
+    _log_tier_decision(
+        :krylov_basis_tier, (tier_explicit, mode, typeof(spec), is_dev_exp),
+        "Krylov basis tier";
+        tier = tier_explicit, mode, spec = typeof(spec), is_device = is_dev_exp,
+    )
     spec isa KrylovKit.OrthonormalBasisSpec && return alg
     return Accessors.@set alg.basis = spec
 end

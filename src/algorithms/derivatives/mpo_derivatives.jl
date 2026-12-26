@@ -70,7 +70,20 @@ function AC_hamiltonian(
     GL = leftenv(envs, site, below; backend, allocator)
     GR = rightenv(envs, site, below; backend, allocator)
     H_AC = MPO_AC_Hamiltonian(GL, O, GR, backend, allocator)
-    return (do_prepare && (force_prepare || _should_prepare(H_AC))) ? prepare_operator!!(H_AC) : H_AC
+    prepared = do_prepare && (force_prepare || _should_prepare(H_AC))
+    if _tier_log_enabled()
+        is_dev = _is_device_storage(TensorKit.storagetype(H_AC.leftenv))
+        reason = !do_prepare ? :disabled : (force_prepare ? :forced : (prepared ? :within_budget : :budget))
+        _log_tier_decision(
+            :prepare_decision, (:mpo_ac, prepared, reason, is_dev),
+            "Operator prepare decision";
+            op = :mpo_ac, prepared, reason,
+            est_bytes = _estimated_prepared_env_bytes(H_AC),
+            fraction = is_dev ? _prepare_vram_fraction() : _prepare_ram_fraction(),
+            is_device = is_dev,
+        )
+    end
+    return prepared ? prepare_operator!!(H_AC) : H_AC
 end
 function AC2_hamiltonian(
         site::Int, below, operator, above, envs; prepare::Union{Bool, Symbol} = Defaults.prepare_mode(),
@@ -83,7 +96,20 @@ function AC2_hamiltonian(
     GL = leftenv(envs, site, below; backend, allocator)
     GR = rightenv(envs, site + 1, below; backend, allocator)
     H_AC2 = MPO_AC2_Hamiltonian(GL, O1, O2, GR, backend, allocator)
-    return (do_prepare && (force_prepare || _should_prepare(H_AC2))) ? prepare_operator!!(H_AC2) : H_AC2
+    prepared = do_prepare && (force_prepare || _should_prepare(H_AC2))
+    if _tier_log_enabled()
+        is_dev = _is_device_storage(TensorKit.storagetype(H_AC2.leftenv))
+        reason = !do_prepare ? :disabled : (force_prepare ? :forced : (prepared ? :within_budget : :budget))
+        _log_tier_decision(
+            :prepare_decision, (:mpo_ac2, prepared, reason, is_dev),
+            "Operator prepare decision";
+            op = :mpo_ac2, prepared, reason,
+            est_bytes = _estimated_prepared_env_bytes(H_AC2),
+            fraction = is_dev ? _prepare_vram_fraction() : _prepare_ram_fraction(),
+            is_device = is_dev,
+        )
+    end
+    return prepared ? prepare_operator!!(H_AC2) : H_AC2
 end
 
 # Properties

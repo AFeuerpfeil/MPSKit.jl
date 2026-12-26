@@ -1185,4 +1185,72 @@ function set_tk_device_cache_trim_bytes!(bytes::Integer)
     return tk_device_cache_trim_bytes[]
 end
 
+"""
+    const memlog = Ref{Union{Bool, String}}(false)
+
+Opt-in per-phase memory high-water logging (E11) and forced decision logging (E3):
+- `false` (default): disabled with zero overhead.
+- `true`: enabled; emit structured `@info` phase summaries (and catch/report
+  `OutOfGPUMemoryError` with phase and last pool high-water values before rethrowing).
+- `path::String`: enabled; also append one JSON line per event to `path`.
+
+Controlled by the `MPSKIT_MEMLOG` environment variable (`1|true|on|yes` to enable,
+`0|false|off|no` or empty to disable, or a file path to also append JSON lines; takes precedence)
+or [`set_memlog!`](@ref).
+"""
+const memlog = Ref{Union{Bool, String}}(false)
+
+function _parse_memlog_env(raw::AbstractString)::Union{Bool, String}
+    s = strip(String(raw))
+    isempty(s) && return false
+    sl = lowercase(s)
+    sl in ("0", "false", "no", "off") && return false
+    sl in ("1", "true", "yes", "on") && return true
+    return String(s)
+end
+
+@noinline _memlog_enabled_slow(raw::AbstractString)::Bool = _parse_memlog_env(raw) !== false
+
+"""
+    memlog_enabled() -> Bool
+
+Return whether per-phase memory high-water logging is enabled. Zero-allocation fast path when
+`MPSKIT_MEMLOG` is unset and `Defaults.memlog[] === false`.
+"""
+@inline function memlog_enabled()::Bool
+    if !haskey(ENV, "MPSKIT_MEMLOG")
+        return memlog[] !== false
+    end
+    return _memlog_enabled_slow(ENV["MPSKIT_MEMLOG"])
+end
+
+"""
+    memlog_path() -> Union{Nothing, String}
+
+Return the JSON-lines output path when `MPSKIT_MEMLOG` (or `Defaults.memlog[]`) is set to a
+file path, or `nothing` otherwise.
+"""
+function memlog_path()::Union{Nothing, String}
+    if haskey(ENV, "MPSKIT_MEMLOG")
+        val = _parse_memlog_env(ENV["MPSKIT_MEMLOG"])
+        return val isa String ? val : nothing
+    end
+    val = memlog[]
+    return val isa String ? val : nothing
+end
+
+"""
+    set_memlog!(val::Union{Bool, AbstractString})
+
+Set the session default memory-logging mode (`false`, `true`, or a JSON-lines file path).
+"""
+function set_memlog!(val::Union{Bool, AbstractString})
+    if val isa Bool
+        memlog[] = val
+    else
+        memlog[] = _parse_memlog_env(val)
+    end
+    return memlog[]
+end
+
 end

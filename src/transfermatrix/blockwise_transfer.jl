@@ -87,20 +87,44 @@ function _select_blockwise_chunks(y::MPSTensor, x::MPSTensor, O::MPOTensor, A::M
     (y === x || _may_alias_conservative(y, x) || _may_alias_conservative(y, O) ||
         _may_alias_conservative(y, A) || _may_alias_conservative(y, Ab)) && return 0
     if mode === :always
-        return Defaults.transfer_chunk_count()
+        chunks = Defaults.transfer_chunk_count()
+        _log_tier_decision(
+            :blockwise_transfer, (:inplace, mode, chunks > 0, chunks, Int64(0)),
+            "Blockwise transfer decision";
+            path = :inplace, engaged = chunks > 0, chunks, mode,
+            is_device = _is_device_storage(storagetype(y)),
+        )
+        return chunks
     end
     # :auto — leave CPU bit-identical; on device use memory-aware selection
     M = storagetype(y)
     _is_device_storage(M) || return 0
     v_bytes = Int64(length(x.data)) * Int64(sizeof(scalartype(x)))
     min_bytes = Int64(Defaults.transfer_min_bytes())
-    v_bytes >= min_bytes || return 0
+    if v_bytes < min_bytes
+        _log_tier_decision(
+            :blockwise_transfer, (:inplace, mode, false, 0, :below_min_bytes),
+            "Blockwise transfer decision";
+            path = :inplace, engaged = false, chunks = 0, mode, reason = :below_min_bytes,
+            v_bytes, min_bytes, is_device = true,
+        )
+        return 0
+    end
     free_b = _device_free_vram_bytes(M)
     free_i64 = isnothing(free_b) ? nothing : Int64(free_b)
-    return _choose_auto_blockwise_chunks(
-        v_bytes, free_i64, Defaults.transfer_blockwise_vram_frac(), dim(space(A, 2));
+    frac = Defaults.transfer_blockwise_vram_frac()
+    d_in = dim(space(A, 2))
+    chunks = _choose_auto_blockwise_chunks(
+        v_bytes, free_i64, frac, d_in;
         min_bytes = min_bytes,
     )
+    _log_tier_decision(
+        :blockwise_transfer, (:inplace, mode, chunks > 0, chunks, v_bytes, d_in),
+        "Blockwise transfer decision";
+        path = :inplace, engaged = chunks > 0, chunks, mode,
+        v_bytes, free_vram_bytes = free_i64, vram_fraction = frac, d_in, is_device = true,
+    )
+    return chunks
 end
 
 function _select_blockwise_chunks_oop(x::MPSTensor, O::MPOTensor, A::MPSTensor, Ab::MPSTensor)::Int
@@ -108,19 +132,43 @@ function _select_blockwise_chunks_oop(x::MPSTensor, O::MPOTensor, A::MPSTensor, 
     mode === :off && return 0
     _blockwise_eligible_common(x, O, A, Ab) || return 0
     if mode === :always
-        return Defaults.transfer_chunk_count()
+        chunks = Defaults.transfer_chunk_count()
+        _log_tier_decision(
+            :blockwise_transfer, (:oop, mode, chunks > 0, chunks, Int64(0)),
+            "Blockwise transfer decision";
+            path = :oop, engaged = chunks > 0, chunks, mode,
+            is_device = _is_device_storage(storagetype(x)),
+        )
+        return chunks
     end
     M = storagetype(x)
     _is_device_storage(M) || return 0
     v_bytes = Int64(length(x.data)) * Int64(sizeof(scalartype(x)))
     min_bytes = Int64(Defaults.transfer_min_bytes())
-    v_bytes >= min_bytes || return 0
+    if v_bytes < min_bytes
+        _log_tier_decision(
+            :blockwise_transfer, (:oop, mode, false, 0, :below_min_bytes),
+            "Blockwise transfer decision";
+            path = :oop, engaged = false, chunks = 0, mode, reason = :below_min_bytes,
+            v_bytes, min_bytes, is_device = true,
+        )
+        return 0
+    end
     free_b = _device_free_vram_bytes(M)
     free_i64 = isnothing(free_b) ? nothing : Int64(free_b)
-    return _choose_auto_blockwise_chunks(
-        v_bytes, free_i64, Defaults.transfer_blockwise_vram_frac(), dim(space(A, 2));
+    frac = Defaults.transfer_blockwise_vram_frac()
+    d_in = dim(space(A, 2))
+    chunks = _choose_auto_blockwise_chunks(
+        v_bytes, free_i64, frac, d_in;
         min_bytes = min_bytes,
     )
+    _log_tier_decision(
+        :blockwise_transfer, (:oop, mode, chunks > 0, chunks, v_bytes, d_in),
+        "Blockwise transfer decision";
+        path = :oop, engaged = chunks > 0, chunks, mode,
+        v_bytes, free_vram_bytes = free_i64, vram_fraction = frac, d_in, is_device = true,
+    )
+    return chunks
 end
 
 _use_blockwise_transfer(y::MPSTensor, x::MPSTensor, O::MPOTensor, A::MPSTensor, Ab::MPSTensor)::Bool =

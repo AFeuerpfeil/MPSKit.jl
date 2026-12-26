@@ -1,0 +1,371 @@
+# Opt-in per-phase memory high-water logging (E11) and once-per-solve tier logging (E3).
+# Zero-allocation fast path when `Defaults.memlog_enabled()` is false.
+
+const _MEMLOG_LOCK = ReentrantLock()
+const _DECISION_LOG_LOCK = ReentrantLock()
+const _DECISION_LOG_GLOBAL = Set{Any}()
+const _DECISION_LOG_GLOBAL_CAP = 512
+
+const _LAST_MEMLOG_INFO = Ref{NamedTuple}(
+    (;
+        phase = :none, iter = -1, site = -1,
+        peak_bytes = Int64(-1), current_bytes = Int64(-1),
+        free_bytes = Int64(-1), total_bytes = Int64(-1),
+        host_rss_bytes = Int64(0), host_hwm_bytes = Int64(0),
+        live_heap_bytes = Int64(0),
+    )
+)
+
+# GPU hooks (delegated to `MPSKitCUDAExt` via `Base.get_extension` to avoid zero-arg method overwrites)
+@inline function _gpu_memlog_available()::Bool
+    ext = Base.get_extension(@__MODULE__, :MPSKitCUDAExt)
+    return !isnothing(ext) && ext._gpu_memlog_available()
+end
+@inline function _gpu_memlog_reset_hwm!()::Nothing
+    ext = Base.get_extension(@__MODULE__, :MPSKitCUDAExt)
+    isnothing(ext) || ext._gpu_memlog_reset_hwm!()
+    return nothing
+end
+@inline function _gpu_memlog_snapshot()
+    ext = Base.get_extension(@__MODULE__, :MPSKitCUDAExt)
+    return isnothing(ext) ? nothing : ext._gpu_memlog_snapshot()
+end
+@inline _is_oom_error(err)::Bool = false
+
+@inline function _effective_verbosity()::Int
+    tls = current_task().storage
+    tls === nothing && return Defaults.verbosity
+    return get(tls, :mpskit_verbosity, Defaults.verbosity)::Int
+end
+
+@inline function _with_verbosity_hint(f::F, verbosity::Integer) where {F}
+    return task_local_storage(f, :mpskit_verbosity, Int(verbosity))
+end
+
+@inline function _tier_log_enabled()::Bool
+    return Defaults.memlog_enabled() || _effective_verbosity() >= 2
+end
+
+function _with_decision_log_scope(f::F) where {F}
+    return task_local_storage(f, :mpskit_decision_log, Set{Any}())
+end
+
+function _reset_decision_log!()::Nothing
+    @lock _DECISION_LOG_LOCK empty!(_DECISION_LOG_GLOBAL)
+    tls = current_task().storage
+    if tls !== nothing && haskey(tls, :mpskit_decision_log)
+        s = tls[:mpskit_decision_log]
+        s isa Set && empty!(s)
+    end
+    return nothing
+end
+
+function _should_log_decision(category::Symbol, key)::Bool
+    entry = (category, key)
+    tls = current_task().storage
+    if tls !== nothing && haskey(tls, :mpskit_decision_log)
+        scope = tls[:mpskit_decision_log]
+        if scope isa Set{Any}
+            entry in scope && return false
+            push!(scope, entry)
+            return true
+        end
+    end
+    @lock _DECISION_LOG_LOCK begin
+        entry in _DECISION_LOG_GLOBAL && return false
+        if length(_DECISION_LOG_GLOBAL) >= _DECISION_LOG_GLOBAL_CAP
+            empty!(_DECISION_LOG_GLOBAL)
+        end
+        push!(_DECISION_LOG_GLOBAL, entry)
+        return true
+    end
+end
+
+# Read Linux VmRSS / VmHWM from /proc/self/status (bytes); falls back to Sys.maxrss().
+function _read_proc_status_bytes()::Tuple{Int64, Int64}
+    rss = Int64(0)
+    hwm = Int64(0)
+    if isfile("/proc/self/status")
+        try
+            open("/proc/self/status", "r") do io
+                for line in eachline(io)
+                    if startswith(line, "VmRSS:")
+                        parts = split(line)
+                        if length(parts) >= 2
+                            v = tryparse(Int64, parts[2])
+                            v !== nothing && (rss = v * Int64(1024))
+                        end
+                    elseif startswith(line, "VmHWM:")
+                        parts = split(line)
+                        if length(parts) >= 2
+                            v = tryparse(Int64, parts[2])
+                            v !== nothing && (hwm = v * Int64(1024))
+                        end
+                    end
+                    (rss > 0 && hwm > 0) && break
+                end
+            end
+        catch
+        end
+    end
+    if hwm == 0
+        hwm = try
+            Int64(Sys.maxrss())
+        catch
+            Int64(0)
+        end
+    end
+    return rss, hwm
+end
+
+function _json_escape(io::IO, s::AbstractString)
+    print(io, '"')
+    for c in s
+        if c == '"'
+            print(io, "\\\"")
+        elseif c == '\\'
+            print(io, "\\\\")
+        elseif c == '\n'
+            print(io, "\\n")
+        elseif c == '\r'
+            print(io, "\\r")
+        elseif c == '\t'
+            print(io, "\\t")
+        elseif UInt32(c) < 0x20
+            print(io, "\\u", lpad(string(UInt32(c); base = 16), 4, '0'))
+        else
+            print(io, c)
+        end
+    end
+    print(io, '"')
+    return nothing
+end
+
+function _json_write_val(io::IO, v)
+    if v === nothing || v === missing
+        print(io, "null")
+    elseif v isa Bool
+        print(io, v ? "true" : "false")
+    elseif v isa Integer
+        print(io, v)
+    elseif v isa AbstractFloat
+        if isfinite(v)
+            print(io, v)
+        else
+            print(io, "null")
+        end
+    elseif v isa Symbol
+        _json_escape(io, String(v))
+    elseif v isa AbstractString
+        _json_escape(io, v)
+    else
+        _json_escape(io, string(v))
+    end
+    return nothing
+end
+
+function _append_memlog_json(path::AbstractString, pairs)
+    buf = IOBuffer()
+    print(buf, '{')
+    first_item = true
+    for (k, v) in pairs
+        first_item || print(buf, ',')
+        first_item = false
+        _json_escape(buf, String(k))
+        print(buf, ':')
+        _json_write_val(buf, v)
+    end
+    print(buf, "}\n")
+    line = String(take!(buf))
+    @lock _MEMLOG_LOCK begin
+        dir = dirname(path)
+        if !isempty(dir) && !isdir(dir)
+            mkpath(dir)
+        end
+        open(path, "a") do io
+            write(io, line)
+            flush(io)
+        end
+    end
+    return nothing
+end
+
+# Best-effort tensor/env byte estimate for peak/v reporting (only called when MEMLOG is on).
+_memlog_tensor_bytes(t::TensorMap)::Int64 = Int64(length(t.data)) * Int64(sizeof(eltype(t.data)))
+function _memlog_tensor_bytes(t::AbstractBlockTensorMap)::Int64
+    total = Int64(0)
+    for b in BlockTensorKit.nonzero_values(t)
+        total += _memlog_tensor_bytes(b)
+    end
+    return total
+end
+_memlog_tensor_bytes(::Any)::Int64 = Int64(0)
+
+function _memlog_v_bytes(envs, mps = nothing)::Int64
+    if envs !== nothing && hasproperty(envs, :GLs)
+        GLs = getproperty(envs, :GLs)
+        if !isempty(GLs)
+            p = parent(GLs)
+            if isassigned(p, firstindex(p))
+                b = _memlog_tensor_bytes(p[firstindex(p)])
+                b > 0 && return b
+            end
+        end
+    end
+    if mps !== nothing && hasproperty(mps, :AC)
+        AC = getproperty(mps, :AC)
+        if !isempty(AC)
+            p = parent(AC)
+            if isassigned(p, firstindex(p))
+                return _memlog_tensor_bytes(p[firstindex(p)])
+            end
+        end
+    end
+    return Int64(0)
+end
+
+function _emit_memlog_event(
+        event::Symbol, phase::Symbol, iter::Int, site::Int, v_bytes::Int64, is_dev::Bool,
+        err = nothing,
+    )
+    rss, hwm = _read_proc_status_bytes()
+    live_heap = Int64(Base.gc_live_bytes())
+    gpu = (is_dev && _gpu_memlog_available()) ? _gpu_memlog_snapshot() : nothing
+    ts = Base.time()
+
+    if gpu !== nothing
+        peak_bytes = gpu.peak
+        current_bytes = gpu.current
+        free_bytes = gpu.free
+        total_bytes = gpu.total
+        peak_over_v = (v_bytes > 0 && peak_bytes >= 0) ? Float64(peak_bytes) / Float64(v_bytes) : nothing
+        _LAST_MEMLOG_INFO[] = (;
+            phase, iter, site, peak_bytes, current_bytes, free_bytes, total_bytes,
+            host_rss_bytes = rss, host_hwm_bytes = hwm, live_heap_bytes = live_heap,
+        )
+        if event === :oom
+            @error "MEMLOG OOM" phase iter site v_bytes peak_bytes peak_over_v current_bytes free_bytes total_bytes host_rss_bytes = rss host_hwm_bytes = hwm live_heap_bytes = live_heap err = typeof(err) _group = :mpskit_memlog
+        else
+            @info "MEMLOG" phase iter site v_bytes peak_bytes peak_over_v current_bytes free_bytes total_bytes host_rss_bytes = rss host_hwm_bytes = hwm live_heap_bytes = live_heap _group = :mpskit_memlog
+        end
+        path = Defaults.memlog_path()
+        if path !== nothing
+            _append_memlog_json(
+                path, (
+                    :timestamp => ts,
+                    :event => event,
+                    :phase => phase,
+                    :iter => iter,
+                    :site => site,
+                    :device => :gpu,
+                    :v_bytes => v_bytes,
+                    :peak_bytes => peak_bytes,
+                    :peak_over_v => peak_over_v,
+                    :current_bytes => current_bytes,
+                    :free_bytes => free_bytes,
+                    :total_bytes => total_bytes,
+                    :pool_alloc_bytes => gpu.pool_alloc_bytes,
+                    :pool_reserved_bytes => gpu.pool_reserved_bytes,
+                    :host_rss_bytes => rss,
+                    :host_hwm_bytes => hwm,
+                    :live_heap_bytes => live_heap,
+                )
+            )
+        end
+    else
+        _LAST_MEMLOG_INFO[] = (;
+            phase, iter, site,
+            peak_bytes = Int64(-1), current_bytes = Int64(-1),
+            free_bytes = Int64(-1), total_bytes = Int64(-1),
+            host_rss_bytes = rss, host_hwm_bytes = hwm, live_heap_bytes = live_heap,
+        )
+        if event === :oom
+            @error "MEMLOG OOM" phase iter site host_rss_bytes = rss host_hwm_bytes = hwm live_heap_bytes = live_heap err = typeof(err) _group = :mpskit_memlog
+        else
+            @info "MEMLOG" phase iter site host_rss_bytes = rss host_hwm_bytes = hwm live_heap_bytes = live_heap _group = :mpskit_memlog
+        end
+        path = Defaults.memlog_path()
+        if path !== nothing
+            _append_memlog_json(
+                path, (
+                    :timestamp => ts,
+                    :event => event,
+                    :phase => phase,
+                    :iter => iter,
+                    :site => site,
+                    :device => :cpu,
+                    :v_bytes => v_bytes,
+                    :host_rss_bytes => rss,
+                    :host_hwm_bytes => hwm,
+                    :live_heap_bytes => live_heap,
+                )
+            )
+        end
+    end
+    return nothing
+end
+
+function _with_memlog_active(
+        f::F, phase::Symbol, iter::Int, v_bytes::Int64, is_dev::Bool, site::Int,
+    ) where {F}
+    if is_dev && _gpu_memlog_available()
+        _gpu_memlog_reset_hwm!()
+    end
+    res = try
+        f()
+    catch err
+        if _is_oom_error(err)
+            _emit_memlog_event(:oom, phase, iter, site, v_bytes, is_dev, err)
+        end
+        rethrow()
+    end
+    _emit_memlog_event(:phase_end, phase, iter, site, v_bytes, is_dev)
+    return res
+end
+
+"""
+    _with_memlog(f, phase::Symbol; iter = -1, v_bytes = 0, is_dev = false, site = -1)
+
+Execute `f()`. When `MPSKIT_MEMLOG` is disabled (default), executes `f()` directly with zero
+overhead (no allocations, no CUDA syncs, no try/catch). When enabled, resets the CUDA pool
+high-water mark before `f()` on device phases, logs pool high-water / current / free / host
+RSS / live heap at phase end (and appends JSON lines if `MPSKIT_MEMLOG=<path>`), and catches
+`OutOfGPUMemoryError` to log the failing phase and last high-water stats before rethrowing.
+"""
+@inline function _with_memlog(
+        f::F, phase::Symbol;
+        iter::Int = -1, v_bytes::Int64 = Int64(0), is_dev::Bool = false, site::Int = -1,
+    ) where {F}
+    Defaults.memlog_enabled() || return f()
+    return _with_memlog_active(f, phase, iter, v_bytes, is_dev, site)
+end
+
+@noinline function _emit_tier_decision(category::Symbol, key, msg::AbstractString, fields::NamedTuple)
+    _should_log_decision(category, key) || return nothing
+    memlog_on = Defaults.memlog_enabled()
+    grp = memlog_on ? :mpskit_memlog : :mpskit_tier
+    logger = Base.CoreLogging.current_logger()
+    if Base.CoreLogging.min_enabled_level(logger) <= Base.CoreLogging.Info &&
+            Base.CoreLogging.shouldlog(logger, Base.CoreLogging.Info, @__MODULE__, grp, key)
+        Base.CoreLogging.handle_message(
+            logger, Base.CoreLogging.Info, msg, @__MODULE__, grp, key, @__FILE__, @__LINE__;
+            fields...,
+        )
+    end
+    if memlog_on
+        path = Defaults.memlog_path()
+        if path !== nothing
+            pairs = Any[:timestamp => Base.time(), :event => :decision, :category => category]
+            for (k, v) in Base.pairs(fields)
+                push!(pairs, k => v)
+            end
+            _append_memlog_json(path, pairs)
+        end
+    end
+    return nothing
+end
+
+@inline function _log_tier_decision(category::Symbol, key, msg::AbstractString; kwargs...)
+    _tier_log_enabled() || return nothing
+    return _emit_tier_decision(category, key, msg, values(kwargs))
+end

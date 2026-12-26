@@ -104,11 +104,34 @@ end
 
 function _prepare_jordan_ac(H::JordanMPO_AC_Hamiltonian{O1, O2, O3}, force_prepare::Bool = false) where {O1, O2, O3}
     if !force_prepare && !ismissing(H.A) && !_should_prepare(H.A)
+        if _tier_log_enabled()
+            is_dev = _is_device_storage(TensorKit.storagetype(H.A.leftenv))
+            est = _estimated_prepared_env_bytes(H.A)
+            frac = is_dev ? _prepare_vram_fraction() : _prepare_ram_fraction()
+            _log_tier_decision(
+                :prepare_decision, (:jordan_ac, false, :budget, is_dev),
+                "Operator prepare decision";
+                op = :jordan_ac, prepared = false, reason = :budget,
+                est_bytes = est, fraction = frac, is_device = is_dev,
+            )
+        end
         # Skip materializing the ~d²v prepared continuing bulk environment when it exceeds
         # the device VRAM / host RAM budget; keep the folded boundary terms and pre-permuted `C`.
         C_perm = ismissing(H._C_perm) ? _prepermute_jordan(H.C, ((3, 4), (1, 2)), H.backend, H.allocator) : H._C_perm
         return JordanMPO_AC_Hamiltonian{O1, O2, O3, typeof(H.backend), typeof(H.allocator)}(
             H.D, H.I, H.E, H.C, H.B, H.A, H.GL_I, H.GR_E, C_perm, H.backend, H.allocator
+        )
+    end
+    if _tier_log_enabled() && !ismissing(H.A)
+        is_dev = _is_device_storage(TensorKit.storagetype(H.A.leftenv))
+        est = _estimated_prepared_env_bytes(H.A)
+        frac = is_dev ? _prepare_vram_fraction() : _prepare_ram_fraction()
+        reason = force_prepare ? :forced : :within_budget
+        _log_tier_decision(
+            :prepare_decision, (:jordan_ac, true, reason, is_dev),
+            "Operator prepare decision";
+            op = :jordan_ac, prepared = true, reason,
+            est_bytes = est, fraction = frac, is_device = is_dev,
         )
     end
     return prepare_operator!!(H)
@@ -287,11 +310,34 @@ end
 
 function _prepare_jordan_ac2(H::JordanMPO_AC2_Hamiltonian{O1, O2, O3, O4}, force_prepare::Bool = false) where {O1, O2, O3, O4}
     if !force_prepare && !ismissing(H.AA) && !_should_prepare(H.AA)
+        if _tier_log_enabled()
+            is_dev = _is_device_storage(TensorKit.storagetype(H.AA.leftenv))
+            est = _estimated_prepared_env_bytes(H.AA)
+            frac = is_dev ? _prepare_vram_fraction() : _prepare_ram_fraction()
+            _log_tier_decision(
+                :prepare_decision, (:jordan_ac2, false, :budget, is_dev),
+                "Operator prepare decision";
+                op = :jordan_ac2, prepared = false, reason = :budget,
+                est_bytes = est, fraction = frac, is_device = is_dev,
+            )
+        end
         CA_perm = ismissing(H._CA_perm) ? _prepermute_jordan(H.CA, ((4, 6, 5), (1, 3, 2)), H.backend, H.allocator) : H._CA_perm
         AB_perm = ismissing(H._AB_perm) ? _prepermute_jordan(H.AB, ((4, 5, 6), (1, 2, 3)), H.backend, H.allocator) : H._AB_perm
         return JordanMPO_AC2_Hamiltonian{O1, O2, O3, O4, typeof(H.backend), typeof(H.allocator)}(
             H.II, H.IC, H.ID, H.CB, H.CA, H.AB, H.AA, H.BE, H.DE, H.EE, H.GL_I, H.GR_E,
             CA_perm, AB_perm, H.backend, H.allocator
+        )
+    end
+    if _tier_log_enabled() && !ismissing(H.AA)
+        is_dev = _is_device_storage(TensorKit.storagetype(H.AA.leftenv))
+        est = _estimated_prepared_env_bytes(H.AA)
+        frac = is_dev ? _prepare_vram_fraction() : _prepare_ram_fraction()
+        reason = force_prepare ? :forced : :within_budget
+        _log_tier_decision(
+            :prepare_decision, (:jordan_ac2, true, reason, is_dev),
+            "Operator prepare decision";
+            op = :jordan_ac2, prepared = true, reason,
+            est_bytes = est, fraction = frac, is_device = is_dev,
         )
     end
     return prepare_operator!!(H)

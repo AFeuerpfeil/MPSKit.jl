@@ -220,6 +220,7 @@ include("mpskit_gpu_qr.jl")
 include("mpskit_gpu_svd_f64.jl")
 include("mpskit_gpu_svd.jl")
 include("mpskit_host_env_storage.jl")
+include("mpskit_memlog.jl")
 
 function _reclaim_idle_gpu_caches!(; include_pinned::Bool = false, include_shared_caches::Bool = true)::Nothing
     _reclaim_host_scratch!()

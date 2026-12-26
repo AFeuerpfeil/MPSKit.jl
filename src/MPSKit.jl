@@ -139,6 +139,7 @@ include("utility/allocator.jl")
 include("utility/eager_free.jl")
 include("utility/logging.jl")
 using .IterativeLoggers
+include("utility/memlog.jl")
 include("utility/iterativesolvers.jl")
 include("utility/algorithminfo.jl")
 

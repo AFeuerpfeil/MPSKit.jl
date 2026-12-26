@@ -18,6 +18,7 @@ const VERBOSITY_LEVELS = (
     mpskit_nonconvergence = 1,
     mpskit_warning = 1,
     mpskit_timing = 4,
+    mpskit_tier = 2,
 )
 
 """
@@ -29,12 +30,15 @@ Messages in other groups pass through unchanged. As with `LoggingExtras.withleve
 the current logger's severity threshold is temporarily overridden to `Info`.
 """
 function with_verbosity(f; verbosity::Integer)
+    v = Int(verbosity)
     return LoggingExtras.withlevel() do
         logger = EarlyFilteredLogger(current_logger()) do args
             level = get(VERBOSITY_LEVELS, args.group, nothing)
-            return isnothing(level) || verbosity >= level
+            return isnothing(level) || v >= level
         end
-        return with_logger(f, logger)
+        return task_local_storage(:mpskit_verbosity, v) do
+            with_logger(f, logger)
+        end
     end
 end
 

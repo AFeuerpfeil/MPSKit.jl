@@ -126,37 +126,53 @@ vumps_objective(mps, operator, envs) = expectation_value(mps, operator, envs)
 vumps_objective(mps::MultilineMPS, operator, envs) = leading_eigenvalue(mps, operator, envs)
 
 function dominant_eigsolve(
-        operator, mps, alg::VUMPS,
-        envs = environments(
-            mps, operator, mps, alg.alg_environments;
-            storage = alg.sequential ? default_storage(mps, operator, mps) : MemoryStorage(),
-            alg.backend
-        );
+        operator, mps, alg::VUMPS, envs = nothing;
         which
     )
-    # all sites are used at once: convert disk-backed environments (a fresh binding keeps `envs` unboxed)
-    envs_in = alg.sequential ? envs : with_verbosity(; alg.verbosity) do
-        in_memory_environments(
-            envs, alg.disk_environments, "VUMPS",
-            "all sites are updated at the same time (`sequential = false`)"
-        )
+    return _with_decision_log_scope() do
+        _with_verbosity_hint(alg.verbosity) do
+            envs_eff = isnothing(envs) ?
+                environments(
+                    mps, operator, mps, alg.alg_environments;
+                    storage = alg.sequential ? default_storage(mps, operator, mps) : MemoryStorage(),
+                    alg.backend
+                ) : envs
+            # all sites are used at once: convert disk-backed environments (a fresh binding keeps `envs` unboxed)
+            envs_in = alg.sequential ? envs_eff : with_verbosity(; alg.verbosity) do
+                in_memory_environments(
+                    envs_eff, alg.disk_environments, "VUMPS",
+                    "all sites are updated at the same time (`sequential = false`)"
+                )
+            end
+            return _dominant_eigsolve_impl(operator, mps, alg, envs_in; which)
+        end
     end
-    return _dominant_eigsolve(operator, mps, alg, envs_in; which)
 end
 
 function _dominant_eigsolve(operator, mps, alg::VUMPS, envs; which)
+    return _with_decision_log_scope() do
+        _with_verbosity_hint(alg.verbosity) do
+            _dominant_eigsolve_impl(operator, mps, alg, envs; which)
+        end
+    end
+end
+
+function _dominant_eigsolve_impl(operator, mps, alg::VUMPS, envs; which)
     log = IterLog(alg)
     timeroutput = alg.verbosity > 3 ? TimerOutput("VUMPS") : NoTimerOutput()
     iter = 0
 
     mps = copy(mps)
     scratch = vumps_scratch(alg, mps, _env_scheduler(envs, mps, Defaults.scheduler[]))
+    is_dev = _is_device_storage(TensorKit.storagetype(mps))
     if !issamespace(envs, mps, operator, mps)
         alg_env0 = adapt_solver(alg.alg_environments; iter, g_global = one(real(scalartype(mps))))
-        recalculate!(
-            envs, mps, operator, mps, alg_env0;
-            timeroutput, alg.backend
-        )
+        _with_memlog(:vumps_env_init; iter, is_dev, v_bytes = Defaults.memlog_enabled() ? _memlog_v_bytes(envs, mps) : Int64(0)) do
+            recalculate!(
+                envs, mps, operator, mps, alg_env0;
+                timeroutput, alg.backend
+            )
+        end
         ϵ = try
             calc_galerkin(mps, operator, mps, envs; alg.backend, allocator = scratch.serial)
         finally
@@ -169,10 +185,12 @@ function _dominant_eigsolve(operator, mps, alg::VUMPS, envs; which)
             _clear_env_dev_caches!(envs)
         end
         alg_environments = adapt_solver(alg.alg_environments; iter, g_global = ϵ)
-        recalculate!(
-            envs, mps, operator, mps, alg_environments;
-            timeroutput, alg.backend
-        )
+        _with_memlog(:vumps_env_init; iter, is_dev, v_bytes = Defaults.memlog_enabled() ? _memlog_v_bytes(envs, mps) : Int64(0)) do
+            recalculate!(
+                envs, mps, operator, mps, alg_environments;
+                timeroutput, alg.backend
+            )
+        end
     end
 
     state = VUMPSState(mps, operator, envs, iter, Float64(ϵ), which, timeroutput, scratch)
@@ -226,10 +244,16 @@ function Base.iterate(it::IterativeSolver{<:VUMPS}, state::VUMPSState)
         alg_env_fin = adapt_solver(
             it.alg_environments; iter, g_global = one(real(scalartype(mps)))
         )
-        envs = @timeit timeroutput "envs (finalize rebuild)" recalculate!(
-            envs, mps, operator, mps, alg_env_fin;
-            timeroutput, it.backend
-        )
+        is_dev = _is_device_storage(TensorKit.storagetype(mps))
+        envs = @timeit timeroutput "envs (finalize rebuild)" _with_memlog(
+            :vumps_env_finalize; iter, is_dev,
+            v_bytes = Defaults.memlog_enabled() ? _memlog_v_bytes(envs, mps) : Int64(0),
+        ) do
+            recalculate!(
+                envs, mps, operator, mps, alg_env_fin;
+                timeroutput, it.backend
+            )
+        end
     end
 
     # error criterion
@@ -314,6 +338,7 @@ function localupdate_step!(
                 allocator = pair[1], c_allocator = pair[2],
                 parallel = it.parallel && !(sched_eff isa SerialScheduler),
                 scheduler = sched_eff, prepare = it.prepare,
+                iter = state.iter,
             )
         finally
             put!(pairs, pair)
@@ -347,37 +372,39 @@ function _localupdate_vumps_step!(
         backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator(),
         c_allocator = allocator, parallel::Bool = true, scheduler = Defaults.scheduler[],
         prepare::Union{Bool, Symbol} = Defaults.prepare_mode(),
+        iter::Int = -1,
     )
     is_dev = _is_device_tensor(AC₀) || _is_device_tensor(C₀)
+    v_b = Defaults.memlog_enabled() ? _memlog_v_bytes(envs, mps) : Int64(0)
     function AC_step(timeroutput, allocator)
-        local AC = nothing
-        @timeit timeroutput "AC_eigsolve" begin
+        return @timeit timeroutput "AC_eigsolve" _with_memlog(:vumps_ac; iter, site, is_dev, v_bytes = v_b) do
             Hac = AC_hamiltonian(site, mps, operator, mps, envs; prepare, backend, allocator)
+            local AC_out = nothing
             try
-                _, AC = fixedpoint(Hac, AC₀, which, alg_eigsolve, allocator)
+                _, AC_out = fixedpoint(Hac, AC₀, which, alg_eigsolve, allocator)
+                return AC_out
             finally
-                _vumps_cleanup_prepared!(Hac, envs, AC₀, AC, is_dev)
+                _vumps_cleanup_prepared!(Hac, envs, AC₀, AC_out, is_dev)
                 if is_dev && !parallel
                     _clear_env_dev_caches!(envs)
                 end
             end
         end
-        return AC
     end
     function C_step(timeroutput, allocator)
-        local C = nothing
-        @timeit timeroutput "C_eigsolve" begin
+        return @timeit timeroutput "C_eigsolve" _with_memlog(:vumps_c; iter, site, is_dev, v_bytes = v_b) do
             Hc = C_hamiltonian(site, mps, operator, mps, envs; prepare, backend, allocator)
+            local C_out = nothing
             try
-                _, C = fixedpoint(Hc, C₀, which, alg_eigsolve, allocator)
+                _, C_out = fixedpoint(Hc, C₀, which, alg_eigsolve, allocator)
+                return C_out
             finally
-                _vumps_cleanup_prepared!(Hc, envs, C₀, C, is_dev)
+                _vumps_cleanup_prepared!(Hc, envs, C₀, C_out, is_dev)
                 if is_dev && !parallel
                     _clear_env_dev_caches!(envs)
                 end
             end
         end
-        return C
     end
 
     if parallel
@@ -424,15 +451,21 @@ function _localupdate_vumps_step!(
 end
 
 function gauge_step!(it::IterativeSolver{<:VUMPS}, state, ACs::AbstractVector)
-    alg_gauge = adapt_solver(it.alg_gauge; iter = state.iter, g_global = state.ϵ)
-    # the gauge sweep is serial, so it uses the serial slot of the scratch pool
-    allocator = state.scratch.serial
-    mps = gaugefix!(
-        state.mps, ACs, state.mps.C[end];
-        order = :R, timeroutput = state.timeroutput, it.backend, allocator, alg_gauge...,
-    )
-    mul!.(mps.AC, mps.AL, mps.C)
-    return mps
+    is_dev = _is_device_storage(TensorKit.storagetype(state.mps))
+    return _with_memlog(
+        :vumps_gauge; iter = state.iter, is_dev,
+        v_bytes = Defaults.memlog_enabled() ? _memlog_v_bytes(state.envs, state.mps) : Int64(0),
+    ) do
+        alg_gauge = adapt_solver(it.alg_gauge; iter = state.iter, g_global = state.ϵ)
+        # the gauge sweep is serial, so it uses the serial slot of the scratch pool
+        allocator = state.scratch.serial
+        mps = gaugefix!(
+            state.mps, ACs, state.mps.C[end];
+            order = :R, timeroutput = state.timeroutput, it.backend, allocator, alg_gauge...,
+        )
+        mul!.(mps.AC, mps.AL, mps.C)
+        return mps
+    end
 end
 function gauge_step!(it::IterativeSolver{<:VUMPS}, state, ACs::AbstractMatrix)
     alg_gauge = adapt_solver(it.alg_gauge; iter = state.iter, g_global = state.ϵ)
@@ -440,9 +473,15 @@ function gauge_step!(it::IterativeSolver{<:VUMPS}, state, ACs::AbstractMatrix)
 end
 
 function envs_step!(it::IterativeSolver{<:VUMPS}, state, mps)
-    alg_environments = adapt_solver(it.alg_environments; iter = state.iter, g_global = state.ϵ)
-    return recalculate!(
-        state.envs, mps, state.operator, mps, alg_environments;
-        state.timeroutput, it.backend
-    )
+    is_dev = _is_device_storage(TensorKit.storagetype(mps))
+    return _with_memlog(
+        :vumps_env; iter = state.iter, is_dev,
+        v_bytes = Defaults.memlog_enabled() ? _memlog_v_bytes(state.envs, mps) : Int64(0),
+    ) do
+        alg_environments = adapt_solver(it.alg_environments; iter = state.iter, g_global = state.ϵ)
+        return recalculate!(
+            state.envs, mps, state.operator, mps, alg_environments;
+            state.timeroutput, it.backend
+        )
+    end
 end
