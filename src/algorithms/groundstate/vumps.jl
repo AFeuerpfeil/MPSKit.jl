@@ -247,7 +247,10 @@ function _dominant_eigsolve_impl(operator, mps, alg::VUMPS, envs; which, envs_fr
     result = with_verbosity(; alg.verbosity) do
         @log_initialization loginit!(log, ϵ, vumps_objective(mps, operator, envs))
 
-        for (mps, envs, ϵ) in it
+        while true
+            next = iterate(it, it.state)
+            isnothing(next) && break
+            (mps, envs, ϵ), _ = next
             if ϵ ≤ alg.tol && it.iter ≥ alg.miniter
                 @info TimerReport(timeroutput) _group = :mpskit_timing
                 @log_convergence logfinish!(log, it.iter, ϵ, vumps_objective(mps, operator, envs))

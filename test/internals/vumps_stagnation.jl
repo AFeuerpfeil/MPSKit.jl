@@ -145,13 +145,17 @@ end
     ψ0 = InfiniteMPS(randn, ComplexF64, fill(P, W), V)
     envs0 = environments(ψ0, H, ψ0; storage = MPSKit.MemoryStorage())
 
-    # 1. Aggressive window forces Stage 1 (sequential) only
+    # 1. Aggressive window forces Stage 1 (sequential) only — verify it actually switched execution
+    ψ_par, _, info_par = find_groundstate(
+        copy(ψ0), H, VUMPS(; tol = 1.0e-10, maxiter = 8, verbosity = 0, stagnation = :off), deepcopy(envs0)
+    )
     stag_seq = VUMPSStagnation(; window = 2, factor = 0.5, min_iter = 2, enable_sequential = true, enable_lbfgs = false)
     ψ_seq, _, info_seq = find_groundstate(
         copy(ψ0), H, VUMPS(; tol = 1.0e-10, maxiter = 8, verbosity = 0, stagnation = stag_seq), deepcopy(envs0)
     )
     @test haskey(info_seq, :stagnated) && info_seq.stagnated === true
     @test info_seq.stagnation_stage === :sequential
+    @test info_seq.galerkin != info_par.galerkin
     @test isfinite(real(expectation_value(ψ_seq, H)))
 
     # 2. Aggressive window forces Stage 2 (GradientGrassmann LBFGS) hand-off
