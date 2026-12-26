@@ -408,12 +408,55 @@ function Serialization.deserialize(s::AbstractSerializer, ::Type{DiskStorage})
 end
 
 """
+    _host_env_disk_default() -> Bool
+
+Whether [`HostEnvStorage()`](@ref) defaults to `disk = true` (backing host slots with
+[`DiskStorage`](@ref) in [`Defaults.envdir()`](@ref MPSKit.Defaults.envdir) instead of
+[`MemoryStorage`](@ref)).
+
+Controlled by the `MPSKIT_HOST_ENV_DISK` environment variable:
+- `"auto"` or unset / empty (default): `true` whenever `MPSKIT_ENV_DIR` is explicitly set to a
+  non-empty path in `ENV` (and `REFCOUNTED_MMAP` is supported), and `false` otherwise.
+- `"1"` / `"true"` / `"yes"` / `"on"`: always `true` (using `Defaults.envdir()`).
+- `"0"` / `"false"` / `"no"` / `"off"`: always `false` (memory-backed, even if `MPSKIT_ENV_DIR`
+  is set).
+- Any other non-empty value throws an `ArgumentError`.
+"""
+function _host_env_disk_default()::Bool
+    env = get(ENV, "MPSKIT_HOST_ENV_DISK", "")
+    if isempty(env)
+        return REFCOUNTED_MMAP && !isempty(get(ENV, "MPSKIT_ENV_DIR", ""))
+    end
+    val = lowercase(strip(env))
+    if val == "auto"
+        return REFCOUNTED_MMAP && !isempty(get(ENV, "MPSKIT_ENV_DIR", ""))
+    end
+    val in ("1", "true", "yes", "on") && return true
+    val in ("0", "false", "no", "off") && return false
+    throw(
+        ArgumentError(
+            "invalid `MPSKIT_HOST_ENV_DISK` value $(repr(env)), expected \"auto\" or one of \"true\", \"false\", \"1\", \"0\", \"yes\", \"no\", \"on\", \"off\""
+        )
+    )
+end
+
+"""
     HostEnvStorage(backing::EnvironmentStorage = MemoryStorage())
-    HostEnvStorage(; disk::Bool = false, dir = Defaults.envdir(), sizehint = 0, threshold = 0, fallback = true)
+    HostEnvStorage(; disk::Bool = _host_env_disk_default(), dir = Defaults.envdir(), sizehint = 0, threshold = 0, fallback = true)
 
 Store environment tensors in host (`Vector`-backed) memory, optionally overflowing to a
 memory-mapped scratch file when `backing` is a [`DiskStorage`](@ref) (or `disk = true`), while
 staging only active sites onto the compute device on demand.
+
+The default `disk` setting is controlled by `MPSKIT_HOST_ENV_DISK` (default `"auto"`):
+- `"auto"` (or unset): automatically selects `disk = true` ([`DiskStorage`](@ref) mmap under
+  `Defaults.envdir()`) whenever `MPSKIT_ENV_DIR` is explicitly set in `ENV` (on platforms with
+  refcounted mmap), and stays memory-backed (`disk = false`) otherwise.
+- `"1"` / `"true"` / `"yes"` / `"on"`: forces `disk = true` using `dir = Defaults.envdir()`.
+- `"0"` / `"false"` / `"no"` / `"off"`: forces `disk = false` (memory-backed even when
+  `MPSKIT_ENV_DIR` is set).
+- Invalid non-empty values throw an `ArgumentError`. An explicit `disk` keyword always overrides
+  the environment variables.
 
 When states and operators live on a GPU (e.g. `CuVector`), `HostEnvStorage` avoids holding all
 `O(N)` environment tensors in VRAM simultaneously: every slot in `GLs`, `GRs`, `leftBenvs`, and
@@ -424,13 +467,22 @@ staging is a zero-copy pass-through into `backing`.
 Finite environments in `HostEnvStorage` do not cache the prepared halves of the effective
 Hamiltonians, matching [`DiskStorage`](@ref).
 
+!!! warning
+    When using `disk = true` (or `MPSKIT_HOST_ENV_DISK=auto` with `MPSKIT_ENV_DIR` set, or
+    `MPSKIT_HOST_ENV_DISK=1`), point `MPSKIT_ENV_DIR` to a **node-local SSD** rather than a
+    `tmpfs` (RAM-backed) or a network filesystem (e.g. Ceph/NFS) so paging does not stall on
+    network I/O or consume RAM-backed scratch. Note that Linux OS mmap page-cache pages still
+    count towards process RSS (`VmRSS` / cgroup file cache) until reclaimed by the kernel under
+    memory pressure, even though they are reclaimable file-backed pages rather than anonymous heap
+    allocations.
+
 See also [`MemoryStorage`](@ref) and [`DiskStorage`](@ref).
 """
 struct HostEnvStorage{B <: EnvironmentStorage} <: EnvironmentStorage
     backing::B
 end
 function HostEnvStorage(;
-        disk::Bool = false, dir::AbstractString = Defaults.envdir(),
+        disk::Bool = _host_env_disk_default(), dir::AbstractString = Defaults.envdir(),
         sizehint::Integer = 0, threshold::Integer = 0, fallback::Bool = true
     )
     backing = disk ? DiskStorage(; dir, sizehint, threshold, fallback) : MemoryStorage()
@@ -755,6 +807,48 @@ function _invalidate_host_env_dev_slot!(slots, i)::Nothing
     ext = Base.get_extension(@__MODULE__, :MPSKitCUDAExt)
     isnothing(ext) || ext._invalidate_host_env_dev_slot_ext!(slots, i)
     return nothing
+end
+function _trim_host_env_dev_cache!(slots; keep = nothing)::Nothing
+    ext = Base.get_extension(@__MODULE__, :MPSKitCUDAExt)
+    isnothing(ext) || ext._trim_host_env_dev_cache_ext!(slots; keep)
+    return nothing
+end
+function _set_slot_block!(
+        storage::HostEnvStorage, slots, site, block_idx::Int, x_block
+    )
+    if _is_device_storage(TensorKit.storagetype(x_block))
+        ext = Base.get_extension(@__MODULE__, :MPSKitCUDAExt)
+        if !isnothing(ext)
+            return ext._set_dev_slot_block_ext!(storage, slots, site, block_idx, x_block)
+        end
+        throw(ArgumentError("HostEnvStorage device staging is not implemented for $(typeof(x_block))"))
+    end
+    h_full = @inbounds slots[site]
+    h_blk = h_full[block_idx]
+    if h_blk !== x_block
+        if space(h_blk) == space(x_block)
+            copy!(h_blk, x_block)
+        else
+            h_full[block_idx] = materialize(storage.backing, x_block)
+        end
+    end
+    _invalidate_host_env_dev_slot!(slots, site)
+    return h_full[block_idx]
+end
+function _zero_slot_block!(
+        storage::HostEnvStorage, slots, site, block_idx::Int, dev_slot
+    )
+    if _is_device_storage(TensorKit.storagetype(dev_slot))
+        ext = Base.get_extension(@__MODULE__, :MPSKitCUDAExt)
+        if !isnothing(ext)
+            return ext._zero_dev_slot_block_ext!(storage, slots, site, block_idx, dev_slot)
+        end
+        throw(ArgumentError("HostEnvStorage device staging is not implemented for $(typeof(dev_slot))"))
+    end
+    h_blk = (@inbounds slots[site])[block_idx]
+    h_blk === dev_slot[block_idx] || zerovector!(h_blk)
+    _invalidate_host_env_dev_slot!(slots, site)
+    return h_blk
 end
 
 # Serialize multi-site sweeps on device-backed states (both `HostEnvStorage` and `MemoryStorage`)

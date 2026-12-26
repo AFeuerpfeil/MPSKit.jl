@@ -21,6 +21,29 @@ When releasing a new version, move the "Unreleased" changes to a new version sec
 
 ### Added
 
+- **Active-by-default infinite-environment GPU live-set & host memory optimizations (E1/E2)**:
+  - `compute_leftenvs!` and `compute_rightenvs!` on device-backed `HostEnvStorage` now trim
+    unused `_DevSlotCache` GPU entries (`val2`, `pf_val`, and `val1` after taking an owned RHS
+    copy of the active level) via `_trim_host_env_dev_cache!` before `linsolve_scratch`
+    (saving `2v–3v` VRAM during middle-level GMRES), and write back / zero only the modified
+    MPO level block (`_set_slot_block!` / `_zero_slot_block!`) instead of all MPO levels on
+    every level/site pass.
+  - `_apply_buffered` in `ProductTransferMatrix` now allocates `out` lazily on the final
+    transfer step (whenever `outalloc` is not a stack `BufferAllocator`) and ping-pongs its
+    two intermediate buffers when spaces match (saving `1v` VRAM on GPU and bounding stack
+    scratch on CPU while remaining bit-identical on CPU and GPU).
+  - `recalculate!` on `InfiniteEnvironments` now passes `release_retired = true` to
+    `compact_environments!` for `DiskStorage` and `HostEnvStorage{DiskStorage}`.
+  - `MPSKIT_HOST_ENV_DISK` environment variable (default `"auto"`, validated against `"auto"`
+    and boolean forms): `HostEnvStorage()` now automatically defaults to `disk = true`
+    (`DiskStorage` mmap under `Defaults.envdir()`) whenever `MPSKIT_ENV_DIR` is explicitly set
+    in `ENV` (on Unix/Julia ≥ 1.11), and remains memory-backed otherwise. Explicit `disk = ...`
+    or `MPSKIT_HOST_ENV_DISK=0|1` overrides the auto rule. Prefer a node-local SSD for
+    `MPSKIT_ENV_DIR`; note that Linux mmap page cache still counts toward process RSS until
+    reclaimed under memory pressure.
+  - `MPSKitCUDAExt` implements `KrylovKit._releases_storage(::GPUKrylovVec) = true` and
+    `KrylovKit._releases_storage(::GPUKrylovQPVec) = true` (guarded by `isdefined`) so
+    KrylovKit's idle GMRES residual release is active by default for GPU environment solves.
 - Operator-preparation opt-out via `MPSKit.Defaults.prepare` (`Ref{Symbol}(:auto)`),
   `Defaults.prepare_mode()`, `Defaults.set_prepare!`, env vars `MPSKIT_PREPARE=auto|never|always`
   and `MPSKIT_PREPARE_RAM_FRACTION` (default `0.25`, mirroring `MPSKIT_PREPARE_VRAM_FRACTION`), and

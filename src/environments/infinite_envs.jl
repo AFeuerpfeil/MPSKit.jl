@@ -215,7 +215,10 @@ function recalculate!(
         end
     end
     normalize!(envs, below, operator, above)
-    compact_environments!(envs)
+    compact_environments!(
+        envs;
+        release_retired = envs.storage isa Union{DiskStorage, HostEnvStorage{DiskStorage}},
+    )
 
     return envs
 end
@@ -446,6 +449,48 @@ end
 #   or explicit `basis = KrylovKit.OrthonormalBasisSpec()` if one contiguous `(K + 1)v` allocation
 #   causes pool fragmentation.
 
+# Internal toggle (default `true`): evict non-essential `HostEnvStorage` GPU cache slots
+# (`val2`, `pf_val`, and `val1` after taking an owned RHS copy) before `linsolve_scratch` in
+# `compute_leftenvs!`/`compute_rightenvs!` to reduce peak VRAM during infinite-env GMRES (−2v..−3v).
+const _E1_TRIM_HOST_ENV_CACHE = Ref{Bool}(true)
+
+function _solve_env_level!(
+        storage::EnvironmentStorage, slots, site::Int, level::Int, G_site,
+        T, prev, alg, a₀, a₁, level_allocator, is_dev::Bool
+    )
+    if is_dev && storage isa HostEnvStorage && _E1_TRIM_HOST_ENV_CACHE[]
+        # Evict the other cached site (`val2`) and 1-step prefetch (`pf_val`) before taking
+        # an owned device copy of level `level`, then evict `G_site` (`val1`) so `_DevSlotCache`
+        # holds zero GPU buffers during `linsolve_scratch` (−2v..−3v).
+        _trim_host_env_dev_cache!(slots; keep = site)
+        rhs = copy(G_site[level])
+        _trim_host_env_dev_cache!(slots; keep = nothing)
+        x = nothing
+        convhist = nothing
+        try
+            x, convhist = linsolve_scratch(T, rhs, prev, alg, a₀, a₁, level_allocator)
+            _set_slot_block!(storage, slots, site, level, x)
+            return convhist
+        finally
+            if !isnothing(x) || !isnothing(convhist)
+                res = (!isnothing(convhist) && hasproperty(convhist, :residual)) ?
+                    convhist.residual : nothing
+                _free_non_aliasing_gpu_tensor!((x, res), prev, rhs)
+            end
+            _free_non_aliasing_gpu_tensor!(rhs, prev)
+        end
+    else
+        x, convhist = linsolve_scratch(T, G_site[level], prev, alg, a₀, a₁, level_allocator)
+        try
+            copy!(G_site[level], x)
+        finally
+            is_dev && _free_env_solver_temps!(x, convhist, prev, G_site[level])
+        end
+        storage isa HostEnvStorage && _set_slot_block!(storage, slots, site, level, G_site[level])
+        return convhist
+    end
+end
+
 function compute_leftenvs!(
         envs::InfiniteEnvironments,
         below::InfiniteMPS, operator::InfiniteMPOHamiltonian, above::InfiniteMPS,
@@ -480,19 +525,15 @@ function compute_leftenvs!(
                 DefaultAllocator() : allocator
             with_scratch_copy(GL1_init[i], level_allocator) do prev
                 zerovector!(GL1_init[i])
-                envs.storage isa HostEnvStorage && setslot!(envs.storage, GLs, 1, GL1_init)
+                envs.storage isa HostEnvStorage && _zero_slot_block!(envs.storage, GLs, 1, i, GL1_init)
                 left_cyclethrough!(i, GLs, below, operator, above; backend, allocator = level_allocator, storage = envs.storage)
                 GL1 = getslot(envs.storage, GLs, 1, below)
 
                 if is_id # identity matrices; do the hacky renormalization
                     T = regularize(TransferMatrix(above.AL, below.AL; backend, allocator = level_allocator), ρ_left, ρ_right)
-                    x, convhist = linsolve_scratch(flip(T), GL1[i], prev, alg, 1, -1, level_allocator)
-                    try
-                        copy!(GL1[i], x)
-                    finally
-                        is_dev && _free_env_solver_temps!(x, convhist, prev, GL1[i])
-                    end
-                    envs.storage isa HostEnvStorage && setslot!(envs.storage, GLs, 1, GL1)
+                    convhist = _solve_env_level!(
+                        envs.storage, GLs, 1, i, GL1, flip(T), prev, alg, 1, -1, level_allocator, is_dev
+                    )
                     convhist.converged == 0 &&
                         @warn "GL$i failed to converge: normres = $(convhist.normres)"
 
@@ -503,20 +544,16 @@ function compute_leftenvs!(
                         GL_s = getslot(envs.storage, GLs, site, above)
                         @plansor backend = backend allocator = level_allocator GL_s[i][-1 -2; -3] -= GL_s[i][1 -2; 2] *
                             r_LL(above, site - 1)[2; 1] * l_LL(above, site)[-1; -3]
-                        envs.storage isa HostEnvStorage && setslot!(envs.storage, GLs, site, GL_s)
+                        envs.storage isa HostEnvStorage && _set_slot_block!(envs.storage, GLs, site, i, GL_s[i])
                     end
 
                 else
                     if !isemptylevel(operator, i)
                         diag, λ = _diagonal_entries(operator, i)
                         T = TransferMatrix(above.AL, diag, below.AL; backend, allocator = level_allocator)
-                        x, convhist = linsolve_scratch(flip(T), GL1[i], prev, alg, 1, -λ, level_allocator)
-                        try
-                            copy!(GL1[i], x)
-                        finally
-                            is_dev && _free_env_solver_temps!(x, convhist, prev, GL1[i])
-                        end
-                        envs.storage isa HostEnvStorage && setslot!(envs.storage, GLs, 1, GL1)
+                        convhist = _solve_env_level!(
+                            envs.storage, GLs, 1, i, GL1, flip(T), prev, alg, 1, -λ, level_allocator, is_dev
+                        )
                         convhist.converged == 0 &&
                             @warn "GL$i failed to converge: normres = $(convhist.normres)"
                     end
@@ -563,9 +600,9 @@ function left_cyclethrough!(
         if length(GL) == 1
             copy!(src[index], dst)
             _free_temp_gpu_tensor!(dst)
-            storage isa HostEnvStorage && setslot!(storage, GL, site + 1, src)
+            storage isa HostEnvStorage && _set_slot_block!(storage, GL, site + 1, index, src[index])
         elseif storage isa HostEnvStorage
-            setslot!(storage, GL, site + 1, dst_full)
+            _set_slot_block!(storage, GL, site + 1, index, dst_full[index])
         end
     end
     return GL
@@ -605,20 +642,17 @@ function compute_rightenvs!(
                 DefaultAllocator() : allocator
             with_scratch_copy(GRend_init[i], level_allocator) do prev
                 zerovector!(GRend_init[i])
-                envs.storage isa HostEnvStorage && setslot!(envs.storage, GRs, lastindex(GRs), GRend_init)
+                envs.storage isa HostEnvStorage &&
+                    _zero_slot_block!(envs.storage, GRs, lastindex(GRs), i, GRend_init)
                 right_cyclethrough!(i, GRs, below, operator, above; backend, allocator = level_allocator, storage = envs.storage)
                 GRend = getslot(envs.storage, GRs, lastindex(GRs), below)
 
                 if is_id # identity matrices; do the hacky renormalization
                     # subtract fixpoints
                     T = regularize(TransferMatrix(above.AR, below.AR; backend, allocator = level_allocator), ρ_left, ρ_right)
-                    x, convhist = linsolve_scratch(T, GRend[i], prev, alg, 1, -1, level_allocator)
-                    try
-                        copy!(GRend[i], x)
-                    finally
-                        is_dev && _free_env_solver_temps!(x, convhist, prev, GRend[i])
-                    end
-                    envs.storage isa HostEnvStorage && setslot!(envs.storage, GRs, lastindex(GRs), GRend)
+                    convhist = _solve_env_level!(
+                        envs.storage, GRs, lastindex(GRs), i, GRend, T, prev, alg, 1, -1, level_allocator, is_dev
+                    )
                     convhist.converged == 0 &&
                         @warn "GR$i failed to converge: normres = $(convhist.normres)"
 
@@ -629,19 +663,15 @@ function compute_rightenvs!(
                         GR_s = getslot(envs.storage, GRs, site, above)
                         @plansor backend = backend allocator = level_allocator GR_s[i][-1 -2; -3] -= GR_s[i][1 -2; 2] *
                             l_RR(above, site + 1)[2; 1] * r_RR(above, site)[-1; -3]
-                        envs.storage isa HostEnvStorage && setslot!(envs.storage, GRs, site, GR_s)
+                        envs.storage isa HostEnvStorage && _set_slot_block!(envs.storage, GRs, site, i, GR_s[i])
                     end
                 else
                     if !isemptylevel(operator, i)
                         diag, λ = _diagonal_entries(operator, i)
                         T = TransferMatrix(above.AR, diag, below.AR; backend, allocator = level_allocator)
-                        x, convhist = linsolve_scratch(T, GRend[i], prev, alg, 1, -λ, level_allocator)
-                        try
-                            copy!(GRend[i], x)
-                        finally
-                            is_dev && _free_env_solver_temps!(x, convhist, prev, GRend[i])
-                        end
-                        envs.storage isa HostEnvStorage && setslot!(envs.storage, GRs, lastindex(GRs), GRend)
+                        convhist = _solve_env_level!(
+                            envs.storage, GRs, lastindex(GRs), i, GRend, T, prev, alg, 1, -λ, level_allocator, is_dev
+                        )
                         convhist.converged == 0 &&
                             @warn "GR$i failed to converge: normres = $(convhist.normres)"
                     end
@@ -687,9 +717,9 @@ function right_cyclethrough!(
         if length(GR) == 1
             copy!(src[index], dst)
             _free_temp_gpu_tensor!(dst)
-            storage isa HostEnvStorage && setslot!(storage, GR, site - 1, src)
+            storage isa HostEnvStorage && _set_slot_block!(storage, GR, site - 1, index, src[index])
         elseif storage isa HostEnvStorage
-            setslot!(storage, GR, site - 1, dst_full)
+            _set_slot_block!(storage, GR, site - 1, index, dst_full[index])
         end
     end
     return GR

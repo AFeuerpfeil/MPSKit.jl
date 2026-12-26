@@ -89,6 +89,11 @@ _transfer_tensortype(W::BlockTensorKit.TensorMapSumSpace, ::Type{M}) where {M} =
 _transfer_tensortype(W, ::Type{M}) where {M} =
     tensormaptype(spacetype(W), numout(W), numin(W), M)
 
+# Internal toggle (default `true`): allocate `_apply_buffered`'s `out` lazily on the final
+# transfer step (when `outalloc` is not a stack `BufferAllocator`) and ping-pong the two
+# intermediate buffers when spaces match.
+const _E1_LAZY_TRANSFER_OUT = Ref{Bool}(true)
+
 # Apply a product of single-site transfer matrices, holding the intermediate (per-site) results
 # in temporary scratch memory of `allocator` rather than leaving them to the garbage collector.
 # The final result is a regular allocation, unless `outalloc` is given, in which case it is a
@@ -114,32 +119,67 @@ function _apply_buffered(
     M = TensorKit.similarstoragetype(storagetype(vec), T)
     TT(W) = _transfer_tensortype(W, M)
 
-    # the output has to outlive the intermediates, so it is allocated before them
-    out = isnothing(outalloc) ? TT(V)(undef, V) :
-        TensorOperations.tensoralloc(TT(V), V, Val(true), outalloc)
+    # When `outalloc isa BufferAllocator`, `out` is carved from the stack allocator and must
+    # outlive `allocator_reset!(allocator, cp)`, so allocate it before taking the checkpoint.
+    # Otherwise allocate `out` lazily on the last step (`k == firstindex(tms)`) so `out` never
+    # coexists with both intermediate buffers `x` and `y` (−1v peak).
+    lazy_mode = _E1_LAZY_TRANSFER_OUT[]
+    lazy_out = lazy_mode && !(outalloc isa BufferAllocator)
+    out = lazy_out ? nothing :
+        (
+            isnothing(outalloc) ? TT(V)(undef, V) :
+                TensorOperations.tensoralloc(TT(V), V, Val(true), outalloc)
+        )
 
     cp = allocator_checkpoint!(allocator)
     x = vec
     y = nothing
+    spare = nothing
     returned = false
     try
         for k in reverse(eachindex(tms))
             tm = tms[k]
             if k == firstindex(tms)
+                if !isnothing(spare)
+                    old_spare = spare
+                    spare = nothing
+                    TensorOperations.tensorfree!(old_spare, allocator)
+                end
+                if isnothing(out)
+                    out = isnothing(outalloc) ? TT(V)(undef, V) :
+                        TensorOperations.tensoralloc(TT(V), V, Val(true), outalloc)
+                end
                 y = out
             else
                 W = _transfer_space(tm, space(x))
-                y = TensorOperations.tensoralloc(TT(W), W, Val(true), allocator)
+                WT = TT(W)
+                if lazy_mode && !isnothing(spare) && typeof(spare) === WT && space(spare) == W
+                    y = spare
+                    spare = nothing
+                else
+                    if !isnothing(spare)
+                        old_spare = spare
+                        spare = nothing
+                        TensorOperations.tensorfree!(old_spare, allocator)
+                    end
+                    y = TensorOperations.tensoralloc(WT, W, Val(true), allocator)
+                end
             end
             _apply_inplace!(y, tm, x)
-            # `x` is an exclusively owned intermediate once `x !== vec`; free it as soon
-            # as `_apply_inplace!` has consumed it (no-op for stack allocators, `unsafe_free!`
-            # for `CUDAAllocator`).
+            # `x` is an exclusively owned intermediate once `x !== vec`. On non-final steps in
+            # lazy/ping-pong mode, stash `old` in `spare` for reuse on the next step (either
+            # reused directly as `y` or freed before allocating `y`/`out`, so at most two
+            # intermediates exist at any time); on the final step or when disabled, free it
+            # immediately (no-op for stack allocators, `unsafe_free!` for `CUDAAllocator`).
             if x !== vec
                 old = x
                 x = y
                 y = nothing
-                TensorOperations.tensorfree!(old, allocator)
+                if lazy_mode && k != firstindex(tms)
+                    spare = old
+                else
+                    TensorOperations.tensorfree!(old, allocator)
+                end
             else
                 x = y
                 y = nothing
@@ -148,18 +188,23 @@ function _apply_buffered(
         returned = true
         return out
     finally
-        # On exception, release any live intermediates and the unreturned `out` buffer.
+        # On exception, release any live intermediates and any allocated unreturned `out` buffer.
         if !returned
-            if !isnothing(y) && y !== out && y !== vec
+            if !isnothing(spare) && spare !== vec && spare !== out
+                TensorOperations.tensorfree!(spare, allocator)
+            end
+            if !isnothing(y) && y !== out && y !== vec && y !== spare
                 TensorOperations.tensorfree!(y, allocator)
             end
-            if x !== vec && x !== out
+            if x !== vec && x !== out && x !== spare && x !== y
                 TensorOperations.tensorfree!(x, allocator)
             end
-            if isnothing(outalloc)
-                _is_device_storage(storagetype(out)) && _free_temp_gpu_tensor!(out)
-            else
-                TensorOperations.tensorfree!(out, outalloc)
+            if !isnothing(out)
+                if isnothing(outalloc)
+                    _is_device_storage(storagetype(out)) && _free_temp_gpu_tensor!(out)
+                else
+                    TensorOperations.tensorfree!(out, outalloc)
+                end
             end
         end
         allocator_reset!(allocator, cp)

@@ -1184,4 +1184,10 @@ const _GPUBlasAdjointTensorMap{T <: LinearAlgebra.BlasFloat, S, N₁, N₂} =
 @inline MPSKit._default_gpu_orth_alg(::_GPUBlasAdjointTensorMap; positive::Bool = true) =
     TieredGPUQR(; positive)
 
+# Opt GPU Krylov wrappers into KrylovKit's idle-residual release (active by default when supported)
+@static if isdefined(KrylovKit, :_releases_storage)
+    KrylovKit._releases_storage(::GPUKrylovVec) = true
+    KrylovKit._releases_storage(::GPUKrylovQPVec) = true
+end
+
 end

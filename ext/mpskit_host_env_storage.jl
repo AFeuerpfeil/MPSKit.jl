@@ -938,6 +938,29 @@ function _write_through_host!(
     return nothing
 end
 
+# Write through ONLY a single block `block_idx` of `slots[i]` (avoiding O(vsize) full-slot
+# D2H write-amplification when only one MPO level changed). Caller must hold `cache.lock`
+# when `cache !== nothing`.
+function _write_through_host_block!(
+        backing::MPSKit.EnvironmentStorage, slots, i, block_idx::Int, x_block::_CuEnvTensorMap,
+        cache::Union{Nothing, _DevSlotCache} = nothing,
+    )
+    h_full = @inbounds slots[i]
+    h_blk = h_full[block_idx]
+    if _can_copy_host_inplace(h_blk, x_block)
+        if isnothing(cache)
+            MPSKit._copy_tensor_data!(h_blk, x_block)
+        else
+            _copy_dev_to_host_sync_locked!(cache, h_blk, x_block)
+        end
+    elseif space(h_blk) == space(x_block)
+        copy!(h_blk, MPSKit._to_host_tensor(MPSKit.MemoryStorage(), x_block))
+    else
+        h_full[block_idx] = MPSKit._to_host_tensor(backing, x_block)
+    end
+    return nothing
+end
+
 # Caller must hold `cache.lock`. Returns `(dev_val, to_free)` where `to_free` should be freed
 # outside `cache.lock` (always `nothing` when `multi_task` is active).
 function _put_dev_slot_locked!(cache::_DevSlotCache{DT}, k::Int, dev_val::DT) where {DT}
@@ -1564,6 +1587,171 @@ function _clear_host_env_dev_caches_ext!(slots)::Nothing
         _clear_dev_slot_cache!(c; free = any(==(c.ctx), synced))
     end
     return nothing
+end
+
+# Evict device cache slots not in `keep` (`nothing` evicts `val1`, `val2`, and `pf_val`;
+# an integer site key keeps only that canonical slot and evicts the other slot + `pf_val`).
+# Keeps the `_DevSlotCache` struct and its host pinned staging buffers registered so
+# subsequent write-throughs reuse `sync_pinned` without reallocating pinned memory.
+function _trim_host_env_dev_cache_ext!(slots; keep = nothing)::Nothing
+    CUDA.functional() && _is_host_env_capturing() && return nothing
+    isempty(_HOST_ENV_DEV_CACHES) && return nothing
+    owner = MPSKit._slot_container_key(slots)
+    oid = objectid(owner)
+    keep_k = isnothing(keep) ? 0 : MPSKit._canonical_slot_index(slots, Int(keep))
+    matches = nothing
+    @lock _HOST_ENV_CACHE_LOCK begin
+        for (ckey, c) in _HOST_ENV_DEV_CACHES
+            ckey[2] == oid || continue
+            c.owner_ref.value === owner || continue
+            matches === nothing && (matches = Any[])
+            push!(matches, c)
+        end
+    end
+    isnothing(matches) && return nothing
+    to_free = nothing
+    for c in matches
+        v1_f, v2_f, pf_f, kept = @lock c.lock begin
+            multi = _note_task_locked!(c)
+            synced_pf = _sync_pf_events_locked!(c; sync_dma = true, sync_use = !multi)
+            pf_old = c.pf_val
+            c.pf_key = 0
+            c.pf_val = nothing
+            c.pf_busy = false
+            c.pf_pinned_busy = false
+            c.pf_need_use_wait = false
+            pff = (!multi && synced_pf && !isnothing(pf_old)) ? pf_old : nothing
+
+            v1f = nothing
+            v2f = nothing
+            kept_val = nothing
+            if c.key1 != 0 && (keep_k == 0 || c.key1 != keep_k)
+                old1 = c.val1
+                c.key1 = 0
+                c.val1 = nothing
+                (!multi && !isnothing(old1)) && (v1f = old1)
+            elseif c.key1 != 0
+                kept_val = c.val1
+            end
+            if c.key2 != 0 && (keep_k == 0 || c.key2 != keep_k)
+                old2 = c.val2
+                c.key2 = 0
+                c.val2 = nothing
+                (!multi && !isnothing(old2)) && (v2f = old2)
+            elseif c.key2 != 0
+                kept_val = c.val2
+            end
+            if c.key1 != 0 && !isnothing(c.val1)
+                c.mru = 0x01
+            elseif c.key2 != 0 && !isnothing(c.val2)
+                c.mru = 0x02
+            else
+                c.mru = 0x00
+            end
+            c.last_key = keep_k
+            c.epoch += UInt64(1)
+            (v1f, v2f, pff, kept_val)
+        end
+        if !isnothing(v1_f) && v1_f !== kept
+            to_free === nothing && (to_free = Tuple{CUDA.CuContext, Any}[])
+            push!(to_free, (c.ctx, v1_f))
+        end
+        if !isnothing(v2_f) && v2_f !== kept && v2_f !== v1_f
+            to_free === nothing && (to_free = Tuple{CUDA.CuContext, Any}[])
+            push!(to_free, (c.ctx, v2_f))
+        end
+        if !isnothing(pf_f) && pf_f !== kept && pf_f !== v1_f && pf_f !== v2_f
+            to_free === nothing && (to_free = Tuple{CUDA.CuContext, Any}[])
+            push!(to_free, (c.ctx, pf_f))
+        end
+    end
+    if !isnothing(to_free)
+        for (ctx, v) in to_free
+            _cuda_ctx_isvalid(ctx) && _with_valid_ctx(() -> MPSKit._free_temp_gpu_tensor!(v), ctx)
+        end
+    end
+    return nothing
+end
+
+# Write through a single MPO-level block `x_block` into host `slots[site][block_idx]` and
+# keep any cached GPU slot for `site` coherent without staging or rewriting untouched levels.
+function _set_dev_slot_block_ext!(
+        storage::MPSKit.HostEnvStorage, slots, site, block_idx::Int, x_block::_CuEnvTensorMap
+    )
+    DT = MPSKit._like_tensortype(eltype(slots), TensorKit.storagetype(x_block))
+    cache = _get_dev_cache(slots, DT)
+    k = MPSKit._canonical_slot_index(slots, site)
+    evicted_slot, pf_free = @lock cache.lock begin
+        multi = _note_task_locked!(cache)
+        pf_old = _invalidate_pf_key_locked!(cache, k)
+        _write_through_host_block!(storage.backing, slots, site, block_idx, x_block, cache)
+        ev = nothing
+        if cache.key1 == k && !isnothing(cache.val1)
+            dev_blk = cache.val1[block_idx]
+            if dev_blk !== x_block
+                if typeof(dev_blk) === typeof(x_block) && space(dev_blk) == space(x_block)
+                    MPSKit._copy_tensor_data!(dev_blk, x_block)
+                    cache.mru = 0x01
+                else
+                    old = cache.val1
+                    cache.key1 = 0
+                    cache.val1 = nothing
+                    multi || (ev = old)
+                end
+            else
+                cache.mru = 0x01
+            end
+        elseif cache.key2 == k && !isnothing(cache.val2)
+            dev_blk = cache.val2[block_idx]
+            if dev_blk !== x_block
+                if typeof(dev_blk) === typeof(x_block) && space(dev_blk) == space(x_block)
+                    MPSKit._copy_tensor_data!(dev_blk, x_block)
+                    cache.mru = 0x02
+                else
+                    old = cache.val2
+                    cache.key2 = 0
+                    cache.val2 = nothing
+                    multi || (ev = old)
+                end
+            else
+                cache.mru = 0x02
+            end
+        end
+        cache.epoch += UInt64(1)
+        (ev, pf_old)
+    end
+    (!isnothing(evicted_slot) && evicted_slot !== x_block) &&
+        MPSKit._free_temp_gpu_tensor!(evicted_slot)
+    (!isnothing(pf_free) && pf_free !== x_block && pf_free !== evicted_slot) &&
+        MPSKit._free_temp_gpu_tensor!(pf_free)
+    return x_block
+end
+
+# Zero host `slots[site][block_idx]` directly (no D2H transfer and no write-amplification to
+# other levels) and invalidate any pending prefetch for `site`. Assumes `dev_slot[block_idx]`
+# was already zeroed on device.
+function _zero_dev_slot_block_ext!(
+        ::MPSKit.HostEnvStorage, slots, site, block_idx::Int, dev_slot::_CuEnvTensor
+    )
+    DT = MPSKit._like_tensortype(eltype(slots), TensorKit.storagetype(dev_slot))
+    cache = _get_dev_cache(slots, DT)
+    k = MPSKit._canonical_slot_index(slots, site)
+    pf_free = @lock cache.lock begin
+        _note_task_locked!(cache)
+        pf_old = _invalidate_pf_key_locked!(cache, k)
+        zerovector!((@inbounds slots[site])[block_idx])
+        if cache.key1 == k && !isnothing(cache.val1)
+            cache.val1 === dev_slot || zerovector!(cache.val1[block_idx])
+            cache.mru = 0x01
+        elseif cache.key2 == k && !isnothing(cache.val2)
+            cache.val2 === dev_slot || zerovector!(cache.val2[block_idx])
+            cache.mru = 0x02
+        end
+        cache.epoch += UInt64(1)
+        pf_old
+    end
+    (!isnothing(pf_free) && pf_free !== dev_slot) && MPSKit._free_temp_gpu_tensor!(pf_free)
+    return dev_slot[block_idx]
 end
 
 @inline function _invalidate_host_env_dev_slot_ext!(slots, i)::Nothing

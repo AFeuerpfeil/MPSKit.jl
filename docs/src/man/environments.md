@@ -131,6 +131,26 @@ explicit `basis` specification passed by the user is always preserved.
 - Preference key: `"krylov_basis_storage"` in `LocalPreferences.toml` (accepts `Bool` or the same
   `String` forms; invalid values throw an `ArgumentError`).
 
+## `HostEnvStorage` disk backing (`MPSKIT_HOST_ENV_DISK`)
+
+`MPSKit.HostEnvStorage()` keeps environment slots in host memory while staging at most two
+active sites on the GPU. Its `disk` keyword defaults via the `MPSKIT_HOST_ENV_DISK` environment
+variable (default `"auto"`):
+
+- **`"auto"` (default when unset or empty)**: selects `disk = true` (`DiskStorage` mmap under
+  `Defaults.envdir()`) whenever `MPSKIT_ENV_DIR` is explicitly set in `ENV` (and refcounted mmap
+  is supported), and stays heap-backed (`disk = false`) otherwise.
+- **`"1"` / `"true"` / `"yes"` / `"on"`**: always selects `disk = true` under `Defaults.envdir()`.
+- **`"0"` / `"false"` / `"no"` / `"off"`**: always selects `disk = false` (memory-backed even when
+  `MPSKIT_ENV_DIR` is set).
+- An explicit `HostEnvStorage(; disk = ...)` keyword always overrides `MPSKIT_HOST_ENV_DISK`;
+  invalid non-empty environment values throw an `ArgumentError`.
+
+When disk-backed host environments are active, point `MPSKIT_ENV_DIR` to a **node-local SSD**
+rather than a RAM-backed `tmpfs` or a network filesystem (such as Ceph/NFS). Note that Linux OS
+mmap page-cache pages still count towards process RSS (`VmRSS` / cgroup file cache) until
+reclaimed by the kernel under memory pressure.
+
 ## Device `MemoryStorage` slot lifetime
 
 On device-backed states (e.g. `CuArray`), [`MPSKit.MemoryStorage`](@ref) adopts the same tensor
