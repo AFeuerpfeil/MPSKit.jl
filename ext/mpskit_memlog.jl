@@ -13,6 +13,7 @@ end
 
 const _MEMLOG_ATTR_HIGH = _memlog_resolve_pool_attr((:CU_MEMPOOL_ATTR_USED_MEM_HIGH, :MEMPOOL_ATTR_USED_MEM_HIGH))
 const _MEMLOG_ATTR_CURR = _memlog_resolve_pool_attr((:CU_MEMPOOL_ATTR_USED_MEM_CURRENT, :MEMPOOL_ATTR_USED_MEM_CURRENT))
+const _MEMLOG_ATTR_RESERVED = _memlog_resolve_pool_attr((:CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT, :MEMPOOL_ATTR_RESERVED_MEM_CURRENT))
 
 function _gpu_memlog_reset_hwm!()::Nothing
     CUDA.functional() || return nothing
@@ -39,6 +40,7 @@ function _gpu_memlog_snapshot()
 
     peak = Int64(-1)
     current = Int64(-1)
+    pool_reserved = Int64(-1)
     try
         pool = CUDA.memory_pool(CUDA.device())
         if !isnothing(_MEMLOG_ATTR_HIGH)
@@ -47,13 +49,16 @@ function _gpu_memlog_snapshot()
         if !isnothing(_MEMLOG_ATTR_CURR)
             current = Int64(CUDA.CUDACore.attribute(UInt64, pool, _MEMLOG_ATTR_CURR))
         end
+        if !isnothing(_MEMLOG_ATTR_RESERVED)
+            pool_reserved = Int64(CUDA.CUDACore.attribute(UInt64, pool, _MEMLOG_ATTR_RESERVED))
+        end
     catch
     end
 
     if current < 0
         try
             u = CUDA.used_memory()
-            ismissing(u) || (current = Int64(u))
+            (ismissing(u) || isnothing(u)) || (current = Int64(u))
         catch
         end
     end
@@ -70,21 +75,15 @@ function _gpu_memlog_snapshot()
     catch
     end
 
-    pool_alloc = Int64(-1)
-    pool_reserved = Int64(-1)
-    try
-        ms = CUDA.memory_stats()
-        if hasproperty(ms, :pool_alloc)
-            pool_alloc = Int64(ms.pool_alloc)
-        elseif hasproperty(ms, :pool_nalloc)
-            pool_alloc = Int64(ms.pool_nalloc)
+    # CUDA.jl 6.x `memory_stats()` tracks heap GC stats (no `pool_alloc`/`pool_reserved` fields);
+    # read stream-ordered pool usage directly from the driver attributes / `cached_memory()`.
+    pool_alloc = current
+    if pool_reserved < 0 && isdefined(CUDA, :cached_memory)
+        try
+            c = CUDA.cached_memory()
+            (ismissing(c) || isnothing(c)) || (pool_reserved = Int64(c))
+        catch
         end
-        if hasproperty(ms, :pool_reserved)
-            pool_reserved = Int64(ms.pool_reserved)
-        elseif hasproperty(ms, :pool_nfree)
-            pool_reserved = Int64(ms.pool_nfree)
-        end
-    catch
     end
 
     return (;

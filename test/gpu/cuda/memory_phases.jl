@@ -9,7 +9,7 @@ using Test
 using MPSKit
 using MPSKit: Defaults, MemoryStorage, HostEnvStorage, release_environments!, recalculate!
 using TensorKit
-using BlockTensorKit: BlockTensorMap, SparseBlockTensorMap, nonzero_values
+using BlockTensorKit: BlockTensorMap, SparseBlockTensorMap, SumSpace, eachspace, nonzero_values
 using KrylovKit
 using CUDA, cuTENSOR
 using Adapt
@@ -70,21 +70,43 @@ function _mp_settle!()
     return nothing
 end
 
-function _mp_make_sumspace_ham(T, L::Int, range_max::Int = 6)
+function _mp_make_sumspace_ham(T, L::Int, D_mid::Int = 6)
     P = ℂ^2
-    X = TensorMap(T[0 1; 1 0], P ← P)
-    Z = TensorMap(T[1 0; 0 -1], P ← P)
-    terms = Pair[]
-    for i in 1:L
-        push!(terms, (i,) => T(0.7) * X)
-        for r in 1:range_max
-            c = T(0.65^r)
-            push!(terms, (i, i + r) => c * (Z ⊗ Z))
-        end
+    V1 = ℂ^1
+    Vmid = ℂ^D_mid
+    Vsum = SumSpace(V1, Vmid, V1)
+    Wspace = Vsum ⊗ P ← P ⊗ Vsum
+    X_mat = T[0 1; 1 0]
+    Z_mat = T[1 0; 0 -1]
+    I_mat = T[1 0; 0 1]
+    X = TensorMap(X_mat, P ← P)
+    # Exact Hermitian multi-exponential ZZ + transverse X interaction:
+    #   H = ∑_i 0.7 X_i + ∑_i ∑_{k=1}^{D_mid} c_k λ_k^{r-1} Z_i Z_{i+r}
+    # Direct SumSpace JordanMPO avoids SvdCut overhead while keeping W[2,1,1,2] contractive.
+    λs = [real(T)(0.35 + 0.30 * (k - 1) / max(D_mid - 1, 1)) for k in 1:D_mid]
+    cs = [real(T)(0.65 / D_mid) for _ in 1:D_mid]
+
+    C_arr = zeros(T, 1, 2, 2, D_mid)
+    B_arr = zeros(T, D_mid, 2, 2, 1)
+    A_arr = zeros(T, D_mid, 2, 2, D_mid)
+    for k in 1:D_mid
+        sc = T(sqrt(cs[k]))
+        C_arr[1, :, :, k] .= sc .* Z_mat
+        B_arr[k, :, :, 1] .= sc .* Z_mat
+        A_arr[k, :, :, k] .= T(λs[k]) .* I_mat
     end
-    H_cpu = InfiniteMPOHamiltonian(PeriodicVector(fill(P, L)), terms...)
-    H_cpu = changebonds(H_cpu, SvdCut(; trunc = trunctol(; rtol = 1.0e-5)))
-    return adapt(CuArray{T}, H_cpu)
+
+    Ws = Vector{MPSKit.jordanmpotensortype(spacetype(P), T)}(undef, L)
+    for site in 1:L
+        W = MPSKit.jordanmpotensortype(spacetype(P), T)(undef, Wspace)
+        es = eachspace(W)
+        W[1, 1, 1, 2] = TensorMap(copy(C_arr), es[1, 1, 1, 2])
+        W[2, 1, 1, 3] = TensorMap(copy(B_arr), es[2, 1, 1, 3])
+        W[1, 1, 1, 3] = insertrightunit(insertleftunit(T(0.7) * X, 1), 3)
+        W[2, 1, 1, 2] = TensorMap(copy(A_arr), es[2, 1, 1, 2])
+        Ws[site] = W
+    end
+    return adapt(CuArray{T}, InfiniteMPOHamiltonian(Ws))
 end
 
 const _MP_T = ComplexF32
@@ -106,29 +128,30 @@ end
     ψ = adapt(CuArray{T}, ψ_cpu)
 
     tmp = tempname() * ".jsonl"
+    old_memlog = Defaults.memlog[]
+    had_env = haskey(ENV, "MPSKIT_MEMLOG")
+    old_env = had_env ? ENV["MPSKIT_MEMLOG"] : ""
     try
-        withenv("MPSKIT_MEMLOG" => tmp) do
-            MPSKit._reset_decision_log!()
-            ψ1, envs1, _ = find_groundstate(
-                ψ, H, VUMPS(; verbosity = 0, maxiter = 2, alg_environments = Defaults.alg_environments(T; krylovdim = 6))
-            )
-            ψ2, envs2 = changebonds!(
-                ψ1, H, OptimalExpand(; trunc = truncrank(4)), envs1; envs_policy = :reuse_inplace
-            )
-            release_environments!(envs2)
+        had_env && delete!(ENV, "MPSKIT_MEMLOG")
+        Defaults.set_memlog!(tmp)
+        MPSKit._reset_decision_log!()
+        ψ1, envs1, _ = find_groundstate(
+            ψ, H, VUMPS(; verbosity = 0, maxiter = 2, alg_environments = Defaults.alg_environments(T; krylovdim = 6))
+        )
+        ψ2, envs2 = changebonds!(
+            ψ1, H, OptimalExpand(; trunc = truncrank(4)), envs1; envs_policy = :reuse_inplace
+        )
+        release_environments!(envs2)
 
-            # Synthetic OOM catch/log/rethrow verification
-            oom_err = CUDA.OutOfGPUMemoryError(12345)
-            caught = try
-                MPSKit._with_memlog(:oom_test; iter = 9, is_dev = true, v_bytes = Int64(1024)) do
-                    throw(oom_err)
-                end
-                nothing
-            catch e
-                e
-            end
-            @test caught === oom_err
+        # Synthetic OOM catch/log/rethrow verification
+        oom_err = CUDA.OutOfGPUMemoryError(12345)
+        caught = try
+            MPSKit._with_memlog(() -> throw(oom_err), :oom_test; iter = 9, is_dev = true, v_bytes = Int64(1024))
+            nothing
+        catch e
+            e
         end
+        @test caught === oom_err
 
         blob = read(tmp, String)
         for tok in (
@@ -144,13 +167,30 @@ end
                 "\"phase\":\"oom_test\"",
                 "\"device\":\"gpu\"",
                 "\"peak_bytes\":",
+                "\"pool_alloc_bytes\":",
+                "\"pool_reserved_bytes\":",
                 "\"host_rss_bytes\":",
             )
             @test occursin(tok, blob)
         end
         @test occursin("\"category\":\"krylov_basis_tier\"", blob)
-        @info "MEMLOG GPU sample lines" first_lines = first(readlines(tmp), 4) oom_line = last(readlines(tmp))
+        lines = filter(!isempty, readlines(tmp))
+        gpu_lines = filter(l -> occursin("\"device\":\"gpu\"", l), lines)
+        @test !isempty(gpu_lines)
+        for l in gpu_lines
+            ma = match(r"\"pool_alloc_bytes\":(-?\d+)", l)
+            mr = match(r"\"pool_reserved_bytes\":(-?\d+)", l)
+            @test ma !== nothing && parse(Int64, ma.captures[1]) >= 0
+            @test mr !== nothing && parse(Int64, mr.captures[1]) >= 0
+        end
+        @info "MEMLOG GPU sample lines" first_lines = first(lines, 4) oom_line = last(gpu_lines)
     finally
+        Defaults.set_memlog!(old_memlog)
+        if had_env
+            ENV["MPSKIT_MEMLOG"] = old_env
+        else
+            delete!(ENV, "MPSKIT_MEMLOG")
+        end
         isfile(tmp) && rm(tmp; force = true)
     end
 end
