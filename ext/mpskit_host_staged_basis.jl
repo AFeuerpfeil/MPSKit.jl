@@ -424,25 +424,33 @@ mutable struct HostStagedBasis{T <: _HostStagedVec, S <: _GPUKrylovScalar} <: Kr
     const n::Int
     const maxdim::Int
     k::Int
-    const host_buf::_PinnedHostBuf{S}
-    const host_mat::Matrix{S}                       # (n, maxdim) view over `host_buf.data`
-    const weights::Union{Nothing, Vector{Float64}}  # dense host Float64 weights, or `nothing`
-    const scratch_vec::_PinnedHostBuf{S}            # length-n pinned host staging vector for D2H/H2D
-    const stage_ring::Vector{T}                     # deterministic round-robin device staging ring
-    const stage_events::Vector{CUDA.CuEvent}        # per-slot H2D completion event
+    const host_buf::Union{Nothing, _PinnedHostBuf{S}}       # `nothing` when disk-backed (mmap)
+    mmap_storage::Union{Nothing, MPSKit.MmapStorage}         # non-`nothing` when disk-backed (mmap)
+    const host_mat::Matrix{S}                                # (n, maxdim) view over `host_buf` or `mmap_storage`
+    const weights::Union{Nothing, Vector{Float64}}           # dense host Float64 weights, or `nothing`
+    const scratch_vec::_PinnedHostBuf{S}                     # length-n pinned host staging vector for D2H/H2D
+    const stage_ring::Vector{T}                              # deterministic round-robin device staging ring
+    const stage_events::Vector{CUDA.CuEvent}                 # per-slot H2D completion event
     stage_cursor::Int
-    const d2h_event::CUDA.CuEvent                   # event guarding async D2H into `host_buf`
-    const src_event::CUDA.CuEvent                   # compute-stream fence before copy stream reads source
-    const scratch_event::CUDA.CuEvent               # event guarding sync D2H/H2D on `scratch_vec`
-    d2h_pending::Bool                               # true while async D2H on copy stream may be in flight
-    const pending_d2h_refs::Vector{Any}             # GC roots for in-flight async D2H device sources
-    transform_buf::Union{Nothing, Vector{S}}        # lazy bounded pageable scratch for `basistransform!`
-    const hbuf::Vector{S}                           # length-`maxdim` host scratch for CGS2/MGS
+    const d2h_event::CUDA.CuEvent                            # event guarding async D2H into `host_buf`
+    const src_event::CUDA.CuEvent                            # compute-stream fence before copy stream reads source
+    const scratch_event::CUDA.CuEvent                        # event guarding sync D2H/H2D on `scratch_vec`
+    d2h_pending::Bool                                        # true while async D2H on copy stream may be in flight
+    const pending_d2h_refs::Vector{Any}                      # GC roots for in-flight async D2H device sources
+    transform_buf::Union{Nothing, Vector{S}}                 # lazy bounded pageable scratch for `basistransform!`
+    const hbuf::Vector{S}                                    # length-`maxdim` host scratch for CGS2/MGS
+    # Disk/orth options
+    const disk::Bool
+    const dir::String
+    const orth::Symbol                                       # `:host` (default) or `:device`
+    const chunk_bytes::Int                                   # device chunk size for `orth = :device` (0 -> 2v)
+    dev_chunk_buf::Union{Nothing, CuVector{S}}               # lazy reusable GPU buffer for `orth = :device`
+    dev_chunk_cols::Int                                      # column capacity of `dev_chunk_buf`
     # Scratch-cache & single-column device cache (eliminates redundant D2H in pushscaled! and H2D in getindex)
-    scratch_valid_src::Any                          # last device CuVector orthogonalized into `scratch_vec` (or `nothing`)
-    scratch_valid_ptr::UInt                         # pointer of `scratch_valid_src` at orthogonalize time
-    cached_col_idx::Int                             # basis column index mirrored in `cached_col_slot` (0 = none)
-    cached_col_slot::Int                            # `stage_ring` slot holding `cached_col_idx` (0 = none)
+    scratch_valid_src::Any                                   # last device CuVector orthogonalized into `scratch_vec` (or `nothing`)
+    scratch_valid_ptr::UInt                                  # pointer of `scratch_valid_src` at orthogonalize time
+    cached_col_idx::Int                                      # basis column index mirrored in `cached_col_slot` (0 = none)
+    cached_col_slot::Int                                     # `stage_ring` slot holding `cached_col_idx` (0 = none)
     const fallback::Bool
     released::Bool
 end
@@ -536,13 +544,23 @@ function _hs_d2h_async!(
         b::HostStagedBasis{T, S}, dst_off::Int, src_dev::CuVector{S}, n::Int
     ) where {T, S}
     n == 0 && return nothing
+    if b.disk
+        # Disk-backed mode has no pinned `host_buf`: stage through pinned `scratch_vec` (1v)
+        # and copy into the mmap column on host.
+        _invalidate_hs_scratch!(b)
+        _hs_d2h_sync!(b.scratch_vec, 1, src_dev, n, b.scratch_event)
+        GC.@preserve b begin
+            copyto!(b.host_mat, dst_off, b.scratch_vec.data, 1, n)
+        end
+        return nothing
+    end
     if b.d2h_pending && CUDA.CUDACore.isdone(b.d2h_event)
         empty!(b.pending_d2h_refs)
         b.d2h_pending = false
     end
     compute_st = CUDA.stream()
     copy_st = _get_host_env_copy_stream(b.ctx, b.ctx_id)
-    dst_buf = b.host_buf
+    dst_buf = b.host_buf::_PinnedHostBuf{S}
     pdata = dst_buf.data
     GC.@preserve dst_buf pdata src_dev begin
         CUDA.record(b.src_event, compute_st)
@@ -560,6 +578,27 @@ function _hs_d2h_async!(
     _HS_TRACE_BYTES[] && (_HS_D2H_BYTES[] += n * sizeof(S))
     push!(b.pending_d2h_refs, src_dev)
     b.d2h_pending = true
+    return nothing
+end
+
+# Helper to H2D column `col_idx` (length `b.n`) into `dst_dev` supporting both pinned `host_buf`
+# (`disk = false`) and mmap `host_mat` (`disk = true`, staged through `scratch_vec`).
+function _hs_col_h2d_async!(
+        b::HostStagedBasis{T, S}, dst_dev::CuVector{S}, col_idx::Int, ev::CUDA.CuEvent
+    ) where {T, S}
+    b.n == 0 && return nothing
+    if b.disk
+        _sync_hs_scratch!(b)
+        _invalidate_hs_scratch!(b)
+        GC.@preserve b begin
+            copyto!(b.scratch_vec.data, 1, b.host_mat, (col_idx - 1) * b.n + 1, b.n)
+        end
+        _hs_h2d_async!(dst_dev, b.scratch_vec, 1, b.n, b.scratch_event)
+        CUDA.record(ev, CUDA.stream())
+        return nothing
+    end
+    col_off = (col_idx - 1) * b.n + 1
+    _hs_h2d_async!(dst_dev, b.host_buf::_PinnedHostBuf{S}, col_off, b.n, ev)
     return nothing
 end
 
@@ -674,11 +713,21 @@ function _construct_host_staged_basis(
     n = length(d)
     ctx = _cuda_ctx()
     ctx_id = _cuda_ctx_id()
-    total_elems = max(n * maxdim, 1)
-    host_buf = _alloc_pinned_buf(S, total_elems)
-    # Use `unsafe_wrap` onto `host_buf.data` so `host_mat::Matrix{S}` is a concrete StridedMatrix
-    # (GC lifetime pinned by `b.host_buf`).
-    host_mat_concrete = unsafe_wrap(Array, pointer(host_buf.data), (n, maxdim); own = false)
+    use_disk = spec.disk && MPSKit.REFCOUNTED_MMAP
+    host_buf::Union{Nothing, _PinnedHostBuf{S}} = nothing
+    mmap_storage::Union{Nothing, MPSKit.MmapStorage} = nothing
+    local host_mat_concrete::Matrix{S}
+    if use_disk
+        MPSKit._warn_if_tmpfs(spec.dir)
+        host_mat_concrete, mmap_storage = MPSKit._alloc_preallocated_mmap_matrix(S, n, maxdim, spec.dir)
+    else
+        total_elems = max(n * maxdim, 1)
+        hb = _alloc_pinned_buf(S, total_elems)
+        host_buf = hb
+        # Use `unsafe_wrap` onto `hb.data` so `host_mat::Matrix{S}` is a concrete StridedMatrix
+        # (GC lifetime pinned by `b.host_buf`).
+        host_mat_concrete = unsafe_wrap(Array, pointer(hb.data), (n, maxdim); own = false)
+    end
     weights = _hs_host_weights(v)
     if weights !== nothing && n * maxdim > 0
         fill!(host_mat_concrete, zero(S))
@@ -698,16 +747,19 @@ function _construct_host_staged_basis(
     src_event = CUDA.CuEvent(CUDA.EVENT_DISABLE_TIMING)
     scratch_event = CUDA.CuEvent(CUDA.EVENT_DISABLE_TIMING)
     hbuf = Vector{S}(undef, maxdim)
-    return HostStagedBasis{T, S}(
+    b = HostStagedBasis{T, S}(
         ctx, ctx_id, v, n, maxdim, 0,
-        host_buf, host_mat_concrete, weights, scratch_vec,
+        host_buf, mmap_storage, host_mat_concrete, weights, scratch_vec,
         stage_ring, stage_events, 0, d2h_event, src_event, scratch_event,
-        false, Any[], nothing, hbuf, nothing, UInt(0), 0, 0, spec.fallback, false,
+        false, Any[], nothing, hbuf,
+        use_disk, spec.dir, spec.orth, spec.chunk_bytes, nothing, 0,
+        nothing, UInt(0), 0, 0, spec.fallback, false,
     )
+    return b
 end
 
-# Idempotent eager release of all pinned host memory, pageable scratch, and the internal device
-# staging ring owned by `b`. Never frees `b.proto` or any vector returned to callers.
+# Idempotent eager release of all pinned host memory, mmap backing, pageable scratch, device chunk
+# buffer, and internal device staging ring owned by `b`. Never frees `b.proto` or caller vectors.
 function _release_hoststaged!(b::HostStagedBasis)
     b.released && return nothing
     b.released = true
@@ -728,12 +780,18 @@ function _release_hoststaged!(b::HostStagedBasis)
             for v in b.stage_ring
                 _hs_free_device_vec!(v)
             end
+            if b.dev_chunk_buf !== nothing
+                CUDA.unsafe_free!(b.dev_chunk_buf)
+            end
         end
         # Only free pinned host buffers after syncing events in a valid, non-capturing context;
         # under graph capture or an invalid context, leave them to GC.
-        _free_pinned_buf!(b.host_buf)
+        b.host_buf === nothing || _free_pinned_buf!(b.host_buf)
         _free_pinned_buf!(b.scratch_vec)
     end
+    b.mmap_storage = nothing
+    b.dev_chunk_buf = nothing
+    b.dev_chunk_cols = 0
     empty!(b.pending_d2h_refs)
     b.d2h_pending = false
     empty!(b.stage_ring)
@@ -773,8 +831,12 @@ function KrylovKit.allocate_basis(
     return try
         _construct_host_staged_basis(spec, v, maxdim)
     catch err
-        if spec.fallback && _is_host_env_alloc_err(err)
-            @warn "HostStagedBasisSpec: failed to allocate pinned host basis ($(Base.format_bytes(nbytes))); falling back to OrthonormalBasis" exception = err _id = :mpskit_host_staged_basis_fallback maxlog = 1
+        if spec.fallback && (
+                _is_host_env_alloc_err(err) ||
+                (spec.disk && err isa Union{SystemError, Base.IOError})
+            )
+            label = spec.disk ? "mmap disk basis ($(spec.dir))" : "pinned host basis"
+            @warn "HostStagedBasisSpec: failed to allocate $label ($(Base.format_bytes(nbytes))); falling back to OrthonormalBasis" exception = err _id = (:mpskit_host_staged_basis_fallback, spec.disk) maxlog = 1
             return KrylovKit.allocate_basis(KrylovKit.OrthonormalBasisSpec(), v, maxdim)
         end
         rethrow()
@@ -788,7 +850,8 @@ function _copy_host_staged_basis(b::HostStagedBasis{T, S}) where {T, S}
     _check_hs_ctx!(b)
     _sync_hs_d2h!(b)
     spec = MPSKit.HostStagedBasisSpec(;
-        threshold = 0, pool_slots = length(b.stage_ring), fallback = b.fallback
+        threshold = 0, pool_slots = length(b.stage_ring), fallback = b.fallback,
+        disk = b.disk, dir = b.dir, orth = b.orth, chunk_bytes = b.chunk_bytes,
     )
     c = _construct_host_staged_basis(spec, b.proto, b.maxdim)
     if b.k > 0 && b.n > 0
@@ -860,11 +923,10 @@ function Base.getindex(b::HostStagedBasis{T, S}, i::Integer) where {T, S}
     end
     ev = b.stage_events[slot]
     CUDA.CUDACore.isdone(ev) || CUDA.synchronize(ev)
-    col_off = (idx - 1) * b.n + 1
     dst = b.stage_ring[slot]
     # `_hs_d2h_async!` fences `d2h_event -> compute_st`, so H2D on `compute_st` is already
     # stream-ordered after any in-flight D2H write to `b.host_buf`.
-    _hs_h2d_async!(_hs_data(dst), b.host_buf, col_off, b.n, ev)
+    _hs_col_h2d_async!(b, _hs_data(dst), idx, ev)
     return dst
 end
 
@@ -897,8 +959,7 @@ function _hs_copy_owned_col(b::HostStagedBasis{T, S}, i::Int) where {T, S}
     _check_hs_ctx!(b)
     _sync_hs_scratch!(b)
     out = _hs_alloc_owned(b.proto)
-    col_off = (i - 1) * b.n + 1
-    _hs_h2d_async!(_hs_data(out), b.host_buf, col_off, b.n, b.scratch_event)
+    _hs_col_h2d_async!(b, _hs_data(out), i, b.scratch_event)
     CUDA.synchronize(b.scratch_event)
     return out
 end
@@ -1401,6 +1462,52 @@ function _hs_mgs_pass!(
     return x
 end
 
+# Ensure reusable device chunk buffer exists for `orth = :device` (default size: `2v`).
+function _ensure_hs_dev_chunk!(b::HostStagedBasis{T, S}) where {T, S}
+    if b.dev_chunk_buf === nothing
+        vbytes = max(b.n * sizeof(S), 1)
+        cbytes = b.chunk_bytes > 0 ? b.chunk_bytes : 2 * vbytes
+        cols = max(1, div(cbytes, vbytes))
+        cols = min(cols, max(b.maxdim, 1))
+        b.dev_chunk_buf = CUDA.CuVector{S}(undef, max(b.n * cols, 1))
+        b.dev_chunk_cols = cols
+    end
+    return b.dev_chunk_buf::CuVector{S}, b.dev_chunk_cols
+end
+
+# Device-chunked CGS pass (`orth = :device`): streams `V[:, c0:c1]` H2D into the reusable GPU
+# chunk buffer (`chunk_bytes`, default `2v`) and runs cuBLAS gemv on device. Rarely faster than
+# `orth = :host` unless PCIe >= host DRAM-mmap bandwidth.
+function _hs_cgs_pass_device!(
+        src_dev::CuVector{S}, b::HostStagedBasis{T, S}, s::AbstractVector{S}
+    ) where {T, S}
+    k = b.k
+    k == 0 && return s
+    cbuf, ccols = _ensure_hs_dev_chunk!(b)
+    n = b.n
+    s_dev = CUDA.CuVector{S}(undef, ccols)
+    try
+        c0 = 1
+        while c0 <= k
+            c1 = min(c0 + ccols - 1, k)
+            nc = c1 - c0 + 1
+            GC.@preserve b begin
+                copyto!(cbuf, 1, b.host_mat, (c0 - 1) * n + 1, n * nc)
+            end
+            _HS_TRACE_BYTES[] && (_HS_H2D_BYTES[] += n * nc * sizeof(S))
+            Vc = unsafe_wrap(CuArray, pointer(cbuf), (n, nc))
+            sc = view(s_dev, 1:nc)
+            mul!(sc, Vc', src_dev)
+            mul!(src_dev, Vc, sc, -one(S), one(S))
+            copyto!(s, c0, Array(sc), 1, nc)
+            c0 = c1 + 1
+        end
+    finally
+        CUDA.unsafe_free!(s_dev)
+    end
+    return s
+end
+
 # Host-side CGS orthogonalization: multi-threaded BLAS-2 `gemv` for Float64/ComplexF64 Euclidean
 # metrics; Float64-accumulated projections + BLAS-2 `gemv` update (or scalar fallback) otherwise.
 function _hs_cgs_pass!(
@@ -1498,9 +1605,22 @@ function KrylovKit.orthogonalize!!(
     length(x) == k || throw(DimensionMismatch())
     k == 0 && return (v, x)
     if _hs_compatible(b.proto, v)
-        # Fuse both BLAS-2 CGS passes into a single D2H + H2D round-trip.
         _sync_hs_d2h!(b)
         src_dev = _hs_data(v)
+        if b.disk && b.orth === :device && b.weights === nothing && (S === Float64 || S === ComplexF64)
+            s = view(b.hbuf, 1:k)
+            s1 = Vector{S}(undef, k)
+            _hs_cgs_pass_device!(src_dev, b, s)
+            copyto!(s1, s)
+            _hs_cgs_pass_device!(src_dev, b, s)
+            _hs_write_cgs2_coeffs!(x, s1, s)
+            # Populate `scratch_vec` so `pushscaled!` commits directly on host without an extra D2H.
+            _hs_d2h_sync!(b.scratch_vec, 1, src_dev, b.n, b.scratch_event)
+            b.scratch_valid_src = src_dev
+            b.scratch_valid_ptr = UInt(pointer(src_dev))
+            return (v, x)
+        end
+        # Fuse both BLAS-2 CGS passes into a single D2H + H2D round-trip.
         _hs_d2h_sync!(b.scratch_vec, 1, src_dev, b.n, b.scratch_event)
         vh = view(b.scratch_vec.data, 1:b.n)
         s = view(b.hbuf, 1:k)
@@ -1623,14 +1743,26 @@ function KrylovKit.orthogonalize!!(
     length(x) == k || throw(DimensionMismatch())
     k == 0 && return (v, x)
     if _hs_compatible(b.proto, v)
+        _sync_hs_d2h!(b)
+        src_dev = _hs_data(v)
+        if b.disk && b.orth === :device && b.weights === nothing && (S === Float64 || S === ComplexF64)
+            s = view(b.hbuf, 1:k)
+            s1 = Vector{S}(undef, k)
+            _hs_cgs_pass_device!(src_dev, b, s)
+            copyto!(s1, s)
+            _hs_cgs_pass_device!(src_dev, b, s)
+            _hs_write_cgs2_coeffs!(x, s1, s)
+            _hs_d2h_sync!(b.scratch_vec, 1, src_dev, b.n, b.scratch_event)
+            b.scratch_valid_src = src_dev
+            b.scratch_valid_ptr = UInt(pointer(src_dev))
+            return (v, x)
+        end
         # Fuse both passes into a single D2H + H2D round-trip.
         # For unweighted Float64/ComplexF64 BLAS types, always use multi-threaded BLAS-2 gemv CGS2
         # (including when `x isa CuArray` or non-StridedVector, mirroring the CGS2 path) — 2.5x
         # less host memory traffic than two sequential MGS passes; orthogonality-equivalent at
         # O(eps), not bit-identical to KrylovKit MGS2. HostStagedBasis is opt-in so CPU default
         # paths are unaffected. Otherwise retain Float64-accumulated MGS2.
-        _sync_hs_d2h!(b)
-        src_dev = _hs_data(v)
         _hs_d2h_sync!(b.scratch_vec, 1, src_dev, b.n, b.scratch_event)
         vh = view(b.scratch_vec.data, 1:b.n)
         if (S === Float64 || S === ComplexF64) && b.weights === nothing

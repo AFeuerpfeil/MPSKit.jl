@@ -491,4 +491,80 @@ using Random
             KrylovKit.release_basis!(KrylovKit.basis(fact_p))
         end
     end
+
+    @testset "HostStagedBasis Phase 2: disk=true mmap backing, orth=:host/:device, cleanup & 3-tier auto" begin
+        rng_d = MersenneTwister(271828)
+        base_mappings = MPSKit.live_mappings()
+        mktempdir() do ddir
+            for T in (Float32, Float64, ComplexF64)
+                rtol = T === Float32 ? 1e-4 : 1e-10
+                tol = T === Float32 ? 1e-5 : 1e-11
+                d = 16
+                V = ℂ^d ← ℂ^d
+                A_mat = randn(rng_d, T, d * d, d * d)
+                A_mat = (A_mat + A_mat') / 2 + real(T)(40.0) * I
+                A_cu = CuArray(A_mat)
+                op_d(x) = TensorMap(A_cu * x.data, V)
+                b_rhs = TensorMap(CuArray(randn(rng_d, T, d * d)), V)
+                x0 = TensorMap(CuArray(zeros(T, d * d)), V)
+
+                sol_dev, info_dev = linsolve(op_d, b_rhs, x0, GMRES(; tol, krylovdim = 8, maxiter = 30, orth = ClassicalGramSchmidt2()))
+                sol_ram, info_ram = linsolve(op_d, b_rhs, x0, GMRES(; tol, krylovdim = 8, maxiter = 30, orth = ClassicalGramSchmidt2(), basis = HostStagedBasisSpec(; threshold = 0, pool_slots = 2, disk = false)))
+                sol_disk_h, info_dh = linsolve(op_d, b_rhs, x0, GMRES(; tol, krylovdim = 8, maxiter = 30, orth = ClassicalGramSchmidt2(), basis = HostStagedBasisSpec(; threshold = 0, pool_slots = 2, disk = true, dir = ddir, orth = :host)))
+                @test info_dev.converged == 1 && info_ram.converged == 1 && info_dh.converged == 1
+                @test Array(sol_disk_h.data) ≈ Array(sol_dev.data) rtol = rtol
+                @test Array(sol_disk_h.data) ≈ Array(sol_ram.data) rtol = rtol
+
+                if T === Float64 || T === ComplexF64
+                    sol_disk_g, info_dg = linsolve(op_d, b_rhs, x0, GMRES(; tol, krylovdim = 8, maxiter = 30, orth = ClassicalGramSchmidt2(), basis = HostStagedBasisSpec(; threshold = 0, pool_slots = 2, disk = true, dir = ddir, orth = :device, chunk_bytes = 2 * d * d * sizeof(T))))
+                    @test info_dg.converged == 1
+                    @test Array(sol_disk_g.data) ≈ Array(sol_dev.data) rtol = rtol
+                end
+            end
+
+            # Verify mmap lifecycle & cleanup on release_basis!
+            V_c = ℂ^8 ← ℂ^8
+            v0_c = TensorMap(CuArray(randn(rng_d, ComplexF64, 64)), V_c)
+            b_dc = KrylovKit.allocate_basis(HostStagedBasisSpec(; threshold = 0, pool_slots = 2, disk = true, dir = ddir), v0_c, 6)
+            @test b_dc isa ext.HostStagedBasis
+            @test b_dc.disk === true
+            @test b_dc.host_buf === nothing
+            @test b_dc.mmap_storage !== nothing
+            push!(b_dc, v0_c)
+            @test Array(b_dc[1].data) ≈ Array(v0_c.data)
+            ext._release_hoststaged!(b_dc)
+            @test b_dc.mmap_storage === nothing
+            @test b_dc.released === true
+        end
+        GC.gc(true)
+        GC.gc(true)
+        @test MPSKit.live_mappings() == base_mappings
+
+        # Forced GPU 3-tier env override checks: MPSKIT_KRYLOV_BASIS_STORAGE=disk and auto->disk
+        H_gpu = Adapt.adapt(CuArray, transverse_field_ising(; g = 1.5))
+        ψ_gpu = Adapt.adapt(CuArray, InfiniteMPS(ℂ^2, ℂ^4))
+        alg_def = MPSKit.Defaults.alg_environments()
+        mktempdir() do edir
+            withenv(
+                "MPSKIT_KRYLOV_BASIS_STORAGE" => "disk",
+                "MPSKIT_ENV_DIR" => edir,
+                "MPSKIT_DEVICE_KRYLOV_BASIS" => nothing,
+            ) do
+                s_disk = resolve_environment_solver(alg_def, ψ_gpu, H_gpu, ψ_gpu; storage = HostEnvStorage(; disk = true, dir = edir))
+                @test s_disk.basis isa HostStagedBasisSpec
+                @test s_disk.basis.disk === true
+                @test s_disk.basis.dir == edir
+            end
+            withenv(
+                "MPSKIT_KRYLOV_BASIS_STORAGE" => "auto",
+                "MPSKIT_KRYLOV_BASIS_HOST_FRACTION" => "0.0",
+                "MPSKIT_KRYLOV_BASIS_RAM_FRACTION" => "0.0",
+                "MPSKIT_ENV_DIR" => edir,
+            ) do
+                s_auto_disk = resolve_environment_solver(alg_def, ψ_gpu, H_gpu, ψ_gpu; storage = HostEnvStorage(; disk = true, dir = edir))
+                @test s_auto_disk.basis isa HostStagedBasisSpec
+                @test s_auto_disk.basis.disk === true
+            end
+        end
+    end
 end

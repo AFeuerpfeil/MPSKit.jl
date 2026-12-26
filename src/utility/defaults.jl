@@ -244,6 +244,7 @@ const ENV_STORAGE_PREFERENCE = Ref{Union{Nothing, String}}(nothing)
 const KRYLOV_BASIS_STORAGE_PREFERENCE = Ref{Union{Nothing, Symbol}}(nothing)
 const KRYLOV_BASIS_POOL_SLOTS_PREFERENCE = Ref{Union{Nothing, Int}}(nothing)
 const KRYLOV_BASIS_HOST_FRACTION_PREFERENCE = Ref{Union{Nothing, Float64}}(nothing)
+const KRYLOV_BASIS_RAM_FRACTION_PREFERENCE = Ref{Union{Nothing, Float64}}(nothing)
 const DEVICE_KRYLOV_BASIS_PREFERENCE = Ref{Union{Nothing, String}}(nothing)
 function cached_preference(cache::Ref{Union{Nothing, String}}, key::String, default::String)
     value = cache[]
@@ -387,16 +388,17 @@ end
 
 function _parse_krylov_basis_storage_setting(raw, source::AbstractString)::Symbol
     raw isa Bool && return raw ? :on : :off
-    raw isa Symbol && raw in (:auto, :on, :off) && return raw
+    raw isa Symbol && raw in (:auto, :on, :off, :disk) && return raw
     if raw isa AbstractString
         val = lowercase(strip(raw))
         val == "auto" && return :auto
+        val == "disk" && return :disk
         val in ("1", "true", "yes", "on") && return :on
         val in ("0", "false", "no", "off") && return :off
     end
     throw(
         ArgumentError(
-            "invalid $source value $(repr(raw)), expected :auto/:on/:off, a Bool, or one of \"auto\", \"true\", \"false\", \"1\", \"0\", \"yes\", \"no\", \"on\", \"off\""
+            "invalid $source value $(repr(raw)), expected :auto/:on/:off/:disk, a Bool, or one of \"auto\", \"disk\", \"true\", \"false\", \"1\", \"0\", \"yes\", \"no\", \"on\", \"off\""
         )
     )
 end
@@ -422,15 +424,19 @@ end
 """
     krylov_basis_storage_mode() -> Symbol
 
-Effective storage-driven Krylov basis mode: `:auto` (default), `:on`, or `:off`.
+Effective storage-driven Krylov basis mode: `:auto` (default), `:on`, `:off`, or `:disk`.
 
-- `:auto` (new default): for device-backed environment solves, automatically selects
-  [`HostStagedBasisSpec`](@ref MPSKit.HostStagedBasisSpec) when the projected device basis
-  `(krylovdim + 1) * v` exceeds [`krylov_basis_host_fraction`](@ref) of free device VRAM
-  (default `0.35`), and keeps `OrthonormalBasisSpec()` otherwise (including all CPU solves and
-  all small/medium GPU solves).
+- `:auto` (default): 3-tier policy for device-backed environment solves:
+  1. Keep device `OrthonormalBasisSpec()` if `(krylovdim + 1) * v <= host_fraction * free_vram`.
+  2. Else select pinned host RAM [`HostStagedBasisSpec(; disk = false)`](@ref MPSKit.HostStagedBasisSpec)
+     if `(krylovdim + 2) * v <= ram_fraction * Sys.free_memory()` (and not tight with disk-backed envs).
+  3. Else select disk-backed `HostStagedBasisSpec(; disk = true)` when `MPSKIT_ENV_DIR` is set
+     (or fall back to host RAM with a warning).
+  CPU solves and small/medium GPU solves stay on `OrthonormalBasisSpec()`.
 - `:on` (`1`/`true`/`yes`/`on`): always attaches storage-driven bases (`MmapBasisSpec` for
-  `DiskStorage`, `HostStagedBasisSpec` for `HostEnvStorage` on GPU).
+  `DiskStorage`, `HostStagedBasisSpec(; disk = false)` for `HostEnvStorage` on GPU).
+- `:disk`: forces disk-backed `HostStagedBasisSpec(; disk = true)` for device solves (and
+  `MmapBasisSpec` for CPU `DiskStorage`).
 - `:off` (`0`/`false`/`no`/`off`): disables automatic storage-driven basis selection.
 
 Controlled by `MPSKIT_KRYLOV_BASIS_STORAGE` (takes precedence) or the `"krylov_basis_storage"`
@@ -468,10 +474,47 @@ over it.
 """
 function set_krylov_basis_storage!(mode::Union{Bool, Symbol, AbstractString})
     m = _parse_krylov_basis_storage_setting(mode, "krylov_basis_storage")
-    pref_val = m === :auto ? "auto" : (m === :on)
+    pref_val = m === :auto ? "auto" : (m === :disk ? "disk" : (m === :on))
     @set_preferences!("krylov_basis_storage" => pref_val)
     KRYLOV_BASIS_STORAGE_PREFERENCE[] = m
     return m
+end
+
+const _DEFAULT_KRYLOV_BASIS_RAM_FRACTION = 0.5
+
+"""
+    krylov_basis_ram_fraction() -> Float64
+
+Fraction of free host RAM (`Sys.free_memory()`) above which
+[`krylov_basis_storage_mode`](@ref)` === :auto` switches a host-staged GPU Krylov basis from
+pinned host RAM (`disk = false`) to file-backed mmap (`disk = true`, when `MPSKIT_ENV_DIR` is
+set). Defaults to `0.5`.
+
+Controlled by `MPSKIT_KRYLOV_BASIS_RAM_FRACTION` (takes precedence) or the
+`"krylov_basis_ram_fraction"` preference via [`set_krylov_basis_ram_fraction!`](@ref).
+"""
+function krylov_basis_ram_fraction()::Float64
+    env = get(ENV, "MPSKIT_KRYLOV_BASIS_RAM_FRACTION", "")
+    isempty(env) || return _parse_host_fraction_setting(env, "`MPSKIT_KRYLOV_BASIS_RAM_FRACTION`")
+    cached = KRYLOV_BASIS_RAM_FRACTION_PREFERENCE[]
+    cached === nothing || return cached
+    raw = Preferences.load_preference(@__MODULE__, "krylov_basis_ram_fraction", _DEFAULT_KRYLOV_BASIS_RAM_FRACTION)
+    val = _parse_host_fraction_setting(raw, "preference `krylov_basis_ram_fraction`")
+    KRYLOV_BASIS_RAM_FRACTION_PREFERENCE[] = val
+    return val
+end
+
+"""
+    set_krylov_basis_ram_fraction!(frac::Real) -> Float64
+
+Set the default host RAM fraction threshold used by `MPSKIT_KRYLOV_BASIS_STORAGE=auto`, see
+[`krylov_basis_ram_fraction`](@ref).
+"""
+function set_krylov_basis_ram_fraction!(frac::Real)::Float64
+    val = _parse_host_fraction_setting(frac, "krylov_basis_ram_fraction")
+    @set_preferences!("krylov_basis_ram_fraction" => val)
+    KRYLOV_BASIS_RAM_FRACTION_PREFERENCE[] = val
+    return val
 end
 
 const _DEFAULT_KRYLOV_BASIS_HOST_FRACTION = 0.35

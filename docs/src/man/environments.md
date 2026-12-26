@@ -137,35 +137,51 @@ For Krylov dimension `K` and one basis vector of size `v`:
 
 ### Adaptive default (`auto`) and toggle
 
-`MPSKIT_KRYLOV_BASIS_STORAGE` now defaults to **`auto`** (adaptive, active by default with no
-user code changes):
+`MPSKIT_KRYLOV_BASIS_STORAGE` defaults to **`auto`** (active by default with no user code
+changes) with a 3-tier policy for device-backed environment solves:
 
-- **`auto` (default)**: for device-backed environment solves, automatically selects
-  `HostStagedBasisSpec` when the projected device basis `(krylovdim + 1) * v` exceeds
-  `MPSKIT_KRYLOV_BASIS_HOST_FRACTION` (default `0.35`) of free CUDA memory at solver construction;
-  otherwise keeps `KrylovKit.OrthonormalBasisSpec()` (so CPU solves and small/medium GPU runs are
-  unchanged).
+1. **Device basis** (`OrthonormalBasisSpec()`): when `(krylovdim + 1) * v <= host_fraction * free_vram`
+   (default `MPSKIT_KRYLOV_BASIS_HOST_FRACTION=0.35`). CPU solves and small/medium GPU runs stay
+   unchanged.
+2. **Pinned host RAM** (`HostStagedBasisSpec(; disk = false)`): when the basis does not
+   comfortably fit in VRAM and `(krylovdim + 2) * v <= ram_fraction * Sys.free_memory()`
+   (default `MPSKIT_KRYLOV_BASIS_RAM_FRACTION=0.5`; tightened to `min(ram_fraction, 0.35)` when
+   environments themselves use `HostEnvStorage(; disk = true)`).
+3. **File-backed mmap** (`HostStagedBasisSpec(; disk = true)`): when host RAM is tight and
+   `MPSKIT_ENV_DIR` is explicitly set (otherwise stays on pinned host RAM with a warning).
+
+Explicit overrides:
+
 - **`on` (`1`/`true`/`yes`/`on`)**: always attaches storage-driven bases (`MmapBasisSpec` for
-  `DiskStorage`, `HostStagedBasisSpec` for `HostEnvStorage` on GPU).
+  `DiskStorage`, `HostStagedBasisSpec(; disk = false)` for `HostEnvStorage` on GPU).
+- **`disk`**: forces disk-backed `HostStagedBasisSpec(; disk = true)` for device solves (and
+  `MmapBasisSpec` for CPU `DiskStorage`).
 - **`off` (`0`/`false`/`no`/`off`)**: disables automatic storage-driven basis selection.
 
 Any explicit `basis` specification passed by the user always takes precedence.
 
 - Environment variable (highest precedence): `MPSKIT_KRYLOV_BASIS_STORAGE` (accepts `"auto"`,
-  `"true"`, `"false"`, `"1"`, `"0"`, `"yes"`, `"no"`, `"on"`, `"off"`, case-insensitive and
-  trimmed).
+  `"disk"`, `"true"`, `"false"`, `"1"`, `"0"`, `"yes"`, `"no"`, `"on"`, `"off"`, case-insensitive
+  and trimmed).
 - VRAM fraction threshold: `MPSKIT_KRYLOV_BASIS_HOST_FRACTION` (non-negative `Float64`, default
   `0.35`; preference key `"krylov_basis_host_fraction"`, runtime getter/setter
   `MPSKit.Defaults.krylov_basis_host_fraction()` / `MPSKit.Defaults.set_krylov_basis_host_fraction!`).
-- Preference key: `"krylov_basis_storage"` in `LocalPreferences.toml` (accepts `"auto"`, `Bool`,
-  or the same `String` forms; invalid values throw an `ArgumentError`).
-- Runtime getter/setter: `MPSKit.Defaults.krylov_basis_storage_mode()` (`:auto`/`:on`/`:off`) and
-  `MPSKit.Defaults.set_krylov_basis_storage!(mode)`. `MPSKit.Defaults.krylov_basis_storage()`
+- Host RAM fraction threshold: `MPSKIT_KRYLOV_BASIS_RAM_FRACTION` (non-negative `Float64`, default
+  `0.5`; preference key `"krylov_basis_ram_fraction"`, runtime getter/setter
+  `MPSKit.Defaults.krylov_basis_ram_fraction()` / `MPSKit.Defaults.set_krylov_basis_ram_fraction!`).
+- Disk-backed options on `HostStagedBasisSpec`: `disk::Bool = false`, `dir = Defaults.envdir()`,
+  `orth::Symbol = :host` (`:host` streams mmap columns with host BLAS-2 `gemv`; `:device` streams
+  column chunks of `chunk_bytes`, default `2v`, H2D for device `gemv` — rarely faster than `:host`
+  unless PCIe bandwidth meets or exceeds host DRAM-mmap bandwidth).
+- Preference key: `"krylov_basis_storage"` in `LocalPreferences.toml` (accepts `"auto"`, `"disk"`,
+  `Bool`, or the same `String` forms; invalid values throw an `ArgumentError`).
+- Runtime getter/setter: `MPSKit.Defaults.krylov_basis_storage_mode()` (`:auto`/`:on`/`:off`/`:disk`)
+  and `MPSKit.Defaults.set_krylov_basis_storage!(mode)`. `MPSKit.Defaults.krylov_basis_storage()`
   returns `true` only when the mode is `:on`.
 - Staging ring size: `MPSKIT_KRYLOV_BASIS_POOL_SLOTS` (integer `>= 2`, default `2`; preference
   key `"krylov_basis_pool_slots"`, runtime getter/setter
   `MPSKit.Defaults.krylov_basis_pool_slots()` / `MPSKit.Defaults.set_krylov_basis_pool_slots!`),
-  forwarded to `HostStagedBasisSpec(; threshold, pool_slots, fallback)`.
+  forwarded to `HostStagedBasisSpec(; threshold, pool_slots, fallback, disk, dir, orth, chunk_bytes)`.
 
 ## `HostEnvStorage` disk backing (`MPSKIT_HOST_ENV_DISK`)
 

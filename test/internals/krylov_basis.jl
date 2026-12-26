@@ -135,7 +135,7 @@ using Random
                 MPSKit.Defaults.KRYLOV_BASIS_HOST_FRACTION_PREFERENCE[] = prev_frac
             end
         end
-        for (raw, expected) in (("auto", :auto), (" AUTO ", :auto), ("1", :on), ("true", :on), ("0", :off), ("false", :off))
+        for (raw, expected) in (("auto", :auto), (" AUTO ", :auto), ("disk", :disk), (" DISK ", :disk), ("1", :on), ("true", :on), ("0", :off), ("false", :off))
             withenv("MPSKIT_KRYLOV_BASIS_STORAGE" => raw) do
                 @test MPSKit.Defaults.krylov_basis_storage_mode() === expected
             end
@@ -144,16 +144,43 @@ using Random
             withenv("MPSKIT_KRYLOV_BASIS_HOST_FRACTION" => raw) do
                 @test MPSKit.Defaults.krylov_basis_host_fraction() == expected
             end
+            withenv("MPSKIT_KRYLOV_BASIS_RAM_FRACTION" => raw) do
+                @test MPSKit.Defaults.krylov_basis_ram_fraction() == expected
+            end
         end
         for bad in ("-0.1", "NaN", "abc")
             withenv("MPSKIT_KRYLOV_BASIS_HOST_FRACTION" => bad) do
                 @test_throws ArgumentError MPSKit.Defaults.krylov_basis_host_fraction()
             end
+            withenv("MPSKIT_KRYLOV_BASIS_RAM_FRACTION" => bad) do
+                @test_throws ArgumentError MPSKit.Defaults.krylov_basis_ram_fraction()
+            end
         end
         @test_throws ArgumentError MPSKit.Defaults.set_krylov_basis_host_fraction!(-0.2)
         @test_throws ArgumentError MPSKit.Defaults.set_krylov_basis_host_fraction!(NaN)
+        @test_throws ArgumentError MPSKit.Defaults.set_krylov_basis_ram_fraction!(-0.2)
+        @test_throws ArgumentError MPSKit.Defaults.set_krylov_basis_ram_fraction!(NaN)
 
-        # Unit test _should_host_stage_basis with mocked vector/VRAM sizes
+        # HostStagedBasisSpec disk/orth/chunk_bytes validation
+        sp_disk = HostStagedBasisSpec(; disk = true, dir = "/tmp/hs_test", orth = :device, chunk_bytes = 1024)
+        @test sp_disk.disk === true && sp_disk.dir == "/tmp/hs_test" && sp_disk.orth === :device && sp_disk.chunk_bytes == 1024
+        @test_throws ArgumentError HostStagedBasisSpec(; orth = :bogus)
+        @test_throws ArgumentError HostStagedBasisSpec(; chunk_bytes = -1)
+
+        # Unit test 3-tier _select_krylov_basis_tier and _should_host_stage_basis with mocked sizes
+        @test MPSKit._select_krylov_basis_tier(:off, 10, 10^12, 10^9, 0.0) === :device
+        @test MPSKit._select_krylov_basis_tier(:on, 10, 1, 10^12, 0.35) === :host_ram
+        @test MPSKit._select_krylov_basis_tier(:disk, 10, 1, 10^12, 0.35) === :host_disk
+        # Tier 1: fits VRAM -> :device
+        @test MPSKit._select_krylov_basis_tier(:auto, 10, 100_000_000, 10_000_000_000, 0.35; free_ram_bytes = 10^12, ram_fraction = 0.5, env_dir_set = true) === :device
+        # Tier 2: overflows VRAM, fits RAM -> :host_ram
+        @test MPSKit._select_krylov_basis_tier(:auto, 10, 400_000_000, 10_000_000_000, 0.35; free_ram_bytes = 20_000_000_000, ram_fraction = 0.5, env_dir_set = true) === :host_ram
+        # Tier 3: overflows VRAM & RAM, env_dir set -> :host_disk; unset -> :host_ram_warn
+        @test MPSKit._select_krylov_basis_tier(:auto, 10, 400_000_000, 10_000_000_000, 0.35; free_ram_bytes = 5_000_000_000, ram_fraction = 0.5, env_dir_set = true) === :host_disk
+        @test MPSKit._select_krylov_basis_tier(:auto, 10, 400_000_000, 10_000_000_000, 0.35; free_ram_bytes = 5_000_000_000, ram_fraction = 0.5, env_dir_set = false) === :host_ram_warn
+        # Disk-backed envs tighten RAM threshold from 0.5 to 0.35 (12*0.4=4.8 GB > 0.35*12=4.2 GB, <= 0.5*12=6.0 GB)
+        @test MPSKit._select_krylov_basis_tier(:auto, 10, 400_000_000, 10_000_000_000, 0.35; free_ram_bytes = 12_000_000_000, ram_fraction = 0.5, env_dir_set = true, env_is_disk = false) === :host_ram
+        @test MPSKit._select_krylov_basis_tier(:auto, 10, 400_000_000, 10_000_000_000, 0.35; free_ram_bytes = 12_000_000_000, ram_fraction = 0.5, env_dir_set = true, env_is_disk = true) === :host_disk
         # (krylovdim + 1) * v > frac * free_vram
         @test MPSKit._should_host_stage_basis(:on, 10, 1, 10^12, 0.35) === true
         @test MPSKit._should_host_stage_basis(:off, 10, 10^12, 10^9, 0.0) === false

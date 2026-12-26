@@ -167,6 +167,13 @@ When releasing a new version, move the "Unreleased" changes to a new version sec
   - Default `MPSKIT_PREPARE_RAM_FRACTION` changed from `Inf` to `0.25` (matching
     `MPSKIT_PREPARE_VRAM_FRACTION`), skipping CPU bulk operator preparation when it would exceed
     25% of free RAM.
+- Disk-backed `HostStagedBasisSpec(; disk = false, dir = Defaults.envdir(), orth = :host, chunk_bytes = 0)`
+  reusing `MmapStorage` / `MmapHandle` with only a `1v` pinned host staging buffer (`scratch_vec`),
+  streaming host BLAS-2 `gemv` (`orth = :host`, default) or chunked device `gemv` (`orth = :device`,
+  default `chunk_bytes = 2v`). Extended `MPSKIT_KRYLOV_BASIS_STORAGE=auto` to a 3-tier default
+  (device → pinned host RAM → file-backed mmap when host RAM exceeds `MPSKIT_KRYLOV_BASIS_RAM_FRACTION`,
+  default `0.5`, and `MPSKIT_ENV_DIR` is set), preferring disk earlier with `HostEnvStorage(; disk = true)`
+  and adding explicit `MPSKIT_KRYLOV_BASIS_STORAGE=disk`.
 - `MPSKIT_KRYLOV_BASIS_STORAGE` now defaults to `auto` (previously `false`/`off`), controlled by
   `MPSKit.Defaults.krylov_basis_storage_mode()` (`:auto`/`:on`/`:off`) and
   `MPSKIT_KRYLOV_BASIS_HOST_FRACTION` (default `0.35`, `Defaults.krylov_basis_host_fraction()` /
