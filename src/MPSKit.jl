@@ -219,6 +219,7 @@ include("algorithms/timestep/clusterexpansion.jl")
 include("algorithms/timestep/integrators.jl")
 include("algorithms/timestep/time_evolve.jl")
 
+include("algorithms/groundstate/vumps_accel.jl")
 include("algorithms/groundstate/vumps.jl")
 include("algorithms/groundstate/idmrg.jl")
 include("algorithms/groundstate/dmrg.jl")

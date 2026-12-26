@@ -72,17 +72,22 @@ Used as the `algorithm` argument of [`find_groundstate`](@ref) and [`leading_bou
     "operator-preparation policy (`:auto`, `:never`, or `:always`), defaulting to [`Defaults.prepare`](@ref). Applies when building `AC`/`C` derivative operators before `fixedpoint`"
     prepare::Symbol = Defaults.prepare_mode()
 
+    "stagnation detection and staged acceleration policy (`:auto`, `:off`, `Bool`, or [`VUMPSStagnation`](@ref)). Defaults to `:auto` (honors `MPSKIT_VUMPS_STAGNATION=auto|off`), which leaves converging runs bit-identical and escalates on stagnation: parallel → sequential site updates → `GradientGrassmann(LBFGS)`"
+    stagnation::VUMPSStagnation = resolve_vumps_stagnation(:auto)
+
     function VUMPS(
             tol, maxiter, miniter, verbosity, alg_gauge, alg_eigsolve, alg_environments,
             finalize::F, backend::B, parallel = true, sequential = false,
-            disk_environments = false, prepare::Symbol = Defaults.prepare_mode()
+            disk_environments = false, prepare::Symbol = Defaults.prepare_mode(),
+            stagnation = :auto
         ) where {F, B}
         check_miniter(maxiter, miniter)
         check_tol(tol)
         Defaults._parse_prepare_mode(prepare, "prepare")
+        stag = resolve_vumps_stagnation(stagnation)
         return new{F, B}(
             tol, maxiter, miniter, verbosity, alg_gauge, alg_eigsolve, alg_environments,
-            finalize, backend, parallel, sequential, disk_environments, prepare
+            finalize, backend, parallel, sequential, disk_environments, prepare, stag
         )
     end
 end
@@ -97,6 +102,10 @@ struct VUMPSState{S, O, E, T, A}
     which::Symbol
     timeroutput::T
     scratch::A # see `vumps_scratch`
+    sequential::Bool
+end
+function VUMPSState(mps, operator, envs, iter, ϵ, which, timeroutput, scratch)
+    return VUMPSState(mps, operator, envs, iter, ϵ, which, timeroutput, scratch, false)
 end
 
 # Scratch allocators that persist across iterations, such that their buffers are sized by the
@@ -193,8 +202,13 @@ function _dominant_eigsolve_impl(operator, mps, alg::VUMPS, envs; which)
         end
     end
 
-    state = VUMPSState(mps, operator, envs, iter, Float64(ϵ), which, timeroutput, scratch)
+    state = VUMPSState(mps, operator, envs, iter, Float64(ϵ), which, timeroutput, scratch, alg.sequential)
     it = IterativeSolver(alg, state)
+    stag_cfg = alg.stagnation
+    initial_stage = alg.sequential ? :sequential : :parallel
+    tracker = _VUMPSStagnationTracker(ϵ, initial_stage)
+    can_sequential = stag_cfg.enable_sequential && !alg.sequential && length(eachsite(mps)) > 1
+    can_lbfgs = stag_cfg.enable_lbfgs && _supports_lbfgs_handoff(mps, operator, which)
 
     result = with_verbosity(; alg.verbosity) do
         @log_initialization loginit!(log, ϵ, vumps_objective(mps, operator, envs))
@@ -203,12 +217,42 @@ function _dominant_eigsolve_impl(operator, mps, alg::VUMPS, envs; which)
             if ϵ ≤ alg.tol && it.iter ≥ alg.miniter
                 @info TimerReport(timeroutput) _group = :mpskit_timing
                 @log_convergence logfinish!(log, it.iter, ϵ, vumps_objective(mps, operator, envs))
+                if tracker.stage !== initial_stage
+                    return mps, envs, AlgorithmInfo(;
+                        converged = true, galerkin = ϵ, numiter = it.iter,
+                        stagnated = true, stagnation_stage = tracker.stage,
+                    )
+                end
                 return mps, envs, AlgorithmInfo(; converged = true, galerkin = ϵ, numiter = it.iter)
             end
             if it.iter ≥ alg.maxiter
                 @info TimerReport(timeroutput) _group = :mpskit_timing
                 @log_nonconvergence logcancel!(log, it.iter, ϵ, vumps_objective(mps, operator, envs))
+                if tracker.stage !== initial_stage
+                    return mps, envs, AlgorithmInfo(;
+                        converged = false, galerkin = ϵ, numiter = it.iter,
+                        stagnated = true, stagnation_stage = tracker.stage,
+                    )
+                end
                 return mps, envs, AlgorithmInfo(; converged = false, galerkin = ϵ, numiter = it.iter)
+            end
+            if stag_cfg.enabled && _vumps_observe_error!(tracker, stag_cfg, it.iter, ϵ)
+                if tracker.stage === :parallel && can_sequential
+                    @log_iteration logiter!(log, it.iter, ϵ, vumps_objective(mps, operator, envs))
+                    alg.verbosity >= 2 && @info "VUMPS stagnation detected at iter $(it.iter) (galerkin = $(round(ϵ; sigdigits = 3))); switching from parallel to sequential site updates" _group = :mpskit_convergence
+                    st = it.state
+                    it.state = VUMPSState(
+                        st.mps, st.operator, st.envs, st.iter, st.ϵ, st.which,
+                        st.timeroutput, st.scratch, true
+                    )
+                    _vumps_reset_tracker!(tracker, ϵ, :sequential, it.iter)
+                    continue
+                elseif can_lbfgs && it.iter ≥ alg.miniter
+                    @info TimerReport(timeroutput) _group = :mpskit_timing
+                    return _vumps_lbfgs_handoff(
+                        mps, operator, envs, alg, stag_cfg, it.iter, Float64(ϵ), scratch, tracker.stage
+                    )
+                end
             end
             @log_iteration logiter!(log, it.iter, ϵ, vumps_objective(mps, operator, envs))
         end
@@ -226,7 +270,7 @@ function Base.iterate(it::IterativeSolver{<:VUMPS}, state::VUMPSState)
     operator = state.operator
     which = state.which
     scratch = state.scratch
-    if it.sequential
+    if state.sequential
         mps, envs = sequential_step!(it, state)
     else
         ACs = @timeit timeroutput "localupdate (parallel)" localupdate_step!(it, state)
@@ -283,7 +327,7 @@ function Base.iterate(it::IterativeSolver{<:VUMPS}, state::VUMPSState)
 
     # update state
     it.state = VUMPSState(
-        mps, operator, envs, iter + 1, Float64(ϵ), which, timeroutput, scratch
+        mps, operator, envs, iter + 1, Float64(ϵ), which, timeroutput, scratch, state.sequential
     )
 
     return (mps, envs, ϵ), it.state
@@ -297,7 +341,7 @@ function sequential_step!(it::IterativeSolver{<:VUMPS}, state)
     for site in eachsite(mps)
         substate = VUMPSState(
             mps, state.operator, envs, state.iter, state.ϵ, state.which, timeroutput,
-            state.scratch
+            state.scratch, true
         )
         ACs = @timeit timeroutput "localupdate" localupdate_step!(
             it, substate; sites = (site,)
