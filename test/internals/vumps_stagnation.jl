@@ -15,14 +15,17 @@ using TensorKit: ℙ
 using Random
 
 @testset "VUMPSStagnation config & env parsing" begin
-    # Default config is enabled
+    # Default config is enabled (LBFGS-only with m=4, window=5; sequential opt-in)
     cfg = withenv("MPSKIT_VUMPS_STAGNATION" => nothing) do
         resolve_vumps_stagnation(:auto)
     end
     @test cfg.enabled === true
-    @test cfg.window == 8
+    @test cfg.window == 5
     @test cfg.factor == 0.7
-    @test cfg.lbfgs_m == 6
+    @test cfg.min_iter == 8
+    @test cfg.enable_sequential === false
+    @test cfg.enable_lbfgs === true
+    @test cfg.lbfgs_m == 4
 
     withenv("MPSKIT_VUMPS_STAGNATION" => "off") do
         @test resolve_vumps_stagnation(:auto).enabled === false
@@ -112,7 +115,8 @@ end
     @test propertynames(info_auto) == propertynames(info_off)
     @test ψ_auto.AL[1] == ψ_off.AL[1]
     @test ψ_auto.C[1] == ψ_off.C[1]
-    @test vumps_lbfgs_memory_bytes(ψ_auto; m = 6) > 0
+    @test vumps_lbfgs_memory_bytes(ψ_auto) == vumps_lbfgs_memory_bytes(ψ_auto; m = 4)
+    @test vumps_lbfgs_memory_bytes(ψ_auto; m = 4) > 0
 end
 
 @testset "Stagnation triggers sequential & LBFGS fallbacks" begin

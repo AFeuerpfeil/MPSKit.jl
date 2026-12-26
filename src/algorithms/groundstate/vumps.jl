@@ -72,7 +72,7 @@ Used as the `algorithm` argument of [`find_groundstate`](@ref) and [`leading_bou
     "operator-preparation policy (`:auto`, `:never`, or `:always`), defaulting to [`Defaults.prepare`](@ref). Applies when building `AC`/`C` derivative operators before `fixedpoint`"
     prepare::Symbol = Defaults.prepare_mode()
 
-    "stagnation detection and staged acceleration policy (`:auto`, `:off`, `Bool`, or [`VUMPSStagnation`](@ref)). Defaults to `:auto` (honors `MPSKIT_VUMPS_STAGNATION=auto|off`), which leaves converging runs bit-identical and escalates on stagnation: parallel → sequential site updates → `GradientGrassmann(LBFGS)`"
+    "stagnation detection and staged acceleration policy (`:auto`, `:off`, `Bool`, or [`VUMPSStagnation`](@ref)). Defaults to `:auto` (honors `MPSKIT_VUMPS_STAGNATION=auto|off`), which leaves converging runs bit-identical and escalates on stagnation directly to `GradientGrassmann(LBFGS(4))` (with optional `enable_sequential = true` intermediate stage)"
     stagnation::VUMPSStagnation = resolve_vumps_stagnation(:auto)
 
     function VUMPS(

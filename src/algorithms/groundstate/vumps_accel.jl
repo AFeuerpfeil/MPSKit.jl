@@ -24,9 +24,10 @@ best Galerkin error seen in the current stage. If the error fails to decrease by
 of `factor` (i.e. `ϵ_best_recent > factor * ϵ_ref`) over `window` consecutive iterations, the
 solver escalates:
 
-1. **Sequential fallback** (`enable_sequential = true`, multi-site unit cells when starting with
-   `sequential = false`): switches to site-by-site updates with regauging and environment
-   recalculation after each site. Adds zero persistent memory.
+1. **Sequential fallback** (`enable_sequential = false` by default; opt-in for multi-site unit
+   cells when starting with `sequential = false`): switches to site-by-site updates with regauging
+   and environment recalculation after each site. Adds zero persistent memory, at ~2–3× cost per
+   iteration.
 2. **Grassmann L-BFGS hand-off** (`enable_lbfgs = true`, `find_groundstate` on `InfiniteMPS`):
    transfers the remaining iteration budget to [`GradientGrassmann`](@ref) using
    `OptimKit.LBFGS(lbfgs_m; ...)`. Uses `2 * lbfgs_m` tangent vectors of size `AC` (plus 4
@@ -34,23 +35,23 @@ solver escalates:
 
 # Keyword Arguments
 
-- `window::Int = 8`: consecutive iterations without sufficient improvement before escalating.
+- `window::Int = 5`: consecutive iterations without sufficient improvement before escalating.
 - `factor::Float64 = 0.7`: required multiplicative drop (`ϵ < factor * ϵ_ref`) to reset the stall counter.
 - `min_iter::Int = 8`: do not trigger stagnation detection before this iteration index.
-- `enable_sequential::Bool = true`: allow Stage 1 (parallel → sequential site updates).
+- `enable_sequential::Bool = false`: allow Stage 1 (parallel → sequential site updates; opt-in).
 - `enable_lbfgs::Bool = true`: allow Stage 2 (hand-off to `GradientGrassmann(; method = LBFGS(lbfgs_m))`).
-- `lbfgs_m::Int = 6`: L-BFGS history size for Stage 2 (`2 * m` tangent vectors in memory).
+- `lbfgs_m::Int = 4`: L-BFGS history size for Stage 2 (`(2m + 4) * sizeof(AC)` working memory).
 - `lbfgs_max_ls::Int = 10`: maximum line-search iterations per L-BFGS step.
 - `lbfgs_maxfg::Int = 20`: maximum function/gradient evaluations per L-BFGS line search.
 - `enabled::Bool = true`: master switch; `false` disables detection and leaves `VUMPS` bit-identical.
 """
 @kwdef struct VUMPSStagnation
-    window::Int = 8
+    window::Int = 5
     factor::Float64 = 0.7
     min_iter::Int = 8
-    enable_sequential::Bool = true
+    enable_sequential::Bool = false
     enable_lbfgs::Bool = true
-    lbfgs_m::Int = 6
+    lbfgs_m::Int = 4
     lbfgs_max_ls::Int = 10
     lbfgs_maxfg::Int = 20
     enabled::Bool = true
@@ -235,13 +236,12 @@ end
     return operator isa Union{InfiniteMPOHamiltonian, LazySum{<:InfiniteMPOHamiltonian}}
 end
 
-# Wrapper `VUMPS(...) & GradientGrassmann(...)` stagnation-aware helper?
-# Also provide `vumps_lbfgs_memory_bytes(mps; m = 6)` for users estimating GPU VRAM overhead.
+# Also provide `vumps_lbfgs_memory_bytes(mps; m = 4)` for users estimating GPU VRAM overhead.
 """
-    vumps_lbfgs_memory_bytes(mps; m::Int = 6) -> Int
+    vumps_lbfgs_memory_bytes(mps; m::Int = 4) -> Int
 
 Estimate the extra memory (in bytes) required by the Stage 2 `GradientGrassmann(LBFGS(m))`
 hand-off on `mps`: `2m` stored `(s, y)` tangent pairs plus 4 working tangents `(g, gprev, ηprev, Pg)`,
 each of the size of `mps.AC`.
 """
-vumps_lbfgs_memory_bytes(mps; m::Int = 6) = (2 * m + 4) * _vumps_ac_bytes(mps)
+vumps_lbfgs_memory_bytes(mps; m::Int = 4) = (2 * m + 4) * _vumps_ac_bytes(mps)
