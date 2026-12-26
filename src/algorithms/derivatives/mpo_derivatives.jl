@@ -137,6 +137,8 @@ function (h::MPO_C_Hamiltonian{<:MPSBondTensor, <:MPSBondTensor})(x::MPSBondTens
     return y isa AbstractBlockTensorMap ? only(y) : y
 end
 function (h::MPO_C_Hamiltonian{<:MPSTensor, <:MPSTensor})(x::MPSBondTensor)
+    y_bw = _maybe_blockwise_c(h, x, nothing)
+    isnothing(y_bw) || return y_bw
     backend, allocator = h.backend, h.allocator
     @plansor backend = backend allocator = allocator begin
         y[-1; -2] ≔ h.leftenv[-1 3; 1] * x[1; 2] * h.rightenv[2 3; -2]
@@ -145,6 +147,8 @@ function (h::MPO_C_Hamiltonian{<:MPSTensor, <:MPSTensor})(x::MPSBondTensor)
 end
 
 function (h::MPO_AC_Hamiltonian{<:MPSTensor, <:MPOTensor, <:MPSTensor})(x::MPSTensor)
+    y_bw = _maybe_blockwise_ac(h, x, nothing)
+    isnothing(y_bw) || return y_bw
     backend, allocator = h.backend, h.allocator
     @plansor backend = backend allocator = allocator begin
         y[-1 -2; -3] ≔ h.leftenv[-1 5; 4] * x[4 2; 1] * h.operators[1][5 -2; 2 3] *
@@ -192,6 +196,8 @@ end
 function (h::MPO_AC2_Hamiltonian{<:MPSTensor, <:MPOTensor, <:MPOTensor, <:MPSTensor})(
         x::MPOTensor
     )
+    y_bw = _maybe_blockwise_ac2(h, x, nothing)
+    isnothing(y_bw) || return y_bw
     backend, allocator = h.backend, h.allocator
     @plansor backend = backend allocator = allocator begin
         y[-1 -2; -3 -4] ≔ h.leftenv[-1 7; 6] * x[6 5; 1 3] *
@@ -948,3 +954,5 @@ function hamiltonian_from_halves(n::Val{N}, site, below, envs, backend, allocato
     R = righthalf(n, envs, site + N - 1, below; backend, allocator)
     return assemble_operator_halves(L, R, backend, allocator)
 end
+
+include("blockwise_derivative.jl")

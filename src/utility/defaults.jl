@@ -1151,6 +1151,146 @@ function set_transfer_blockwise_vram_fraction!(frac::Real)
 end
 
 """
+    const derivative_blockwise = Ref{Symbol}(:auto)
+
+Policy for blockwise unprepared MPO derivative execution (`MPO_C_Hamiltonian`,
+`MPO_AC_Hamiltonian`, `MPO_AC2_Hamiltonian`, including the unprepared bulk block of
+`JordanMPO_*_Hamiltonian`):
+- `:auto` (default): leave CPU paths bit-identical; on device-backed tensors, keep the fast
+  unchunked `@plansor` path when its estimated intermediate peak fits within
+  `derivative_blockwise_vram_fraction` (default `0.25`) of free GPU VRAM at call time, and
+  otherwise iterate over MPO-leg blocks and pick the smallest outer-bond chunk count
+  `K ∈ {2, 4, 8, 16, 32}` whose estimated peak fits.
+- `:off`: always use the standard unchunked `@plansor` contraction.
+- `:on`: enable blockwise derivative on eligible CPU and GPU tensors (using
+  `derivative_chunk_count()`, default `8`; useful for parity tests and benchmarks).
+
+Controlled by `MPSKIT_DERIVATIVE_BLOCKWISE` (`auto|on|off`, takes precedence; `always` is
+accepted as an alias for `on`) or [`set_derivative_blockwise!`](@ref),
+`MPSKIT_DERIVATIVE_CHUNKS` (default `8`), `MPSKIT_DERIVATIVE_MIN_BYTES` (default `1 MiB`),
+and `MPSKIT_DERIVATIVE_VRAM_FRACTION` (default `0.25`).
+"""
+const derivative_blockwise = Ref{Symbol}(:auto)
+const derivative_blockwise_chunks = Ref{Int}(8)
+const derivative_blockwise_min_bytes = Ref{Int}(1 << 20)
+const derivative_blockwise_vram_fraction = Ref{Float64}(0.25)
+
+function _parse_derivative_blockwise_mode(raw, source::AbstractString)::Symbol
+    s = lowercase(strip(String(raw)))
+    s == "always" && return :on
+    s in ("auto", "off", "on") ||
+        throw(ArgumentError("invalid $source value $(repr(raw)), expected :auto, :on, or :off"))
+    return Symbol(s)
+end
+
+"""
+    derivative_blockwise_mode() -> Symbol
+
+Return the effective blockwise derivative policy (`:auto`, `:on`, or `:off`).
+Reads `ENV["MPSKIT_DERIVATIVE_BLOCKWISE"]` if set and non-empty, otherwise
+`Defaults.derivative_blockwise[]`.
+"""
+function derivative_blockwise_mode()::Symbol
+    env = get(ENV, "MPSKIT_DERIVATIVE_BLOCKWISE", "")
+    isempty(env) && return _parse_derivative_blockwise_mode(derivative_blockwise[], "`Defaults.derivative_blockwise`")
+    return _parse_derivative_blockwise_mode(env, "`MPSKIT_DERIVATIVE_BLOCKWISE`")
+end
+
+"""
+    set_derivative_blockwise!(mode::Union{Symbol, AbstractString}) -> Symbol
+
+Set the session default blockwise derivative policy (`:auto`, `:on`, or `:off`).
+"""
+function set_derivative_blockwise!(mode::Union{Symbol, AbstractString})
+    m = _parse_derivative_blockwise_mode(mode, "derivative_blockwise")
+    derivative_blockwise[] = m
+    return m
+end
+
+"""
+    derivative_chunk_count() -> Int
+
+Target number of outer-bond chunks `K` for blockwise derivative applications under `:on` mode.
+Reads `ENV["MPSKIT_DERIVATIVE_CHUNKS"]` if set and non-empty, otherwise
+`Defaults.derivative_blockwise_chunks[]` (default `8`).
+"""
+function derivative_chunk_count()::Int
+    env = strip(get(ENV, "MPSKIT_DERIVATIVE_CHUNKS", ""))
+    k = isempty(env) ? derivative_blockwise_chunks[] : parse(Int, env)
+    k >= 1 || throw(ArgumentError("invalid derivative chunk count $k, expected >= 1"))
+    return k
+end
+
+"""
+    set_derivative_chunk_count!(k::Integer) -> Int
+
+Set the session default target chunk count `K` for blockwise derivative applications.
+"""
+function set_derivative_chunk_count!(k::Integer)
+    k >= 1 || throw(ArgumentError("invalid derivative chunk count $k, expected >= 1"))
+    derivative_blockwise_chunks[] = Int(k)
+    return derivative_blockwise_chunks[]
+end
+
+"""
+    derivative_min_bytes() -> Int
+
+Minimum environment tensor size (in bytes) for enabling blockwise derivative under `:auto`
+mode on device-backed storage. Reads `ENV["MPSKIT_DERIVATIVE_MIN_BYTES"]` if set and
+non-empty, otherwise `Defaults.derivative_blockwise_min_bytes[]` (default `1 MiB`).
+"""
+function derivative_min_bytes()::Int
+    env = strip(get(ENV, "MPSKIT_DERIVATIVE_MIN_BYTES", ""))
+    b = isempty(env) ? derivative_blockwise_min_bytes[] : parse(Int, env)
+    b >= 0 || throw(ArgumentError("invalid derivative min bytes $b, expected >= 0"))
+    return b
+end
+
+"""
+    set_derivative_min_bytes!(bytes::Integer) -> Int
+
+Set the session default minimum environment size (in bytes) for `:auto` blockwise derivative on GPU.
+"""
+function set_derivative_min_bytes!(bytes::Integer)
+    bytes >= 0 || throw(ArgumentError("invalid derivative min bytes $bytes, expected >= 0"))
+    derivative_blockwise_min_bytes[] = Int(bytes)
+    return derivative_blockwise_min_bytes[]
+end
+
+"""
+    derivative_blockwise_vram_frac() -> Float64
+
+Fraction of free device VRAM reserved as the peak-intermediate budget for choosing between
+the unchunked derivative path and blockwise chunk counts `K ∈ {2, 4, 8, 16, 32}` under
+`:auto` mode. Reads `ENV["MPSKIT_DERIVATIVE_BLOCKWISE_VRAM_FRACTION"]` /
+`ENV["MPSKIT_DERIVATIVE_VRAM_FRACTION"]` if set and non-empty, otherwise
+`Defaults.derivative_blockwise_vram_fraction[]` (default `0.25`).
+"""
+function derivative_blockwise_vram_frac()::Float64
+    raw = strip(get(ENV, "MPSKIT_DERIVATIVE_BLOCKWISE_VRAM_FRACTION", ""))
+    isempty(raw) && (raw = strip(get(ENV, "MPSKIT_DERIVATIVE_VRAM_FRACTION", "")))
+    val = isempty(raw) ? derivative_blockwise_vram_fraction[] : tryparse(Float64, raw)
+    if val === nothing || isnan(val) || val < 0.0
+        throw(ArgumentError("invalid derivative_blockwise_vram_fraction=$(repr(raw)), expected non-negative Float64"))
+    end
+    return val
+end
+
+"""
+    set_derivative_blockwise_vram_fraction!(frac::Real) -> Float64
+
+Set the session default free-VRAM fraction budget for `:auto` blockwise derivative selection.
+"""
+function set_derivative_blockwise_vram_fraction!(frac::Real)
+    val = Float64(frac)
+    if isnan(val) || val < 0.0
+        throw(ArgumentError("invalid derivative_blockwise_vram_fraction=$(repr(frac)), expected non-negative Float64"))
+    end
+    derivative_blockwise_vram_fraction[] = val
+    return val
+end
+
+"""
     const cpu_buffer_trim = Ref{Symbol}(:auto)
 
 Default policy for releasing CPU [`BufferAllocator`](@ref) backing storage at phase boundaries
