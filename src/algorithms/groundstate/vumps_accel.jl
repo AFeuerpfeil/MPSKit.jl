@@ -230,10 +230,18 @@ function _vumps_lbfgs_handoff(
 end
 
 # Check whether an environment / operator / state pair supports the Stage 2 `GradientGrassmann` hand-off.
+# Device-backed states require a GPU-safe Grassmann retraction (TensorKitManifolds' CPU `_sincosSV`
+# does scalar indexing); guarded by `_supports_device_grassmann()`.
+@inline _supports_device_grassmann()::Bool = false
+
 @inline function _supports_lbfgs_handoff(mps, operator, which::Symbol)::Bool
     which === :SR || return false
     mps isa InfiniteMPS || return false
-    return operator isa Union{InfiniteMPOHamiltonian, LazySum{<:InfiniteMPOHamiltonian}}
+    operator isa Union{InfiniteMPOHamiltonian, LazySum{<:InfiniteMPOHamiltonian}} || return false
+    if _is_device_storage(TensorKit.storagetype(mps)) && !_supports_device_grassmann()
+        return false
+    end
+    return true
 end
 
 # Also provide `vumps_lbfgs_memory_bytes(mps; m = 4)` for users estimating GPU VRAM overhead.

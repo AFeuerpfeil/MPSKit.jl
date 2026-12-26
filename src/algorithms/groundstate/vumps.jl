@@ -298,6 +298,9 @@ function _dominant_eigsolve_impl(operator, mps, alg::VUMPS, envs; which, envs_fr
                     return _vumps_lbfgs_handoff(
                         mps, operator, envs, alg, stag_cfg, it.iter, Float64(ϵ), scratch, tracker.stage
                     )
+                elseif stag_cfg.enable_lbfgs && _is_device_storage(TensorKit.storagetype(mps)) &&
+                        !_supports_device_grassmann()
+                    @warn "VUMPS stagnation detected on device-backed state at iter $(it.iter) (galerkin = $(round(ϵ; sigdigits = 3))), but GPU Grassmann L-BFGS hand-off is unavailable; continuing plain VUMPS (pass `VUMPSStagnation(; enable_sequential = true)` to opt in to sequential fallback)." maxlog = 1 _group = :mpskit_convergence
                 end
             end
             @log_iteration logiter!(log, it.iter, ϵ, vumps_objective(mps, operator, envs))
