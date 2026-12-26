@@ -591,4 +591,137 @@ function set_krylov_scratch!(mode::Union{Symbol, AbstractString})
     return m
 end
 
+"""
+    const transfer_blockwise = Ref{Symbol}(:auto)
+
+Policy for blockwise MPO transfer execution ([`transfer_left!`](@ref MPSKit.transfer_left!) /
+[`transfer_right!`](@ref MPSKit.transfer_right!) on dense `O::MPOTensor` blocks):
+- `:auto` (default): leave CPU paths bit-identical; on device-backed tensors, keep the fast
+  unchunked fused path when its estimated intermediate peak (`≈ 8v`) fits within
+  `transfer_blockwise_vram_fraction` (default `0.5`) of free GPU VRAM at call time, and
+  otherwise pick the smallest chunk count `K ∈ {2, 4, 8, 16}` whose estimated peak fits.
+- `:off`: always use the standard fused `@tensor` / `@plansor` contraction.
+- `:always`: enable blockwise transfer on eligible CPU and GPU tensors (using
+  `transfer_chunk_count()`, default `8`; useful for parity tests and graph-capture tests).
+
+Controlled by `MPSKIT_TRANSFER_BLOCKWISE` (`auto|off|always`, takes precedence) or
+[`set_transfer_blockwise!`](@ref), and `MPSKIT_TRANSFER_BLOCKWISE_VRAM_FRACTION` (default `0.5`).
+"""
+const transfer_blockwise = Ref{Symbol}(:auto)
+const transfer_blockwise_chunks = Ref{Int}(8)
+const transfer_blockwise_min_bytes = Ref{Int}(1 << 20)
+const transfer_blockwise_vram_fraction = Ref{Float64}(0.5)
+
+function _parse_transfer_blockwise_mode(raw, source::AbstractString)::Symbol
+    s = lowercase(strip(String(raw)))
+    s in ("auto", "off", "always") ||
+        throw(ArgumentError("invalid $source value $(repr(raw)), expected :auto, :off, or :always"))
+    return Symbol(s)
+end
+
+"""
+    transfer_blockwise_mode() -> Symbol
+
+Return the effective blockwise transfer policy (`:auto`, `:off`, or `:always`).
+Reads `ENV["MPSKIT_TRANSFER_BLOCKWISE"]` if set and non-empty, otherwise
+`Defaults.transfer_blockwise[]`.
+"""
+function transfer_blockwise_mode()::Symbol
+    env = get(ENV, "MPSKIT_TRANSFER_BLOCKWISE", "")
+    isempty(env) && return _parse_transfer_blockwise_mode(transfer_blockwise[], "`Defaults.transfer_blockwise`")
+    return _parse_transfer_blockwise_mode(env, "`MPSKIT_TRANSFER_BLOCKWISE`")
+end
+
+"""
+    set_transfer_blockwise!(mode::Union{Symbol, AbstractString}) -> Symbol
+
+Set the session default blockwise transfer policy (`:auto`, `:off`, or `:always`).
+"""
+function set_transfer_blockwise!(mode::Union{Symbol, AbstractString})
+    m = _parse_transfer_blockwise_mode(mode, "transfer_blockwise")
+    transfer_blockwise[] = m
+    return m
+end
+
+"""
+    transfer_chunk_count() -> Int
+
+Target number of outer-bond chunks `K` for blockwise transfer applications.
+Reads `ENV["MPSKIT_TRANSFER_CHUNKS"]` if set and non-empty, otherwise
+`Defaults.transfer_blockwise_chunks[]` (default `8`).
+"""
+function transfer_chunk_count()::Int
+    env = strip(get(ENV, "MPSKIT_TRANSFER_CHUNKS", ""))
+    k = isempty(env) ? transfer_blockwise_chunks[] : parse(Int, env)
+    k >= 1 || throw(ArgumentError("invalid transfer chunk count $k, expected >= 1"))
+    return k
+end
+
+"""
+    set_transfer_chunk_count!(k::Integer) -> Int
+
+Set the session default target chunk count `K` for blockwise transfer applications.
+"""
+function set_transfer_chunk_count!(k::Integer)
+    k >= 1 || throw(ArgumentError("invalid transfer chunk count $k, expected >= 1"))
+    transfer_blockwise_chunks[] = Int(k)
+    return transfer_blockwise_chunks[]
+end
+
+"""
+    transfer_min_bytes() -> Int
+
+Minimum input tensor size (in bytes) for enabling blockwise transfer under `:auto` mode on
+device-backed storage. Reads `ENV["MPSKIT_TRANSFER_MIN_BYTES"]` if set and non-empty,
+otherwise `Defaults.transfer_blockwise_min_bytes[]` (default `16 MiB`).
+"""
+function transfer_min_bytes()::Int
+    env = strip(get(ENV, "MPSKIT_TRANSFER_MIN_BYTES", ""))
+    b = isempty(env) ? transfer_blockwise_min_bytes[] : parse(Int, env)
+    b >= 0 || throw(ArgumentError("invalid transfer min bytes $b, expected >= 0"))
+    return b
+end
+
+"""
+    set_transfer_min_bytes!(bytes::Integer) -> Int
+
+Set the session default minimum input size (in bytes) for `:auto` blockwise transfer on GPU.
+"""
+function set_transfer_min_bytes!(bytes::Integer)
+    bytes >= 0 || throw(ArgumentError("invalid transfer min bytes $bytes, expected >= 0"))
+    transfer_blockwise_min_bytes[] = Int(bytes)
+    return transfer_blockwise_min_bytes[]
+end
+
+"""
+    transfer_blockwise_vram_frac() -> Float64
+
+Fraction of free device VRAM reserved as the peak-intermediate budget for choosing between
+the fast unchunked transfer path (`≈ 8v`) and blockwise chunk counts `K ∈ {2, 4, 8, 16}` under
+`:auto` mode. Reads `ENV["MPSKIT_TRANSFER_BLOCKWISE_VRAM_FRACTION"]` if set and non-empty,
+otherwise `Defaults.transfer_blockwise_vram_fraction[]` (default `0.5`).
+"""
+function transfer_blockwise_vram_frac()::Float64
+    raw = strip(get(ENV, "MPSKIT_TRANSFER_BLOCKWISE_VRAM_FRACTION", ""))
+    val = isempty(raw) ? transfer_blockwise_vram_fraction[] : tryparse(Float64, raw)
+    if val === nothing || isnan(val) || val < 0.0
+        throw(ArgumentError("invalid transfer_blockwise_vram_fraction=$(repr(raw)), expected non-negative Float64"))
+    end
+    return val
+end
+
+"""
+    set_transfer_blockwise_vram_fraction!(frac::Real) -> Float64
+
+Set the session default free-VRAM fraction budget for `:auto` blockwise transfer selection.
+"""
+function set_transfer_blockwise_vram_fraction!(frac::Real)
+    val = Float64(frac)
+    if isnan(val) || val < 0.0
+        throw(ArgumentError("invalid transfer_blockwise_vram_fraction=$(repr(frac)), expected non-negative Float64"))
+    end
+    transfer_blockwise_vram_fraction[] = val
+    return val
+end
+
 end

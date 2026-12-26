@@ -120,3 +120,163 @@ function MPSKit._mat_mul!(
         LinearAlgebra.mul!(C, A, B, MPSKit._blasscalar(α), MPSKit._blasscalar(β))
     end
 end
+
+# -----------------------------------------------------------------------------
+# GPU Strided Subblock Copy / AXPY Kernels (blockwise MPO transfer)
+# -----------------------------------------------------------------------------
+# Avoids `Base.copyto_unaliased!` scalar indexing on `StridedView{T, N, <:CuVector}`
+# and `SubArray` slices. Passes all geometry by value (zero H2D metadata uploads,
+# zero allocations, 100% CUDA Graph-capture safe).
+
+function _cu_strided_copy_3d_kernel!(
+        dst::CuDeviceVector{T}, d_s1::Int64, d_s2::Int64, d_s3::Int64, d_off::Int64,
+        src::CuDeviceVector{T}, s_s1::Int64, s_s2::Int64, s_s3::Int64, s_off::Int64,
+        n1::Int64, n2::Int64, n3::Int64, total::Int64,
+    ) where {T}
+    tid = (Int64(CUDA.blockIdx().x) - 1) * Int64(CUDA.blockDim().x) + Int64(CUDA.threadIdx().x)
+    stride = Int64(CUDA.gridDim().x) * Int64(CUDA.blockDim().x)
+    n12 = n1 * n2
+    while tid <= total
+        idx0 = tid - 1
+        i3 = idx0 ÷ n12
+        rem = idx0 - i3 * n12
+        i2 = rem ÷ n1
+        i1 = rem - i2 * n1
+        @inbounds dst[d_off + i1 * d_s1 + i2 * d_s2 + i3 * d_s3] =
+            src[s_off + i1 * s_s1 + i2 * s_s2 + i3 * s_s3]
+        tid += stride
+    end
+    return nothing
+end
+
+function _cu_strided_axpy_3d_kernel!(
+        dst::CuDeviceVector{Td}, d_s1::Int64, d_s2::Int64, d_s3::Int64, d_off::Int64,
+        src::CuDeviceVector{Ts}, s_s1::Int64, s_s2::Int64, s_s3::Int64, s_off::Int64,
+        α::Td, n1::Int64, n2::Int64, n3::Int64, total::Int64,
+    ) where {Td, Ts}
+    tid = (Int64(CUDA.blockIdx().x) - 1) * Int64(CUDA.blockDim().x) + Int64(CUDA.threadIdx().x)
+    stride = Int64(CUDA.gridDim().x) * Int64(CUDA.blockDim().x)
+    n12 = n1 * n2
+    while tid <= total
+        idx0 = tid - 1
+        i3 = idx0 ÷ n12
+        rem = idx0 - i3 * n12
+        i2 = rem ÷ n1
+        i1 = rem - i2 * n1
+        di = d_off + i1 * d_s1 + i2 * d_s2 + i3 * d_s3
+        si = s_off + i1 * s_s1 + i2 * s_s2 + i3 * s_s3
+        @inbounds dst[di] = muladd(α, convert(Td, src[si]), dst[di])
+        tid += stride
+    end
+    return nothing
+end
+
+function _cu_strided_copy_4d_kernel!(
+        dst::CuDeviceVector{T}, d_s1::Int64, d_s2::Int64, d_s3::Int64, d_s4::Int64, d_off::Int64,
+        src::CuDeviceVector{T}, s_s1::Int64, s_s2::Int64, s_s3::Int64, s_s4::Int64, s_off::Int64,
+        n1::Int64, n2::Int64, n3::Int64, n4::Int64, total::Int64,
+    ) where {T}
+    tid = (Int64(CUDA.blockIdx().x) - 1) * Int64(CUDA.blockDim().x) + Int64(CUDA.threadIdx().x)
+    stride = Int64(CUDA.gridDim().x) * Int64(CUDA.blockDim().x)
+    n12 = n1 * n2
+    n123 = n12 * n3
+    while tid <= total
+        idx0 = tid - 1
+        i4 = idx0 ÷ n123
+        r1 = idx0 - i4 * n123
+        i3 = r1 ÷ n12
+        r2 = r1 - i3 * n12
+        i2 = r2 ÷ n1
+        i1 = r2 - i2 * n1
+        @inbounds dst[d_off + i1 * d_s1 + i2 * d_s2 + i3 * d_s3 + i4 * d_s4] =
+            src[s_off + i1 * s_s1 + i2 * s_s2 + i3 * s_s3 + i4 * s_s4]
+        tid += stride
+    end
+    return nothing
+end
+
+@inline function _cu_launch_dims(total::Int64)
+    threads = 256
+    blocks = Int(min(Int64(65535), cld(total, Int64(threads))))
+    return threads, blocks
+end
+
+@inline _is_cu_strided(x) = x isa TensorKit.StridedView && x.parent isa CuVector && x.op === identity
+
+function MPSKit._strided_subblock_copy!(
+        dst::TensorKit.StridedView{T, 3, <:CuVector, typeof(identity)},
+        src::TensorKit.StridedView{T, 3, <:CuVector, typeof(identity)},
+    ) where {T}
+    n1, n2, n3 = Int64.(size(dst))
+    total = n1 * n2 * n3
+    total == 0 && return dst
+    ds = Int64.(strides(dst))
+    ss = Int64.(strides(src))
+    threads, blocks = _cu_launch_dims(total)
+    CUDA.@cuda threads = threads blocks = blocks _cu_strided_copy_3d_kernel!(
+        dst.parent, ds[1], ds[2], ds[3], Int64(dst.offset + 1),
+        src.parent, ss[1], ss[2], ss[3], Int64(src.offset + 1),
+        n1, n2, n3, total,
+    )
+    return dst
+end
+
+function MPSKit._strided_subblock_axpy!(
+        dst::TensorKit.StridedView{Td, 3, <:CuVector, typeof(identity)},
+        src::TensorKit.StridedView{Ts, 3, <:CuVector, typeof(identity)},
+        α,
+    ) where {Td, Ts}
+    n1, n2, n3 = Int64.(size(dst))
+    total = n1 * n2 * n3
+    total == 0 && return dst
+    ds = Int64.(strides(dst))
+    ss = Int64.(strides(src))
+    α_d = convert(Td, α)
+    threads, blocks = _cu_launch_dims(total)
+    CUDA.@cuda threads = threads blocks = blocks _cu_strided_axpy_3d_kernel!(
+        dst.parent, ds[1], ds[2], ds[3], Int64(dst.offset + 1),
+        src.parent, ss[1], ss[2], ss[3], Int64(src.offset + 1),
+        α_d, n1, n2, n3, total,
+    )
+    return dst
+end
+
+function MPSKit._strided_slice_copy!(
+        dst::TensorKit.StridedView{T, 3, <:CuVector, typeof(identity)},
+        src::TensorKit.StridedView{T, 3, <:CuVector, typeof(identity)},
+        ::Val{2}, idx::Int,
+    ) where {T}
+    n1, n2, n3 = Int64.(size(dst))
+    total = n1 * n2 * n3
+    total == 0 && return dst
+    ds = Int64.(strides(dst))
+    ss = Int64.(strides(src))
+    s_off = Int64(src.offset + 1) + Int64(idx - 1) * ss[2]
+    threads, blocks = _cu_launch_dims(total)
+    CUDA.@cuda threads = threads blocks = blocks _cu_strided_copy_3d_kernel!(
+        dst.parent, ds[1], ds[2], ds[3], Int64(dst.offset + 1),
+        src.parent, ss[1], ss[2], ss[3], s_off,
+        n1, n2, n3, total,
+    )
+    return dst
+end
+
+function MPSKit._strided_slice2_copy!(
+        dst::TensorKit.StridedView{T, 4, <:CuVector, typeof(identity)},
+        src::TensorKit.StridedView{T, 4, <:CuVector, typeof(identity)},
+        idx2::Int, idx3::Int,
+    ) where {T}
+    n1, n2, n3, n4 = Int64.(size(dst))
+    total = n1 * n2 * n3 * n4
+    total == 0 && return dst
+    ds = Int64.(strides(dst))
+    ss = Int64.(strides(src))
+    s_off = Int64(src.offset + 1) + Int64(idx2 - 1) * ss[2] + Int64(idx3 - 1) * ss[3]
+    threads, blocks = _cu_launch_dims(total)
+    CUDA.@cuda threads = threads blocks = blocks _cu_strided_copy_4d_kernel!(
+        dst.parent, ds[1], ds[2], ds[3], ds[4], Int64(dst.offset + 1),
+        src.parent, ss[1], ss[2], ss[3], ss[4], s_off,
+        n1, n2, n3, n4, total,
+    )
+    return dst
+end

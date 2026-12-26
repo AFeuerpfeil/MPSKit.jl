@@ -1,0 +1,348 @@
+println("
+----------------------------------------
+|   CUDA Blockwise MPO Transfer Tests  |
+----------------------------------------
+")
+
+using Test
+using Random
+using LinearAlgebra
+using Adapt
+using CUDA, cuTENSOR
+using KrylovKit
+using TensorKit
+using TensorOperations
+using VectorInterface
+using MPSKit
+using MPSKit: Defaults, MemoryStorage, release_environments!, recalculate!,
+    transfer_left!, transfer_right!, TransferMatrix
+
+const _BW_ATTR_HIGH = let
+    attr = nothing
+    for mod in (CUDA, isdefined(CUDA, :CUDACore) ? CUDA.CUDACore : CUDA)
+        for nm in (:MEMPOOL_ATTR_USED_MEM_HIGH, :CU_MEMPOOL_ATTR_USED_MEM_HIGH)
+            if isdefined(mod, nm)
+                attr = getfield(mod, nm)
+                break
+            end
+        end
+        isnothing(attr) || break
+    end
+    attr
+end
+const _BW_ATTR_CUR = let
+    attr = nothing
+    for mod in (CUDA, isdefined(CUDA, :CUDACore) ? CUDA.CUDACore : CUDA)
+        for nm in (:MEMPOOL_ATTR_USED_MEM_CURRENT, :CU_MEMPOOL_ATTR_USED_MEM_CURRENT)
+            if isdefined(mod, nm)
+                attr = getfield(mod, nm)
+                break
+            end
+        end
+        isnothing(attr) || break
+    end
+    attr
+end
+
+function _bw_pool()
+    tmp = CUDA.zeros(Float32, 16)
+    CUDA.unsafe_free!(tmp)
+    CUDA.synchronize()
+    return CUDA.memory_pool(CUDA.device())
+end
+
+function _bw_reset_hw!()
+    CUDA.synchronize()
+    pool = CUDA.memory_pool(CUDA.device())
+    isnothing(_BW_ATTR_HIGH) || CUDA.attribute!(pool, _BW_ATTR_HIGH, UInt64(0))
+    return pool
+end
+
+function _bw_read_hw()::Int64
+    CUDA.synchronize()
+    pool = CUDA.memory_pool(CUDA.device())
+    isnothing(_BW_ATTR_HIGH) && return Int64(coalesce(CUDA.used_memory(), 0))
+    return Int64(CUDA.attribute(UInt64, pool, _BW_ATTR_HIGH))
+end
+
+function _bw_read_cur()::Int64
+    CUDA.synchronize()
+    pool = CUDA.memory_pool(CUDA.device())
+    isnothing(_BW_ATTR_CUR) && return Int64(coalesce(CUDA.used_memory(), 0))
+    return Int64(CUDA.attribute(UInt64, pool, _BW_ATTR_CUR))
+end
+
+function _bw_settle!()
+    CUDA.synchronize()
+    GC.gc(true)
+    CUDA.reclaim()
+    CUDA.synchronize()
+    return nothing
+end
+
+function _with_bw(f, mode::Symbol; chunks::Int = 8, min_bytes::Int = 0)
+    old_m = Defaults.transfer_blockwise[]
+    old_k = Defaults.transfer_blockwise_chunks[]
+    old_b = Defaults.transfer_blockwise_min_bytes[]
+    Defaults.set_transfer_blockwise!(mode)
+    Defaults.set_transfer_chunk_count!(chunks)
+    Defaults.set_transfer_min_bytes!(min_bytes)
+    try
+        return f()
+    finally
+        Defaults.set_transfer_blockwise!(old_m)
+        Defaults.set_transfer_chunk_count!(old_k)
+        Defaults.set_transfer_min_bytes!(old_b)
+    end
+end
+
+function _make_u1_bond(chi::Int, max_q::Int)
+    qs = -max_q:max_q
+    ws = [exp(-0.5 * (q / max(1.0, max_q / 2.5))^2) for q in qs]
+    ws ./= sum(ws)
+    ds = [max(1, round(Int, w * chi)) for w in ws]
+    return U1Space((q => d for (q, d) in zip(qs, ds))...)
+end
+
+function _make_u1_mpo_ham(T, L::Int, D_target::Int)
+    P = U1Space(0 => 1, 1 => 1)
+    # Build a U1-symmetric long-range hopping Hamiltonian giving a non-trivial middle block W[2,2]
+    Sz = TensorMap(T[-0.5 0; 0 0.5], P ← P)
+    h_nn = randn(MersenneTwister(99), T, P ⊗ P ← P ⊗ P)
+    h_nn = (h_nn + h_nn') / 2
+    terms = Pair[]
+    rmax = min(D_target, 16)
+    for i in 1:L
+        push!(terms, (i,) => T(0.3) * Sz)
+        for r in 1:rmax
+            push!(terms, (i, i + r) => T(0.7^r) * h_nn)
+        end
+    end
+    H_cpu = InfiniteMPOHamiltonian(PeriodicVector(fill(P, L)), terms...)
+    H_cpu = changebonds(H_cpu, SvdCut(; trunc = trunctol(; rtol = 1.0e-5)))
+    return H_cpu, adapt(CuArray{T}, H_cpu)
+end
+
+@testset "CUDA blockwise transfer peak, parity, full env & graph capture" begin
+    _bw_pool()
+    T = ComplexF32
+
+    @testset "Single transfer_left! / transfer_right! U1 peak & parity" begin
+        rng = MersenneTwister(2026)
+        V = _make_u1_bond(512, 8)
+        W = _make_u1_bond(64, 4)
+        P = U1Space(0 => 1, 1 => 1)
+        x_cpu = randn(rng, T, V ⊗ W' ← V)
+        A_cpu = randn(rng, T, V ⊗ P ← V)
+        Ab_cpu = randn(rng, T, V ⊗ P ← V)
+        OL_cpu = randn(rng, T, W ⊗ P ← P ⊗ W)
+        OR_cpu = randn(rng, T, W' ⊗ P ← P ⊗ W')
+
+        x = adapt(CuArray{T}, x_cpu)
+        A = adapt(CuArray{T}, A_cpu)
+        Ab = adapt(CuArray{T}, Ab_cpu)
+        OL = adapt(CuArray{T}, OL_cpu)
+        OR = adapt(CuArray{T}, OR_cpu)
+        y_off = similar(x)
+        y_bw = similar(x)
+        v_bytes = Int64(length(x.data) * sizeof(T))
+        alloc = MPSKit.default_allocator(x, MPSKit.SerialScheduler())
+        bk = MPSKit.cached_cutensor_backend()
+
+        # Left transfer
+        _with_bw(:off) do
+            transfer_left!(y_off, x, OL, A, Ab, One(), Zero(); backend = bk, allocator = alloc)
+        end
+        _bw_settle!()
+        base_off = _bw_read_cur()
+        _bw_reset_hw!()
+        _with_bw(:off) do
+            transfer_left!(y_off, x, OL, A, Ab, One(), Zero(); backend = bk, allocator = alloc)
+        end
+        dpeak_off_L = _bw_read_hw() - base_off
+
+        _with_bw(:always; chunks = 8) do
+            transfer_left!(y_bw, x, OL, A, Ab, One(), Zero(); backend = bk, allocator = alloc)
+        end
+        _bw_settle!()
+        base_bw = _bw_read_cur()
+        _bw_reset_hw!()
+        _with_bw(:always; chunks = 8) do
+            transfer_left!(y_bw, x, OL, A, Ab, One(), Zero(); backend = bk, allocator = alloc)
+        end
+        dpeak_bw_L = _bw_read_hw() - base_bw
+
+        @info "Single U1 transfer_left! peak" v_MiB = v_bytes / 2^20 off_v = dpeak_off_L / v_bytes bw_v = dpeak_bw_L / v_bytes
+        @test isapprox(Array(y_bw.data), Array(y_off.data); rtol = 1.0f-4, atol = 1.0f-4)
+        @test dpeak_bw_L <= 1.8 * v_bytes
+        @test dpeak_off_L >= 4.0 * v_bytes
+
+        # Right transfer
+        _with_bw(:off) do
+            transfer_right!(y_off, x, OR, A, Ab, One(), Zero(); backend = bk, allocator = alloc)
+        end
+        _bw_settle!()
+        base_off_R = _bw_read_cur()
+        _bw_reset_hw!()
+        _with_bw(:off) do
+            transfer_right!(y_off, x, OR, A, Ab, One(), Zero(); backend = bk, allocator = alloc)
+        end
+        dpeak_off_R = _bw_read_hw() - base_off_R
+
+        _with_bw(:always; chunks = 8) do
+            transfer_right!(y_bw, x, OR, A, Ab, One(), Zero(); backend = bk, allocator = alloc)
+        end
+        _bw_settle!()
+        base_bw_R = _bw_read_cur()
+        _bw_reset_hw!()
+        _with_bw(:always; chunks = 8) do
+            transfer_right!(y_bw, x, OR, A, Ab, One(), Zero(); backend = bk, allocator = alloc)
+        end
+        dpeak_bw_R = _bw_read_hw() - base_bw_R
+
+        @info "Single U1 transfer_right! peak" v_MiB = v_bytes / 2^20 off_v = dpeak_off_R / v_bytes bw_v = dpeak_bw_R / v_bytes
+        @test isapprox(Array(y_bw.data), Array(y_off.data); rtol = 1.0f-4, atol = 1.0f-4)
+        @test dpeak_bw_R <= 1.8 * v_bytes
+        @test dpeak_off_R >= 4.0 * v_bytes
+    end
+
+    @testset "Full environments/recalculate! on U1 InfiniteMPOHamiltonian [1, D, 1]" begin
+        L = 2
+        H_cpu, H = _make_u1_mpo_ham(T, L, 12)
+        P = U1Space(0 => 1, 1 => 1)
+        V = _make_u1_bond(256, 6)
+        Random.seed!(42)
+        ψ_cpu = InfiniteMPS(rand, T, fill(P, L), fill(V, L); tol = 1.0f-4, maxiter = 10)
+        ψ = adapt(CuArray{T}, ψ_cpu)
+
+        # Warmup both modes
+        _with_bw(:off) do
+            ew = environments(ψ, H, ψ; storage = MemoryStorage(), krylovdim = 6, maxiter = 3)
+            release_environments!(ew)
+        end
+        _with_bw(:always; chunks = 8) do
+            ew = environments(ψ, H, ψ; storage = MemoryStorage(), krylovdim = 6, maxiter = 3)
+            release_environments!(ew)
+        end
+        _bw_settle!()
+
+        envs_off = environments(ψ, H, ψ; storage = MemoryStorage(), krylovdim = 6, maxiter = 1)
+        v_bytes = Int64(maximum(i -> length(envs_off.GLs[1][i].data) * sizeof(T), 2:(length(envs_off.GLs[1]) - 1); init = Int(length(envs_off.GLs[1][2].data) * sizeof(T))))
+        # Use a fresh env measure without release+reallocate confusion
+        _bw_settle!()
+        base_off = _bw_read_cur()
+        _bw_reset_hw!()
+        _with_bw(:off) do
+            recalculate!(envs_off, ψ, H, ψ; krylovdim = 6, maxiter = 3)
+        end
+        dpeak_off = _bw_read_hw() - base_off
+        E_off = real(sum(expectation_value(ψ, H, envs_off)))
+        release_environments!(envs_off)
+        _bw_settle!()
+
+        envs_bw = environments(ψ, H, ψ; storage = MemoryStorage(), krylovdim = 6, maxiter = 1)
+        _bw_settle!()
+        base_bw = _bw_read_cur()
+        _bw_reset_hw!()
+        _with_bw(:always; chunks = 8) do
+            recalculate!(envs_bw, ψ, H, ψ; krylovdim = 6, maxiter = 3)
+        end
+        dpeak_bw = _bw_read_hw() - base_bw
+        E_bw = real(sum(expectation_value(ψ, H, envs_bw)))
+        release_environments!(envs_bw)
+        _bw_settle!()
+
+        @info "Full U1 recalculate! peak" v_MiB = v_bytes / 2^20 off_v = dpeak_off / v_bytes bw_v = dpeak_bw / v_bytes saved_v = (dpeak_off - dpeak_bw) / v_bytes E_off E_bw
+        @test isapprox(E_bw, E_off; rtol = 1.0f-3, atol = 1.0f-3)
+        @test dpeak_off - dpeak_bw >= 2.0 * v_bytes
+    end
+
+    @testset "Graph capture on ProductTransferMatrix with :always" begin
+        ext_cuda = Base.get_extension(MPSKit, :MPSKitCUDAExt)
+        rng = MersenneTwister(314)
+        V = _make_u1_bond(64, 4)
+        W = _make_u1_bond(16, 2)
+        P = U1Space(0 => 1, 1 => 1)
+        A = adapt(CuArray{T}, randn(rng, T, V ⊗ P ← V))
+        O = adapt(CuArray{T}, randn(rng, T, W ⊗ P ← P ⊗ W))
+        x = adapt(CuArray{T}, randn(rng, T, V ⊗ W' ← V))
+        b = adapt(CuArray{T}, randn(rng, T, V ⊗ W' ← V))
+        alloc = MPSKit.default_allocator(x, MPSKit.SerialScheduler())
+        tm = TransferMatrix([A, A], [O, O], [A, A], true; allocator = alloc)
+
+        _with_bw(:always; chunks = 4) do
+            y_ref = tm * x
+            scratch = TensorOperations.CUDABufferAllocator(; memory = CUDA.DeviceMemory)
+            g = ext_cuda.LazyGraphCapturedOperator(
+                MPSKit._with_cached_cutensor(tm, x), x; capture_after = 1
+            )
+            try
+                for _ in 1:4
+                    empty!(scratch)
+                    y = MPSKit.apply_into_scratch(g, x, scratch)
+                    @test isapprox(Array(y.data), Array(y_ref.data); rtol = 1.0f-4, atol = 1.0f-4)
+                end
+                @test g.captures == 1
+                @test g.fallbacks == 0
+                @test g.replays == 3
+            finally
+                MPSKit.release!(g)
+                MPSKit._release_allocator!(scratch)
+            end
+        end
+
+        # Also verify linsolve with graph_captured_operator (U1)
+        _with_bw(:always; chunks = 4) do
+            g = MPSKit.graph_captured_operator(tm, x)
+            try
+                res_g, _ = linsolve(g, b, x, GMRES(; krylovdim = 4, maxiter = 2), 1.0f0, -0.1f0)
+                @test !isnothing(g.graph_exec)
+                res_ref, _ = linsolve(tm, b, x, GMRES(; krylovdim = 4, maxiter = 2), 1.0f0, -0.1f0)
+                @test isapprox(Array(res_g.data), Array(res_ref.data); rtol = 1.0f-4, atol = 1.0f-4)
+            finally
+                MPSKit.release!(g)
+            end
+        end
+
+        # Also test Trivial symmetry graph capture
+        Vt, Wt, Pt = ℂ^32, ℂ^12, ℂ^2
+        At = adapt(CuArray{T}, randn(rng, T, Vt ⊗ Pt ← Vt))
+        Ot = adapt(CuArray{T}, randn(rng, T, Wt ⊗ Pt ← Pt ⊗ Wt))
+        xt = adapt(CuArray{T}, randn(rng, T, Vt ⊗ Wt' ← Vt))
+        bt = adapt(CuArray{T}, randn(rng, T, Vt ⊗ Wt' ← Vt))
+        tmt = TransferMatrix([At, At], [Ot, Ot], [At, At], true; allocator = alloc)
+
+        _with_bw(:always; chunks = 4) do
+            yt_ref = tmt * xt
+            scratch = TensorOperations.CUDABufferAllocator(; memory = CUDA.DeviceMemory)
+            gt = ext_cuda.LazyGraphCapturedOperator(
+                MPSKit._with_cached_cutensor(tmt, xt), xt; capture_after = 1
+            )
+            try
+                for _ in 1:4
+                    empty!(scratch)
+                    y = MPSKit.apply_into_scratch(gt, xt, scratch)
+                    @test isapprox(Array(y.data), Array(yt_ref.data); rtol = 1.0f-4, atol = 1.0f-4)
+                end
+                @test gt.captures == 1
+                @test gt.fallbacks == 0
+                @test gt.replays == 3
+            finally
+                MPSKit.release!(gt)
+                MPSKit._release_allocator!(scratch)
+            end
+        end
+
+        _with_bw(:always; chunks = 4) do
+            gt = MPSKit.graph_captured_operator(tmt, xt)
+            try
+                res_gt, _ = linsolve(gt, bt, xt, GMRES(; krylovdim = 4, maxiter = 2), 1.0f0, -0.1f0)
+                @test !isnothing(gt.graph_exec)
+                res_reft, _ = linsolve(tmt, bt, xt, GMRES(; krylovdim = 4, maxiter = 2), 1.0f0, -0.1f0)
+                @test isapprox(Array(res_gt.data), Array(res_reft.data); rtol = 1.0f-4, atol = 1.0f-4)
+            finally
+                MPSKit.release!(gt)
+            end
+        end
+    end
+end

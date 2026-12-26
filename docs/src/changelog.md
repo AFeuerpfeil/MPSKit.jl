@@ -56,6 +56,21 @@ When releasing a new version, move the "Unreleased" changes to a new version sec
   `Defaults.krylov_scratch_mode()`, `Defaults.set_krylov_scratch!`, and env var
   `MPSKIT_KRYLOV_SCRATCH=auto|off` to bypass `BufferAllocator` scratch output wrapping inside
   `_with_krylov_context` (trading more allocations/GC pressure for lower resident peak memory).
+- Blockwise MPO transfer execution (active by default, memory-aware on GPU) for dense
+  `O::MPOTensor` blocks in `transfer_left!` / `transfer_right!` and `transfer_left` /
+  `transfer_right` (covering infinite environment GMRES, `left_cyclethrough!`/`right_cyclethrough!`,
+  and transfer/expectation calls) using streamlined outer-bond sector chunking plus physical-leg
+  splitting with direct `@tensor ... +=` accumulation into `y` (`UniqueFusion` + `Bosonic`, plus
+  `χ`-range slicing fallback for `Trivial`). Controlled by `MPSKit.Defaults.transfer_blockwise`
+  (`Ref{Symbol}(:auto)`), `Defaults.transfer_blockwise_mode()`, `Defaults.set_transfer_blockwise!`,
+  `Defaults.transfer_blockwise_vram_frac()` (default `0.5`, env
+  `MPSKIT_TRANSFER_BLOCKWISE_VRAM_FRACTION`), `Defaults.transfer_chunk_count()` (default `8`, env
+  `MPSKIT_TRANSFER_CHUNKS`), and `Defaults.transfer_min_bytes()` (default `1 MiB`, env
+  `MPSKIT_TRANSFER_MIN_BYTES`). Under the default `:auto`, CPU execution stays bit-identical on
+  the existing fused path; on GPU, the fast unchunked path is used whenever its estimated
+  intermediate peak (`≈ 8v`) fits within `0.5 × free_VRAM` (zero slowdown on small/medium runs),
+  and otherwise the smallest chunk count `K ∈ {2, 4, 8, 16}` whose estimated peak fits is chosen
+  automatically. `:off` disables it and `:always` enables it on both CPU and GPU.
 - `SVD3SExpand`, a 3S-style bond expansion for `InfiniteMPS` with an `InfiniteMPOHamiltonian`:
   the dominant directions of `H * AC` orthogonal to the state are found with a randomized SVD with
   oversampling, with a sketch per symmetry sector and a global singular value selection. It does
