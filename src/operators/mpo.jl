@@ -479,7 +479,7 @@ function swap!(
             τ[-3 -6; 4 5] * O₁[-2 4; 2 1] * O₂[1 5; 3 -5] * τ'[2 3; -1 -4]
     end
 
-    U, S, Vᴴ = svd_trunc!(O₂₁; alg = _resolve_svd_alg(alg, O₂₁), trunc = trunc)
+    U, S, Vᴴ = svd_trunc!(O₂₁; alg = _resolve_exact_svd_alg(alg, O₂₁), trunc = trunc)
     sqrtS = sqrt(S)
     @plansor mpo[i][-1 -2; -3 -4] := U[-3 -1 -2; 1] * sqrtS[1; -4]
     @plansor mpo[i + 1][-1 -2; -3 -4] := sqrtS[-1; 1] * Vᴴ[1; -3 -4 -2]

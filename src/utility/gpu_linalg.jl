@@ -169,6 +169,49 @@ end
 # On CPU (`Vector` storage), `_default_gpu_*` inline to `nothing` and const-fold away.
 @inline _default_gpu_svd_alg(x) = nothing
 @inline _default_gpu_orth_alg(x; positive::Bool = true) = nothing
+@inline _default_gpu_exact_svd_alg(x) = nothing
+@inline _default_gpu_exact_orth_alg(x; positive::Bool = true) = nothing
+
+@inline _resolve_exact_svd_alg(alg, x) = alg
+@inline function _resolve_exact_svd_alg(alg::MatrixAlgebraKit.DefaultAlgorithm, x)
+    isempty(alg.kwargs) || return alg
+    g = _default_gpu_exact_svd_alg(x)
+    return isnothing(g) ? alg : g
+end
+@inline function _resolve_exact_svd_alg(alg::MatrixAlgebraKit.TruncatedAlgorithm, x)
+    inner = _resolve_exact_svd_alg(alg.alg, x)
+    return inner === alg.alg ? alg : MatrixAlgebraKit.TruncatedAlgorithm(inner, alg.trunc)
+end
+
+@inline _resolve_exact_orth_alg(alg, x) = alg
+@inline function _resolve_exact_orth_alg(alg::MatrixAlgebraKit.Householder, x)
+    kw = alg.kwargs
+    if all(k -> k === :blocksize || k === :driver || k === :pivoted || k === :positive, keys(kw)) &&
+            get(kw, :blocksize, 0) == 0 &&
+            get(kw, :driver, MatrixAlgebraKit.DefaultDriver()) isa MatrixAlgebraKit.DefaultDriver &&
+            !get(kw, :pivoted, false)
+        g = _default_gpu_exact_orth_alg(x; positive = get(kw, :positive, true))
+        return isnothing(g) ? alg : g
+    end
+    return alg
+end
+@inline function _resolve_exact_orth_alg(alg::MatrixAlgebraKit.DefaultAlgorithm, x)
+    isempty(alg.kwargs) || return alg
+    g = _default_gpu_exact_orth_alg(x; positive = true)
+    return isnothing(g) ? alg : g
+end
+@inline _resolve_exact_orth_alg(alg::MatrixAlgebraKit.TruncatedAlgorithm, x) = _resolve_exact_svd_alg(alg, x)
+for (W, fn) in (
+        (:LeftOrthViaSVD, :_resolve_exact_svd_alg),
+        (:RightOrthViaSVD, :_resolve_exact_svd_alg),
+        (:LeftOrthViaQR, :_resolve_exact_orth_alg),
+        (:RightOrthViaLQ, :_resolve_exact_orth_alg),
+    )
+    @eval @inline function _resolve_exact_orth_alg(alg::MatrixAlgebraKit.$W, x)
+        inner = $fn(alg.alg, x)
+        return inner === alg.alg ? alg : MatrixAlgebraKit.$W(inner)
+    end
+end
 
 @inline _resolve_svd_alg(alg, x) = alg
 @inline function _resolve_svd_alg(alg::MatrixAlgebraKit.DefaultAlgorithm, x)
@@ -227,6 +270,7 @@ MatrixAlgebraKit.right_orth_alg(alg::TieredGPUQR) = MatrixAlgebraKit.RightOrthVi
 for f! in (:svd_trunc!, :svd_trunc_no_error!)
     @eval MatrixAlgebraKit.initialize_output(::typeof(MatrixAlgebraKit.$f!), ::AbstractTensorMap, ::MatrixAlgebraKit.TruncatedAlgorithm{TieredGPUSVD}) = nothing
     @eval MatrixAlgebraKit.initialize_output(::typeof(MatrixAlgebraKit.$f!), ::TensorKit.AdjointTensorMap, ::MatrixAlgebraKit.TruncatedAlgorithm{TieredGPUSVD}) = nothing
+    @eval MatrixAlgebraKit.initialize_output(::typeof(MatrixAlgebraKit.$f!), ::BlockTensorKit.AbstractBlockTensorMap, ::MatrixAlgebraKit.TruncatedAlgorithm{TieredGPUSVD}) = nothing
 end
 for f! in (:qr_compact!, :lq_compact!)
     @eval MatrixAlgebraKit.initialize_output(::typeof(MatrixAlgebraKit.$f!), ::AbstractTensorMap, ::TieredGPUQR) = nothing
@@ -293,7 +337,7 @@ function MatrixAlgebraKit.lq_compact!(t::AbstractTensorMap, out, alg::TieredGPUQ
     return out === nothing ? MatrixAlgebraKit.lq_compact!(t, cpu_alg) : MatrixAlgebraKit.lq_compact!(t, out, cpu_alg)
 end
 
-# Disambiguate BlockTensorKit.AbstractBlockTensorMap vs TieredGPUQR
+# Disambiguate BlockTensorKit.AbstractBlockTensorMap vs TieredGPUQR / TieredGPUSVD
 function MatrixAlgebraKit.qr_compact!(t::BlockTensorKit.AbstractBlockTensorMap, out, alg::TieredGPUQR)
     cpu_alg = MatrixAlgebraKit.Householder(; positive = alg.positive)
     return out === nothing ? MatrixAlgebraKit.qr_compact!(t, cpu_alg) : MatrixAlgebraKit.qr_compact!(t, out, cpu_alg)
@@ -301,6 +345,14 @@ end
 function MatrixAlgebraKit.lq_compact!(t::BlockTensorKit.AbstractBlockTensorMap, out, alg::TieredGPUQR)
     cpu_alg = MatrixAlgebraKit.Householder(; positive = alg.positive)
     return out === nothing ? MatrixAlgebraKit.lq_compact!(t, cpu_alg) : MatrixAlgebraKit.lq_compact!(t, out, cpu_alg)
+end
+function MatrixAlgebraKit.svd_trunc!(t::BlockTensorKit.AbstractBlockTensorMap, out, alg::MatrixAlgebraKit.TruncatedAlgorithm{TieredGPUSVD})
+    cpu_alg = MatrixAlgebraKit.TruncatedAlgorithm(MatrixAlgebraKit.SafeDivideAndConquer(), alg.trunc)
+    return out === nothing ? MatrixAlgebraKit.svd_trunc!(t, cpu_alg) : MatrixAlgebraKit.svd_trunc!(t, out, cpu_alg)
+end
+function MatrixAlgebraKit.svd_trunc_no_error!(t::BlockTensorKit.AbstractBlockTensorMap, out, alg::MatrixAlgebraKit.TruncatedAlgorithm{TieredGPUSVD})
+    U, S, Vᴴ, _ = MatrixAlgebraKit.svd_trunc!(t, out, alg)
+    return U, S, Vᴴ
 end
 
 function MatrixAlgebraKit.svd_trunc!(t::TensorKit.AdjointTensorMap, out, alg::MatrixAlgebraKit.TruncatedAlgorithm{TieredGPUSVD})

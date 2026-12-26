@@ -8,7 +8,7 @@ using CUDA.cuSOLVER
 using KrylovKit
 using TensorOperations
 using TensorKit
-using BlockTensorKit: BlockTensorMap, SparseBlockTensorMap, nonzero_values, nonzero_pairs, undef_blocks
+using BlockTensorKit: BlockTensorMap, SparseBlockTensorMap, SumSpace, nonzero_values, nonzero_pairs, undef_blocks
 using LinearAlgebra
 using VectorInterface
 
@@ -1180,13 +1180,128 @@ const _GPUBlasTensorMap{T <: LinearAlgebra.BlasFloat, S, N₁, N₂} =
     TensorMap{T, S, N₁, N₂, <:CuVector{T}}
 const _GPUBlasAdjointTensorMap{T <: LinearAlgebra.BlasFloat, S, N₁, N₂} =
     TensorKit.AdjointTensorMap{T, S, N₁, N₂, <:TensorMap{T, S, N₂, N₁, <:CuVector{T}}}
+const _GPUBlasBlockTensorMap{T <: LinearAlgebra.BlasFloat, S, N₁, N₂} =
+    BlockTensorMap{<:TensorMap{T, S, N₁, N₂, <:CuVector{T}}, T, S, N₁, N₂}
+
+@inline function _bt_can_fuse(t::BlockTensorMap)::Bool
+    V = space(t)
+    return all(MPSKit._sumspace_same_duality, codomain(V).spaces) &&
+        all(MPSKit._sumspace_same_duality, domain(V).spaces)
+end
 
 @inline MPSKit._default_gpu_svd_alg(::_GPUBlasTensorMap) = TieredGPUSVD()
 @inline MPSKit._default_gpu_svd_alg(::_GPUBlasAdjointTensorMap) = TieredGPUSVD()
+@inline MPSKit._default_gpu_svd_alg(t::_GPUBlasBlockTensorMap) =
+    _bt_can_fuse(t) ? TieredGPUSVD() : nothing
 @inline MPSKit._default_gpu_orth_alg(::_GPUBlasTensorMap; positive::Bool = true) =
     TieredGPUQR(; positive)
 @inline MPSKit._default_gpu_orth_alg(::_GPUBlasAdjointTensorMap; positive::Bool = true) =
     TieredGPUQR(; positive)
+@inline MPSKit._default_gpu_orth_alg(t::_GPUBlasBlockTensorMap; positive::Bool = true) =
+    _bt_can_fuse(t) ? TieredGPUQR(; positive) : nothing
+
+# Machine-precision GPU SVD/QR resolvers for MPO canonicalization and rank-revealing SvdCut.
+# Avoids `gesvdp` / Gram `eigh` / CholeskyQR2, which can leave spurious singular values above
+# `Defaults.tolgauge` (1e-13) on rank-deficient Jordan MPO blocks: uses Tier-1 CPU LAPACK for
+# small blocks and cuSOLVER `QRIteration()` (`gesvd`) / `Householder()` (`geqrf`) for large blocks.
+@inline function MPSKit._default_gpu_exact_svd_alg(t::_GPUBlasTensorMap)
+    _, descs, total_elems = _collect_block_descs(space(t))
+    if total_elems <= 131072 && all(d -> d.minmn == 1 || d.len <= 49152, descs)
+        return TieredGPUSVD(; cpu_max_elems = 49152, cpu_total_max = 131072, gram_max_dim = 0)
+    end
+    return _MAK.QRIteration()
+end
+@inline MPSKit._default_gpu_exact_svd_alg(t::_GPUBlasAdjointTensorMap) =
+    MPSKit._default_gpu_exact_svd_alg(adjoint(t))
+@inline MPSKit._default_gpu_exact_svd_alg(t::_GPUBlasBlockTensorMap) =
+    _bt_can_fuse(t) ?
+    (length(parent(t)) == 1 ? MPSKit._default_gpu_exact_svd_alg(only(parent(t))) : _MAK.QRIteration()) :
+    nothing
+@inline MPSKit._default_gpu_exact_orth_alg(::_GPUBlasTensorMap; positive::Bool = true) =
+    TieredGPUQR(; use_cholesky_qr2 = false, positive)
+@inline MPSKit._default_gpu_exact_orth_alg(::_GPUBlasAdjointTensorMap; positive::Bool = true) =
+    TieredGPUQR(; use_cholesky_qr2 = false, positive)
+@inline MPSKit._default_gpu_exact_orth_alg(t::_GPUBlasBlockTensorMap; positive::Bool = true) =
+    _bt_can_fuse(t) ? TieredGPUQR(; use_cholesky_qr2 = false, positive) : nothing
+
+function _bt_to_tm_and_owned(t::_GPUBlasBlockTensorMap)
+    if length(parent(t)) == 1
+        return only(parent(t)), false
+    end
+    return TensorMap(t), true
+end
+
+function _MAK.svd_trunc!(
+        t::_GPUBlasBlockTensorMap, out, alg::_MAK.TruncatedAlgorithm{TieredGPUSVD}
+    )
+    _bt_can_fuse(t) || return invoke(
+        _MAK.svd_trunc!,
+        Tuple{MPSKit.BlockTensorKit.AbstractBlockTensorMap, Any, _MAK.TruncatedAlgorithm{TieredGPUSVD}},
+        t, out, alg,
+    )
+    tm, owned = _bt_to_tm_and_owned(t)
+    U, S, Vh, ϵ = _MAK.svd_trunc!(tm, nothing, alg)
+    owned && MPSKit._free_non_aliasing_gpu_tensor!(tm, U, Vh)
+    V_trunc = space(S, 1)
+    U_bt = MPSKit._to_blocktensor(U, codomain(t) ← SumSpace(V_trunc))
+    Vh_bt = MPSKit._to_blocktensor(Vh, SumSpace(V_trunc) ← domain(t))
+    (length(parent(U_bt)) == 1 && U === only(parent(U_bt))) || MPSKit._free_non_aliasing_gpu_tensor!(U)
+    (length(parent(Vh_bt)) == 1 && Vh === only(parent(Vh_bt))) || MPSKit._free_non_aliasing_gpu_tensor!(Vh)
+    if out !== nothing
+        copy!(out[1], U_bt); copy!(out[2], S); copy!(out[3], Vh_bt)
+        return out[1], out[2], out[3], ϵ
+    end
+    return U_bt, S, Vh_bt, ϵ
+end
+
+function _MAK.svd_trunc_no_error!(
+        t::_GPUBlasBlockTensorMap, out, alg::_MAK.TruncatedAlgorithm{TieredGPUSVD}
+    )
+    U, S, Vh, _ = _MAK.svd_trunc!(t, out, alg)
+    return U, S, Vh
+end
+
+function _MAK.qr_compact!(t::_GPUBlasBlockTensorMap, out, alg::TieredGPUQR)
+    _bt_can_fuse(t) || return invoke(
+        _MAK.qr_compact!,
+        Tuple{MPSKit.BlockTensorKit.AbstractBlockTensorMap, Any, TieredGPUQR},
+        t, out, alg,
+    )
+    tm, owned = _bt_to_tm_and_owned(t)
+    Q, R = _MAK.qr_compact!(tm, nothing, alg)
+    owned && MPSKit._free_non_aliasing_gpu_tensor!(tm, Q, R)
+    V_Q = domain(Q)[1]
+    Q_bt = MPSKit._to_blocktensor(Q, codomain(t) ← SumSpace(V_Q))
+    R_bt = MPSKit._to_blocktensor(R, SumSpace(V_Q) ← domain(t))
+    (length(parent(Q_bt)) == 1 && Q === only(parent(Q_bt))) || MPSKit._free_non_aliasing_gpu_tensor!(Q)
+    (length(parent(R_bt)) == 1 && R === only(parent(R_bt))) || MPSKit._free_non_aliasing_gpu_tensor!(R)
+    if out !== nothing
+        copy!(out[1], Q_bt); copy!(out[2], R_bt)
+        return out
+    end
+    return Q_bt, R_bt
+end
+
+function _MAK.lq_compact!(t::_GPUBlasBlockTensorMap, out, alg::TieredGPUQR)
+    _bt_can_fuse(t) || return invoke(
+        _MAK.lq_compact!,
+        Tuple{MPSKit.BlockTensorKit.AbstractBlockTensorMap, Any, TieredGPUQR},
+        t, out, alg,
+    )
+    tm, owned = _bt_to_tm_and_owned(t)
+    L, Q = _MAK.lq_compact!(tm, nothing, alg)
+    owned && MPSKit._free_non_aliasing_gpu_tensor!(tm, L, Q)
+    V_Q = codomain(Q)[1]
+    L_bt = MPSKit._to_blocktensor(L, codomain(t) ← SumSpace(V_Q))
+    Q_bt = MPSKit._to_blocktensor(Q, SumSpace(V_Q) ← domain(t))
+    (length(parent(L_bt)) == 1 && L === only(parent(L_bt))) || MPSKit._free_non_aliasing_gpu_tensor!(L)
+    (length(parent(Q_bt)) == 1 && Q === only(parent(Q_bt))) || MPSKit._free_non_aliasing_gpu_tensor!(Q)
+    if out !== nothing
+        copy!(out[1], L_bt); copy!(out[2], Q_bt)
+        return out
+    end
+    return L_bt, Q_bt
+end
 
 # Opt GPU Krylov wrappers into KrylovKit's idle-residual release (active by default when supported)
 @static if isdefined(KrylovKit, :_releases_storage)

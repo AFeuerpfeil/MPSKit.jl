@@ -268,3 +268,54 @@ vspaces = VSPACES_TRIPLE
     @test TensorKit.storagetype(h4) == CuVector{ComplexF64, CUDA.DeviceMemory}
     @test real(expectation_value(ψ2, H4)) >= 0
 end
+
+@testset "CuInfiniteMPOHamiltonian SvdCut parity $(sectortype(pspace)) $T" for (pspace, Dspace) in
+    zip(pspaces, vspaces), T in (ComplexF64, ComplexF32)
+    # skip non-Abelian ComplexF32 if unsupported, keep full coverage for ComplexF64 & Abelian ComplexF32
+    T === ComplexF32 && sectortype(pspace) === SU2Irrep && continue
+    CuVec = CuVector{T, CUDA.DeviceMemory}
+    L = 2
+    rtol_cut = T === ComplexF64 ? 1.0e-6 : 1.0e-3
+    atol_e = T === ComplexF64 ? 1.0e-6 : 1.0e-2
+
+    h2 = rand(T, pspace^2, pspace^2)
+    h2 = h2 + h2'
+    h1 = rand(T, pspace, pspace)
+    h1 = h1 + h1'
+    lattice = PeriodicVector(fill(pspace, L))
+    terms = Pair{Tuple{Vararg{Int}}, Any}[]
+    for i in 1:L
+        push!(terms, (i,) => h1)
+        for r in 1:8
+            J = T(0.6 * exp(-r / 2.5))
+            push!(terms, (i, i + r) => J * h2)
+        end
+    end
+    H0 = InfiniteMPOHamiltonian(lattice, terms...)
+    H_cpu = H0 + T(0.5) * H0
+    H_gpu = adapt(CuVec, H_cpu)
+
+    alg = SvdCut(; trunc = trunctol(; rtol = rtol_cut))
+    Hc_cpu = changebonds(H_cpu, alg)
+    Hc_gpu = changebonds(H_gpu, alg)
+
+    @test TensorKit.storagetype(Hc_gpu) == CuVec
+    D_before = [dim(right_virtualspace(H_cpu[i])) for i in 1:L]
+    D_cpu = [dim(right_virtualspace(Hc_cpu[i])) for i in 1:L]
+    D_gpu = [dim(right_virtualspace(Hc_gpu[i])) for i in 1:L]
+    @test all(D_gpu .< D_before)
+    @test D_gpu == D_cpu
+
+    ψ_cpu = InfiniteMPS(T, [pspace, pspace], [Dspace, Dspace])
+    ψ_gpu = adapt(CuVec, ψ_cpu)
+    e_cpu = sum(expectation_value(ψ_cpu, Hc_cpu))
+    e_gpu = sum(expectation_value(ψ_gpu, Hc_gpu))
+    @test isapprox(e_gpu, e_cpu; rtol = atol_e, atol = atol_e)
+
+    # Purely on-site & full truncation edge case
+    H_onsite_cpu = InfiniteMPOHamiltonian(PeriodicVector([pspace]), (1,) => h1)
+    H_onsite_gpu = adapt(CuVec, H_onsite_cpu)
+    H_onsite_c = changebonds(H_onsite_gpu, SvdCut(; trunc = truncrank(0)))
+    @test TensorKit.storagetype(H_onsite_c) == CuVec
+    @test dim(right_virtualspace(H_onsite_c[1])) == 2
+end

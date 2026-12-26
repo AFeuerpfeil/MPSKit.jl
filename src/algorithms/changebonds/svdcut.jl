@@ -34,7 +34,7 @@ function changebonds(ψ::AbstractFiniteMPS, alg::SvdCut; kwargs...)
 end
 function changebonds!(ψ::AbstractFiniteMPS, alg::SvdCut; normalize::Bool = true)
     for i in (length(ψ) - 1):-1:1
-        U, S, Vᴴ = svd_trunc(ψ.C[i]; trunc = alg.trunc, alg = alg.alg_svd)
+        U, S, Vᴴ = svd_trunc(ψ.C[i]; trunc = alg.trunc, alg = _resolve_svd_alg(alg.alg_svd, ψ.C[i]))
         AL′ = ψ.AL[i] * U
         ψ.AC[i] = (AL′, S)
         AR′ = _transpose_front(Vᴴ * _transpose_tail(ψ.AR[i + 1]))
@@ -63,7 +63,7 @@ function changebonds!(mpo::FiniteMPO, alg::SvdCut)
         else
             @plansor A[-3 -1 -2; -4] := carry[-1; 1] * mpo[i][1 -2; -3 -4]
         end
-        Q, carry = left_orth!(A)
+        Q, carry = left_orth!(A; alg = _resolve_orth_alg(Defaults.alg_orth(), A))
         logS += _extract_norm!(carry)
         @inbounds mpo[i] = transpose(Q, ((2, 3), (1, 4)))
     end
@@ -80,7 +80,7 @@ function changebonds!(mpo::FiniteMPO, alg::SvdCut)
     # truncate right to left, splitting the carry norm evenly across each bond
     O = transpose(mpo[N], ((1,), (3, 4, 2)))
     for i in (N - 1):-1:1
-        U, S, Vᴴ = svd_trunc!(O; trunc = alg.trunc, alg = alg.alg_svd)
+        U, S, Vᴴ = svd_trunc!(O; trunc = alg.trunc, alg = _resolve_svd_alg(alg.alg_svd, O))
         n = sqrt(norm(S))
         _warn_empty_bond(i, space(S, 1), n)
         n <= sqrt(eps(real(one(n)))) && (n = one(n))
@@ -140,7 +140,7 @@ function changebonds(ψ::InfiniteMPS, alg::SvdCut)
             new_right = nothing
             prod_right = nothing
             try
-                U, S_new, Vᴴ = svd_trunc(ψ.C[i]; trunc = alg.trunc, alg = alg.alg_svd)
+                U, S_new, Vᴴ = svd_trunc(ψ.C[i]; trunc = alg.trunc, alg = _resolve_svd_alg(alg.alg_svd, ψ.C[i]))
                 old_ncr = ncr
                 was_owned = owns_ncr
                 ncr = S_new
@@ -249,7 +249,14 @@ function changebonds!(H::InfiniteMPOHamiltonian, alg::SvdCut)
     right_canonicalize!(H)
     _, Cs = left_canonicalize!(H)
 
-    Us = map(C -> first(svd_trunc(C; trunc = alg.trunc, alg = alg.alg_svd)), Cs)
+    Us = map(Cs) do C
+        if _is_device_storage(storagetype(C)) && C isa BlockTensorMap && length(parent(C)) == 1
+            tm = only(parent(C))
+            u_tm = first(svd_trunc(tm; trunc = alg.trunc, alg = _resolve_exact_svd_alg(alg.alg_svd, tm)))
+            return _to_blocktensor(u_tm, codomain(C) ← SumSpace(domain(u_tm)[1]))
+        end
+        return first(svd_trunc(C; trunc = alg.trunc, alg = _resolve_exact_svd_alg(alg.alg_svd, C)))
+    end
     for i in 1:length(H)
         H[i] = _project_channels(Us[i - 1], H[i], Us[i])
     end
