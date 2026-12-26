@@ -218,13 +218,31 @@ using Random
                 @test s_exp_strided.basis isa KrylovKit.StridedBasisSpec
                 @test s_exp_strided.krylovdim == 7
 
-                # Opt-in via MPSKIT_DEVICE_KRYLOV_BASIS=strided
-                withenv("MPSKIT_DEVICE_KRYLOV_BASIS" => "strided") do
-                    s_optin = resolve_environment_solver(alg_def, ψ_gpu, H_gpu, ψ_gpu; storage = MemoryStorage())
-                    @test s_optin.basis isa KrylovKit.StridedBasisSpec
+                # Opt-in via MPSKIT_DEVICE_KRYLOV_BASIS=strided (defaults to chunk_cols = 1; 0 = contiguous)
+                prev_cc = MPSKit.Defaults.STRIDED_BASIS_CHUNK_COLS_PREFERENCE[]
+                MPSKit.Defaults.STRIDED_BASIS_CHUNK_COLS_PREFERENCE[] = nothing
+                try
+                    withenv("MPSKIT_DEVICE_KRYLOV_BASIS" => "strided", "MPSKIT_STRIDED_BASIS_CHUNK_COLS" => nothing) do
+                        s_optin = resolve_environment_solver(alg_def, ψ_gpu, H_gpu, ψ_gpu; storage = MemoryStorage())
+                        @test s_optin.basis isa KrylovKit.StridedBasisSpec
+                        @test s_optin.basis.chunk_cols == 1
+                    end
+                    withenv("MPSKIT_DEVICE_KRYLOV_BASIS" => "strided", "MPSKIT_STRIDED_BASIS_CHUNK_COLS" => "0") do
+                        s_contig = resolve_environment_solver(alg_def, ψ_gpu, H_gpu, ψ_gpu; storage = MemoryStorage())
+                        @test s_contig.basis isa KrylovKit.StridedBasisSpec
+                        @test s_contig.basis.chunk_cols == 0
+                    end
+                    withenv("MPSKIT_DEVICE_KRYLOV_BASIS" => "strided", "MPSKIT_STRIDED_BASIS_CHUNK_COLS" => "2") do
+                        s_c2 = resolve_environment_solver(alg_def, ψ_gpu, H_gpu, ψ_gpu; storage = MemoryStorage())
+                        @test s_c2.basis isa KrylovKit.StridedBasisSpec
+                        @test s_c2.basis.chunk_cols == 2
+                    end
+                finally
+                    MPSKit.Defaults.STRIDED_BASIS_CHUNK_COLS_PREFERENCE[] = prev_cc
                 end
 
-                # Energy parity: explicit StridedBasisSpec vs default OrthonormalBasisSpec (tol < 1e-10)
+                # Energy parity: explicit StridedBasisSpec vs default OrthonormalBasisSpec (tol < 1e-10),
+                # and chunked MPSKIT_DEVICE_KRYLOV_BASIS=strided (default chunk_cols=1, plus 2 and 0)
                 H_f64 = Adapt.adapt(CuArray, transverse_field_ising(ComplexF64; g = 1.5))
                 ψ_f64 = Adapt.adapt(CuArray, InfiniteMPS(randn, ComplexF64, [ℂ^2], [ℂ^6]))
                 envs_strided = environments(
@@ -239,6 +257,49 @@ using Random
                 E_strided = real(sum(expectation_value(ψ_f64, H_f64, envs_strided)))
                 E_ortho = real(sum(expectation_value(ψ_f64, H_f64, envs_ortho)))
                 @test isapprox(E_strided, E_ortho; atol = 1.0e-10, rtol = 1.0e-10)
+
+                prev_cc2 = MPSKit.Defaults.STRIDED_BASIS_CHUNK_COLS_PREFERENCE[]
+                MPSKit.Defaults.STRIDED_BASIS_CHUNK_COLS_PREFERENCE[] = nothing
+                try
+                    for (env_cc, expected_cc) in ((nothing, 1), ("2", 2), ("0", 0))
+                        withenv(
+                            "MPSKIT_DEVICE_KRYLOV_BASIS" => "strided",
+                            "MPSKIT_STRIDED_BASIS_CHUNK_COLS" => env_cc,
+                        ) do
+                            s_cc = resolve_environment_solver(alg_def, ψ_f64, H_f64, ψ_f64; storage = MemoryStorage())
+                            @test s_cc.basis isa KrylovKit.StridedBasisSpec
+                            @test s_cc.basis.chunk_cols == expected_cc
+                            envs_cc = environments(
+                                ψ_f64, H_f64, ψ_f64;
+                                storage = MemoryStorage(), tol = 1.0e-12,
+                            )
+                            E_cc = real(sum(expectation_value(ψ_f64, H_f64, envs_cc)))
+                            @test isapprox(E_cc, E_ortho; atol = 1.0e-10, rtol = 1.0e-10)
+                        end
+                    end
+                finally
+                    MPSKit.Defaults.STRIDED_BASIS_CHUNK_COLS_PREFERENCE[] = prev_cc2
+                end
+
+                # Bounded largest single allocation on a GPU CuTensorMap environment vector (E4)
+                v_env = TensorMap(CUDA.randn(ComplexF64, 256, 256), ℂ^256 ← ℂ^256)
+                v_bytes = length(v_env.data) * sizeof(eltype(v_env.data))
+                K_test = 10
+                b_contig = KrylovKit.allocate_basis(KrylovKit.StridedBasisSpec(; chunk_cols = 0), v_env, K_test + 1)
+                @test sizeof(b_contig.data) == (K_test + 1) * v_bytes
+                KrylovKit.release_basis!(b_contig)
+                for cc in (1, 2)
+                    bc = KrylovKit.allocate_basis(KrylovKit.StridedBasisSpec(; chunk_cols = cc), v_env, K_test + 1)
+                    @test isempty(bc.chunks) && sizeof(bc.data) == 0
+                    for _ in 1:(K_test + 1)
+                        push!(bc, v_env)
+                    end
+                    @test maximum(sizeof, bc.chunks) <= cc * v_bytes
+                    U_small = Matrix(qr(randn(ComplexF64, K_test + 1, 4)).Q)
+                    KrylovKit.basistransform!(bc, U_small)
+                    @test sizeof(bc.buf) <= cc * v_bytes
+                    KrylovKit.release_basis!(bc)
+                end
             finally
                 MPSKit.Defaults.DEVICE_KRYLOV_BASIS_PREFERENCE[] = prev_dev_pref
             end

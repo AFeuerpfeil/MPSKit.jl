@@ -230,6 +230,29 @@ using Random
         end
         @test_throws ArgumentError MPSKit.Defaults.set_device_krylov_basis!(:bogus)
 
+        withenv("MPSKIT_STRIDED_BASIS_CHUNK_COLS" => nothing) do
+            prev_cc = MPSKit.Defaults.STRIDED_BASIS_CHUNK_COLS_PREFERENCE[]
+            MPSKit.Defaults.STRIDED_BASIS_CHUNK_COLS_PREFERENCE[] = nothing
+            try
+                @test MPSKit.Defaults.strided_basis_chunk_cols() == 1
+                withenv("MPSKIT_STRIDED_BASIS_CHUNK_COLS" => "0") do
+                    @test MPSKit.Defaults.strided_basis_chunk_cols() == 0
+                end
+                withenv("MPSKIT_STRIDED_BASIS_CHUNK_COLS" => "3") do
+                    @test MPSKit.Defaults.strided_basis_chunk_cols() == 3
+                end
+                withenv("MPSKIT_STRIDED_BASIS_CHUNK_COLS" => "-1") do
+                    @test_throws ArgumentError MPSKit.Defaults.strided_basis_chunk_cols()
+                end
+                withenv("MPSKIT_STRIDED_BASIS_CHUNK_COLS" => "abc") do
+                    @test_throws ArgumentError MPSKit.Defaults.strided_basis_chunk_cols()
+                end
+            finally
+                MPSKit.Defaults.STRIDED_BASIS_CHUNK_COLS_PREFERENCE[] = prev_cc
+            end
+        end
+        @test_throws ArgumentError MPSKit.Defaults.set_strided_basis_chunk_cols!(-1)
+
         # #4 regression: environments(...; basis = OrthonormalBasisSpec()) and
         # recalculate!(...; basis = OrthonormalBasisSpec()) must NOT be clobbered by
         # MPSKIT_KRYLOV_BASIS_STORAGE=1 (double resolve_environment_solver bug).

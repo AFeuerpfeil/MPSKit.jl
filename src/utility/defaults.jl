@@ -246,6 +246,7 @@ const KRYLOV_BASIS_POOL_SLOTS_PREFERENCE = Ref{Union{Nothing, Int}}(nothing)
 const KRYLOV_BASIS_HOST_FRACTION_PREFERENCE = Ref{Union{Nothing, Float64}}(nothing)
 const KRYLOV_BASIS_RAM_FRACTION_PREFERENCE = Ref{Union{Nothing, Float64}}(nothing)
 const DEVICE_KRYLOV_BASIS_PREFERENCE = Ref{Union{Nothing, String}}(nothing)
+const STRIDED_BASIS_CHUNK_COLS_PREFERENCE = Ref{Union{Nothing, Int}}(nothing)
 function cached_preference(cache::Ref{Union{Nothing, String}}, key::String, default::String)
     value = cache[]
     value === nothing || return value
@@ -648,6 +649,64 @@ function set_device_krylov_basis!(kind::Union{Symbol, AbstractString})
     @set_preferences!("device_krylov_basis" => k)
     DEVICE_KRYLOV_BASIS_PREFERENCE[] = k
     return Symbol(k)
+end
+
+const _DEFAULT_STRIDED_BASIS_CHUNK_COLS = 1
+
+function _parse_chunk_cols_setting(raw, source::AbstractString)::Int
+    val = if raw isa Integer && !(raw isa Bool)
+        Int(raw)
+    elseif raw isa AbstractString
+        s = strip(raw)
+        parsed = tryparse(Int, s)
+        parsed === nothing && throw(
+            ArgumentError("invalid $source value $(repr(raw)), expected an integer >= 0")
+        )
+        parsed
+    else
+        throw(ArgumentError("invalid $source value $(repr(raw)), expected an integer >= 0"))
+    end
+    val >= 0 || throw(ArgumentError("invalid $source value $val, expected an integer >= 0"))
+    return val
+end
+
+"""
+    strided_basis_chunk_cols() -> Int
+
+Column chunk width forwarded to `KrylovKit.StridedBasisSpec(; chunk_cols)` on device-backed
+states when `MPSKIT_DEVICE_KRYLOV_BASIS=strided` is enabled. Defaults to `1` (one column
+allocation per chunk, reused across restarts) so fragmented GPU pools do not need a single
+contiguous `(krylovdim + 1) * v` block. Set to `0` to restore the contiguous legacy layout.
+
+Controlled by the `MPSKIT_STRIDED_BASIS_CHUNK_COLS` environment variable (takes precedence;
+must be an integer `>= 0`) or the `"strided_basis_chunk_cols"` preference via
+[`set_strided_basis_chunk_cols!`](@ref).
+"""
+function strided_basis_chunk_cols()::Int
+    env = strip(get(ENV, "MPSKIT_STRIDED_BASIS_CHUNK_COLS", ""))
+    isempty(env) || return _parse_chunk_cols_setting(env, "`MPSKIT_STRIDED_BASIS_CHUNK_COLS`")
+    cached = STRIDED_BASIS_CHUNK_COLS_PREFERENCE[]
+    cached === nothing || return cached
+    raw = Preferences.load_preference(
+        @__MODULE__, "strided_basis_chunk_cols", _DEFAULT_STRIDED_BASIS_CHUNK_COLS
+    )
+    val = _parse_chunk_cols_setting(raw, "preference `strided_basis_chunk_cols`")
+    STRIDED_BASIS_CHUNK_COLS_PREFERENCE[] = val
+    return val
+end
+
+"""
+    set_strided_basis_chunk_cols!(chunk_cols::Integer) -> Int
+
+Set the default `chunk_cols` forwarded to `KrylovKit.StridedBasisSpec(; chunk_cols)` on
+device-backed states (`0` = contiguous legacy, `>= 1` = chunked columns), see
+[`strided_basis_chunk_cols`](@ref).
+"""
+function set_strided_basis_chunk_cols!(chunk_cols::Integer)::Int
+    val = _parse_chunk_cols_setting(chunk_cols, "strided_basis_chunk_cols")
+    @set_preferences!("strided_basis_chunk_cols" => val)
+    STRIDED_BASIS_CHUNK_COLS_PREFERENCE[] = val
+    return val
 end
 
 const graph_capture = Ref(false)

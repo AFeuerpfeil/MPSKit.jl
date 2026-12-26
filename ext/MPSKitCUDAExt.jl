@@ -18,7 +18,8 @@ const _MAK = MPSKit.MatrixAlgebraKit
 @inline MPSKit._propagate_operator_allocator(::TensorOperations.CUDAAllocator) = true
 @inline function MPSKit._device_default_basis_spec(::Type{<:CuArray})
     return MPSKit.Defaults.device_krylov_basis_kind() === :strided ?
-        KrylovKit.StridedBasisSpec() : KrylovKit.OrthonormalBasisSpec()
+        KrylovKit.StridedBasisSpec(; chunk_cols = MPSKit.Defaults.strided_basis_chunk_cols()) :
+        KrylovKit.OrthonormalBasisSpec()
 end
 
 # Unconditionally use `TensorOperations.CUDAAllocator{M, M, M}()` for CuArray storage across
