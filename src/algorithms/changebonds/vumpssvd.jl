@@ -131,7 +131,7 @@ function _vumpssvd_n(
                 _, nC2 = fixedpoint(Hc, state.C[loc + 1], :SR, alg.alg_eigsolve, allocator)
 
                 # svd ac2, get new AL1 and S, V ---> AC
-                AL1, S, V = svd_trunc!(nAC2; trunc = alg.trunc, alg = _resolve_svd_alg(alg.alg_svd, nAC2))
+                AL1, S, V = svd_trunc!(nAC2; trunc = alg.trunc, alg = _resolve_svd_alg(alg.alg_svd, nAC2, alg.trunc))
                 @plansor AC[-1 -2; -3] := S[-1; 1] * V[1; -3 -2]
 
                 # find AL2 from AC and C as in vumps paper

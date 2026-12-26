@@ -160,32 +160,35 @@ function dominant_eigsolve(
 end
 
 @inline function _vumps_gauge_tol_floor(g_global::Real, ::Type{T}) where {T <: Number}
-    Defaults.vumps_tol_schedule_mode() === :auto || return 0.0
+    prec_floor = real(T) === Float64 ? 0.0 : Defaults.default_tol_min(T)
+    Defaults.vumps_tol_schedule_mode() === :auto || return prec_floor
     g = Float64(g_global)
-    (isfinite(g) && g > 0) || return 0.0
+    (isfinite(g) && g > 0) || return prec_floor
     tol_min = Defaults.default_tol_min(T)
-    return clamp(1.0e-4 * g, tol_min, max(tol_min, 1.0e-6))
+    return max(prec_floor, clamp(1.0e-4 * g, tol_min, max(tol_min, 1.0e-6)))
 end
 
 @inline function _vumps_eigs_tol_floor(g_global::Real, ::Type{T}) where {T <: Number}
-    Defaults.vumps_tol_schedule_mode() === :auto || return 0.0
+    prec_floor = real(T) === Float64 ? 0.0 : Defaults.default_tol_min(T)
+    Defaults.vumps_tol_schedule_mode() === :auto || return prec_floor
     g = Float64(g_global)
-    (isfinite(g) && g > 0) || return 0.0
+    (isfinite(g) && g > 0) || return prec_floor
     # E5a showed aggressive loosening (eigs=1e-1) worsens the tail on frustrated YC4.
     # Keep exact legacy behavior once `g < 1e-2` (tail), and only avoid 3000× over-solving in
     # the very coarse transient (`g >= 1e-2`, floor = min(1e-2 * g, 1e-4) -> capped at 1e-4).
-    g >= 1.0e-2 || return 0.0
+    g >= 1.0e-2 || return prec_floor
     tol_min = Defaults.default_tol_min(T)
-    return clamp(1.0e-2 * g, tol_min, max(tol_min, 1.0e-4))
+    return max(prec_floor, clamp(1.0e-2 * g, tol_min, max(tol_min, 1.0e-4)))
 end
 
 @inline function _vumps_envs_tol_floor(g_global::Real, ::Type{T}) where {T <: Number}
-    Defaults.vumps_tol_schedule_mode() === :auto || return 0.0
+    prec_floor = real(T) === Float64 ? 0.0 : Defaults.default_tol_min(T)
+    Defaults.vumps_tol_schedule_mode() === :auto || return prec_floor
     g = Float64(g_global)
-    (isfinite(g) && g > 0) || return 0.0
-    g >= 1.0e-2 || return 0.0
+    (isfinite(g) && g > 0) || return prec_floor
+    g >= 1.0e-2 || return prec_floor
     tol_min = Defaults.default_tol_min(T)
-    return clamp(1.0e-2 * g, tol_min, max(tol_min, 1.0e-4))
+    return max(prec_floor, clamp(1.0e-2 * g, tol_min, max(tol_min, 1.0e-4)))
 end
 
 function _dominant_eigsolve(operator, mps, alg::VUMPS, envs; which, envs_fresh::Bool = false)
@@ -205,7 +208,10 @@ function _dominant_eigsolve_impl(operator, mps, alg::VUMPS, envs; which, envs_fr
     scratch = vumps_scratch(alg, mps, _env_scheduler(envs, mps, Defaults.scheduler[]))
     is_dev = _is_device_storage(TensorKit.storagetype(mps))
     if !issamespace(envs, mps, operator, mps)
-        alg_env0 = adapt_solver(alg.alg_environments; iter, g_global = one(real(scalartype(mps))))
+        alg_env0 = adapt_solver(
+            alg.alg_environments; iter, g_global = one(real(scalartype(mps))),
+            tol_floor = real(scalartype(mps)) === Float64 ? 0.0 : Defaults.default_tol_min(scalartype(mps)),
+        )
         _with_memlog(:vumps_env_init; iter, is_dev, v_bytes = Defaults.memlog_enabled() ? _memlog_v_bytes(envs, mps) : Int64(0)) do
             recalculate!(
                 envs, mps, operator, mps, alg_env0;
@@ -226,7 +232,10 @@ function _dominant_eigsolve_impl(operator, mps, alg::VUMPS, envs; which, envs_fr
         # Skip the redundant initial `recalculate!` when `VUMPS` just built `envs` internally
         # (unless `MPSKIT_VUMPS_TOL_SCHEDULE=legacy` is explicitly requested).
         if !(envs_fresh && Defaults.vumps_tol_schedule_mode() === :auto)
-            alg_environments = adapt_solver(alg.alg_environments; iter, g_global = ϵ)
+            alg_environments = adapt_solver(
+                alg.alg_environments; iter, g_global = ϵ,
+                tol_floor = real(scalartype(mps)) === Float64 ? 0.0 : Defaults.default_tol_min(scalartype(mps)),
+            )
             _with_memlog(:vumps_env_init; iter, is_dev, v_bytes = Defaults.memlog_enabled() ? _memlog_v_bytes(envs, mps) : Int64(0)) do
                 recalculate!(
                     envs, mps, operator, mps, alg_environments;
@@ -323,7 +332,8 @@ function Base.iterate(it::IterativeSolver{<:VUMPS}, state::VUMPSState)
     # rebuild environments if finalize released or mismatched them (e.g. `envs_policy = :none`)
     if !issamespace(envs, mps, operator, mps)
         alg_env_fin = adapt_solver(
-            it.alg_environments; iter, g_global = one(real(scalartype(mps)))
+            it.alg_environments; iter, g_global = one(real(scalartype(mps))),
+            tol_floor = real(scalartype(mps)) === Float64 ? 0.0 : Defaults.default_tol_min(scalartype(mps)),
         )
         is_dev = _is_device_storage(TensorKit.storagetype(mps))
         envs = @timeit timeroutput "envs (finalize rebuild)" _with_memlog(

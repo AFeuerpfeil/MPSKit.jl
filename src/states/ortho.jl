@@ -256,6 +256,7 @@ function uniform_leftorth!(
         backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator()
     )
     C[end] = normalize!(C₀)
+    tol = _clamp_tolgauge(alg.tol, scalartype(C₀))
     return with_verbosity(; alg.verbosity) do
         # initialize algorithm and temporary variables
         log = IterLog(alg)
@@ -268,7 +269,7 @@ function uniform_leftorth!(
         # iteratively solve
         for (AL, C) in it
             iter, ϵ = it.iter, it.ϵ
-            if ϵ <= it.tol
+            if ϵ <= tol
                 @log_convergence logfinish!(log, iter, ϵ)
                 return AL, C
             elseif iter > it.maxiter
@@ -298,7 +299,10 @@ end
 function gauge_eigsolve_step!(it::IterativeSolver{LeftCanonical}, state)
     (; AL, C, A, iter, ϵ, backend, allocator) = state
     if iter ≥ it.eig_miniter
-        alg_eigsolve = adapt_solver(it.alg_eigsolve; iter = 1, g_global = ϵ^2)
+        alg_eigsolve = adapt_solver(
+            it.alg_eigsolve; iter = 1, g_global = ϵ^2,
+            tol_floor = _clamp_tolgauge(0.0, scalartype(C[end])),
+        )
         _, vec = fixedpoint(
             flip(TransferMatrix(A, AL; backend, allocator)), C[end], :LM, alg_eigsolve
         )
@@ -325,6 +329,7 @@ function uniform_rightorth!(
         backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator()
     )
     C[end] = normalize!(C₀)
+    tol = _clamp_tolgauge(alg.tol, scalartype(C₀))
     return with_verbosity(; alg.verbosity) do
         # initialize algorithm and temporary variables
         log = IterLog(alg)
@@ -336,7 +341,7 @@ function uniform_rightorth!(
         # iteratively solve
         for (AR, C) in it
             iter, ϵ = it.iter, it.ϵ
-            if ϵ <= it.tol
+            if ϵ <= tol
                 @log_convergence logfinish!(log, iter, ϵ)
                 return AR, C
             elseif iter > it.maxiter
@@ -363,7 +368,10 @@ end
 function gauge_eigsolve_step!(it::IterativeSolver{RightCanonical}, state)
     (; AR, C, A, iter, ϵ, backend, allocator) = state
     if iter ≥ it.eig_miniter
-        alg_eigsolve = adapt_solver(it.alg_eigsolve; iter = 1, g_global = ϵ^2)
+        alg_eigsolve = adapt_solver(
+            it.alg_eigsolve; iter = 1, g_global = ϵ^2,
+            tol_floor = _clamp_tolgauge(0.0, scalartype(C[end])),
+        )
         _, vec = fixedpoint(
             TransferMatrix(A, AR; backend, allocator), C[end], :LM, alg_eigsolve
         )

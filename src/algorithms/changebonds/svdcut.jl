@@ -34,7 +34,7 @@ function changebonds(ψ::AbstractFiniteMPS, alg::SvdCut; kwargs...)
 end
 function changebonds!(ψ::AbstractFiniteMPS, alg::SvdCut; normalize::Bool = true)
     for i in (length(ψ) - 1):-1:1
-        U, S, Vᴴ = svd_trunc(ψ.C[i]; trunc = alg.trunc, alg = _resolve_svd_alg(alg.alg_svd, ψ.C[i]))
+        U, S, Vᴴ = svd_trunc(ψ.C[i]; trunc = alg.trunc, alg = _resolve_svd_alg(alg.alg_svd, ψ.C[i], alg.trunc))
         AL′ = ψ.AL[i] * U
         ψ.AC[i] = (AL′, S)
         AR′ = _transpose_front(Vᴴ * _transpose_tail(ψ.AR[i + 1]))
@@ -80,7 +80,7 @@ function changebonds!(mpo::FiniteMPO, alg::SvdCut)
     # truncate right to left, splitting the carry norm evenly across each bond
     O = transpose(mpo[N], ((1,), (3, 4, 2)))
     for i in (N - 1):-1:1
-        U, S, Vᴴ = svd_trunc!(O; trunc = alg.trunc, alg = _resolve_svd_alg(alg.alg_svd, O))
+        U, S, Vᴴ = svd_trunc!(O; trunc = alg.trunc, alg = _resolve_svd_alg(alg.alg_svd, O, alg.trunc))
         n = sqrt(norm(S))
         _warn_empty_bond(i, space(S, 1), n)
         n <= sqrt(eps(real(one(n)))) && (n = one(n))
@@ -140,7 +140,7 @@ function changebonds(ψ::InfiniteMPS, alg::SvdCut)
             new_right = nothing
             prod_right = nothing
             try
-                U, S_new, Vᴴ = svd_trunc(ψ.C[i]; trunc = alg.trunc, alg = _resolve_svd_alg(alg.alg_svd, ψ.C[i]))
+                U, S_new, Vᴴ = svd_trunc(ψ.C[i]; trunc = alg.trunc, alg = _resolve_svd_alg(alg.alg_svd, ψ.C[i], alg.trunc))
                 old_ncr = ncr
                 was_owned = owns_ncr
                 ncr = S_new

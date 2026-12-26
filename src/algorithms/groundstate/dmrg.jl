@@ -161,7 +161,7 @@ function local_update!(
     end
 
     # 2. local update
-    tol_floor = Float64(10 * eps(real(scalartype(ψ))))
+    tol_floor = real(scalartype(ψ)) === Float64 ? Float64(10 * eps(Float64)) : Float64(100 * eps(real(scalartype(ψ))))
     alg_eigsolve = adapt_solver(
         alg.alg_eigsolve; decay_rate, g_local = ϵ_local, g_global = ϵ_global,
         eps_trunc = ϵ_trunc, tol_floor
@@ -324,7 +324,7 @@ function local_update!(
     end
 
     # 1. local two-site update
-    tol_floor = Float64(10 * eps(real(scalartype(ψ))))
+    tol_floor = real(scalartype(ψ)) === Float64 ? Float64(10 * eps(Float64)) : Float64(100 * eps(real(scalartype(ψ))))
     alg_eigsolve = adapt_solver(
         alg.alg_eigsolve; decay_rate, g_local = ϵ_local, g_global = ϵ_global,
         eps_trunc = ϵ_trunc, tol_floor

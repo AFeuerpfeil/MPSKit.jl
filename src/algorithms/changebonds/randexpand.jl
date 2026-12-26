@@ -162,7 +162,7 @@ function changebond!(
         nrm = norm(g2)
         # nothing to expand here; normalizing a zero g2 would NaN the SVD
         nrm ≤ eps(real(scalartype(g2)))^(3 / 4) && return ψ
-        U, S, Vᴴ = svd_trunc!(scale!(g2, inv(nrm)); trunc = alg.trunc, alg = _resolve_svd_alg(alg.alg_svd, g2))
+        U, S, Vᴴ = svd_trunc!(scale!(g2, inv(nrm)); trunc = alg.trunc, alg = _resolve_svd_alg(alg.alg_svd, g2, alg.trunc))
 
         # optimal vectors at site+1, zero weight at site
         ar_re = Vᴴ * NR
@@ -221,7 +221,7 @@ function changebond!(
         g2 = tmp * adjoint(NR)
         nrm = norm(g2)
         nrm ≤ eps(real(scalartype(g2)))^(3 / 4) && return ψ
-        U, S, Vᴴ = svd_trunc!(scale!(g2, inv(nrm)); trunc = alg.trunc, alg = _resolve_svd_alg(alg.alg_svd, g2))
+        U, S, Vᴴ = svd_trunc!(scale!(g2, inv(nrm)); trunc = alg.trunc, alg = _resolve_svd_alg(alg.alg_svd, g2, alg.trunc))
 
         # optimal vectors at site-1, zero weight at site
         Q = NL * U

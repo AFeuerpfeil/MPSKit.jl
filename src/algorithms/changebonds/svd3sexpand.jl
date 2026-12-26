@@ -130,7 +130,7 @@ function _select_directions(B, alg::SVD3SExpand, side::Symbol)
     nrm = norm(B)
     nrm <= eps(real(scalartype(B)))^(3 / 4) && return nothing
     trunc = truncrank(alg.add_rank) & trunctol(; atol = alg.svd_atol, rtol = alg.svd_rtol)
-    U, S, Vᴴ, _ = svd_trunc!(B; trunc, alg = _resolve_svd_alg(alg.alg_svd, B))
+    U, S, Vᴴ, _ = svd_trunc!(B; trunc, alg = _resolve_svd_alg(alg.alg_svd, B, trunc))
     Q = side === :left ? U : Vᴴ
     other = side === :left ? Vᴴ : U
     _free_temps_gpu!((other, S), (Q,))

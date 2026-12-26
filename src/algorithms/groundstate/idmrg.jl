@@ -331,7 +331,7 @@ function _localupdate_sweep_idmrg2!(
             return res
         end
         @timeit timeroutput "svd_trunc" begin
-            al, c, ar, ϵ_truncs[pos] = svd_trunc!(ac2′; trunc = alg_trunc, alg = _resolve_svd_alg(alg_svd, ac2′))
+            al, c, ar, ϵ_truncs[pos] = svd_trunc!(ac2′; trunc = alg_trunc, alg = _resolve_svd_alg(alg_svd, ac2′, alg_trunc))
             normalize!(c)
 
             ψ.AL[pos] = al
@@ -355,7 +355,7 @@ function _localupdate_sweep_idmrg2!(
         return res
     end
     @timeit timeroutput "svd_trunc" begin
-        al, c, ar, ϵ_truncs[end] = svd_trunc!(ac2′; trunc = alg_trunc, alg = _resolve_svd_alg(alg_svd, ac2′))
+        al, c, ar, ϵ_truncs[end] = svd_trunc!(ac2′; trunc = alg_trunc, alg = _resolve_svd_alg(alg_svd, ac2′, alg_trunc))
         normalize!(c)
 
         ψ.AL[end] = al
@@ -384,7 +384,7 @@ function _localupdate_sweep_idmrg2!(
             return res
         end
         @timeit timeroutput "svd_trunc" begin
-            al, c, ar, ϵ_truncs[pos] = svd_trunc!(ac2′; trunc = alg_trunc, alg = _resolve_svd_alg(alg_svd, ac2′))
+            al, c, ar, ϵ_truncs[pos] = svd_trunc!(ac2′; trunc = alg_trunc, alg = _resolve_svd_alg(alg_svd, ac2′, alg_trunc))
             normalize!(c)
 
             ψ.AL[pos] = al
@@ -409,7 +409,7 @@ function _localupdate_sweep_idmrg2!(
         return E_res, res
     end
     @timeit timeroutput "svd_trunc" begin
-        al, c, ar, ϵ_truncs[end] = svd_trunc!(ac2′; trunc = alg_trunc, alg = _resolve_svd_alg(alg_svd, ac2′))
+        al, c, ar, ϵ_truncs[end] = svd_trunc!(ac2′; trunc = alg_trunc, alg = _resolve_svd_alg(alg_svd, ac2′, alg_trunc))
         normalize!(c)
 
         ψ.AL[end] = al

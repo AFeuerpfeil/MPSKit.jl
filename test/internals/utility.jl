@@ -10,12 +10,14 @@ using MPSKit
 using MPSKit: mul_front, mul_front!, mul_tail, mul_tail!, _is_contiguous_2to1
 using MPSKit: Defaults, DynamicTol, AdaptiveKrylov, adapt_solver
 using MPSKit: DefaultBackend, DefaultAllocator, BufferAllocator, ManualAllocator
-using MPSKit: _precision_integrator, _precision_tolgauge
+using MPSKit: _precision_integrator, _precision_tolgauge, _clamp_tolgauge,
+    _trunc_min_tol, _resolve_svd_alg, _resolve_svd_alg_for_trunc, _resolve_exact_svd_alg
 using MPSKit: left_gauge, right_gauge, left_gauge!, right_gauge!, gauge!
 using MPSKit: PrecomputedDerivative, PrecomputedCDerivative, PrecomputedACDerivative,
     PrecomputedAC2Derivative, precomputed_type, prepared_operator_type, fuse_legs,
     apply_into_scratch, graph_captured_operator, release!, in_scratch
-using MatrixAlgebraKit: TruncatedAlgorithm, truncrank
+using MatrixAlgebraKit: TruncatedAlgorithm, truncrank, trunctol, truncerror, notrunc,
+    truncmultiplets, truncfilter, DefaultAlgorithm, Jacobi
 using TensorKit
 using BlockTensorKit: BlockTensorMap, SumSpace, nonzero_values
 using VectorInterface: One, Zero, scale!
@@ -224,8 +226,8 @@ end
 end
 
 @testset "precision-aware Float32 defaults & adapt_solver floor" begin
-    f32_tol = Float64(eps(Float32)^(3 / 4))
-    f32_floor = Float64(10 * eps(Float32))
+    f32_tol = max(Float64(eps(Float32)^(3 / 4)), Float64(100 * eps(Float32)))
+    f32_floor = Float64(100 * eps(Float32))
 
     @test Defaults.default_tol() == 1.0e-10
     @test Defaults.default_tol(Float64) == 1.0e-10
@@ -280,13 +282,15 @@ end
     dt_f64 = Defaults.alg_eigsolve()
     @test adapt_solver(dt_f64; g_global = 0.0).tol == 1.0e-14
     @test adapt_solver(dt_f64; g_global = 0.0, tol_floor = f32_floor).tol ≈ f32_floor
-    @test adapt_solver(DynamicTol(base; tol_min = 1.0e-5); g_global = 0.0, tol_floor = f32_floor).tol == 1.0e-5
+    @test adapt_solver(DynamicTol(base; tol_min = 1.0e-5); g_global = 0.0, tol_floor = f32_floor).tol ≈ f32_floor
+    @test adapt_solver(DynamicTol(base; tol_min = 1.0e-4); g_global = 0.0, tol_floor = f32_floor).tol == 1.0e-4
 
     ak_f64 = AdaptiveKrylov()
     @test adapt_solver(ak_f64; g_global = 0.0).tol == 1.0e-12
     @test adapt_solver(ak_f64; g_global = 0.0, tol_floor = f32_floor).tol ≈ f32_floor
     @test adapt_solver(ak_f64; decay_rate = 0.5, g_local = 0.0, g_global = 0.0, tol_floor = f32_floor).tol ≈ f32_floor
-    @test adapt_solver(AdaptiveKrylov(; tol_min = 1.0e-5); g_global = 0.0, tol_floor = f32_floor).tol == 1.0e-5
+    @test adapt_solver(AdaptiveKrylov(; tol_min = 1.0e-5); g_global = 0.0, tol_floor = f32_floor).tol ≈ f32_floor
+    @test adapt_solver(AdaptiveKrylov(; tol_min = 1.0e-4); g_global = 0.0, tol_floor = f32_floor).tol == 1.0e-4
 
     # TDVP/TDVP2 precision guards leave Float64 and explicit integrators untouched
     ψ64 = FiniteMPS(randn, ComplexF64, 4, ℂ^2, ℂ^4)
@@ -303,6 +307,77 @@ end
     @test _precision_tolgauge(Defaults.tolgauge, ψ64) == 1.0e-13
     @test _precision_tolgauge(Defaults.tolgauge, ψ32) ≈ f32_floor
     @test _precision_tolgauge(1.0e-4, ψ32) == 1.0e-4
+
+    # _clamp_tolgauge / _clamp_mpo_tolgauge: F64 bit-identical, F32 clamped to 100*eps / 300*eps
+    f32_clamp = Float64(100 * eps(Float32))
+    f32_mpo_clamp = Float64(300 * eps(Float32))
+    @test _clamp_tolgauge(Defaults.tolgauge, Float64) === Defaults.tolgauge
+    @test _clamp_tolgauge(Defaults.tolgauge, ComplexF64) === Defaults.tolgauge
+    @test _clamp_tolgauge(1.0e-15, Float64) === 1.0e-15
+    @test _clamp_tolgauge(Defaults.tolgauge, Float32) ≈ f32_clamp
+    @test _clamp_tolgauge(Defaults.tolgauge, ComplexF32) ≈ f32_clamp
+    @test _clamp_tolgauge(1.0e-3, Float32) == 1.0e-3
+    @test _clamp_tolgauge(1.0e-3, ComplexF32) == 1.0e-3
+    @test MPSKit._clamp_mpo_tolgauge(Defaults.tolgauge, Float64) === Defaults.tolgauge
+    @test MPSKit._clamp_mpo_tolgauge(Defaults.tolgauge, ComplexF32) ≈ f32_mpo_clamp
+    @test MPSKit._clamp_mpo_tolgauge(1.0e-3, ComplexF32) == 1.0e-3
+
+    # exact_svd_tol defaults & MPSKIT_EXACT_SVD_TOL env knob
+    withenv("MPSKIT_EXACT_SVD_TOL" => nothing) do
+        @test Defaults.exact_svd_tol(Float64) == 1.0e-10
+        @test Defaults.exact_svd_tol(ComplexF64) == 1.0e-10
+        @test Defaults.exact_svd_tol(Float32) == 1.0e-5
+        @test Defaults.exact_svd_tol(ComplexF32) == 1.0e-5
+    end
+    withenv("MPSKIT_EXACT_SVD_TOL" => "0") do
+        @test Defaults.exact_svd_tol(Float64) == 0.0
+        @test Defaults.exact_svd_tol(Float32) == 0.0
+    end
+    withenv("MPSKIT_EXACT_SVD_TOL" => "1e-8") do
+        @test Defaults.exact_svd_tol(Float64) == 1.0e-8
+        @test Defaults.exact_svd_tol(Float32) == 1.0e-8
+    end
+
+    # _trunc_min_tol detection across MAK & TensorKit truncation strategies
+    @test _trunc_min_tol(notrunc()) == Inf
+    @test _trunc_min_tol(truncrank(16)) == Inf
+    @test _trunc_min_tol(truncfilter(>(0))) == Inf
+    @test _trunc_min_tol(truncspace(ℂ^4)) == Inf
+    @test _trunc_min_tol(trunctol(; atol = 1.0e-12)) == 1.0e-12
+    @test _trunc_min_tol(trunctol(; rtol = 1.0e-11)) == 1.0e-11
+    @test _trunc_min_tol(trunctol(; atol = 1.0e-8, rtol = 1.0e-13)) == 1.0e-13
+    @test _trunc_min_tol(trunctol()) == Inf
+    @test _trunc_min_tol(truncerror(; atol = 1.0e-12)) == 1.0e-12
+    @test _trunc_min_tol(truncerror(; rtol = 1.0e-11)) == 1.0e-11
+    @test _trunc_min_tol(truncrank(32) & trunctol(; atol = 1.0e-12)) == 1.0e-12
+    @test _trunc_min_tol(truncrank(32) & truncerror(; rtol = 1.0e-11)) == 1.0e-11
+    @test _trunc_min_tol(truncrank(32) & truncspace(ℂ^8)) == Inf
+    @test _trunc_min_tol(truncrank(32) | trunctol(; rtol = 1.0e-12)) == 1.0e-12
+    @test _trunc_min_tol(truncmultiplets(trunctol(; atol = 1.0e-12))) == 1.0e-12
+    @test _trunc_min_tol(truncmultiplets(truncrank(8))) == Inf
+
+    # Check that F32 vumps floors stay >= default_tol_min(Float32) even in :legacy mode
+    old_sched = Defaults.vumps_tol_schedule[]
+    try
+        Defaults.set_vumps_tol_schedule!(:legacy)
+        @test MPSKit._vumps_gauge_tol_floor(1.0e-1, ComplexF64) == 0.0
+        @test MPSKit._vumps_eigs_tol_floor(1.0e-1, ComplexF64) == 0.0
+        @test MPSKit._vumps_envs_tol_floor(1.0e-1, ComplexF64) == 0.0
+        @test MPSKit._vumps_gauge_tol_floor(1.0e-1, ComplexF32) ≈ f32_floor
+        @test MPSKit._vumps_eigs_tol_floor(1.0e-1, ComplexF32) ≈ f32_floor
+        @test MPSKit._vumps_envs_tol_floor(1.0e-1, ComplexF32) ≈ f32_floor
+    finally
+        Defaults.vumps_tol_schedule[] = old_sched
+    end
+
+    # CPU resolvers stay bit-identical to input algorithm
+    t_cpu = TensorMap(randn(ComplexF64, 4, 4), ℂ^4 ← ℂ^4)
+    @test _resolve_svd_alg(DefaultAlgorithm(), t_cpu, trunctol(; atol = 1.0e-12)) === DefaultAlgorithm()
+    @test _resolve_svd_alg_for_trunc(DefaultAlgorithm(), t_cpu, trunctol(; atol = 1.0e-12)) === DefaultAlgorithm()
+    @test _resolve_svd_alg(Jacobi(), t_cpu, trunctol(; atol = 1.0e-12)) === Jacobi()
+    talg = TruncatedAlgorithm(DefaultAlgorithm(), trunctol(; atol = 1.0e-12))
+    @test _resolve_svd_alg(talg, t_cpu) === talg
+    @test _resolve_svd_alg(talg, t_cpu, trunctol(; atol = 1.0e-12)) === talg
 end
 
 @testset "in-place left_gauge/right_gauge with destroy" begin

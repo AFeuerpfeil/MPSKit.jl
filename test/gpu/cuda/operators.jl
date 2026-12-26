@@ -319,3 +319,88 @@ end
     @test TensorKit.storagetype(H_onsite_c) == CuVec
     @test dim(right_virtualspace(H_onsite_c[1])) == 2
 end
+
+@testset "CuInfiniteMPS SvdCut tight-tol rank-deficient parity" begin
+    CuVec = CuVector{ComplexF64, CUDA.DeviceMemory}
+    P = ℂ^2
+    D = 64
+    r_true = 16
+    rng = MersenneTwister(1234)
+    # Build a rank-deficient bond tensor (rank 16 inside 64×64) embedded into an InfiniteMPS
+    U0 = Matrix(qr(randn(rng, ComplexF64, D, r_true)).Q)
+    V0 = Matrix(qr(randn(rng, ComplexF64, D, r_true)).Q)
+    s_vals = exp.(range(0.0, -4.0; length = r_true))
+    M = U0 * Diagonal(s_vals) * V0'
+    M ./= norm(M)
+    A = TensorMap(randn(rng, ComplexF64, D * 2, D), ℂ^D ⊗ P ← ℂ^D)
+    AL_raw, _ = left_orth(A)
+    C_raw = TensorMap(M, ℂ^D ← ℂ^D)
+    ψ_cpu = InfiniteMPS([AL_raw], C_raw)
+    ψ_cpu_rd = InfiniteMPS(
+        PeriodicVector([copy(ψ_cpu.AL[1])]),
+        PeriodicVector([copy(ψ_cpu.AR[1])]),
+        PeriodicVector([copy(C_raw)]),
+        PeriodicVector([ψ_cpu.AL[1] * C_raw]),
+    )
+    ψ_gpu_rd = adapt(CuVec, ψ_cpu_rd)
+    alg = SvdCut(; trunc = trunctol(; atol = 1.0e-12))
+    @test MPSKit._trunc_needs_exact_svd(alg.trunc, ψ_gpu_rd.C[1])
+    @test !MPSKit._trunc_needs_exact_svd(truncrank(r_true), ψ_gpu_rd.C[1])
+    @test !(MPSKit._resolve_svd_alg(DefaultAlgorithm(), ψ_gpu_rd.C[1], alg.trunc) === DefaultAlgorithm())
+    @test MPSKit._resolve_svd_alg(DefaultAlgorithm(), ψ_cpu_rd.C[1], alg.trunc) === DefaultAlgorithm()
+
+    # Large rank-deficient block (n=640, rank=200) hits cuSOLVER QRIteration path (not Tier-1 CPU)
+    n_lg, r_lg = 640, 200
+    U_lg = Matrix(qr(randn(rng, ComplexF64, n_lg, r_lg)).Q)
+    V_lg = Matrix(qr(randn(rng, ComplexF64, n_lg, r_lg)).Q)
+    s_lg = exp.(range(0.0, -6.0; length = r_lg))
+    M_lg = U_lg * Diagonal(s_lg) * V_lg'
+    M_lg ./= norm(M_lg)
+    T_cpu_lg = TensorMap(M_lg, ℂ^n_lg ← ℂ^n_lg)
+    T_gpu_lg = adapt(CuVec, T_cpu_lg)
+    tr_tight = trunctol(; rtol = 1.0e-13)
+    alg_lg_cpu = MPSKit._resolve_svd_alg(DefaultAlgorithm(), T_cpu_lg, tr_tight)
+    alg_lg_gpu = MPSKit._resolve_svd_alg(DefaultAlgorithm(), T_gpu_lg, tr_tight)
+    @test alg_lg_cpu === DefaultAlgorithm()
+    @test alg_lg_gpu isa MatrixAlgebraKit.QRIteration
+    _, S_lg_cpu, _ = svd_trunc(T_cpu_lg; trunc = tr_tight, alg = alg_lg_cpu)
+    _, S_lg_gpu, _ = svd_trunc(T_gpu_lg; trunc = tr_tight, alg = alg_lg_gpu)
+    @test dim(space(S_lg_gpu, 1)) == dim(space(S_lg_cpu, 1)) == r_lg
+
+    # Check MPSKIT_EXACT_SVD_TOL=0 disables automatic exact routing
+    withenv("MPSKIT_EXACT_SVD_TOL" => "0") do
+        @test !MPSKit._trunc_needs_exact_svd(tr_tight, T_gpu_lg)
+        @test MPSKit._resolve_svd_alg(DefaultAlgorithm(), T_gpu_lg, tr_tight) isa MPSKit.TieredGPUSVD
+    end
+
+    # Loose tolerance / pure truncrank / notrunc keep fast TieredGPUSVD
+    @test MPSKit._resolve_svd_alg(DefaultAlgorithm(), T_gpu_lg, trunctol(; rtol = 1.0e-6)) isa MPSKit.TieredGPUSVD
+    @test MPSKit._resolve_svd_alg(DefaultAlgorithm(), T_gpu_lg, truncrank(r_lg)) isa MPSKit.TieredGPUSVD
+    @test MPSKit._resolve_svd_alg(DefaultAlgorithm(), T_gpu_lg, notrunc()) isa MPSKit.TieredGPUSVD
+    @test MPSKit._resolve_svd_alg(DefaultAlgorithm(), T_gpu_lg, truncrank(r_lg) & trunctol(; rtol = 1.0e-12)) isa MatrixAlgebraKit.QRIteration
+    @test MPSKit._resolve_svd_alg(DefaultAlgorithm(), T_gpu_lg, truncerror(; atol = 1.0e-12)) isa MatrixAlgebraKit.QRIteration
+
+    ψc_cpu = changebonds(ψ_cpu_rd, alg)
+    ψc_gpu = changebonds(ψ_gpu_rd, alg)
+    @test TensorKit.storagetype(ψc_gpu) == CuVec
+    @test dim(right_virtualspace(ψc_gpu, 1)) == dim(right_virtualspace(ψc_cpu, 1)) == r_true
+
+    # Also test Float32 scaling (default threshold 1e-5)
+    T_gpu_f32 = adapt(CuVector{ComplexF32, CUDA.DeviceMemory}, TensorMap(ComplexF32.(M_lg), ℂ^n_lg ← ℂ^n_lg))
+    @test MPSKit._resolve_svd_alg(DefaultAlgorithm(), T_gpu_f32, trunctol(; rtol = 1.0e-6)) isa MatrixAlgebraKit.QRIteration
+    @test MPSKit._resolve_svd_alg(DefaultAlgorithm(), T_gpu_f32, trunctol(; rtol = 1.0e-3)) isa MPSKit.TieredGPUSVD
+end
+
+@testset "CuInfiniteMPS ComplexF32 χ=512 default canonicalization converges" begin
+    CuVec = CuVector{ComplexF32, CUDA.DeviceMemory}
+    P = U1Space(-1 // 2 => 1, 1 // 2 => 1)
+    V_odd = U1Space(-3 // 2 => 64, -1 // 2 => 192, 1 // 2 => 192, 3 // 2 => 64)
+    V_even = U1Space(-2 => 32, -1 => 128, 0 => 192, 1 => 128, 2 => 32)
+    rng = MersenneTwister(7)
+    A1 = adapt(CuVec, randn(rng, ComplexF32, V_even ⊗ P ← V_odd))
+    A2 = adapt(CuVec, randn(rng, ComplexF32, V_odd ⊗ P ← V_even))
+    # Default tol=Defaults.tolgauge (1e-13) must be clamped to 100*eps(Float32) ≈ 1.19e-5
+    ψ = InfiniteMPS([A1, A2]; verbosity = 0)
+    @test TensorKit.storagetype(ψ) == CuVec
+    @test norm(ψ.C[1]) ≈ 1.0f0 atol = 1.0f-3
+end

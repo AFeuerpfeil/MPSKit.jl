@@ -81,10 +81,25 @@ end
 # Infinite MPOHamiltonians
 # ------------------------
 
+function _clamp_tolgauge(tol::Real, ::Type{T}) where {T <: Number}
+    R = real(T)
+    R === Float64 && return tol
+    return max(tol, oftype(float(tol), 100 * eps(R)))
+end
+
+function _clamp_mpo_tolgauge(tol::Real, ::Type{T}) where {T <: Number}
+    R = real(T)
+    R === Float64 && return tol
+    # Jordan MPO canonicalization accumulates `O(√dim)` rounding in `R'*R - I`;
+    # 300*eps(Float32) ≈ 3.6e-5 avoids maxiter=200 stalls at D≥362 while preserving F32 accuracy.
+    return max(tol, oftype(float(tol), 300 * eps(R)))
+end
+
 function left_canonicalize!(
         H::InfiniteMPOHamiltonian;
         tol::Real = Defaults.tolgauge, maxiter::Int = Defaults.maxiter, verbosity::Int = VERBOSE_WARN
     )
+    tol = _clamp_mpo_tolgauge(tol, scalartype(H))
     alg_trunc = MatrixAlgebraKit.TruncatedAlgorithm(Defaults.alg_svd(), trunctol(; rtol = tol))
     alg = MatrixAlgebraKit.LeftOrthViaSVD(alg_trunc)
     Ls = PeriodicVector(Vector{Any}(nothing, length(H)))
@@ -116,6 +131,7 @@ function right_canonicalize!(
         H::InfiniteMPOHamiltonian;
         tol::Real = Defaults.tolgauge, maxiter::Int = Defaults.maxiter, verbosity::Int = VERBOSE_WARN
     )
+    tol = _clamp_mpo_tolgauge(tol, scalartype(H))
     alg_trunc = MatrixAlgebraKit.TruncatedAlgorithm(Defaults.alg_svd(), trunctol(; rtol = tol))
     alg = MatrixAlgebraKit.RightOrthViaSVD(alg_trunc)
     Ls = PeriodicVector(Vector{Any}(nothing, length(H)))

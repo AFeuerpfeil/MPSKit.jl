@@ -38,28 +38,31 @@ const device_krylovdim = 10
     default_tol(T = Defaults.eltype) -> Float64
 
 Precision-aware default solver tolerance: `1e-10` for `Float64`/`ComplexF64`, and
-`Float64(eps(real(T))^(3/4))` for other scalar types (e.g. `~6.4e-6` for `Float32`).
+`max(Float64(eps(real(T))^(3/4)), Float64(100 * eps(real(T))))` for other scalar types
+(e.g. `~1.19e-5` for `Float32`, ensuring `default_tol(T) >= default_tol_min(T)`).
 """
 default_tol(::Type{T} = eltype) where {T <: Number} =
-    real(T) === Float64 ? tol : Float64(eps(real(T))^(3 / 4))
+    real(T) === Float64 ? tol : max(Float64(eps(real(T))^(3 / 4)), Float64(100 * eps(real(T))))
 
 """
     default_tol_min(T = Defaults.eltype) -> Float64
 
 Precision-aware minimum dynamic tolerance: `1e-14` for `Float64`/`ComplexF64`, and
-`Float64(10 * eps(real(T)))` for other scalar types (e.g. `~1.19e-6` for `Float32`).
+`Float64(100 * eps(real(T)))` for other scalar types (e.g. `~1.19e-5` for `Float32`,
+reachable at large `χ` / GPU reductions).
 """
 default_tol_min(::Type{T} = eltype) where {T <: Number} =
-    real(T) === Float64 ? tol_min : Float64(10 * eps(real(T)))
+    real(T) === Float64 ? tol_min : Float64(100 * eps(real(T)))
 
 """
     default_tolgauge(T = Defaults.eltype) -> Float64
 
 Precision-aware default gauge tolerance: `1e-13` for `Float64`/`ComplexF64`, and
-`Float64(10 * eps(real(T)))` for other scalar types (e.g. `~1.19e-6` for `Float32`).
+`Float64(100 * eps(real(T)))` for other scalar types (e.g. `~1.19e-5` for `Float32`,
+reachable at large `χ` / GPU reductions).
 """
 default_tolgauge(::Type{T} = eltype) where {T <: Number} =
-    real(T) === Float64 ? tolgauge : Float64(10 * eps(real(T)))
+    real(T) === Float64 ? tolgauge : Float64(100 * eps(real(T)))
 
 _finalize(iter, state, opp, envs) = (state, envs)
 
@@ -1572,6 +1575,40 @@ function _parse_memlog_env(raw::AbstractString)::Union{Bool, String}
 end
 
 @noinline _memlog_enabled_slow(raw::AbstractString)::Bool = _parse_memlog_env(raw) !== false
+
+const exact_svd_tol_f64 = 1.0e-10
+const exact_svd_tol_f32 = 1.0e-5
+
+"""
+    exact_svd_tol(T = Float64) -> Float64
+
+Tolerance threshold below which GPU SVD resolution automatically switches from the fast tiered
+solver (`TieredGPUSVD`) to the machine-precision exact solver (`_default_gpu_exact_svd_alg`:
+Tier-1 CPU LAPACK for small blocks, cuSOLVER `QRIteration()` for large blocks).
+
+- Default: `1e-10` for `Float64`/`ComplexF64`, `1e-5` for `Float32`/`ComplexF32` (and
+  `max(1e-10, 100 * eps(real(T)))` for other real precisions).
+- Controlled by `ENV["MPSKIT_EXACT_SVD_TOL"]` (parsed as a non-negative finite `Float64`;
+  `0` disables automatic exact routing).
+"""
+function exact_svd_tol(::Type{T} = Float64)::Float64 where {T <: Number}
+    raw = strip(get(ENV, "MPSKIT_EXACT_SVD_TOL", ""))
+    if !isempty(raw)
+        val = tryparse(Float64, raw)
+        if val === nothing || isnan(val) || val < 0.0 || !isfinite(val)
+            throw(
+                ArgumentError(
+                    "invalid MPSKIT_EXACT_SVD_TOL=$(repr(raw)), expected a non-negative finite Float64 (0 disables)"
+                )
+            )
+        end
+        return val
+    end
+    R = real(T)
+    R === Float64 && return exact_svd_tol_f64
+    R === Float32 && return exact_svd_tol_f32
+    return max(exact_svd_tol_f64, Float64(100 * eps(R)))
+end
 
 """
     memlog_enabled() -> Bool

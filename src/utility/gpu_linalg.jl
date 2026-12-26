@@ -220,9 +220,54 @@ end
     return isnothing(g) ? alg : g
 end
 @inline function _resolve_svd_alg(alg::MatrixAlgebraKit.TruncatedAlgorithm, x)
-    inner = _resolve_svd_alg(alg.alg, x)
+    inner = _resolve_svd_alg_for_trunc(alg.alg, x, alg.trunc)
     return inner === alg.alg ? alg : MatrixAlgebraKit.TruncatedAlgorithm(inner, alg.trunc)
 end
+
+"""
+    _trunc_min_tol(trunc) -> Float64
+
+Return the smallest positive tolerance (`atol` or `rtol`) present in a
+`MatrixAlgebraKit.TruncationStrategy` (including `TruncationByValue`,
+`TruncationByError`, `TruncationIntersection` (`&`), `TruncationUnion` (`|`),
+and `TruncationMultiplets`), or `Inf` if none (e.g. `NoTruncation`,
+`TruncationByOrder`/`truncrank`, `TruncationSpace`, `TruncationByFilter`).
+"""
+@inline _trunc_min_tol(::MatrixAlgebraKit.TruncationStrategy)::Float64 = Inf
+@inline _trunc_min_tol(::MatrixAlgebraKit.NoTruncation)::Float64 = Inf
+@inline _trunc_min_tol(::MatrixAlgebraKit.TruncationByOrder)::Float64 = Inf
+@inline _trunc_min_tol(::MatrixAlgebraKit.TruncationByFilter)::Float64 = Inf
+@inline function _min_pos_tol(atol::Real, rtol::Real)::Float64
+    a = atol > 0 ? Float64(atol) : Inf
+    r = rtol > 0 ? Float64(rtol) : Inf
+    return min(a, r)
+end
+@inline _trunc_min_tol(t::MatrixAlgebraKit.TruncationByValue)::Float64 = _min_pos_tol(t.atol, t.rtol)
+@inline _trunc_min_tol(t::MatrixAlgebraKit.TruncationByError)::Float64 = _min_pos_tol(t.atol, t.rtol)
+@inline _trunc_min_tol(t::MatrixAlgebraKit.TruncationMultiplets)::Float64 = _trunc_min_tol(t.trunc)
+@inline _trunc_min_tol(t::MatrixAlgebraKit.TruncationIntersection)::Float64 =
+    isempty(t.components) ? Inf : minimum(_trunc_min_tol, t.components)
+@inline _trunc_min_tol(t::MatrixAlgebraKit.TruncationUnion)::Float64 =
+    isempty(t.components) ? Inf : minimum(_trunc_min_tol, t.components)
+
+@inline function _trunc_needs_exact_svd(trunc, x)::Bool
+    _is_device_storage(TensorKit.storagetype(x)) || return false
+    min_tol = _trunc_min_tol(trunc)
+    isfinite(min_tol) || return false
+    thr = Defaults.exact_svd_tol(scalartype(x))
+    return thr > 0.0 && min_tol <= thr
+end
+
+@inline function _resolve_svd_alg(alg, x, trunc)
+    _is_device_storage(TensorKit.storagetype(x)) || return alg
+    return _trunc_needs_exact_svd(trunc, x) ? _resolve_exact_svd_alg(alg, x) : _resolve_svd_alg(alg, x)
+end
+@inline function _resolve_svd_alg(alg::MatrixAlgebraKit.TruncatedAlgorithm, x, trunc)
+    inner = _resolve_svd_alg(alg.alg, x, trunc)
+    return inner === alg.alg ? alg : MatrixAlgebraKit.TruncatedAlgorithm(inner, alg.trunc)
+end
+
+@inline _resolve_svd_alg_for_trunc(alg, x, trunc) = _resolve_svd_alg(alg, x, trunc)
 
 @inline _resolve_orth_alg(alg, x) = alg
 @inline function _resolve_orth_alg(alg::MatrixAlgebraKit.Householder, x)

@@ -81,7 +81,7 @@ struct DynamicTol{A} <: Algorithm
 end
 function DynamicTol(
         alg, ::Type{T} = Float64;
-        tol_min = real(T) === Float64 ? 1.0e-6 : Float64(10 * eps(real(T))),
+        tol_min = real(T) === Float64 ? 1.0e-6 : Float64(100 * eps(real(T))),
         tol_max = 1.0e-2, tol_factor = 0.1, truncation_factor = 0.0
     ) where {T <: Number}
     return DynamicTol(alg, tol_min, tol_max, tol_factor, truncation_factor)
@@ -230,7 +230,7 @@ function AdaptiveKrylov(
         ishermitian::Bool = true, orth::KrylovKit.Orthogonalizer = KrylovKit.KrylovDefaults.orth,
         krylovdim_min::Int = 3, krylovdim_max::Int = 20,
         iter_min::Int = 1, iter_max::Int = 1,
-        tol_min::Real = real(T) === Float64 ? 1.0e-12 : Float64(10 * eps(real(T))),
+        tol_min::Real = real(T) === Float64 ? 1.0e-12 : Float64(100 * eps(real(T))),
         tol_max::Real = 1.0e-2,
         truncation_factor::Real = 1.0e-1, tol_factor::Real = 1.0e-1,
         eager::Bool = true, verbosity::Int = 0,
