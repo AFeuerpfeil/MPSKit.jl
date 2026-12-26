@@ -29,6 +29,10 @@ When releasing a new version, move the "Unreleased" changes to a new version sec
   `calc_galerkin`). `:auto` preserves the existing behavior bit-identically; `:never` disables
   boundary folding, pre-permutation, `prepare_operator!!`, and cached `PreparedHalves` reuse;
   `:always` bypasses VRAM/RAM fraction budgets.
+- Krylov scratch opt-out via `MPSKit.Defaults.krylov_scratch` (`Ref{Symbol}(:auto)`),
+  `Defaults.krylov_scratch_mode()`, `Defaults.set_krylov_scratch!`, and env var
+  `MPSKIT_KRYLOV_SCRATCH=auto|off` to bypass `BufferAllocator` scratch output wrapping inside
+  `_with_krylov_context` (trading more allocations/GC pressure for lower resident peak memory).
 - `SVD3SExpand`, a 3S-style bond expansion for `InfiniteMPS` with an `InfiniteMPOHamiltonian`:
   the dominant directions of `H * AC` orthogonal to the state are found with a randomized SVD with
   oversampling, with a sketch per symmetry sector and a global singular value selection. It does

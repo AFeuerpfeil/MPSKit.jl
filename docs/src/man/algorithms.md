@@ -489,6 +489,19 @@ The policy is controlled by:
 `prepare` is intentionally **not** an option on `fixedpoint`, `eigsolve`, or `exponentiate`: those
 solvers receive the already-constructed derivative operator, so preparation has already occurred.
 
+Note that for some large-$D_{\mathrm{mpo}}$ single-site solves (e.g. `VUMPS` `AC` with
+$D_{\mathrm{mpo}}=12, \chi=256$ on CPU), the prepared operator can have a slower matvec than the
+unprepared operator (break-even $\infty$), in which case `prepare = :never` saves both memory and
+runtime.
+
+### Krylov Scratch Opt-Out
+
+`_with_krylov_context` defaults to serving `Lanczos` operator outputs from a `BufferAllocator`
+(`ScratchOutputOperator`), which can reach ~10–45 MiB at $\chi=256$ ($\approx E$). Set
+`MPSKIT_KRYLOV_SCRATCH=off` or call `MPSKit.Defaults.set_krylov_scratch!(:off)` to disable scratch
+output wrapping and fall back to plain heap allocations (trading more allocations/GC pressure for
+lower resident peak memory). The default is `:auto`.
+
 ## `linear_solve`
 
 Solving a linear system ``(a₀ + a₁ A) x = b`` for an MPS ``x``, with ``A`` an MPO and ``b`` an MPS.

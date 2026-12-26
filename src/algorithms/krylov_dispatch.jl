@@ -89,6 +89,7 @@ end
 @inline _supports_scratch_output(::Type) = false
 
 @inline function _default_scratch(op::O) where {O}
+    Defaults.krylov_scratch_mode() === :off && return DefaultAllocator()
     return _supports_scratch_output(O) ? _operator_allocator(op) : DefaultAllocator()
 end
 
@@ -193,13 +194,14 @@ function _with_krylov_context(
     ) where {F, O}
     x₀ = _lead_vec(vecs)
     op_cached = _with_cached_cutensor(op, x₀)
+    scratch_eff = Defaults.krylov_scratch_mode() === :off ? DefaultAllocator() : scratch
     if graph_capture &&
             _can_graph_capture(typeof(op_cached), typeof(x₀)) &&
             Defaults.graph_capture_enabled() &&
             _can_graph_capture_instance(op_cached, x₀, alg)
-        return _run_krylov_with_graph(solver, op_cached, vecs, alg, scratch, extra_scalars)
+        return _run_krylov_with_graph(solver, op_cached, vecs, alg, scratch_eff, extra_scalars)
     else
-        return _run_krylov_direct(solver, op_cached, vecs, alg, scratch)
+        return _run_krylov_direct(solver, op_cached, vecs, alg, scratch_eff)
     end
 end
 

@@ -140,3 +140,46 @@ end
     @test abs(dot(ψt_a, ψt_n)) ≈ norm(ψt_a) * norm(ψt_n) atol = 1e-8
     @test real(expectation_value(ψt_a, H_fin, et_a)) ≈ real(expectation_value(ψt_n, H_fin, et_n)) atol = 1e-8
 end
+
+@testset "Defaults.krylov_scratch & MPSKIT_KRYLOV_SCRATCH=off parity" begin
+    old = MPSKit.Defaults.krylov_scratch[]
+    try
+        withenv("MPSKIT_KRYLOV_SCRATCH" => nothing) do
+            @test MPSKit.Defaults.krylov_scratch[] === :auto
+            @test MPSKit.Defaults.krylov_scratch_mode() === :auto
+            @test MPSKit.Defaults.set_krylov_scratch!(:off) === :off
+            @test MPSKit.Defaults.krylov_scratch_mode() === :off
+            @test MPSKit.Defaults.set_krylov_scratch!("AUTO") === :auto
+            @test MPSKit.Defaults.krylov_scratch_mode() === :auto
+            @test_throws ArgumentError MPSKit.Defaults.set_krylov_scratch!(:bogus)
+        end
+        withenv("MPSKIT_KRYLOV_SCRATCH" => "off") do
+            @test MPSKit.Defaults.krylov_scratch_mode() === :off
+        end
+        withenv("MPSKIT_KRYLOV_SCRATCH" => "invalid") do
+            @test_throws ArgumentError MPSKit.Defaults.krylov_scratch_mode()
+        end
+
+        L = 6
+        H = force_planar(transverse_field_ising(; g = 1.5, L))
+        ψ0 = FiniteMPS(randn, ComplexF64, L, ℙ^2, ℙ^6)
+        envs = environments(ψ0, H, ψ0; storage = MPSKit.MemoryStorage())
+        alloc = MPSKit.BufferAllocator()
+        Hac = MPSKit.AC_hamiltonian(3, ψ0, H, ψ0, envs; allocator = alloc)
+        alg_l = Lanczos(; tol = 1e-10, maxiter = 10, krylovdim = 12, eager = true)
+
+        val_auto, vec_auto, _ = withenv("MPSKIT_KRYLOV_SCRATCH" => "auto") do
+            @test MPSKit._default_scratch(Hac) === alloc
+            MPSKit.fixedpoint(Hac, ψ0.AC[3], :SR, alg_l, alloc)
+        end
+        val_off, vec_off, _ = withenv("MPSKIT_KRYLOV_SCRATCH" => "off") do
+            @test MPSKit._default_scratch(Hac) isa MPSKit.DefaultAllocator
+            MPSKit.fixedpoint(Hac, ψ0.AC[3], :SR, alg_l, alloc)
+        end
+        @test val_auto ≈ val_off atol = 1e-11
+        @test abs(dot(vec_auto, vec_off)) ≈ norm(vec_auto) * norm(vec_off) atol = 1e-10
+    finally
+        MPSKit.Defaults.krylov_scratch[] = old
+    end
+end
+

@@ -544,4 +544,51 @@ function set_prepare!(mode::Union{Symbol, AbstractString})
     return m
 end
 
+"""
+    const krylov_scratch = Ref{Symbol}(:auto)
+
+Default policy for using a `BufferAllocator` scratch output wrapper (`ScratchOutputOperator`)
+inside `_with_krylov_context`:
+- `:auto` (default): use the operator's `BufferAllocator` scratch space for eligible `Lanczos`
+  solves (preserving existing behavior).
+- `:off`: bypass `BufferAllocator` scratch output wrapping and fall back to plain heap
+  allocations (trading more allocations/GC pressure for lower resident peak memory).
+
+Controlled by the `MPSKIT_KRYLOV_SCRATCH` environment variable (`auto|off`, takes precedence)
+or [`set_krylov_scratch!`](@ref).
+"""
+const krylov_scratch = Ref{Symbol}(:auto)
+
+function _parse_krylov_scratch_mode(raw, source::AbstractString)::Symbol
+    s = lowercase(strip(String(raw)))
+    s in ("auto", "off") ||
+        throw(ArgumentError("invalid $source value $(repr(raw)), expected :auto or :off"))
+    return Symbol(s)
+end
+
+"""
+    krylov_scratch_mode() -> Symbol
+
+Return the effective Krylov scratch policy (`:auto` or `:off`). Reads
+`ENV["MPSKIT_KRYLOV_SCRATCH"]` if set and non-empty (validating it), otherwise
+`Defaults.krylov_scratch[]`. See [`krylov_scratch`](@ref) and [`set_krylov_scratch!`](@ref).
+"""
+function krylov_scratch_mode()::Symbol
+    env = get(ENV, "MPSKIT_KRYLOV_SCRATCH", "")
+    isempty(env) && return _parse_krylov_scratch_mode(krylov_scratch[], "`Defaults.krylov_scratch`")
+    return _parse_krylov_scratch_mode(env, "`MPSKIT_KRYLOV_SCRATCH`")
+end
+
+"""
+    set_krylov_scratch!(mode::Union{Symbol, AbstractString}) -> Symbol
+
+Set the session default Krylov scratch policy (`:auto` or `:off`).
+See [`krylov_scratch`](@ref) and [`krylov_scratch_mode`](@ref).
+"""
+function set_krylov_scratch!(mode::Union{Symbol, AbstractString})
+    m = _parse_krylov_scratch_mode(mode, "krylov_scratch")
+    krylov_scratch[] = m
+    return m
+end
+
 end
