@@ -430,7 +430,8 @@ Effective storage-driven Krylov basis mode: `:auto` (default), `:on`, `:off`, or
 - `:auto` (default): 3-tier policy for device-backed environment solves:
   1. Keep device `OrthonormalBasisSpec()` if `(krylovdim + 1) * v <= host_fraction * free_vram`.
   2. Else select pinned host RAM [`HostStagedBasisSpec(; disk = false)`](@ref MPSKit.HostStagedBasisSpec)
-     if `(krylovdim + 2) * v <= ram_fraction * Sys.free_memory()` (and not tight with disk-backed envs).
+     if `(krylovdim + 2) * v <= ram_fraction * _host_available_memory_bytes()` (cgroup/SLURM aware;
+     and not tight with disk-backed envs).
   3. Else select disk-backed `HostStagedBasisSpec(; disk = true)` when `MPSKIT_ENV_DIR` is set
      (or fall back to host RAM with a warning).
   CPU solves and small/medium GPU solves stay on `OrthonormalBasisSpec()`.
@@ -481,12 +482,183 @@ function set_krylov_basis_storage!(mode::Union{Bool, Symbol, AbstractString})
     return m
 end
 
+# Host memory limits (cgroup / SLURM aware)
+# ----------------------------------------
+# Path overrides (internal; used by tests to mock `/proc/self/cgroup` and `/sys/fs/cgroup`).
+const _CGROUP_ROOT = Ref("/sys/fs/cgroup")
+const _PROC_SELF_CGROUP = Ref("/proc/self/cgroup")
+# cgroup v1 reports "unlimited" as a huge page-rounded value (≈ 2^63).
+const _CGROUP_UNLIMITED_THRESHOLD = Int64(1) << 60
+
+function _read_cgroup_bytes(path::AbstractString)::Union{Nothing, Int64}
+    raw = try
+        isfile(path) || return nothing
+        strip(read(path, String))
+    catch
+        return nothing
+    end
+    (isempty(raw) || raw == "max") && return nothing
+    v = tryparse(Int64, raw)
+    (isnothing(v) || v <= 0 || v >= _CGROUP_UNLIMITED_THRESHOLD) && return nothing
+    return v
+end
+
+# Candidate cgroup directories (leaf first, then ancestors, then the namespace root) for the
+# controller file `fname` (`memory.max` on v2, `memory/memory.limit_in_bytes` on v1).
+function _cgroup_dirs(v1::Bool)::Vector{String}
+    root = _CGROUP_ROOT[]
+    base = v1 ? joinpath(root, "memory") : root
+    rels = String[]
+    try
+        if isfile(_PROC_SELF_CGROUP[])
+            for line in eachline(_PROC_SELF_CGROUP[])
+                parts = split(line, ':'; limit = 3)
+                length(parts) == 3 || continue
+                if v1 ? ("memory" in split(parts[2], ',')) : (parts[1] == "0" && isempty(parts[2]))
+                    push!(rels, String(parts[3]))
+                end
+            end
+        end
+    catch
+    end
+    dirs = String[]
+    for rel in rels
+        p = rstrip(rel, '/')
+        while !isempty(p)
+            push!(dirs, base * p)
+            p = String(dirname(p))
+            p == "/" && break
+        end
+    end
+    push!(dirs, base)
+    return unique!(dirs)
+end
+
+function _cgroup_file_min(fname::AbstractString, v1::Bool)::Union{Nothing, Int64}
+    best = nothing
+    for d in _cgroup_dirs(v1)
+        v = _read_cgroup_bytes(joinpath(d, fname))
+        isnothing(v) && continue
+        best = isnothing(best) ? v : min(best, v)
+    end
+    return best
+end
+
+"""
+    _cgroup_memory_limit_bytes() -> Union{Nothing, Int64}
+
+Memory limit of the enclosing cgroup: the minimum of `memory.max` (cgroup v2) over the process
+cgroup and its ancestors, or of `memory.limit_in_bytes` (cgroup v1). `nothing` when unlimited or
+unavailable.
+"""
+function _cgroup_memory_limit_bytes()::Union{Nothing, Int64}
+    v2 = _cgroup_file_min("memory.max", false)
+    isnothing(v2) || return v2
+    return _cgroup_file_min("memory.limit_in_bytes", true)
+end
+
+# Current cgroup memory usage (`memory.current` on v2, `memory.usage_in_bytes` on v1) of the
+# cgroup that sets the limit (leaf-most cgroup reporting a usage).
+function _cgroup_memory_usage_bytes()::Union{Nothing, Int64}
+    for (fname, v1) in (("memory.current", false), ("memory.usage_in_bytes", true))
+        for d in _cgroup_dirs(v1)
+            v = _read_cgroup_bytes(joinpath(d, fname))
+            isnothing(v) || return v
+        end
+    end
+    return nothing
+end
+
+"""
+    _slurm_memory_limit_bytes() -> Union{Nothing, Int64}
+
+SLURM job memory limit from `SLURM_MEM_PER_NODE` (MiB), or `SLURM_MEM_PER_CPU` (MiB) times
+`SLURM_CPUS_ON_NODE`. `nothing` when unset, zero or unparsable.
+"""
+function _slurm_memory_limit_bytes()::Union{Nothing, Int64}
+    mb = tryparse(Int64, strip(get(ENV, "SLURM_MEM_PER_NODE", "")))
+    if isnothing(mb) || mb <= 0
+        per_cpu = tryparse(Int64, strip(get(ENV, "SLURM_MEM_PER_CPU", "")))
+        ncpu = tryparse(Int64, strip(get(ENV, "SLURM_CPUS_ON_NODE", "")))
+        (isnothing(per_cpu) || isnothing(ncpu) || per_cpu <= 0 || ncpu <= 0) && return nothing
+        mb = per_cpu * ncpu
+    end
+    return mb * Int64(1024)^2
+end
+
+"""
+    _host_memory_limit_bytes() -> Int64
+
+Effective host memory limit of this process: `min(cgroup limit, SLURM limit, Sys.total_memory())`.
+Use this (or [`_host_available_memory_bytes`](@ref)) instead of `Sys.total_memory()` /
+`Sys.free_memory()` for all host-RAM sizing decisions, since on cluster nodes the job is confined
+to a cgroup much smaller than the node.
+"""
+function _host_memory_limit_bytes()::Int64
+    lim = Int64(Sys.total_memory())
+    cg = _cgroup_memory_limit_bytes()
+    isnothing(cg) || (lim = min(lim, cg))
+    sl = _slurm_memory_limit_bytes()
+    isnothing(sl) || (lim = min(lim, sl))
+    _log_host_memory_limit_once(lim, cg, sl)
+    return lim
+end
+
+"""
+    _host_available_memory_bytes() -> Int64
+
+Host memory still available to this process: `min(Sys.free_memory(), limit - used)` where `limit`
+is [`_host_memory_limit_bytes`](@ref) and `used` is the cgroup usage (`memory.current`) when a
+cgroup/SLURM limit applies, else the process RSS (`Sys.maxrss()` is not used, it is a peak).
+"""
+function _host_available_memory_bytes()::Int64
+    free = Int64(Sys.free_memory())
+    lim = _host_memory_limit_bytes()
+    lim >= Int64(Sys.total_memory()) && return free
+    used = _cgroup_memory_usage_bytes()
+    if isnothing(used)
+        used = _self_rss_bytes()
+    end
+    return max(Int64(0), min(free, lim - used))
+end
+
+function _self_rss_bytes()::Int64
+    @static if Sys.islinux()
+        try
+            for line in eachline("/proc/self/status")
+                if startswith(line, "VmRSS:")
+                    kb = tryparse(Int64, split(line)[2])
+                    isnothing(kb) || return kb * 1024
+                end
+            end
+        catch
+        end
+    end
+    return Int64(0)
+end
+
+# Memory-sizing diagnostics are logged when `MPSKIT_VERBOSITY >= 2` (default `1`).
+function _memory_log_verbosity()::Int
+    v = tryparse(Int, strip(get(ENV, "MPSKIT_VERBOSITY", "")))
+    return isnothing(v) ? 1 : v
+end
+
+const _HOST_MEMORY_LIMIT_LOGGED = Threads.Atomic{Bool}(false)
+function _log_host_memory_limit_once(lim, cg, sl)::Nothing
+    _memory_log_verbosity() >= 2 || return nothing
+    Threads.atomic_xchg!(_HOST_MEMORY_LIMIT_LOGGED, true) && return nothing
+    fmt(x) = isnothing(x) ? "none" : Base.format_bytes(x)
+    @info "MPSKit host memory limit: $(Base.format_bytes(lim)) (cgroup: $(fmt(cg)), SLURM: $(fmt(sl)), Sys.total_memory: $(Base.format_bytes(Sys.total_memory())))"
+    return nothing
+end
+
 const _DEFAULT_KRYLOV_BASIS_RAM_FRACTION = 0.5
 
 """
     krylov_basis_ram_fraction() -> Float64
 
-Fraction of free host RAM (`Sys.free_memory()`) above which
+Fraction of free host RAM ([`_host_available_memory_bytes`](@ref), i.e. cgroup/SLURM aware)
+above which
 [`krylov_basis_storage_mode`](@ref)` === :auto` switches a host-staged GPU Krylov basis from
 pinned host RAM (`disk = false`) to file-backed mmap (`disk = true`, when `MPSKIT_ENV_DIR` is
 set). Defaults to `0.5`.

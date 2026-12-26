@@ -874,7 +874,7 @@ function _attach_storage_basis(
             TensorKit.storagetype(above)
         free_vram = _device_free_vram_bytes(M)
         free_ram = try
-            Int(Sys.free_memory())
+            Int(Defaults._host_available_memory_bytes())
         catch
             nothing
         end

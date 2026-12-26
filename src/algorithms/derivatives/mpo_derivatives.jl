@@ -456,7 +456,7 @@ end
     isinf(frac) && return true
     frac == 0.0 && return false
     free_bytes = try
-        Float64(Sys.free_memory())
+        Float64(Defaults._host_available_memory_bytes())
     catch
         return true
     end

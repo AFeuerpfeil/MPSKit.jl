@@ -21,12 +21,33 @@ const _HOST_ENV_MAX_PINNED_BYTES_OVERRIDE = Ref{Int}(-1)
 function _host_env_max_pinned_bytes()::Int
     ov = _HOST_ENV_MAX_PINNED_BYTES_OVERRIDE[]
     ov >= 0 && return ov
+    cap = _HOST_ENV_PINNED_CAP_CACHE[]
+    cap >= 0 && return cap
+    cap = _compute_host_env_max_pinned_bytes()
+    _HOST_ENV_PINNED_CAP_CACHE[] = cap
+    return cap
+end
+
+# Lazily computed (cgroup files are read once per process) per-buffer pinned cap.
+const _HOST_ENV_PINNED_CAP_CACHE = Ref{Int}(-1)
+
+# Default per-buffer pinned cap: `min(64 MiB, limit / 512)` (≥ `_HOST_ENV_MIN_CHUNK_PINNED_BYTES`)
+# where `limit = MPSKit.Defaults._host_memory_limit_bytes()` (cgroup/SLURM aware, NOT the node's
+# free memory). Explicit `MPSKIT_HOST_ENV_MAX_PINNED_BYTES` values are clamped to `limit / 8`, since
+# page-locked memory cannot be reclaimed and every cache holds up to two such buffers.
+function _compute_host_env_max_pinned_bytes()::Int
+    limit = Int(MPSKit.Defaults._host_memory_limit_bytes())
     raw = get(ENV, "MPSKIT_HOST_ENV_MAX_PINNED_BYTES", nothing)
-    if !isnothing(raw)
-        parsed = tryparse(Int, strip(raw))
-        !isnothing(parsed) && return max(parsed, 0)
+    parsed = isnothing(raw) ? nothing : tryparse(Int, strip(raw))
+    cap = if !isnothing(parsed)
+        min(max(parsed, 0), limit ÷ 8)
+    else
+        clamp(limit ÷ 512, _HOST_ENV_MIN_CHUNK_PINNED_BYTES, _HOST_ENV_MAX_PINNED_BYTES_DEFAULT)
     end
-    return _HOST_ENV_MAX_PINNED_BYTES_DEFAULT
+    if MPSKit.Defaults._memory_log_verbosity() >= 2
+        @info "HostEnvStorage pinned staging cap: $(Base.format_bytes(cap)) per buffer (host memory limit $(Base.format_bytes(limit)), MPSKIT_HOST_ENV_MAX_PINNED_BYTES=$(repr(raw)), drop pages: $(MPSKit._host_env_drop_pages_mode()))"
+    end
+    return cap
 end
 
 @inline function _is_host_env_capturing()::Bool
@@ -627,7 +648,16 @@ end
 # Caller must hold `cache.lock`. Synchronous H2D copy reusing `cache.sync_pinned`:
 # single-shot pinned DMA when `nbytes <= max_bytes`, bounded chunked pinned staging when
 # `nbytes > max_bytes >= _HOST_ENV_MIN_CHUNK_PINNED_BYTES`, else `MPSKit._copy_tensor_data!`.
+# Caller must hold `cache.lock`. Synchronous H2D copy; afterwards the resident pages of a
+# disk-backed (`MmapStorage`) host source are released (`MPSKit._release_host_tensor_pages!`),
+# such that only device-cached slots, not their host copies, stay resident.
 function _copy_host_to_dev_sync_locked!(cache::_DevSlotCache, dst, src)
+    r = _copy_host_to_dev_sync_locked_impl!(cache, dst, src)
+    MPSKit._release_host_tensor_pages!(src)
+    return r
+end
+
+function _copy_host_to_dev_sync_locked_impl!(cache::_DevSlotCache, dst, src)
     if !cache.multi_task && !_is_host_env_capturing() && _can_stage_pair(dst, src)
         nbytes = _tensor_stage_nbytes(src)
         max_bytes = _host_env_max_pinned_bytes()
@@ -662,7 +692,15 @@ end
 # Caller must hold `cache.lock`. Synchronous D2H copy reusing `cache.sync_pinned`:
 # single-shot pinned DMA when `nbytes <= max_bytes`, bounded chunked pinned staging when
 # `nbytes > max_bytes >= _HOST_ENV_MIN_CHUNK_PINNED_BYTES`, else `MPSKit._copy_tensor_data!`.
+# Caller must hold `cache.lock`. Synchronous D2H write-through; afterwards the (dirty) pages of a
+# disk-backed host destination are written back and released from RSS.
 function _copy_dev_to_host_sync_locked!(cache::_DevSlotCache, dst_host, src_dev)
+    r = _copy_dev_to_host_sync_locked_impl!(cache, dst_host, src_dev)
+    MPSKit._release_host_tensor_pages!(dst_host)
+    return r
+end
+
+function _copy_dev_to_host_sync_locked_impl!(cache::_DevSlotCache, dst_host, src_dev)
     if !cache.multi_task && !_is_host_env_capturing() && _can_stage_pair(src_dev, dst_host)
         nbytes = _tensor_stage_nbytes(dst_host)
         max_bytes = _host_env_max_pinned_bytes()
@@ -789,6 +827,7 @@ function _maybe_prefetch_next!(
                             try
                                 copy_stream = _get_host_env_copy_stream(cache.ctx, cache.ctx_id)
                                 _pack_host_bytes!(target_pinned.data, 1, h_next)
+                                MPSKit._release_host_tensor_pages!(h_next)
                                 if cache.pf_need_use_wait && !isnothing(cache.pf_use_event)
                                     CUDA.wait(cache.pf_use_event, copy_stream)
                                     cache.pf_need_use_wait = false
@@ -934,6 +973,7 @@ function _write_through_host!(
         end
     else
         @inbounds slots[i] = MPSKit._to_host_tensor(backing, x_dev)
+        MPSKit._release_host_tensor_pages!(@inbounds slots[i])
     end
     return nothing
 end
@@ -955,8 +995,10 @@ function _write_through_host_block!(
         end
     elseif space(h_blk) == space(x_block)
         copy!(h_blk, MPSKit._to_host_tensor(MPSKit.MemoryStorage(), x_block))
+        MPSKit._release_host_tensor_pages!(h_blk)
     else
         h_full[block_idx] = MPSKit._to_host_tensor(backing, x_block)
+        MPSKit._release_host_tensor_pages!(h_full[block_idx])
     end
     return nothing
 end

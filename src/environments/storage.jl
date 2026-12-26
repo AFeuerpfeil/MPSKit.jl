@@ -27,12 +27,26 @@ end
 const LIVE_MAPPINGS = Threads.Atomic{Int}(0)
 live_mappings() = LIVE_MAPPINGS[]
 
+# Registry of live `MmapStorage` mappings (base address => length), consulted by
+# `_release_mmap_range!` so that `madvise(MADV_DONTNEED)` is only ever issued on file-backed
+# `MAP_SHARED` scratch mappings (where it is data-preserving), never on anonymous heap memory
+# (where it would zero the pages). `lock(::SpinLock)` disables finalizers on the holding thread,
+# so the `ReleaseMmap` finalizer can safely take this lock too.
+const _MMAP_REGISTRY_LOCK = Threads.SpinLock()
+const _MMAP_REGISTRY = Dict{UInt, Int}()
+
 struct ReleaseMmap
     handle::MmapHandle
 end
 function (r::ReleaseMmap)(_)
     h = r.handle
     if (@atomic h.refs -= 1) == 0
+        lock(_MMAP_REGISTRY_LOCK)
+        try
+            delete!(_MMAP_REGISTRY, UInt(h.ptr))
+        finally
+            unlock(_MMAP_REGISTRY_LOCK)
+        end
         ccall(:munmap, Cint, (Ptr{Cvoid}, Csize_t), h.ptr, h.len)
         Threads.atomic_sub!(LIVE_MAPPINGS, 1)
     end
@@ -157,6 +171,12 @@ function MmapStorage(
         end
         handle = MmapHandle(ptr, Int(n), 0)
         Threads.atomic_add!(LIVE_MAPPINGS, 1)
+        lock(_MMAP_REGISTRY_LOCK)
+        try
+            _MMAP_REGISTRY[UInt(ptr)] = Int(n)
+        finally
+            unlock(_MMAP_REGISTRY_LOCK)
+        end
         data = Base.wrap(Array, wrap_mapping(handle, Ptr{UInt8}(ptr), n), (Int(n),))
         return MmapStorage(data, String(dir), handle)
     end
@@ -620,6 +640,114 @@ function _to_host_tensor(backing::EnvironmentStorage, src::SparseBlockTensorMap)
     return dst
 end
 _to_host_tensor(backing::EnvironmentStorage, src) = materialize(backing, src)
+
+# Dropping resident mmap pages after host write-through / host-to-device staging
+# ------------------------------------------------------------------------------
+# Pages of a `MAP_SHARED` scratch mapping that were touched stay mapped into the process (and
+# count towards `VmRSS` / `ru_maxrss` and the cgroup) until the kernel reclaims them. When the
+# host copy of a `HostEnvStorage` slot is only a backing store for a device-resident cache, we
+# explicitly hand these pages back: `msync` (write back dirty pages), `MADV_PAGEOUT` (reclaim the
+# now-clean page-cache pages, Linux >= 5.4, best-effort) and `MADV_DONTNEED` (unmap the PTEs).
+# This is data-preserving for `MAP_SHARED` file mappings: later reads refault from the file.
+
+@static if Sys.islinux()
+    const _MS_ASYNC = Cint(1)
+    const _MS_SYNC = Cint(4)
+    const _MADV_DONTNEED = Cint(4)
+    const _MADV_PAGEOUT = Cint(21)
+end
+
+"""
+    _host_env_drop_pages_mode() -> Symbol
+
+How host pages of disk-backed (`MmapStorage`) environment tensors are released after a
+`HostEnvStorage` write-through or host-to-device staging, controlled by
+`MPSKIT_HOST_ENV_DROP_PAGES`:
+- `"sync"` (default): `msync(MS_SYNC)` + `madvise(MADV_PAGEOUT)` + `madvise(MADV_DONTNEED)`, which
+  removes the pages from both the process RSS and the (cgroup-charged) page cache.
+- `"async"`: `msync(MS_ASYNC)` + `madvise(MADV_DONTNEED)`; drops RSS without blocking on I/O, but
+  dirty page-cache pages remain charged to the cgroup until written back.
+- `"off"` / `"0"` / `"false"`: never release pages (previous behavior).
+"""
+function _host_env_drop_pages_mode()::Symbol
+    raw = lowercase(strip(get(ENV, "MPSKIT_HOST_ENV_DROP_PAGES", "")))
+    (isempty(raw) || raw in ("sync", "1", "true", "yes", "on")) && return :sync
+    raw == "async" && return :async
+    raw in ("off", "0", "false", "no") && return :off
+    throw(
+        ArgumentError(
+            "invalid `MPSKIT_HOST_ENV_DROP_PAGES` value $(repr(raw)), expected \"sync\", \"async\" or \"off\""
+        )
+    )
+end
+
+# Returns `true` iff `[p, p + nb)` lies in a live registered scratch mapping and its pages were
+# released. Never touches memory outside registered `MAP_SHARED` mappings.
+function _release_mmap_range!(p::UInt, nb::Int, mode::Symbol = _host_env_drop_pages_mode())::Bool
+    @static if Sys.islinux()
+        (nb > 0 && mode !== :off) || return false
+        found = false
+        lock(_MMAP_REGISTRY_LOCK)
+        try
+            for (base, len) in _MMAP_REGISTRY
+                if base <= p && p + UInt(nb) <= base + UInt(len)
+                    found = true
+                    break
+                end
+            end
+        finally
+            unlock(_MMAP_REGISTRY_LOCK)
+        end
+        found || return false
+        ps = UInt(Mmap.PAGESIZE)
+        lo = p & ~(ps - one(UInt)) # >= base, since mappings are page aligned
+        hi = (p + UInt(nb) + ps - one(UInt)) & ~(ps - one(UInt))
+        ptr, len = Ptr{Cvoid}(lo), Csize_t(hi - lo)
+        if mode === :sync
+            ccall(:msync, Cint, (Ptr{Cvoid}, Csize_t, Cint), ptr, len, _MS_SYNC)
+            ccall(:madvise, Cint, (Ptr{Cvoid}, Csize_t, Cint), ptr, len, _MADV_PAGEOUT) # EINVAL on < 5.4
+        else
+            ccall(:msync, Cint, (Ptr{Cvoid}, Csize_t, Cint), ptr, len, _MS_ASYNC)
+        end
+        ccall(:madvise, Cint, (Ptr{Cvoid}, Csize_t, Cint), ptr, len, _MADV_DONTNEED)
+        return true
+    else
+        return false
+    end
+end
+
+"""
+    _release_host_tensor_pages!(t, mode = _host_env_drop_pages_mode()) -> Int
+
+Release the resident pages of the host tensor `t` whose data lives in a disk-backed
+[`MmapStorage`](@ref) scratch mapping (see [`_host_env_drop_pages_mode`](@ref)). Data in Julia's
+heap (`MemoryStorage`, or a `DiskStorage` heap fallback) is never touched. Returns the number of
+bytes whose pages were released. The contents of `t` are unchanged.
+"""
+function _release_host_tensor_pages!(t::TensorMap, mode::Symbol = _host_env_drop_pages_mode())::Int
+    d = t.data
+    d isa DenseArray || return 0
+    nb = sizeof(d)
+    released = GC.@preserve d _release_mmap_range!(UInt(pointer(d)), nb, mode)
+    return released ? nb : 0
+end
+function _release_host_tensor_pages!(t::BlockTensorMap, mode::Symbol = _host_env_drop_pages_mode())::Int
+    mode === :off && return 0
+    n = 0
+    for b in parent(t)
+        n += _release_host_tensor_pages!(b, mode)
+    end
+    return n
+end
+function _release_host_tensor_pages!(t::SparseBlockTensorMap, mode::Symbol = _host_env_drop_pages_mode())::Int
+    mode === :off && return 0
+    n = 0
+    for b in nonzero_values(t)
+        n += _release_host_tensor_pages!(b, mode)
+    end
+    return n
+end
+_release_host_tensor_pages!(_, ::Symbol = :off)::Int = 0
 
 # Allocation
 # ----------
