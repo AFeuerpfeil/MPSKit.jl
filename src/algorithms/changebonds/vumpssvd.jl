@@ -31,6 +31,17 @@ Used as the `algorithm` argument of [`changebonds`](@ref).
 
     "backend for tensor contractions and index manipulations"
     backend::B = Defaults.backend()
+
+    "operator-preparation policy (`:auto`, `:never`, or `:always`), defaulting to [`Defaults.prepare`](@ref). Applies when building `AC2`/`C` derivative operators before `fixedpoint`"
+    prepare::Symbol = Defaults.prepare_mode()
+
+    function VUMPSSvdCut(
+            alg_gauge, alg_eigsolve, alg_svd, trunc::TruncationStrategy,
+            backend::B, prepare::Symbol = Defaults.prepare_mode()
+        ) where {B}
+        Defaults._parse_prepare_mode(prepare, "prepare")
+        return new{B}(alg_gauge, alg_eigsolve, alg_svd, trunc, backend, prepare)
+    end
 end
 
 function _vumpssvd_1(
@@ -113,10 +124,10 @@ function _vumpssvd_n(
             try
                 @plansor AC2[-1 -2; -3 -4] := state.AC[loc][-1 -2; 1] * state.AR[loc + 1][1 -4; -3]
 
-                Hac2 = AC2_hamiltonian(loc, state, H, state, cur_envs; alg.backend, allocator)
+                Hac2 = AC2_hamiltonian(loc, state, H, state, cur_envs; alg.prepare, alg.backend, allocator)
                 _, nAC2 = fixedpoint(Hac2, AC2, :SR, alg.alg_eigsolve, allocator)
 
-                Hc = C_hamiltonian(loc + 1, state, H, state, cur_envs; alg.backend, allocator)
+                Hc = C_hamiltonian(loc + 1, state, H, state, cur_envs; alg.prepare, alg.backend, allocator)
                 _, nC2 = fixedpoint(Hc, state.C[loc + 1], :SR, alg.alg_eigsolve, allocator)
 
                 # svd ac2, get new AL1 and S, V ---> AC

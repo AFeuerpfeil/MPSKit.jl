@@ -21,6 +21,14 @@ When releasing a new version, move the "Unreleased" changes to a new version sec
 
 ### Added
 
+- Operator-preparation opt-out via `MPSKit.Defaults.prepare` (`Ref{Symbol}(:auto)`),
+  `Defaults.prepare_mode()`, `Defaults.set_prepare!`, env vars `MPSKIT_PREPARE=auto|never|always`
+  and `MPSKIT_PREPARE_RAM_FRACTION` (default `Inf`, mirroring `MPSKIT_PREPARE_VRAM_FRACTION`), and
+  a `prepare` keyword/field on `VUMPS`, `IDMRG`, `IDMRG2`, `DMRG`, `DMRG2`, `TDVP`, `TDVP2`, and
+  `VUMPSSvdCut` (plus `Symbol` support on `C_hamiltonian`/`AC_hamiltonian`/`AC2_hamiltonian` and
+  `calc_galerkin`). `:auto` preserves the existing behavior bit-identically; `:never` disables
+  boundary folding, pre-permutation, `prepare_operator!!`, and cached `PreparedHalves` reuse;
+  `:always` bypasses VRAM/RAM fraction budgets.
 - `SVD3SExpand`, a 3S-style bond expansion for `InfiniteMPS` with an `InfiniteMPOHamiltonian`:
   the dominant directions of `H * AC` orthogonal to the state are found with a randomized SVD with
   oversampling, with a sketch per symmetry sector and a global singular value selection. It does

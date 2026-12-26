@@ -482,4 +482,66 @@ function set_graph_capture!(enabled::Bool)
     return enabled
 end
 
+"""
+    const prepare = Ref{Symbol}(:auto)
+
+Default operator-preparation policy for local derivative operators
+([`AC_hamiltonian`](@ref MPSKit.AC_hamiltonian), [`AC2_hamiltonian`](@ref MPSKit.AC2_hamiltonian),
+[`C_hamiltonian`](@ref MPSKit.C_hamiltonian)) constructed by MPSKit algorithms such as
+[`VUMPS`](@ref MPSKit.VUMPS), [`IDMRG`](@ref MPSKit.IDMRG), [`IDMRG2`](@ref MPSKit.IDMRG2),
+[`DMRG`](@ref MPSKit.DMRG), [`DMRG2`](@ref MPSKit.DMRG2), [`TDVP`](@ref MPSKit.TDVP),
+[`TDVP2`](@ref MPSKit.TDVP2), and [`VUMPSSvdCut`](@ref MPSKit.VUMPSSvdCut).
+
+Valid values:
+- `:auto` (default): preserve the existing behavior (prepare operators on CPU unless
+  `MPSKIT_PREPARE_RAM_FRACTION` is exceeded; on GPU skip the prepared bulk environment when it
+  exceeds `MPSKIT_PREPARE_VRAM_FRACTION` of free VRAM; reuse `PreparedHalves` when present).
+- `:never`: skip operator preparation (`fold = false`, no `_C_perm`/`_CA_perm`/`_AB_perm`, no
+  `prepare_operator!!`, and do not read/populate cached `PreparedHalves`).
+- `:always`: always prepare operators and bypass VRAM/RAM fraction budgets (while still honoring
+  `has_halves(envs)` when cached prepared halves exist).
+
+Controlled by the `MPSKIT_PREPARE` environment variable (takes precedence) or
+[`set_prepare!`](@ref).
+
+!!! note "Why not on `fixedpoint`?"
+    `fixedpoint`, `eigsolve`, and `exponentiate` receive an already-constructed linear operator
+    (`Hac`, `Hac2`, `Hc`), so operator preparation has already happened by the time they are
+    called. The switch therefore lives on the algorithms and derivative constructors that build
+    the operator.
+"""
+const prepare = Ref{Symbol}(:auto)
+
+function _parse_prepare_mode(raw, source::AbstractString)::Symbol
+    s = lowercase(strip(String(raw)))
+    s in ("auto", "never", "always") ||
+        throw(ArgumentError("invalid $source value $(repr(raw)), expected :auto, :never, or :always"))
+    return Symbol(s)
+end
+
+"""
+    prepare_mode() -> Symbol
+
+Return the effective operator-preparation policy (`:auto`, `:never`, or `:always`).
+Reads `ENV["MPSKIT_PREPARE"]` if set and non-empty (validating it), otherwise `Defaults.prepare[]`.
+See [`prepare`](@ref) and [`set_prepare!`](@ref).
+"""
+function prepare_mode()::Symbol
+    env = get(ENV, "MPSKIT_PREPARE", "")
+    isempty(env) && return _parse_prepare_mode(prepare[], "`Defaults.prepare`")
+    return _parse_prepare_mode(env, "`MPSKIT_PREPARE`")
+end
+
+"""
+    set_prepare!(mode::Union{Symbol, AbstractString}) -> Symbol
+
+Set the session default operator-preparation policy (`:auto`, `:never`, or `:always`).
+See [`prepare`](@ref) and [`prepare_mode`](@ref).
+"""
+function set_prepare!(mode::Union{Symbol, AbstractString})
+    m = _parse_prepare_mode(mode, "prepare")
+    prepare[] = m
+    return m
+end
+
 end

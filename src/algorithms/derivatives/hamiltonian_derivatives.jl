@@ -89,22 +89,23 @@ end
 
 function AC_hamiltonian(
         site::Int, below::_HAM_MPS_TYPES, operator::MPOHamiltonian, above::_HAM_MPS_TYPES, envs;
-        prepare::Bool = true,
+        prepare::Union{Bool, Symbol} = Defaults.prepare_mode(),
         backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator()
     )
-    prepare && has_halves(envs) &&
+    do_prepare, force_prepare = _resolve_prepare_flag(prepare)
+    do_prepare && has_halves(envs) &&
         return hamiltonian_from_halves(Val(1), site, below, envs, backend, allocator)
     GL = leftenv(envs, site, below; backend, allocator)
     GR = rightenv(envs, site, below; backend, allocator)
     W = operator[site]
-    H_AC = JordanMPO_AC_Hamiltonian(GL, W, GR; samestate = below === above, fold = prepare, backend, allocator)
-    return prepare ? _prepare_jordan_ac(H_AC) : H_AC
+    H_AC = JordanMPO_AC_Hamiltonian(GL, W, GR; samestate = below === above, fold = do_prepare, backend, allocator)
+    return do_prepare ? _prepare_jordan_ac(H_AC, force_prepare) : H_AC
 end
 
-function _prepare_jordan_ac(H::JordanMPO_AC_Hamiltonian{O1, O2, O3}) where {O1, O2, O3}
-    if !ismissing(H.A) && !_should_prepare_device(H.A)
-        # Skip materializing the ~4v prepared continuing bulk environment when it exceeds
-        # the device VRAM budget; keep the folded boundary terms and pre-permuted `C`.
+function _prepare_jordan_ac(H::JordanMPO_AC_Hamiltonian{O1, O2, O3}, force_prepare::Bool = false) where {O1, O2, O3}
+    if !force_prepare && !ismissing(H.A) && !_should_prepare(H.A)
+        # Skip materializing the ~d²v prepared continuing bulk environment when it exceeds
+        # the device VRAM / host RAM budget; keep the folded boundary terms and pre-permuted `C`.
         C_perm = ismissing(H._C_perm) ? _prepermute_jordan(H.C, ((3, 4), (1, 2)), H.backend, H.allocator) : H._C_perm
         return JordanMPO_AC_Hamiltonian{O1, O2, O3, typeof(H.backend), typeof(H.allocator)}(
             H.D, H.I, H.E, H.C, H.B, H.A, H.GL_I, H.GR_E, C_perm, H.backend, H.allocator
@@ -271,20 +272,21 @@ end
 
 function AC2_hamiltonian(
         site::Int, below::_HAM_MPS_TYPES, operator::MPOHamiltonian, above::_HAM_MPS_TYPES, envs;
-        prepare::Bool = true,
+        prepare::Union{Bool, Symbol} = Defaults.prepare_mode(),
         backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator()
     )
-    prepare && has_halves(envs) &&
+    do_prepare, force_prepare = _resolve_prepare_flag(prepare)
+    do_prepare && has_halves(envs) &&
         return hamiltonian_from_halves(Val(2), site, below, envs, backend, allocator)
     GL = leftenv(envs, site, below; backend, allocator)
     GR = rightenv(envs, site + 1, below; backend, allocator)
     W1, W2 = operator[site], operator[site + 1]
-    H_AC2 = JordanMPO_AC2_Hamiltonian(GL, W1, W2, GR; samestate = below === above, fold = prepare, backend, allocator)
-    return prepare ? _prepare_jordan_ac2(H_AC2) : H_AC2
+    H_AC2 = JordanMPO_AC2_Hamiltonian(GL, W1, W2, GR; samestate = below === above, fold = do_prepare, backend, allocator)
+    return do_prepare ? _prepare_jordan_ac2(H_AC2, force_prepare) : H_AC2
 end
 
-function _prepare_jordan_ac2(H::JordanMPO_AC2_Hamiltonian{O1, O2, O3, O4}) where {O1, O2, O3, O4}
-    if !ismissing(H.AA) && !_should_prepare_device(H.AA)
+function _prepare_jordan_ac2(H::JordanMPO_AC2_Hamiltonian{O1, O2, O3, O4}, force_prepare::Bool = false) where {O1, O2, O3, O4}
+    if !force_prepare && !ismissing(H.AA) && !_should_prepare(H.AA)
         CA_perm = ismissing(H._CA_perm) ? _prepermute_jordan(H.CA, ((4, 6, 5), (1, 3, 2)), H.backend, H.allocator) : H._CA_perm
         AB_perm = ismissing(H._AB_perm) ? _prepermute_jordan(H.AB, ((4, 5, 6), (1, 2, 3)), H.backend, H.allocator) : H._AB_perm
         return JordanMPO_AC2_Hamiltonian{O1, O2, O3, O4, typeof(H.backend), typeof(H.allocator)}(

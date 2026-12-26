@@ -89,14 +89,19 @@ struct DMRG{A, F, E, G, B} <: Algorithm
     "backend for tensor contractions and index manipulations"
     backend::B
 
+    "operator-preparation policy (`:auto`, `:never`, or `:always`), defaulting to [`Defaults.prepare`](@ref). Applies when building `AC` derivative operators before `fixedpoint`"
+    prepare::Symbol
+
     function DMRG(
             tol, maxiter, miniter, verbosity, alg_eigsolve::A, finalize::F, alg_expand::E,
-            alg_gauge::G, backend::B
+            alg_gauge::G, backend::B, prepare::Symbol = Defaults.prepare_mode()
         ) where {A, F, E, G, B}
         check_miniter(maxiter, miniter)
         check_tol(tol)
+        Defaults._parse_prepare_mode(prepare, "prepare")
         return new{A, F, E, G, B}(
-            tol, maxiter, miniter, verbosity, alg_eigsolve, finalize, alg_expand, alg_gauge, backend
+            tol, maxiter, miniter, verbosity, alg_eigsolve, finalize, alg_expand, alg_gauge,
+            backend, prepare
         )
     end
 end
@@ -105,7 +110,7 @@ function DMRG(;
         verbosity = Defaults.verbosity, finalize = Defaults._finalize,
         alg_expand = nothing, alg_gauge = nothing, trunc = nothing,
         alg_svd = Defaults.alg_svd(), alg_orth = Defaults.alg_orth(),
-        backend = Defaults.backend()
+        backend = Defaults.backend(), prepare::Symbol = Defaults.prepare_mode()
     )
     # single-site DMRG defaults to the per-bond adaptive controller (`AdaptiveKrylov`); pass
     # `alg_eigsolve = (; adaptive = false, ...)` to opt out (the splat overrides the default).
@@ -130,7 +135,8 @@ function DMRG(;
         @warn "DMRG with a bond-expanding `alg_expand` and/or `alg_gauge` but no truncation (`trunc = notrunc()`): the bond dimension will grow unboundedly each sweep."
     end
     return DMRG(
-        tol, maxiter, miniter, verbosity, alg_eigsolve′, finalize, alg_expand, alg_gauge, backend
+        tol, maxiter, miniter, verbosity, alg_eigsolve′, finalize, alg_expand, alg_gauge,
+        backend, prepare
     )
 end
 
@@ -147,7 +153,7 @@ function local_update!(
     )
     # 1. expand
     ϵ_local = @timeit timeroutput "expand" galerkin_expand!(
-        site, direction, ψ, O, alg.alg_expand, envs; alg.backend, allocator
+        site, direction, ψ, O, alg.alg_expand, envs; alg.backend, allocator, alg.prepare
     )
 
     # 2. local update
@@ -158,7 +164,7 @@ function local_update!(
     )
     ac_old = ψ.AC[site]
     λ, AC′, info = @timeit timeroutput "AC_eigsolve" begin
-        H_effective = AC_hamiltonian(site, ψ, O, ψ, envs; alg.backend, allocator)
+        H_effective = AC_hamiltonian(site, ψ, O, ψ, envs; alg.prepare, alg.backend, allocator)
         fixedpoint(H_effective, ac_old, :SR, alg_eigsolve, allocator)
     end
 
@@ -184,16 +190,23 @@ end
 Return the Galerkin error at `site`, then expand the bond of `site` in `direction` with
 `alg_expand` (if any).
 """
-function galerkin_expand!(site, direction, ψ, O, alg_expand, envs; backend, allocator)
+function galerkin_expand!(
+        site, direction, ψ, O, alg_expand, envs;
+        backend, allocator, prepare::Union{Bool, Symbol} = Defaults.prepare_mode()
+    )
     # an expansion leaves the halves at `site` stale, so preparing them only pays off without one
-    prepare = isnothing(alg_expand)
-    ϵ = calc_galerkin(site, ψ, O, ψ, envs; prepare, backend, allocator)
+    do_prepare, _ = _resolve_prepare_flag(prepare)
+    use_prepare = do_prepare && isnothing(alg_expand)
+    ϵ = calc_galerkin(site, ψ, O, ψ, envs; prepare = use_prepare, backend, allocator)
     isnothing(alg_expand) || changebond!(site, direction, ψ, O, alg_expand, envs; allocator)
     return ϵ
 end
 # the single-site derivative is the two-site projection that the expansion forms anyway,
 # contracted with the isometry on the other site of the bond
-function galerkin_expand!(site, direction, ψ, O, alg_expand::OptimalExpand, envs; backend, allocator)
+function galerkin_expand!(
+        site, direction, ψ, O, alg_expand::OptimalExpand, envs;
+        backend, allocator, prepare::Union{Bool, Symbol} = Defaults.prepare_mode()
+    )
     bond = direction === Val(:right) ? site : site - 1
     AC2 = nothing
     AC´ = nothing
@@ -255,13 +268,18 @@ struct DMRG2{A, G, F, B} <: Algorithm
     "backend for tensor contractions and index manipulations"
     backend::B
 
+    "operator-preparation policy (`:auto`, `:never`, or `:always`), defaulting to [`Defaults.prepare`](@ref). Applies when building `AC2` derivative operators before `fixedpoint`"
+    prepare::Symbol
+
     function DMRG2(
-            tol, maxiter, miniter, verbosity, alg_eigsolve::A, alg_gauge::G, finalize::F, backend::B
+            tol, maxiter, miniter, verbosity, alg_eigsolve::A, alg_gauge::G, finalize::F,
+            backend::B, prepare::Symbol = Defaults.prepare_mode()
         ) where {A, G, F, B}
         check_miniter(maxiter, miniter)
         check_tol(tol)
+        Defaults._parse_prepare_mode(prepare, "prepare")
         return new{A, G, F, B}(
-            tol, maxiter, miniter, verbosity, alg_eigsolve, alg_gauge, finalize, backend
+            tol, maxiter, miniter, verbosity, alg_eigsolve, alg_gauge, finalize, backend, prepare
         )
     end
 end
@@ -271,7 +289,7 @@ function DMRG2(;
         verbosity = Defaults.verbosity,
         alg_eigsolve = (;), alg_svd = Defaults.alg_svd(), trunc,
         finalize = Defaults._finalize,
-        backend = Defaults.backend()
+        backend = Defaults.backend(), prepare::Symbol = Defaults.prepare_mode()
     )
     # two-site DMRG defaults to the per-bond adaptive controller (`AdaptiveKrylov`); pass
     # `alg_eigsolve = (; adaptive = false, ...)` to opt out (the splat overrides the default).
@@ -279,7 +297,7 @@ function DMRG2(;
         Defaults.alg_eigsolve(; adaptive = true, alg_eigsolve...) : alg_eigsolve
     # two-site DMRG always truncates the enlarged bond back down, so the gauge is a truncated SVD
     alg_gauge = MatrixAlgebraKit.TruncatedAlgorithm(alg_svd, trunc)
-    return DMRG2(tol, maxiter, miniter, verbosity, alg_eigsolve′, alg_gauge, finalize, backend)
+    return DMRG2(tol, maxiter, miniter, verbosity, alg_eigsolve′, alg_gauge, finalize, backend, prepare)
 end
 
 function local_update!(
@@ -288,7 +306,9 @@ function local_update!(
         ϵ_global, ϵ_trunc, decay_rate,
         iter, timeroutput, allocator
     )
-    Heff = @timeit timeroutput "AC2_hamiltonian" AC2_hamiltonian(pos, ψ, O, ψ, envs; alg.backend, allocator)
+    Heff = @timeit timeroutput "AC2_hamiltonian" AC2_hamiltonian(
+        pos, ψ, O, ψ, envs; alg.prepare, alg.backend, allocator
+    )
 
     kind = direction === Val(:right) ? :ACAR : :ALAC
     ac2 = AC2(ψ, pos; kind)

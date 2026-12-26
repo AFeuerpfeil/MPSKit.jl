@@ -53,14 +53,18 @@ struct TDVP{A, E, G, F, B} <: Algorithm
 
     "backend for tensor contractions and index manipulations"
     backend::B
+
+    "operator-preparation policy (`:auto`, `:never`, or `:always`), defaulting to [`Defaults.prepare`](@ref). Applies when building `AC`/`C` derivative operators before `integrate`"
+    prepare::Symbol
 end
 function TDVP(;
         integrator = Defaults.alg_expsolve(), tolgauge = Defaults.tolgauge,
         gaugemaxiter = Defaults.maxiter, finalize = Defaults._finalize,
         alg_expand = nothing, trunc = notrunc(),
         alg_svd = Defaults.alg_svd(), alg_orth = Defaults.alg_orth(),
-        backend = Defaults.backend()
+        backend = Defaults.backend(), prepare::Symbol = Defaults.prepare_mode()
     )
+    Defaults._parse_prepare_mode(prepare, "prepare")
     # a no-truncation `trunc` selects a (bond-preserving) QR gauge, anything else a truncated SVD
     alg_gauge = trunc isa MatrixAlgebraKit.NoTruncation ? alg_orth :
         MatrixAlgebraKit.TruncatedAlgorithm(alg_svd, trunc)
@@ -68,7 +72,7 @@ function TDVP(;
         @warn "TDVP with `alg_expand` but no truncation (`trunc = notrunc()`): the bond dimension will grow unboundedly each sweep."
     end
     return TDVP(
-        integrator, tolgauge, gaugemaxiter, alg_expand, alg_gauge, finalize, backend
+        integrator, tolgauge, gaugemaxiter, alg_expand, alg_gauge, finalize, backend, prepare
     )
 end
 
@@ -172,12 +176,12 @@ function localupdate_step!(alg::TDVP, state::TimeStepState)
 
     # both sweeps together are a single unit of concurrent work, and share one allocator
     ac_sweep!() = tforeach(1:length(ψ); scheduler) do loc
-        Hac = AC_hamiltonian(loc, ψ, H, ψ, envs; alg.backend, allocator)
+        Hac = AC_hamiltonian(loc, ψ, H, ψ, envs; alg.prepare, alg.backend, allocator)
         temp_ACs[loc] = integrate(Hac, ψ.AC[loc], t, dt, alg.integrator, allocator; imaginary_evolution)
         return nothing
     end
     c_sweep!() = tforeach(1:length(ψ); scheduler) do loc
-        Hc = C_hamiltonian(loc, ψ, H, ψ, envs; alg.backend, allocator)
+        Hc = C_hamiltonian(loc, ψ, H, ψ, envs; alg.prepare, alg.backend, allocator)
         temp_Cs[loc] = integrate(Hc, ψ.C[loc], t, dt, alg.integrator, allocator; imaginary_evolution)
         return nothing
     end
@@ -253,7 +257,7 @@ function local_update!(site, direction::Val, ψ, alg::TDVP, state::TimeStepState
 
     # at the far end of the sweep there is no bond ahead: only evolve the center tensor
     if site == _sweep_end(ψ, direction)
-        Hac = AC_hamiltonian(site, ψ, H, ψ, envs; alg.backend, allocator)
+        Hac = AC_hamiltonian(site, ψ, H, ψ, envs; alg.prepare, alg.backend, allocator)
         ψ.AC[site] = integrate(Hac, ψ.AC[site], t_AC, dt / 2, alg.integrator, allocator; imaginary_evolution)
         return ψ, zero(real(scalartype(ψ)))
     end
@@ -263,7 +267,7 @@ function local_update!(site, direction::Val, ψ, alg::TDVP, state::TimeStepState
         changebond!(site, direction, ψ, H, alg.alg_expand, envs; normalize, allocator)
 
     # 2. evolve the (possibly expanded) center tensor forward
-    Hac = AC_hamiltonian(site, ψ, H, ψ, envs; alg.backend, allocator)
+    Hac = AC_hamiltonian(site, ψ, H, ψ, envs; alg.prepare, alg.backend, allocator)
     AC = integrate(Hac, ψ.AC[site], t_AC, dt / 2, alg.integrator, allocator; imaginary_evolution)
 
     # 3. gauge: split AC onto the bond ahead and move the center.
@@ -278,7 +282,7 @@ function local_update!(site, direction::Val, ψ, alg::TDVP, state::TimeStepState
     end
 
     # 4. evolve the bond tensor backward
-    Hc = C_hamiltonian(bond, ψ, H, ψ, envs; alg.backend, allocator)
+    Hc = C_hamiltonian(bond, ψ, H, ψ, envs; alg.prepare, alg.backend, allocator)
     ψ.C[bond] = integrate(Hc, ψ.C[bond], t_C, -dt / 2, alg.integrator, allocator; imaginary_evolution)
 
     return ψ, ϵ
@@ -323,6 +327,19 @@ Used as the `algorithm` argument of [`timestep`](@ref), [`timestep!`](@ref) and 
 
     "backend for tensor contractions and index manipulations"
     backend::B = Defaults.backend()
+
+    "operator-preparation policy (`:auto`, `:never`, or `:always`), defaulting to [`Defaults.prepare`](@ref). Applies when building `AC2`/`AC` derivative operators before `integrate`"
+    prepare::Symbol = Defaults.prepare_mode()
+
+    function TDVP2(
+            integrator::A, tolgauge::Float64, gaugemaxiter::Int, alg_svd::S, trunc::TruncationStrategy,
+            finalize::F, backend::B, prepare::Symbol = Defaults.prepare_mode()
+        ) where {A, S, F, B}
+        Defaults._parse_prepare_mode(prepare, "prepare")
+        return new{A, S, F, B}(
+            integrator, tolgauge, gaugemaxiter, alg_svd, trunc, finalize, backend, prepare
+        )
+    end
 end
 
 # two-site TDVP visits every bond, and each update cuts the bond it acts on
@@ -341,7 +358,7 @@ function local_update!(pos, direction::Val, ψ, alg::TDVP2, state::TimeStepState
     else
         _transpose_front(ψ.AL[pos]) * _transpose_tail(ψ.AC[pos + 1])
     end
-    Hac2 = AC2_hamiltonian(pos, ψ, H, ψ, envs; alg.backend, allocator)
+    Hac2 = AC2_hamiltonian(pos, ψ, H, ψ, envs; alg.prepare, alg.backend, allocator)
     ac2′ = integrate(Hac2, ac2, t_AC2, dt / 2, alg.integrator, allocator; imaginary_evolution)
 
     # 2. gauge: the two-site center always has to be split back up, so this is always a
@@ -352,7 +369,7 @@ function local_update!(pos, direction::Val, ψ, alg::TDVP2, state::TimeStepState
     # 3. evolve the new single-site center backward, except at the far end of the sweep
     if direction === Val(:right) ? pos != length(ψ) - 1 : pos != 1
         site = direction === Val(:right) ? pos + 1 : pos
-        Hac = AC_hamiltonian(site, ψ, H, ψ, envs; alg.backend, allocator)
+        Hac = AC_hamiltonian(site, ψ, H, ψ, envs; alg.prepare, alg.backend, allocator)
         ψ.AC[site] = integrate(Hac, ψ.AC[site], t_AC, -dt / 2, alg.integrator, allocator; imaginary_evolution)
     end
 

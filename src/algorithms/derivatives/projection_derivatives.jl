@@ -40,25 +40,27 @@ Projection_AC2_Hamiltonian(
 # ------------
 function AC_hamiltonian(
         site::Int, below, operator::ProjectionOperator, above, envs;
-        prepare::Bool = true,
+        prepare::Union{Bool, Symbol} = Defaults.prepare_mode(),
         backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator()
     )
+    do_prepare, _ = _resolve_prepare_flag(prepare)
     GL = leftenv(envs, site, below)
     GR = rightenv(envs, site, below)
     H_AC = Projection_AC_Hamiltonian(GL, operator.ket.AC[site], GR, backend, allocator)
-    return prepare ? prepare_operator!!(H_AC) : H_AC
+    return do_prepare ? prepare_operator!!(H_AC) : H_AC
 end
 function AC2_hamiltonian(
         site::Int, below, operator::ProjectionOperator, above, envs;
-        prepare::Bool = true,
+        prepare::Union{Bool, Symbol} = Defaults.prepare_mode(),
         backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator()
     )
+    do_prepare, _ = _resolve_prepare_flag(prepare)
     GL = leftenv(envs, site, below)
     GR = rightenv(envs, site + 1, below)
     H_AC2 = Projection_AC2_Hamiltonian(
         GL, operator.ket.AC[site], operator.ket.AR[site + 1], GR, backend, allocator
     )
-    return prepare ? prepare_operator!!(H_AC2) : H_AC2
+    return do_prepare ? prepare_operator!!(H_AC2) : H_AC2
 end
 
 # Actions

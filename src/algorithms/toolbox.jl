@@ -71,11 +71,12 @@ function _galerkin_complement_norm(v, al; kwargs...)
 end
 
 function calc_galerkin(
-        pos::Int, below, operator, above, envs; prepare::Bool = false,
+        pos::Int, below, operator, above, envs; prepare::Union{Bool, Symbol} = false,
         backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator()
     )
-    AC´ = if prepare && has_halves(envs)
-        AC_hamiltonian(pos, below, operator, above, envs; backend, allocator) * above.AC[pos]
+    do_prepare, _ = _resolve_prepare_flag(prepare)
+    AC´ = if do_prepare && has_halves(envs)
+        AC_hamiltonian(pos, below, operator, above, envs; prepare, backend, allocator) * above.AC[pos]
     else
         AC_projection(pos, below, operator, above, envs; backend, allocator)
     end

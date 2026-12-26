@@ -34,40 +34,56 @@ MPO_AC2_Hamiltonian(
     GL, O1, O2, GR, backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator()
 ) = MPODerivativeOperator(GL, (O1, O2), GR, backend, allocator)
 
+# Resolve the `prepare` argument accepted by `C_hamiltonian`/`AC_hamiltonian`/`AC2_hamiltonian`.
+# Accepts `Bool` (legacy API: `true` → `:auto`, `false` → `:never`) or `Symbol` (`:auto`, `:never`, `:always`).
+# Returns `(do_prepare::Bool, force_prepare::Bool)` where `force_prepare` bypasses VRAM/RAM budgets.
+@inline function _resolve_prepare_flag(prepare::Bool)::Tuple{Bool, Bool}
+    return (prepare, false)
+end
+@inline function _resolve_prepare_flag(prepare::Symbol)::Tuple{Bool, Bool}
+    prepare === :auto && return (true, false)
+    prepare === :never && return (false, false)
+    prepare === :always && return (true, true)
+    throw(ArgumentError("invalid prepare=$(repr(prepare)), expected Bool or one of :auto, :never, :always"))
+end
+
 # Constructors
 # ------------
 function C_hamiltonian(
-        site::Int, below, operator, above, envs; prepare::Bool = true,
+        site::Int, below, operator, above, envs; prepare::Union{Bool, Symbol} = Defaults.prepare_mode(),
         backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator()
     )
+    do_prepare, _ = _resolve_prepare_flag(prepare)
     GL = leftenv(envs, site + 1, below; backend, allocator)
     GR = rightenv(envs, site, below; backend, allocator)
     H_C = MPO_C_Hamiltonian(GL, GR, backend, allocator)
-    return prepare ? prepare_operator!!(H_C) : H_C
+    return do_prepare ? prepare_operator!!(H_C) : H_C
 end
 function AC_hamiltonian(
-        site::Int, below, operator, above, envs; prepare::Bool = true,
+        site::Int, below, operator, above, envs; prepare::Union{Bool, Symbol} = Defaults.prepare_mode(),
         backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator()
     )
-    prepare && operator isa Union{FiniteMPO, InfiniteMPO} && has_halves(envs) &&
+    do_prepare, force_prepare = _resolve_prepare_flag(prepare)
+    do_prepare && operator isa Union{FiniteMPO, InfiniteMPO} && has_halves(envs) &&
         return hamiltonian_from_halves(Val(1), site, below, envs, backend, allocator)
     O = isnothing(operator) ? nothing : operator[site]
     GL = leftenv(envs, site, below; backend, allocator)
     GR = rightenv(envs, site, below; backend, allocator)
     H_AC = MPO_AC_Hamiltonian(GL, O, GR, backend, allocator)
-    return (prepare && _should_prepare_device(H_AC)) ? prepare_operator!!(H_AC) : H_AC
+    return (do_prepare && (force_prepare || _should_prepare(H_AC))) ? prepare_operator!!(H_AC) : H_AC
 end
 function AC2_hamiltonian(
-        site::Int, below, operator, above, envs; prepare::Bool = true,
+        site::Int, below, operator, above, envs; prepare::Union{Bool, Symbol} = Defaults.prepare_mode(),
         backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator()
     )
-    prepare && operator isa Union{FiniteMPO, InfiniteMPO} && has_halves(envs) &&
+    do_prepare, force_prepare = _resolve_prepare_flag(prepare)
+    do_prepare && operator isa Union{FiniteMPO, InfiniteMPO} && has_halves(envs) &&
         return hamiltonian_from_halves(Val(2), site, below, envs, backend, allocator)
     O1, O2 = isnothing(operator) ? (nothing, nothing) : (operator[site], operator[site + 1])
     GL = leftenv(envs, site, below; backend, allocator)
     GR = rightenv(envs, site + 1, below; backend, allocator)
     H_AC2 = MPO_AC2_Hamiltonian(GL, O1, O2, GR, backend, allocator)
-    return (prepare && _should_prepare_device(H_AC2)) ? prepare_operator!!(H_AC2) : H_AC2
+    return (do_prepare && (force_prepare || _should_prepare(H_AC2))) ? prepare_operator!!(H_AC2) : H_AC2
 end
 
 # Properties
@@ -348,23 +364,26 @@ function prepare_operator!!(H::MPO_C_Hamiltonian{<:MPSTensor, <:MPSTensor})
     return prepared_operator_type(typeof(H))(leftenv, rightenv, H.backend, H.allocator)
 end
 
-# Device-aware policy for skipping `prepare_operator!!` when the prepared environment
-# would exceed a fraction of free device VRAM (configurable via `ENV["MPSKIT_PREPARE_VRAM_FRACTION"]`).
-# Default `0.25`: skip preparing if estimated single prepared env (~4v) > 25% of free VRAM.
-# Set `MPSKIT_PREPARE_VRAM_FRACTION=0` to always skip prepare on device, or `>= 1` (or `Inf`) to always prepare.
+# Device-aware / RAM-aware policy for skipping `prepare_operator!!` when the prepared environment
+# would exceed a fraction of free device VRAM (`ENV["MPSKIT_PREPARE_VRAM_FRACTION"]`, default `0.25`)
+# or free CPU RAM (`ENV["MPSKIT_PREPARE_RAM_FRACTION"]`, default `Inf` = always prepare on CPU).
+# Set the fraction to `0` to always skip preparing the bulk environment, or `>= 1` / `Inf` to always prepare.
 const _DEFAULT_PREPARE_VRAM_FRACTION = 0.25
+const _DEFAULT_PREPARE_RAM_FRACTION = Inf
 
 @inline _device_free_vram_bytes(::Type) = nothing
 
-function _prepare_vram_fraction()::Float64
-    raw = get(ENV, "MPSKIT_PREPARE_VRAM_FRACTION", "")
-    isempty(raw) && return _DEFAULT_PREPARE_VRAM_FRACTION
+function _prepare_fraction(envkey::String, default::Float64)::Float64
+    raw = get(ENV, envkey, "")
+    isempty(raw) && return default
     val = tryparse(Float64, strip(raw))
     if val === nothing || isnan(val) || val < 0.0
-        throw(ArgumentError("invalid MPSKIT_PREPARE_VRAM_FRACTION=$(repr(raw)), expected a non-negative Float64"))
+        throw(ArgumentError("invalid $envkey=$(repr(raw)), expected a non-negative Float64"))
     end
     return val
 end
+_prepare_vram_fraction()::Float64 = _prepare_fraction("MPSKIT_PREPARE_VRAM_FRACTION", _DEFAULT_PREPARE_VRAM_FRACTION)
+_prepare_ram_fraction()::Float64 = _prepare_fraction("MPSKIT_PREPARE_RAM_FRACTION", _DEFAULT_PREPARE_RAM_FRACTION)
 
 @inline function _tensor_storage_bytes(t::TensorMap)::Int
     return length(t.data) * sizeof(eltype(t.data))
@@ -404,6 +423,24 @@ end
     isnothing(free_bytes) && return true
     est = _estimated_prepared_env_bytes(H)
     return est <= frac * free_bytes
+end
+
+@inline function _should_prepare_host(H::MPODerivativeOperator)::Bool
+    frac = _prepare_ram_fraction()
+    isinf(frac) && return true
+    frac == 0.0 && return false
+    free_bytes = try
+        Float64(Sys.free_memory())
+    catch
+        return true
+    end
+    est = _estimated_prepared_env_bytes(H)
+    return est <= frac * free_bytes
+end
+
+@inline function _should_prepare(H::MPODerivativeOperator)::Bool
+    M = TensorKit.storagetype(H.leftenv)
+    return _is_device_storage(M) ? _should_prepare_device(H) : _should_prepare_host(H)
 end
 
 # Only the repartitioned result of `prepare_operator!!`'s environment-operator contraction is

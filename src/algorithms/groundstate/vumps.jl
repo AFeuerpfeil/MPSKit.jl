@@ -69,16 +69,20 @@ Used as the `algorithm` argument of [`find_groundstate`](@ref) and [`leading_bou
     "keep user-supplied environments in `DiskStorage` even though all sites are used at once, see the docstring"
     disk_environments::Bool = false
 
+    "operator-preparation policy (`:auto`, `:never`, or `:always`), defaulting to [`Defaults.prepare`](@ref). Applies when building `AC`/`C` derivative operators before `fixedpoint`"
+    prepare::Symbol = Defaults.prepare_mode()
+
     function VUMPS(
             tol, maxiter, miniter, verbosity, alg_gauge, alg_eigsolve, alg_environments,
             finalize::F, backend::B, parallel = true, sequential = false,
-            disk_environments = false
+            disk_environments = false, prepare::Symbol = Defaults.prepare_mode()
         ) where {F, B}
         check_miniter(maxiter, miniter)
         check_tol(tol)
+        Defaults._parse_prepare_mode(prepare, "prepare")
         return new{F, B}(
             tol, maxiter, miniter, verbosity, alg_gauge, alg_eigsolve, alg_environments,
-            finalize, backend, parallel, sequential, disk_environments
+            finalize, backend, parallel, sequential, disk_environments, prepare
         )
     end
 end
@@ -293,7 +297,7 @@ function localupdate_step!(
                 timeroutput = sub_timeroutput, it.backend,
                 allocator = pair[1], c_allocator = pair[2],
                 parallel = it.parallel && !(sched_eff isa SerialScheduler),
-                scheduler = sched_eff,
+                scheduler = sched_eff, prepare = it.prepare,
             )
         finally
             put!(pairs, pair)
@@ -326,12 +330,13 @@ function _localupdate_vumps_step!(
         timeroutput = NoTimerOutput(),
         backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator(),
         c_allocator = allocator, parallel::Bool = true, scheduler = Defaults.scheduler[],
+        prepare::Union{Bool, Symbol} = Defaults.prepare_mode(),
     )
     is_dev = _is_device_tensor(AC₀) || _is_device_tensor(C₀)
     function AC_step(timeroutput, allocator)
         local AC = nothing
         @timeit timeroutput "AC_eigsolve" begin
-            Hac = AC_hamiltonian(site, mps, operator, mps, envs; backend, allocator)
+            Hac = AC_hamiltonian(site, mps, operator, mps, envs; prepare, backend, allocator)
             try
                 _, AC = fixedpoint(Hac, AC₀, which, alg_eigsolve, allocator)
             finally
@@ -346,7 +351,7 @@ function _localupdate_vumps_step!(
     function C_step(timeroutput, allocator)
         local C = nothing
         @timeit timeroutput "C_eigsolve" begin
-            Hc = C_hamiltonian(site, mps, operator, mps, envs; backend, allocator)
+            Hc = C_hamiltonian(site, mps, operator, mps, envs; prepare, backend, allocator)
             try
                 _, C = fixedpoint(Hc, C₀, which, alg_eigsolve, allocator)
             finally

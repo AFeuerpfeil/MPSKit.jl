@@ -463,6 +463,32 @@ state, by a new state.
 approximate
 ```
 
+## Operator Preparation Policy
+
+Local derivative operators (`AC_hamiltonian`, `AC2_hamiltonian`, `C_hamiltonian`) can optionally
+*prepare* themselves ahead of repeated Krylov applications: folding Jordan boundary terms,
+pre-permuting `C`/`CA`/`AB`, materializing the prepared bulk `PrecomputedDerivative` environments
+(~``d^2``× the bulk environment per side), and reusing cached `PreparedHalves` on
+`FiniteEnvironments`.
+
+The policy is controlled by:
+
+- `MPSKit.Defaults.prepare` (`Ref{Symbol}(:auto)`), `MPSKit.Defaults.prepare_mode()`, and
+  `MPSKit.Defaults.set_prepare!(:auto | :never | :always)`.
+- Environment variable `MPSKIT_PREPARE=auto|never|always` (takes precedence over
+  `Defaults.prepare[]`).
+- Memory budget environment variables: `MPSKIT_PREPARE_VRAM_FRACTION` (GPU, default `0.25`) and
+  `MPSKIT_PREPARE_RAM_FRACTION` (CPU, default `Inf`). Set to `0` to always skip preparing the
+  continuing bulk environment, or `Inf` to ignore the budget.
+- Per-algorithm keyword/field `prepare = Defaults.prepare_mode()` on `VUMPS`, `IDMRG`, `IDMRG2`,
+  `DMRG`, `DMRG2`, `TDVP`, `TDVP2`, and `VUMPSSvdCut`:
+  - `:auto` (default): existing behavior (honors VRAM/RAM fraction budgets and `PreparedHalves`).
+  - `:never`: disables folding, pre-permutation, `prepare_operator!!`, and `PreparedHalves` reuse.
+  - `:always`: always prepares operators and bypasses VRAM/RAM fraction budgets.
+
+`prepare` is intentionally **not** an option on `fixedpoint`, `eigsolve`, or `exponentiate`: those
+solvers receive the already-constructed derivative operator, so preparation has already occurred.
+
 ## `linear_solve`
 
 Solving a linear system ``(a₀ + a₁ A) x = b`` for an MPS ``x``, with ``A`` an MPO and ``b`` an MPS.

@@ -40,12 +40,17 @@ Used as the `algorithm` argument of [`find_groundstate`](@ref), [`leading_bounda
     "backend for tensor contractions and index manipulations"
     backend::B = Defaults.backend()
 
+    "operator-preparation policy (`:auto`, `:never`, or `:always`), defaulting to [`Defaults.prepare`](@ref). Applies when building `AC` derivative operators before `fixedpoint`"
+    prepare::Symbol = Defaults.prepare_mode()
+
     function IDMRG(
-            tol, maxiter, miniter, verbosity, alg_gauge, alg_eigsolve::A, backend::B
+            tol, maxiter, miniter, verbosity, alg_gauge, alg_eigsolve::A, backend::B,
+            prepare::Symbol = Defaults.prepare_mode()
         ) where {A, B}
         check_miniter(maxiter, miniter)
         check_tol(tol)
-        return new{A, B}(tol, maxiter, miniter, verbosity, alg_gauge, alg_eigsolve, backend)
+        Defaults._parse_prepare_mode(prepare, "prepare")
+        return new{A, B}(tol, maxiter, miniter, verbosity, alg_gauge, alg_eigsolve, backend, prepare)
     end
 end
 
@@ -97,14 +102,19 @@ Used as the `algorithm` argument of [`find_groundstate`](@ref), [`leading_bounda
     "backend for tensor contractions and index manipulations"
     backend::B = Defaults.backend()
 
+    "operator-preparation policy (`:auto`, `:never`, or `:always`), defaulting to [`Defaults.prepare`](@ref). Applies when building `AC2` derivative operators before `fixedpoint`"
+    prepare::Symbol = Defaults.prepare_mode()
+
     function IDMRG2(
             tol, maxiter, miniter, verbosity, alg_gauge, alg_eigsolve::A, alg_svd::S, trunc,
-            backend::B
+            backend::B, prepare::Symbol = Defaults.prepare_mode()
         ) where {A, S, B}
         check_miniter(maxiter, miniter)
         check_tol(tol)
+        Defaults._parse_prepare_mode(prepare, "prepare")
         return new{A, S, B}(
-            tol, maxiter, miniter, verbosity, alg_gauge, alg_eigsolve, alg_svd, trunc, backend
+            tol, maxiter, miniter, verbosity, alg_gauge, alg_eigsolve, alg_svd, trunc, backend,
+            prepare
         )
     end
 end
@@ -220,7 +230,7 @@ function localupdate_step!(
     alg_eigsolve = adapt_solver(it.alg_eigsolve; iter = state.iter, g_global = state.ϵ)
     return _localupdate_sweep_idmrg!(
         state.mps, state.operator, state.envs, alg_eigsolve, state.timeroutput;
-        it.backend, state.allocator,
+        it.backend, state.allocator, it.prepare,
     )
 end
 
@@ -231,20 +241,21 @@ function localupdate_step!(
     return _localupdate_sweep_idmrg2!(
         state.mps, state.operator, state.envs, alg_eigsolve,
         it.trunc, it.alg_svd, state.timeroutput, ϵ_truncs;
-        it.backend, state.allocator,
+        it.backend, state.allocator, it.prepare,
     )
 end
 
 function _localupdate_sweep_idmrg!(
         ψ, H, envs, alg_eigsolve, timeroutput;
-        backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator()
+        backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator(),
+        prepare::Union{Bool, Symbol} = Defaults.prepare_mode()
     )
     local E
     C_old = ψ.C[0]
     # left to right sweep
     for pos in 1:length(ψ)
         @timeit timeroutput "AC_eigsolve" begin
-            h = AC_hamiltonian(pos, ψ, H, ψ, envs; backend, allocator)
+            h = AC_hamiltonian(pos, ψ, H, ψ, envs; prepare, backend, allocator)
             _, ψ.AC[pos] = fixedpoint(h, ψ.AC[pos], :SR, alg_eigsolve, allocator)
         end
         @timeit timeroutput "ortho_step" begin
@@ -262,7 +273,7 @@ function _localupdate_sweep_idmrg!(
     # right to left sweep
     for pos in length(ψ):-1:1
         @timeit timeroutput "AC_eigsolve" begin
-            h = AC_hamiltonian(pos, ψ, H, ψ, envs; backend, allocator)
+            h = AC_hamiltonian(pos, ψ, H, ψ, envs; prepare, backend, allocator)
             E, ψ.AC[pos] = fixedpoint(h, ψ.AC[pos], :SR, alg_eigsolve, allocator)
         end
         @timeit timeroutput "ortho_step" begin
@@ -277,7 +288,8 @@ end
 
 function _localupdate_sweep_idmrg2!(
         ψ, H, envs, alg_eigsolve, alg_trunc, alg_svd, timeroutput, ϵ_truncs::AbstractVector;
-        backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator()
+        backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator(),
+        prepare::Union{Bool, Symbol} = Defaults.prepare_mode()
     )
     # @timeit wraps its body in try-finally, which is a new lexical scope: declare locals
     # at function scope so values can flow between consecutive @timeit blocks.
@@ -286,7 +298,7 @@ function _localupdate_sweep_idmrg2!(
     for pos in 1:(length(ψ) - 1)
         @timeit timeroutput "AC2_eigsolve" begin
             ac2 = AC2(ψ, pos; kind = :ACAR)
-            h_ac2 = AC2_hamiltonian(pos, ψ, H, ψ, envs; backend, allocator)
+            h_ac2 = AC2_hamiltonian(pos, ψ, H, ψ, envs; prepare, backend, allocator)
             _, ac2′ = fixedpoint(h_ac2, ac2, :SR, alg_eigsolve, allocator)
         end
         @timeit timeroutput "svd_trunc" begin
@@ -309,7 +321,7 @@ function _localupdate_sweep_idmrg2!(
     ψ.AC[1] = _mul_tail(ψ.AL[1], ψ.C[1])
     @timeit timeroutput "AC2_eigsolve" begin
         ac2 = AC2(ψ, 0; kind = :ALAC)
-        h_ac2 = AC2_hamiltonian(0, ψ, H, ψ, envs; backend, allocator)
+        h_ac2 = AC2_hamiltonian(0, ψ, H, ψ, envs; prepare, backend, allocator)
         _, ac2′ = fixedpoint(h_ac2, ac2, :SR, alg_eigsolve, allocator)
     end
     @timeit timeroutput "svd_trunc" begin
@@ -337,7 +349,7 @@ function _localupdate_sweep_idmrg2!(
     for pos in (length(ψ) - 1):-1:1
         @timeit timeroutput "AC2_eigsolve" begin
             ac2 = AC2(ψ, pos; kind = :ALAC)
-            h_ac2 = AC2_hamiltonian(pos, ψ, H, ψ, envs; backend, allocator)
+            h_ac2 = AC2_hamiltonian(pos, ψ, H, ψ, envs; prepare, backend, allocator)
             _, ac2′ = fixedpoint(h_ac2, ac2, :SR, alg_eigsolve, allocator)
         end
         @timeit timeroutput "svd_trunc" begin
@@ -361,7 +373,7 @@ function _localupdate_sweep_idmrg2!(
     ψ.AR[1] = _transpose_front(ψ.C[end] \ _transpose_tail(ψ.AC[1]))
     @timeit timeroutput "AC2_eigsolve" begin
         ac2 = AC2(ψ, 0; kind = :ACAR)
-        h_ac2 = AC2_hamiltonian(0, ψ, H, ψ, envs; backend, allocator)
+        h_ac2 = AC2_hamiltonian(0, ψ, H, ψ, envs; prepare, backend, allocator)
         E, ac2′ = fixedpoint(h_ac2, ac2, :SR, alg_eigsolve, allocator)
     end
     @timeit timeroutput "svd_trunc" begin

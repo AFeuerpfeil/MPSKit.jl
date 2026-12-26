@@ -41,9 +41,10 @@ end
 
 function C_hamiltonian(
         site::Int, below::_HAM_MPS_TYPES, operator::MPOHamiltonian, above::_HAM_MPS_TYPES, envs;
-        prepare::Bool = true,
+        prepare::Union{Bool, Symbol} = Defaults.prepare_mode(),
         backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator()
     )
+    do_prepare, _ = _resolve_prepare_flag(prepare)
     GL = leftenv(envs, site + 1, below; backend, allocator)
     GR = rightenv(envs, site, below; backend, allocator)
     H_C = if GL isa AbstractBlockTensorMap && GR isa AbstractBlockTensorMap &&
@@ -52,7 +53,7 @@ function C_hamiltonian(
     else
         MPO_C_Hamiltonian(GL, GR, backend, allocator)
     end
-    return prepare ? prepare_operator!!(H_C) : H_C
+    return do_prepare ? prepare_operator!!(H_C) : H_C
 end
 
 function JordanMPO_C_Hamiltonian(
