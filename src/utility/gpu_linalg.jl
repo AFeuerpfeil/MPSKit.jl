@@ -347,6 +347,21 @@ function _maybe_trim_tk_weights_cache!()::Nothing
     return nothing
 end
 
+# Trim TensorKit's GPU device tree-transformer caches (`device_treebraider`,
+# `device_treetransposer`, `device_treetracer`, `device_treetwister`) when their tracked
+# bytes strictly exceed `Defaults.tk_device_cache_trim_threshold_bytes()` (default 256 MiB,
+# `MPSKIT_TK_DEVICE_CACHE_TRIM_BYTES`), unless opted out via `MPSKIT_TK_CACHE_TRIM=off` /
+# `Defaults.set_tk_cache_trim!(:off)`.
+function _maybe_trim_tk_device_cache!()::Nothing
+    Defaults.tk_cache_trim_mode() === :auto || return nothing
+    isdefined(TensorKit, :cache_bytes) && isdefined(TensorKit, :empty_caches!) || return nothing
+    threshold = Defaults.tk_device_cache_trim_threshold_bytes()
+    if TensorKit.cache_bytes(; device_only = true) > threshold
+        TensorKit.empty_caches!(; device_only = true)
+    end
+    return nothing
+end
+
 """
     reclaim_device_memory!(;
         include_pinned::Bool = false,
@@ -360,7 +375,10 @@ host caches, and return freed blocks to the CUDA memory pool via `CUDA.reclaim()
 When `clear_host_caches = true`, all TensorKit global caches are emptied via
 `TensorKit.empty_globalcaches!()`. When `clear_host_caches = false` (default), TensorKit's
 KrylovKit inner-product weights cache is still trimmed if its size exceeds
-`MPSKIT_TK_CACHE_TRIM_BYTES` (default `256 MiB`), unless disabled via `MPSKIT_TK_CACHE_TRIM=off`.
+`MPSKIT_TK_CACHE_TRIM_BYTES` (default `256 MiB`), and TensorKit's GPU device
+tree-transformer caches are trimmed if their size exceeds
+`MPSKIT_TK_DEVICE_CACHE_TRIM_BYTES` (default `256 MiB`), unless disabled via
+`MPSKIT_TK_CACHE_TRIM=off`.
 
 Intended to be called **between** bond-dimension (`χ`) rounds after dropping old states,
 environments, and any held `GraphCapturedOperator` / `LazyGraphCapturedOperator` wrappers
@@ -385,6 +403,7 @@ function reclaim_device_memory!(;
         TensorKit.empty_globalcaches!()
     else
         _maybe_trim_tk_weights_cache!()
+        _maybe_trim_tk_device_cache!()
     end
     gc && GC.gc(false)
     isnothing(ext) || ext._cuda_reclaim_pool!()
@@ -414,6 +433,7 @@ end
     ext._is_cuda_stream_capturing() && return nothing
     reclaim_gpu_caches!()
     _maybe_trim_tk_weights_cache!()
+    _maybe_trim_tk_device_cache!()
     ext._cuda_reclaim_pool!()
     return nothing
 end

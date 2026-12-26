@@ -212,3 +212,28 @@ end
         Defaults.tk_cache_trim_bytes[] = old_bytes
     end
 end
+
+@testset "TensorKit device tree-cache trim defaults" begin
+    old_dev_bytes = Defaults.tk_device_cache_trim_bytes[]
+    try
+        @test Defaults.tk_device_cache_trim_threshold_bytes() == 256 * 1024 * 1024
+        @test Defaults.set_tk_device_cache_trim_bytes!(2048) == 2048
+        @test Defaults.tk_device_cache_trim_threshold_bytes() == 2048
+        @test_throws ArgumentError Defaults.set_tk_device_cache_trim_bytes!(-1)
+        Defaults.set_tk_device_cache_trim_bytes!(256 * 1024 * 1024)
+
+        withenv("MPSKIT_TK_DEVICE_CACHE_TRIM_BYTES" => "0") do
+            @test Defaults.tk_device_cache_trim_threshold_bytes() == 0
+        end
+        withenv("MPSKIT_TK_DEVICE_CACHE_TRIM_BYTES" => "-5") do
+            @test_throws ArgumentError Defaults.tk_device_cache_trim_threshold_bytes()
+        end
+        withenv("MPSKIT_TK_DEVICE_CACHE_TRIM_BYTES" => "notanint") do
+            @test_throws ArgumentError Defaults.tk_device_cache_trim_threshold_bytes()
+        end
+        @test TensorKit.cache_bytes(; device_only = true) == 0
+        @test reclaim_device_memory!(; gc = false) === nothing
+    finally
+        Defaults.tk_device_cache_trim_bytes[] = old_dev_bytes
+    end
+end

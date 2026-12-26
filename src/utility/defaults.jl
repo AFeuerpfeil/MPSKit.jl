@@ -1034,6 +1034,7 @@ Controlled by `MPSKIT_TK_CACHE_TRIM` (`auto|off`, takes precedence) or
 """
 const tk_cache_trim = Ref{Symbol}(:auto)
 const tk_cache_trim_bytes = Ref{Int}(256 * 1024 * 1024)
+const tk_device_cache_trim_bytes = Ref{Int}(256 * 1024 * 1024)
 
 function _parse_tk_cache_trim_mode(raw, source::AbstractString)::Symbol
     raw === :auto && return :auto
@@ -1068,6 +1069,15 @@ function set_tk_cache_trim!(mode::Union{Symbol, AbstractString})
     return m
 end
 
+function _read_nonneg_int_env(env_key::AbstractString, default_val::Int)::Int
+    raw = strip(get(ENV, env_key, ""))
+    val = isempty(raw) ? default_val : tryparse(Int, raw)
+    if val === nothing || val < 0
+        throw(ArgumentError("invalid $env_key=$(repr(raw)), expected non-negative Int"))
+    end
+    return val
+end
+
 """
     tk_cache_trim_threshold_bytes() -> Int
 
@@ -1078,12 +1088,7 @@ Setting `0` clears the weights cache whenever it is non-empty; to disable trimmi
 set `MPSKIT_TK_CACHE_TRIM=off`.
 """
 function tk_cache_trim_threshold_bytes()::Int
-    raw = strip(get(ENV, "MPSKIT_TK_CACHE_TRIM_BYTES", ""))
-    val = isempty(raw) ? tk_cache_trim_bytes[] : tryparse(Int, raw)
-    if val === nothing || val < 0
-        throw(ArgumentError("invalid MPSKIT_TK_CACHE_TRIM_BYTES=$(repr(raw)), expected non-negative Int"))
-    end
-    return val
+    return _read_nonneg_int_env("MPSKIT_TK_CACHE_TRIM_BYTES", tk_cache_trim_bytes[])
 end
 
 """
@@ -1095,6 +1100,30 @@ function set_tk_cache_trim_bytes!(bytes::Integer)
     bytes >= 0 || throw(ArgumentError("invalid tk_cache_trim_bytes=$(repr(bytes)), expected non-negative Int"))
     tk_cache_trim_bytes[] = Int(bytes)
     return tk_cache_trim_bytes[]
+end
+
+"""
+    tk_device_cache_trim_threshold_bytes() -> Int
+
+Byte threshold above which TensorKit's GPU device tree-transformer caches are cleared when
+[`tk_cache_trim_mode`](@ref) is `:auto`. Reads `ENV["MPSKIT_TK_DEVICE_CACHE_TRIM_BYTES"]` if
+set and non-empty (validating it), otherwise `Defaults.tk_device_cache_trim_bytes[]`
+(default `256 MiB`). Setting `0` clears the device tree caches whenever they are non-empty;
+to disable trimming completely, set `MPSKIT_TK_CACHE_TRIM=off`.
+"""
+function tk_device_cache_trim_threshold_bytes()::Int
+    return _read_nonneg_int_env("MPSKIT_TK_DEVICE_CACHE_TRIM_BYTES", tk_device_cache_trim_bytes[])
+end
+
+"""
+    set_tk_device_cache_trim_bytes!(bytes::Integer) -> Int
+
+Set the session default byte threshold for bounded TensorKit device tree-transformer cache trimming.
+"""
+function set_tk_device_cache_trim_bytes!(bytes::Integer)
+    bytes >= 0 || throw(ArgumentError("invalid tk_device_cache_trim_bytes=$(repr(bytes)), expected non-negative Int"))
+    tk_device_cache_trim_bytes[] = Int(bytes)
+    return tk_device_cache_trim_bytes[]
 end
 
 end
