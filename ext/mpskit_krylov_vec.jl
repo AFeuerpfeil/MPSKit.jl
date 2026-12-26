@@ -227,7 +227,7 @@ end
 @inline function MPSKit._device_free_vram_bytes(::Type{<:CuArray})
     CUDA.functional() || return nothing
     try
-        return Int(CUDA.available_memory())
+        return Int(isdefined(CUDA, :free_memory) ? CUDA.free_memory() : CUDA.available_memory())
     catch
         return nothing
     end

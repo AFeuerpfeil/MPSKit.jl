@@ -355,4 +355,13 @@ const _GPUArrays = isdefined(CUDA, :GPUArrays) ? CUDA.GPUArrays : CUDA.CUDACore.
             end
         end
     end
+
+    @testset "CUDA _device_free_vram_bytes (CUDA v6 free_memory)" begin
+        v_any = MPSKit._device_free_vram_bytes(CuArray)
+        @test v_any isa Integer
+        @test v_any > 0
+        v_vec = MPSKit._device_free_vram_bytes(CuVector{ComplexF32, CUDA.DeviceMemory})
+        @test v_vec isa Integer
+        @test v_vec > 0
+    end
 end
