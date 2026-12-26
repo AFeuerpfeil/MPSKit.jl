@@ -358,10 +358,16 @@ function release!(s::ExcitationScratch)
         s.sites = nothing
     end
     if !isnothing(s.envs) && environment_storage(s.envs) isa HostEnvStorage
-        compact_environments!(s.envs)
+        compact_environments!(
+            s.envs;
+            release_retired = environment_storage(s.envs) isa HostEnvStorage{DiskStorage},
+        )
     end
     if !isnothing(s.left) && s.left.storage isa HostEnvStorage
-        compact!(s.left.storage, tensor_slots(s.left.slots))
+        compact!(
+            s.left.storage, tensor_slots(s.left.slots);
+            release_retired = s.left.storage isa HostEnvStorage{DiskStorage},
+        )
     end
     s.envs = nothing
     s.left = nothing
@@ -489,7 +495,10 @@ function (H::EffectiveExcitationHamiltonian)(
                 backend = backend_eff, allocators = sites_alloc, free_gbl = isnothing(left)
             )
             # all sites are done with the left environments, so they can be moved
-            isnothing(left) || compact!(left.storage, tensor_slots(left.slots))
+            isnothing(left) || compact!(
+                left.storage, tensor_slots(left.slots);
+                release_retired = left.storage isa Union{DiskStorage, HostEnvStorage{DiskStorage}},
+            )
             ϕ′
         finally
             allocator_reset!(halves_alloc[2], cp_right)

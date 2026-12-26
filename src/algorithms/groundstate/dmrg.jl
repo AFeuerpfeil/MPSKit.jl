@@ -435,7 +435,10 @@ function Base.iterate(it::IterativeSolver{<:Union{DMRG, DMRG2}}, state::DMRGStat
         state = sweep!(it, state, Val(:right), iter)
         sweep!(it, state, Val(:left), iter)
     end
-    compact_environments!(state.envs)
+    compact_environments!(
+        state.envs;
+        release_retired = environment_storage(state.envs) isa Union{DiskStorage, HostEnvStorage{DiskStorage}},
+    )
     ψ, envs = @timeit timeroutput "finalize" it.finalize(
         iter, state.mps, state.operator, state.envs
     )::Tuple{typeof(state.mps), typeof(state.envs)}

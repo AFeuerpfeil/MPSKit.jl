@@ -126,7 +126,10 @@ function right_qp_environments(
     solver = exci isa InfiniteQP ?
         resolve_environment_solver(alg, exci, H, exci; storage = envs.storage) : nothing
     compute_rightenvs!(envs, exci, H, exci, solver; backend, allocator)
-    compact_environments!(envs)
+    compact_environments!(
+        envs;
+        release_retired = envs.storage isa Union{DiskStorage, HostEnvStorage{DiskStorage}},
+    )
     return envs
 end
 
@@ -171,7 +174,10 @@ function environments(
         end
         return nothing
     end
-    compact_environments!(envs)
+    compact_environments!(
+        envs;
+        release_retired = envs.storage isa Union{DiskStorage, HostEnvStorage{DiskStorage}},
+    )
 
     return envs
 end
@@ -552,7 +558,10 @@ function environments(
     end
 
     compute_rightenvs!(envs, exci, H, above, alg; backend, allocator)
-    compact_environments!(envs)
+    compact_environments!(
+        envs;
+        release_retired = envs.storage isa Union{DiskStorage, HostEnvStorage{DiskStorage}},
+    )
 
     return envs
 end
@@ -615,7 +624,10 @@ function environments(
         end
         return nothing
     end
-    compact_environments!(envs)
+    compact_environments!(
+        envs;
+        release_retired = envs.storage isa Union{DiskStorage, HostEnvStorage{DiskStorage}},
+    )
 
     return envs
 end

@@ -427,6 +427,9 @@ function changebonds!(ψ::AbstractFiniteMPS, H, alg::OptimalExpand, envs = envir
         changebond!(i, Val(:right), ψ, H, alg, envs)
         release_outdated_halves!(envs, ψ, Val(:right), i)
     end
-    compact_environments!(envs)
+    compact_environments!(
+        envs;
+        release_retired = environment_storage(envs) isa Union{DiskStorage, HostEnvStorage{DiskStorage}},
+    )
     return ψ, envs
 end

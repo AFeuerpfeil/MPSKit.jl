@@ -207,7 +207,10 @@ function Base.iterate(
 
     # a sweep that changes bond spaces leaves replaced environment tensors on the heap; move
     # them back into the buffer of DiskStorage (this is cheap, and a no-op for MemoryStorage)
-    @timeit timeroutput "compact_envs" compact_environments!(envs)
+    @timeit timeroutput "compact_envs" compact_environments!(
+        envs;
+        release_retired = environment_storage(envs) isa Union{DiskStorage, HostEnvStorage{DiskStorage}},
+    )
 
     # error criterion
     ϵ = bond_change(C_old, mps.C[0])

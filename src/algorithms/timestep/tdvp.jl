@@ -238,7 +238,10 @@ function sweep!(alg, state::TimeStepState, direction)
     end
     # Environments in `DiskStorage` that were first filled, or changed their bond space, during
     # this half-sweep sit on the heap until they are moved into the memory-mapped buffer.
-    compact_environments!(state.envs)
+    compact_environments!(
+        state.envs;
+        release_retired = environment_storage(state.envs) isa Union{DiskStorage, HostEnvStorage{DiskStorage}},
+    )
     # each half-sweep evolves the state over `dt / 2`
     return _with_mps(state, ψ; t = state.t + state.dt / 2)
 end
