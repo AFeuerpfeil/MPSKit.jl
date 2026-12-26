@@ -191,7 +191,7 @@ verbosity_conv = 1
         ψ = InfiniteMPS([ℙ^2], [ℙ^6])
         ψ, lenvs = find_groundstate(ψ, H; maxiter = 100, verbosity = 0, tol = 1.0e-8)
         exci = LeftGaugedQP(rand, ψ, ψ; momentum = 0.0)
-        old_val = MPSKit.Defaults.krylov_basis_storage()
+        old_val = MPSKit.Defaults.krylov_basis_storage_mode()
         mktempdir() do dir
             ds = MPSKit.DiskStorage(; dir, threshold = 0, fallback = false)
             withenv("MPSKIT_KRYLOV_BASIS_STORAGE" => "1") do

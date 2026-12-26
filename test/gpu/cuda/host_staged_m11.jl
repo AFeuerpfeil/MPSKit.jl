@@ -303,6 +303,26 @@ using Random
         @test Array(p_first.data) == v2_ref
         @test length(b) == 1
 
+        # 4. E3 scratch fast-path: orthogonalize!! -> pushscaled!(α != 1) -> last(b)
+        #    commits directly on host (0 extra D2H) and scales on device (0 extra H2D).
+        v4 = TensorMap(CuArray(randn(rng, ComplexF64, n)), V)
+        c4 = zeros(ComplexF64, length(b))
+        v4, c4 = KrylovKit.orthogonalize!!(v4, b, c4, ModifiedGramSchmidt2())
+        v4_orth_ref = Array(v4.data)
+        α4 = ComplexF64(0.5, -0.25)
+        ext._HS_TRACE_BYTES[] = true
+        ext._reset_hs_counters!()
+        try
+            KrylovKit.pushscaled!(b, v4, α4)
+            v4_cached = b[length(b)]
+            @test ext._HS_D2H_BYTES[] == 0
+            @test ext._HS_H2D_BYTES[] == 0
+            @test Array(v4_cached.data) ≈ α4 .* v4_orth_ref rtol = 1e-13
+        finally
+            ext._HS_TRACE_BYTES[] = false
+        end
+        @test Array(ext._hs_copy_owned_col(b, length(b)).data) ≈ α4 .* v4_orth_ref rtol = 1e-13
+
         # Verify shared copy stream was created
         @test !isnothing(ext._peek_host_env_copy_stream(b.ctx_id))
         ext._release_hoststaged!(b)

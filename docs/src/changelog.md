@@ -167,6 +167,19 @@ When releasing a new version, move the "Unreleased" changes to a new version sec
   - Default `MPSKIT_PREPARE_RAM_FRACTION` changed from `Inf` to `0.25` (matching
     `MPSKIT_PREPARE_VRAM_FRACTION`), skipping CPU bulk operator preparation when it would exceed
     25% of free RAM.
+- `MPSKIT_KRYLOV_BASIS_STORAGE` now defaults to `auto` (previously `false`/`off`), controlled by
+  `MPSKit.Defaults.krylov_basis_storage_mode()` (`:auto`/`:on`/`:off`) and
+  `MPSKIT_KRYLOV_BASIS_HOST_FRACTION` (default `0.35`, `Defaults.krylov_basis_host_fraction()` /
+  `set_krylov_basis_host_fraction!`). For device-backed environment solves, `HostStagedBasisSpec`
+  is now selected automatically when `(krylovdim + 1) * v` exceeds `0.35` of free CUDA memory at
+  solver construction; CPU and small/medium GPU runs stay on `OrthonormalBasisSpec()`, explicit
+  `basis=` kwargs still take precedence, and `0`/`1` force `:off`/`:on`.
+- `HostStagedBasis` (E3) now uses BLAS-2 CGS2 inside `ModifiedGramSchmidt2` even when the
+  coefficient vector is a `CuArray`, commits normalized orthogonalized vectors directly on the
+  host (`pushscaled!`) with device-side scaling into the staging ring cache (cutting PCIe traffic
+  from `4v` to `<= 2v` per Arnoldi/GMRES step), skips redundant host syncs after async H2D in
+  `orthogonalize!!`/`unproject!!`, and forwards `MPSKIT_KRYLOV_BASIS_POOL_SLOTS` (validated
+  integer `>= 2`, default `2`).
 - `environments` now constructs its environments in `MPSKit.DiskStorage` by default (a new one for every
   environments object) wherever that is supported (Julia 1.11 or later on Unix), and in `MemoryStorage`
   elsewhere. Switch back with `MPSKit.Defaults.set_environment_storage!(:memory)`, the environment variable

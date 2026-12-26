@@ -119,6 +119,85 @@ using Random
                 @test MPSKit.Defaults.device_krylov_basis_kind() === expected
             end
         end
+
+        # Check MPSKIT_KRYLOV_BASIS_STORAGE=auto (new default) & _should_host_stage_basis decision fn
+        withenv("MPSKIT_KRYLOV_BASIS_STORAGE" => nothing, "MPSKIT_KRYLOV_BASIS_HOST_FRACTION" => nothing) do
+            prev_mode = MPSKit.Defaults.KRYLOV_BASIS_STORAGE_PREFERENCE[]
+            prev_frac = MPSKit.Defaults.KRYLOV_BASIS_HOST_FRACTION_PREFERENCE[]
+            MPSKit.Defaults.KRYLOV_BASIS_STORAGE_PREFERENCE[] = nothing
+            MPSKit.Defaults.KRYLOV_BASIS_HOST_FRACTION_PREFERENCE[] = nothing
+            try
+                @test MPSKit.Defaults.krylov_basis_storage_mode() === :auto
+                @test MPSKit.Defaults.krylov_basis_storage() === false
+                @test MPSKit.Defaults.krylov_basis_host_fraction() == 0.35
+            finally
+                MPSKit.Defaults.KRYLOV_BASIS_STORAGE_PREFERENCE[] = prev_mode
+                MPSKit.Defaults.KRYLOV_BASIS_HOST_FRACTION_PREFERENCE[] = prev_frac
+            end
+        end
+        for (raw, expected) in (("auto", :auto), (" AUTO ", :auto), ("1", :on), ("true", :on), ("0", :off), ("false", :off))
+            withenv("MPSKIT_KRYLOV_BASIS_STORAGE" => raw) do
+                @test MPSKit.Defaults.krylov_basis_storage_mode() === expected
+            end
+        end
+        for (raw, expected) in (("0", 0.0), ("0.25", 0.25), (" 0.5 ", 0.5), ("Inf", Inf))
+            withenv("MPSKIT_KRYLOV_BASIS_HOST_FRACTION" => raw) do
+                @test MPSKit.Defaults.krylov_basis_host_fraction() == expected
+            end
+        end
+        for bad in ("-0.1", "NaN", "abc")
+            withenv("MPSKIT_KRYLOV_BASIS_HOST_FRACTION" => bad) do
+                @test_throws ArgumentError MPSKit.Defaults.krylov_basis_host_fraction()
+            end
+        end
+        @test_throws ArgumentError MPSKit.Defaults.set_krylov_basis_host_fraction!(-0.2)
+        @test_throws ArgumentError MPSKit.Defaults.set_krylov_basis_host_fraction!(NaN)
+
+        # Unit test _should_host_stage_basis with mocked vector/VRAM sizes
+        # (krylovdim + 1) * v > frac * free_vram
+        @test MPSKit._should_host_stage_basis(:on, 10, 1, 10^12, 0.35) === true
+        @test MPSKit._should_host_stage_basis(:off, 10, 10^12, 10^9, 0.0) === false
+        @test MPSKit._should_host_stage_basis(:auto, 10, 100_000_000, 10_000_000_000, 0.35) === false # 1.1 GB <= 3.5 GB
+        @test MPSKit._should_host_stage_basis(:auto, 10, 400_000_000, 10_000_000_000, 0.35) === true  # 4.4 GB > 3.5 GB
+        @test MPSKit._should_host_stage_basis(:auto, 10, 1, 10_000_000_000, 0.0) === true              # frac=0 always host-stage
+        @test MPSKit._should_host_stage_basis(:auto, 10, 10^12, 10^9, Inf) === false                   # frac=Inf never host-stage
+        @test MPSKit._should_host_stage_basis(:auto, 10, 10^12, nothing, 0.35) === false               # unknown VRAM -> safe false
+        @test MPSKit._should_host_stage_basis(:auto, 10, 0, 10^9, 0.35) === false
+        @test MPSKit._should_host_stage_basis(:auto, 0, 10^9, 10^9, 0.35) === false
+
+        # MPSKIT_KRYLOV_BASIS_POOL_SLOTS validation & HostEnvStorage forwarding
+        withenv("MPSKIT_KRYLOV_BASIS_POOL_SLOTS" => nothing) do
+            prev_ps_pref = MPSKit.Defaults.KRYLOV_BASIS_POOL_SLOTS_PREFERENCE[]
+            MPSKit.Defaults.KRYLOV_BASIS_POOL_SLOTS_PREFERENCE[] = nothing
+            try
+                @test MPSKit.Defaults.krylov_basis_pool_slots() == 2
+            finally
+                MPSKit.Defaults.KRYLOV_BASIS_POOL_SLOTS_PREFERENCE[] = prev_ps_pref
+            end
+        end
+        for (raw, expected) in (("2", 2), (" 4 ", 4), ("8", 8))
+            withenv("MPSKIT_KRYLOV_BASIS_POOL_SLOTS" => raw) do
+                @test MPSKit.Defaults.krylov_basis_pool_slots() == expected
+            end
+        end
+        for bad in ("0", "1", "-2", "abc", "3.5", "true")
+            withenv("MPSKIT_KRYLOV_BASIS_POOL_SLOTS" => bad) do
+                @test_throws ArgumentError MPSKit.Defaults.krylov_basis_pool_slots()
+            end
+        end
+        @test_throws ArgumentError MPSKit.Defaults.set_krylov_basis_pool_slots!(1)
+        @test_throws ArgumentError MPSKit.Defaults.set_krylov_basis_pool_slots!(0)
+        withenv("MPSKIT_KRYLOV_BASIS_STORAGE" => "1", "MPSKIT_KRYLOV_BASIS_POOL_SLOTS" => "4") do
+            mktempdir() do ps_dir
+                hs_cpu = HostEnvStorage(; disk = true, dir = ps_dir, threshold = 123, fallback = false)
+                s_hs_cpu = resolve_environment_solver(
+                    MPSKit.Defaults.alg_environments(), ψ_inf, H_ham, ψ_inf; storage = hs_cpu
+                )
+                @test s_hs_cpu.basis isa MmapBasisSpec
+                @test s_hs_cpu.basis.threshold == 123
+                @test s_hs_cpu.basis.fallback == false
+            end
+        end
         withenv("MPSKIT_DEVICE_KRYLOV_BASIS" => "invalid") do
             @test_throws ArgumentError MPSKit.Defaults.device_krylov_basis_kind()
         end
@@ -248,11 +327,12 @@ using Random
             mktempdir() do dir
                 ds = DiskStorage(; dir, threshold = 0, fallback = true)
 
-                # Default (opt-in toggle off): DiskStorage stays on OrthonormalBasisSpec
+                # Default (:auto): CPU DiskStorage stays on OrthonormalBasisSpec
                 withenv("MPSKIT_KRYLOV_BASIS_STORAGE" => nothing) do
                     prev_pref = MPSKit.Defaults.KRYLOV_BASIS_STORAGE_PREFERENCE[]
-                    MPSKit.Defaults.KRYLOV_BASIS_STORAGE_PREFERENCE[] = false
+                    MPSKit.Defaults.KRYLOV_BASIS_STORAGE_PREFERENCE[] = nothing
                     try
+                        @test MPSKit.Defaults.krylov_basis_storage_mode() === :auto
                         @test !MPSKit.Defaults.krylov_basis_storage()
                         s_default = resolve_environment_solver(alg_def, ψ, H, ψ; storage = ds)
                         @test s_default.basis isa KrylovKit.OrthonormalBasisSpec
@@ -291,16 +371,24 @@ using Random
                     @test s_user.basis === StridedBasisSpec()
                 end
 
-                # Env var and preference value parsing (Bool & String forms)
+                # Env var and preference value parsing (:auto / Bool / String forms)
+                for (raw, expected) in (
+                        ("true", true), (" TRUE ", true), ("1", true), (" 1 ", true),
+                        ("yes", true), ("On", true),
+                        ("false", false), (" FaLsE ", false), ("0", false), (" 0 ", false),
+                        ("no", false), ("OFF", false),
+                        ("auto", false),
+                    )
+                    withenv("MPSKIT_KRYLOV_BASIS_STORAGE" => raw) do
+                        @test MPSKit.Defaults.krylov_basis_storage() === expected
+                    end
+                end
                 for (raw, expected) in (
                         ("true", true), (" TRUE ", true), ("1", true), (" 1 ", true),
                         ("yes", true), ("On", true),
                         ("false", false), (" FaLsE ", false), ("0", false), (" 0 ", false),
                         ("no", false), ("OFF", false),
                     )
-                    withenv("MPSKIT_KRYLOV_BASIS_STORAGE" => raw) do
-                        @test MPSKit.Defaults.krylov_basis_storage() === expected
-                    end
                     @test MPSKit.Defaults._parse_bool_setting(raw, "test") === expected
                 end
                 @test MPSKit.Defaults._parse_bool_setting(true, "test") === true
@@ -328,6 +416,7 @@ using Random
                             for (toml_val, expected) in (
                                     ("true", true), ("\" TRUE \"", true), ("\"1\"", true),
                                     ("false", false), ("\" False \"", false), ("\"0\"", false),
+                                    ("\"auto\"", false),
                                 )
                                 write(
                                     joinpath(prefdir, "LocalPreferences.toml"),

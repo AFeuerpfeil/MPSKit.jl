@@ -241,7 +241,9 @@ end
 # read at runtime are cached: read on first use, and updated by their setters.
 const ENVDIR_PREFERENCE = Ref{Union{Nothing, String}}(nothing)
 const ENV_STORAGE_PREFERENCE = Ref{Union{Nothing, String}}(nothing)
-const KRYLOV_BASIS_STORAGE_PREFERENCE = Ref{Union{Nothing, Bool}}(nothing)
+const KRYLOV_BASIS_STORAGE_PREFERENCE = Ref{Union{Nothing, Symbol}}(nothing)
+const KRYLOV_BASIS_POOL_SLOTS_PREFERENCE = Ref{Union{Nothing, Int}}(nothing)
+const KRYLOV_BASIS_HOST_FRACTION_PREFERENCE = Ref{Union{Nothing, Float64}}(nothing)
 const DEVICE_KRYLOV_BASIS_PREFERENCE = Ref{Union{Nothing, String}}(nothing)
 function cached_preference(cache::Ref{Union{Nothing, String}}, key::String, default::String)
     value = cache[]
@@ -383,39 +385,187 @@ function set_environment_storage!(kind::Union{Symbol, AbstractString})
     return Symbol(kind)
 end
 
-"""
-    krylov_basis_storage() -> Bool
+function _parse_krylov_basis_storage_setting(raw, source::AbstractString)::Symbol
+    raw isa Bool && return raw ? :on : :off
+    raw isa Symbol && raw in (:auto, :on, :off) && return raw
+    if raw isa AbstractString
+        val = lowercase(strip(raw))
+        val == "auto" && return :auto
+        val in ("1", "true", "yes", "on") && return :on
+        val in ("0", "false", "no", "off") && return :off
+    end
+    throw(
+        ArgumentError(
+            "invalid $source value $(repr(raw)), expected :auto/:on/:off, a Bool, or one of \"auto\", \"true\", \"false\", \"1\", \"0\", \"yes\", \"no\", \"on\", \"off\""
+        )
+    )
+end
 
-Whether [`MPSKit.resolve_environment_solver`](@ref) automatically attaches a storage-mapped
-Krylov basis specification ([`MmapBasisSpec`](@ref MPSKit.MmapBasisSpec) for [`DiskStorage`](@ref MPSKit.DiskStorage),
-[`HostStagedBasisSpec`](@ref MPSKit.HostStagedBasisSpec) for [`HostEnvStorage`](@ref MPSKit.HostEnvStorage)
-on GPU states) when no explicit `basis` is supplied (replacing CPU `OrthonormalBasisSpec()` or
-the implicit device default `StridedBasisSpec()`).
-
-Defaults to `false` (opt-in) so standard environment solves retain `OrthonormalBasisSpec()`
-unless explicitly requested. Controlled by the `MPSKIT_KRYLOV_BASIS_STORAGE` environment variable
-(takes precedence) or the `"krylov_basis_storage"` preference via [`set_krylov_basis_storage!`](@ref).
-"""
-function krylov_basis_storage()::Bool
-    env = get(ENV, "MPSKIT_KRYLOV_BASIS_STORAGE", "")
-    isempty(env) || return _parse_bool_setting(env, "`MPSKIT_KRYLOV_BASIS_STORAGE`")
-    return cached_preference(KRYLOV_BASIS_STORAGE_PREFERENCE, "krylov_basis_storage", false)
+function _parse_host_fraction_setting(raw, source::AbstractString)::Float64
+    val = if raw isa Real && !(raw isa Bool)
+        Float64(raw)
+    elseif raw isa AbstractString
+        parsed = tryparse(Float64, strip(raw))
+        parsed === nothing && throw(
+            ArgumentError("invalid $source value $(repr(raw)), expected a non-negative finite Float64 or Inf")
+        )
+        parsed
+    else
+        throw(ArgumentError("invalid $source value $(repr(raw)), expected a non-negative Float64"))
+    end
+    if isnan(val) || val < 0.0
+        throw(ArgumentError("invalid $source value $(repr(raw)), expected a non-negative Float64"))
+    end
+    return val
 end
 
 """
-    set_krylov_basis_storage!(enabled::Bool) -> Bool
+    krylov_basis_storage_mode() -> Symbol
 
-Enable or disable automatic storage-driven Krylov basis selection in
-[`MPSKit.resolve_environment_solver`](@ref), see [`krylov_basis_storage`](@ref).
+Effective storage-driven Krylov basis mode: `:auto` (default), `:on`, or `:off`.
+
+- `:auto` (new default): for device-backed environment solves, automatically selects
+  [`HostStagedBasisSpec`](@ref MPSKit.HostStagedBasisSpec) when the projected device basis
+  `(krylovdim + 1) * v` exceeds [`krylov_basis_host_fraction`](@ref) of free device VRAM
+  (default `0.35`), and keeps `OrthonormalBasisSpec()` otherwise (including all CPU solves and
+  all small/medium GPU solves).
+- `:on` (`1`/`true`/`yes`/`on`): always attaches storage-driven bases (`MmapBasisSpec` for
+  `DiskStorage`, `HostStagedBasisSpec` for `HostEnvStorage` on GPU).
+- `:off` (`0`/`false`/`no`/`off`): disables automatic storage-driven basis selection.
+
+Controlled by `MPSKIT_KRYLOV_BASIS_STORAGE` (takes precedence) or the `"krylov_basis_storage"`
+preference via [`set_krylov_basis_storage!`](@ref).
+"""
+function krylov_basis_storage_mode()::Symbol
+    env = get(ENV, "MPSKIT_KRYLOV_BASIS_STORAGE", "")
+    isempty(env) || return _parse_krylov_basis_storage_setting(env, "`MPSKIT_KRYLOV_BASIS_STORAGE`")
+    cached = KRYLOV_BASIS_STORAGE_PREFERENCE[]
+    cached === nothing || return cached
+    raw = Preferences.load_preference(@__MODULE__, "krylov_basis_storage", "auto")
+    mode = _parse_krylov_basis_storage_setting(raw, "preference `krylov_basis_storage`")
+    KRYLOV_BASIS_STORAGE_PREFERENCE[] = mode
+    return mode
+end
+
+"""
+    krylov_basis_storage() -> Bool
+
+Whether unconditional storage-driven Krylov basis selection (`:on`) is enabled.
+Returns `true` only when [`krylov_basis_storage_mode`](@ref) `=== :on` (use
+[`krylov_basis_storage_mode`](@ref) to distinguish `:auto` from `:off`).
+"""
+krylov_basis_storage()::Bool = krylov_basis_storage_mode() === :on
+
+"""
+    set_krylov_basis_storage!(mode::Union{Bool, Symbol, AbstractString}) -> Symbol
+
+Set the storage-driven Krylov basis policy (`:auto`, `:on`/`true`, or `:off`/`false`) in
+[`MPSKit.resolve_environment_solver`](@ref), see [`krylov_basis_storage_mode`](@ref).
 
 This setting is stored in a `LocalPreferences.toml` file next to the active `Project.toml`, and
 takes effect immediately. The environment variable `MPSKIT_KRYLOV_BASIS_STORAGE` takes precedence
 over it.
 """
-function set_krylov_basis_storage!(enabled::Bool)
-    @set_preferences!("krylov_basis_storage" => enabled)
-    KRYLOV_BASIS_STORAGE_PREFERENCE[] = enabled
-    return enabled
+function set_krylov_basis_storage!(mode::Union{Bool, Symbol, AbstractString})
+    m = _parse_krylov_basis_storage_setting(mode, "krylov_basis_storage")
+    pref_val = m === :auto ? "auto" : (m === :on)
+    @set_preferences!("krylov_basis_storage" => pref_val)
+    KRYLOV_BASIS_STORAGE_PREFERENCE[] = m
+    return m
+end
+
+const _DEFAULT_KRYLOV_BASIS_HOST_FRACTION = 0.35
+
+"""
+    krylov_basis_host_fraction() -> Float64
+
+Fraction of free device VRAM above which [`krylov_basis_storage_mode`](@ref)` === :auto`
+automatically switches device-backed environment solves to
+[`HostStagedBasisSpec`](@ref MPSKit.HostStagedBasisSpec). Defaults to `0.35`.
+
+Set `MPSKIT_KRYLOV_BASIS_HOST_FRACTION=0` to always prefer host staging on GPU under `:auto`,
+or `Inf` to disable automatic host staging. Controlled by `MPSKIT_KRYLOV_BASIS_HOST_FRACTION`
+(takes precedence) or the `"krylov_basis_host_fraction"` preference via
+[`set_krylov_basis_host_fraction!`](@ref).
+"""
+function krylov_basis_host_fraction()::Float64
+    env = get(ENV, "MPSKIT_KRYLOV_BASIS_HOST_FRACTION", "")
+    isempty(env) || return _parse_host_fraction_setting(env, "`MPSKIT_KRYLOV_BASIS_HOST_FRACTION`")
+    cached = KRYLOV_BASIS_HOST_FRACTION_PREFERENCE[]
+    cached === nothing || return cached
+    raw = Preferences.load_preference(@__MODULE__, "krylov_basis_host_fraction", _DEFAULT_KRYLOV_BASIS_HOST_FRACTION)
+    val = _parse_host_fraction_setting(raw, "preference `krylov_basis_host_fraction`")
+    KRYLOV_BASIS_HOST_FRACTION_PREFERENCE[] = val
+    return val
+end
+
+"""
+    set_krylov_basis_host_fraction!(frac::Real) -> Float64
+
+Set the default VRAM fraction threshold used by `MPSKIT_KRYLOV_BASIS_STORAGE=auto`, see
+[`krylov_basis_host_fraction`](@ref).
+"""
+function set_krylov_basis_host_fraction!(frac::Real)::Float64
+    val = _parse_host_fraction_setting(frac, "krylov_basis_host_fraction")
+    @set_preferences!("krylov_basis_host_fraction" => val)
+    KRYLOV_BASIS_HOST_FRACTION_PREFERENCE[] = val
+    return val
+end
+
+function _parse_pool_slots_setting(raw, source::AbstractString)::Int
+    val = if raw isa Integer && !(raw isa Bool)
+        Int(raw)
+    elseif raw isa AbstractString
+        s = strip(raw)
+        parsed = tryparse(Int, s)
+        parsed === nothing && throw(
+            ArgumentError("invalid $source value $(repr(raw)), expected an integer >= 2")
+        )
+        parsed
+    else
+        throw(ArgumentError("invalid $source value $(repr(raw)), expected an integer >= 2"))
+    end
+    val >= 2 || throw(ArgumentError("invalid $source value $val, expected an integer >= 2"))
+    return val
+end
+
+"""
+    krylov_basis_pool_slots() -> Int
+
+Device staging-ring slot count forwarded to [`HostStagedBasisSpec`](@ref MPSKit.HostStagedBasisSpec)
+when [`krylov_basis_storage`](@ref) is enabled for [`HostEnvStorage`](@ref MPSKit.HostEnvStorage)
+on GPU states. Defaults to `2`.
+
+Controlled by the `MPSKIT_KRYLOV_BASIS_POOL_SLOTS` environment variable (takes precedence; must
+be an integer `>= 2`) or the `"krylov_basis_pool_slots"` preference via
+[`set_krylov_basis_pool_slots!`](@ref).
+"""
+function krylov_basis_pool_slots()::Int
+    env = get(ENV, "MPSKIT_KRYLOV_BASIS_POOL_SLOTS", "")
+    isempty(env) || return _parse_pool_slots_setting(env, "`MPSKIT_KRYLOV_BASIS_POOL_SLOTS`")
+    cached = KRYLOV_BASIS_POOL_SLOTS_PREFERENCE[]
+    cached === nothing || return cached
+    raw = Preferences.load_preference(@__MODULE__, "krylov_basis_pool_slots", 2)
+    val = _parse_pool_slots_setting(raw, "preference `krylov_basis_pool_slots`")
+    KRYLOV_BASIS_POOL_SLOTS_PREFERENCE[] = val
+    return val
+end
+
+"""
+    set_krylov_basis_pool_slots!(slots::Integer) -> Int
+
+Set the default `pool_slots` forwarded to [`HostStagedBasisSpec`](@ref MPSKit.HostStagedBasisSpec)
+when [`krylov_basis_storage`](@ref) is enabled, see [`krylov_basis_pool_slots`](@ref).
+
+This setting is stored in a `LocalPreferences.toml` file next to the active `Project.toml`, and
+takes effect immediately. The environment variable `MPSKIT_KRYLOV_BASIS_POOL_SLOTS` takes
+precedence over it.
+"""
+function set_krylov_basis_pool_slots!(slots::Integer)::Int
+    val = _parse_pool_slots_setting(slots, "krylov_basis_pool_slots")
+    @set_preferences!("krylov_basis_pool_slots" => val)
+    KRYLOV_BASIS_POOL_SLOTS_PREFERENCE[] = val
+    return val
 end
 
 """

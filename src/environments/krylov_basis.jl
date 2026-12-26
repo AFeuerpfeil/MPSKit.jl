@@ -61,6 +61,18 @@ of `pool_slots` slots (default `2`, matching the peak live `getindex` count of s
 valid until `pool_slots - 1` subsequent `getindex` calls, and `push!(b, ::KrylovKit.Block)`
 automatically grows the ring to `>= 2 * length(blk) + 2` slots for block solvers), and
 `Float64`-accumulated reductions for `Float32`/`ComplexF32` vectors.
+
+Memory & bandwidth trade-off for Krylov dimension `K` and vector size `v`:
+- Pinned host RAM: `(K + 2)v` (an `(n, K + 1)` basis matrix plus one length-`n` pinned staging
+  vector `scratch_vec`, unswappable).
+- Device VRAM saved vs. a device-resident basis: `(K - 1)v` when `pool_slots = 2` (or
+  `(K + 1 - pool_slots)v` in general).
+- PCIe traffic per GMRES step: `<= 2v` (one D2H into `scratch_vec` in `orthogonalize!!`, direct
+  host-side normalization into the next basis column on `pushscaled!`/`push!`, and reuse of the
+  device copy of the normalized vector for the next matvec / `last(V)` without an extra H2D).
+
+Pair with `HostEnvStorage(; disk = true)` (and `MPSKIT_ENV_DIR` on real disk) so converged
+environment halves are paged out to disk rather than competing with the pinned basis for host RAM.
 """
 struct HostStagedBasisSpec <: KrylovKit.AbstractBasisSpec
     threshold::Int
@@ -593,7 +605,7 @@ function KrylovKit.flatalloc(proto::QP, maxdim::Int)
 end
 
 # ----------------------------------------------------------------------------
-# Storage → Krylov basis selection helper (opt-in via Defaults.krylov_basis_storage())
+# Storage → Krylov basis selection helper (auto/on/off via Defaults.krylov_basis_storage_mode())
 # ----------------------------------------------------------------------------
 
 @inline _state_uses_device_storage(x) = try
@@ -606,6 +618,82 @@ end
 # for `Type{<:CuArray}` to select `KrylovKit.StridedBasisSpec()` unless opted out).
 @inline _device_default_basis_spec(::Type) = KrylovKit.OrthonormalBasisSpec()
 
+# Estimate the size `v` (in bytes) of one environment Krylov vector from `(below, operator, above)`.
+# For an MPS `below` with bond dimension χ and MPO `operator` with virtual dimension D,
+# one GL/GR block has dense upper bound χ²·D·sizeof(T); when symmetric, `dim(V)` over-estimates
+# dense size slightly or we compute exact `dim(left_virtualspace(bra, i) ⊗ left_virtualspace(mpo, i)' ← left_virtualspace(ket, i))`.
+# For `InfiniteQP`, each vector holds the sitewise `Xs` tensors (`sum(length(x.data) for x in Xs)`).
+function _estimated_env_vec_bytes(below, operator, above)::Int
+    try
+        T = Base.promote_type(scalartype(below), scalartype(operator), scalartype(above))
+        esz = sizeof(T)
+        if below isa QP
+            total = 0
+            for x in below.Xs
+                total += length(x.data) * esz
+            end
+            return total
+        end
+        if below isa AbstractMPS && operator isa AbstractMPO && above isa AbstractMPS
+            max_bytes = 0
+            L = length(operator)
+            for i in 1:L
+                vl = left_virtualspace(below, i)
+                vm = left_virtualspace(operator, i)
+                vk = left_virtualspace(above, i)
+                # `TensorKit.dim(V)` works for both `TensorMapSpace` and `TensorMapSumSpace`
+                # (for an `InfiniteMPOHamiltonian` with SumSpace `[1, D, 1]`, the largest Krylov
+                # vector is the middle level `GL[2]`, which is `dim(vl ⊗ vm_mid' ← vk)`).
+                V = vl ⊗ vm' ← vk
+                nb = TensorKit.dim(V) * esz
+                nb > max_bytes && (max_bytes = nb)
+            end
+            return max_bytes
+        end
+        return 0
+    catch
+        return 0
+    end
+end
+
+# Pure decision function (unit-testable with mocked sizes):
+# Given `mode ∈ (:auto, :on, :off)`, `krylovdim`, estimated vector bytes `vec_bytes`,
+# `free_vram_bytes` (or `nothing`), and `host_fraction`, return `true` iff `HostStagedBasisSpec`
+# should be selected automatically for a device-backed solve.
+function _should_host_stage_basis(
+        mode::Symbol, krylovdim::Int, vec_bytes::Int,
+        free_vram_bytes::Union{Nothing, Integer}, host_fraction::Float64,
+    )::Bool
+    mode === :on && return true
+    mode === :off && return false
+    # mode === :auto
+    free_vram_bytes === nothing && return false
+    vec_bytes <= 0 && return false
+    krylovdim <= 0 && return false
+    isinf(host_fraction) && return false
+    host_fraction <= 0.0 && return true
+    free_f = Float64(free_vram_bytes)
+    free_f <= 0.0 && return false
+    projected = Float64(krylovdim + 1) * Float64(vec_bytes)
+    return projected > host_fraction * free_f
+end
+
+function _device_host_staged_spec(storage::EnvironmentStorage)::HostStagedBasisSpec
+    if storage isa HostEnvStorage
+        backing = storage.backing
+        threshold = backing isa DiskStorage ? backing.threshold : Defaults.environment_threshold
+        fallback = backing isa DiskStorage ? backing.fallback : true
+    elseif storage isa DiskStorage
+        threshold = storage.threshold
+        fallback = storage.fallback
+    else
+        threshold = Defaults.environment_threshold
+        fallback = true
+    end
+    pool_slots = Defaults.krylov_basis_pool_slots()
+    return HostStagedBasisSpec(; threshold, pool_slots, fallback)
+end
+
 _storage_basis_spec(::MemoryStorage, below, operator, above) = KrylovKit.OrthonormalBasisSpec()
 function _storage_basis_spec(storage::DiskStorage, below, operator, above)
     Defaults.krylov_basis_storage() || return KrylovKit.OrthonormalBasisSpec()
@@ -615,10 +703,7 @@ end
 function _storage_basis_spec(storage::HostEnvStorage, below, operator, above)
     Defaults.krylov_basis_storage() || return KrylovKit.OrthonormalBasisSpec()
     if _state_uses_device_storage(below) || _state_uses_device_storage(above)
-        backing = storage.backing
-        threshold = backing isa DiskStorage ? backing.threshold : Defaults.environment_threshold
-        fallback = backing isa DiskStorage ? backing.fallback : true
-        return HostStagedBasisSpec(; threshold, fallback)
+        return _device_host_staged_spec(storage)
     end
     return _storage_basis_spec(storage.backing, below, operator, above)
 end
@@ -628,7 +713,8 @@ function _attach_storage_basis(
         explicit_basis::Bool = false, allow_strided_override::Bool = false
     )
     explicit_basis && return alg
-    Defaults.krylov_basis_storage() || return alg
+    mode = Defaults.krylov_basis_storage_mode()
+    mode === :off && return alg
     hasproperty(alg, :basis) || return alg
     # Only replace the default `OrthonormalBasisSpec`, or the implicit device default
     # (`StridedBasisSpec` chosen by `environment_alg` when `allow_strided_override = true`).
@@ -637,6 +723,20 @@ function _attach_storage_basis(
     is_replaceable = alg.basis isa KrylovKit.OrthonormalBasisSpec ||
         (allow_strided_override && alg.basis isa KrylovKit.StridedBasisSpec)
     is_replaceable || return alg
+    if mode === :auto
+        # Adaptive default applies strictly to device-backed solves when `(K+1)*v` exceeds
+        # `host_fraction` of free CUDA memory; CPU and small/medium GPU runs remain unchanged.
+        is_dev = _state_uses_device_storage(below) || _state_uses_device_storage(above)
+        is_dev || return alg
+        M = _state_uses_device_storage(below) ? TensorKit.storagetype(below) :
+            TensorKit.storagetype(above)
+        free_vram = _device_free_vram_bytes(M)
+        kdim = hasproperty(alg, :krylovdim) ? Int(alg.krylovdim) : Defaults.device_krylovdim
+        vbytes = _estimated_env_vec_bytes(below, operator, above)
+        frac = Defaults.krylov_basis_host_fraction()
+        _should_host_stage_basis(mode, kdim, vbytes, free_vram, frac) || return alg
+        return Accessors.@set alg.basis = _device_host_staged_spec(storage)
+    end
     spec = _storage_basis_spec(storage, below, operator, above)
     spec isa KrylovKit.OrthonormalBasisSpec && return alg
     return Accessors.@set alg.basis = spec

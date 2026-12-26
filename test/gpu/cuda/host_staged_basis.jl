@@ -246,11 +246,23 @@ using Random
 
         # MPSKIT_KRYLOV_BASIS_STORAGE=1 with HostEnvStorage upgrades implicit device default to HostStagedBasisSpec,
         # while explicit basis=StridedBasisSpec() or OrthonormalBasisSpec() is preserved.
-        withenv("MPSKIT_KRYLOV_BASIS_STORAGE" => "1", "MPSKIT_DEVICE_KRYLOV_BASIS" => nothing) do
+        withenv("MPSKIT_KRYLOV_BASIS_STORAGE" => "1", "MPSKIT_DEVICE_KRYLOV_BASIS" => nothing, "MPSKIT_KRYLOV_BASIS_POOL_SLOTS" => nothing) do
             s_gpu = resolve_environment_solver(alg_def, ψ_gpu, H_gpu, ψ_gpu; storage = HostEnvStorage())
             @test s_gpu.basis isa HostStagedBasisSpec
             @test s_gpu.basis.threshold == MPSKit.Defaults.environment_threshold
             @test s_gpu.basis.pool_slots == 2
+
+            # Forward pool_slots, threshold, and fallback from env & DiskStorage backing
+            withenv("MPSKIT_KRYLOV_BASIS_POOL_SLOTS" => "4") do
+                s_gpu_ps = resolve_environment_solver(
+                    alg_def, ψ_gpu, H_gpu, ψ_gpu;
+                    storage = HostEnvStorage(; disk = true, threshold = 4096, fallback = false),
+                )
+                @test s_gpu_ps.basis isa HostStagedBasisSpec
+                @test s_gpu_ps.basis.pool_slots == 4
+                @test s_gpu_ps.basis.threshold == 4096
+                @test s_gpu_ps.basis.fallback == false
+            end
 
             s_exp_strided = resolve_environment_solver(
                 MPSKit.Defaults.alg_environments(; basis = KrylovKit.StridedBasisSpec()),
@@ -263,6 +275,31 @@ using Random
                 ψ_gpu, H_gpu, ψ_gpu; storage = HostEnvStorage(),
             )
             @test s_exp_ortho.basis isa KrylovKit.OrthonormalBasisSpec
+        end
+
+        # Adaptive default (:auto): small GPU solve stays on OrthonormalBasisSpec; forcing
+        # MPSKIT_KRYLOV_BASIS_HOST_FRACTION=0 automatically selects HostStagedBasisSpec, while
+        # explicit basis= still wins and MPSKIT_KRYLOV_BASIS_HOST_FRACTION=Inf stays on device.
+        withenv("MPSKIT_KRYLOV_BASIS_STORAGE" => "auto", "MPSKIT_DEVICE_KRYLOV_BASIS" => nothing, "MPSKIT_KRYLOV_BASIS_HOST_FRACTION" => nothing) do
+            s_auto_small = resolve_environment_solver(alg_def, ψ_gpu, H_gpu, ψ_gpu; storage = HostEnvStorage())
+            @test s_auto_small.basis isa KrylovKit.OrthonormalBasisSpec
+
+            withenv("MPSKIT_KRYLOV_BASIS_HOST_FRACTION" => "0.0") do
+                s_auto_forced = resolve_environment_solver(alg_def, ψ_gpu, H_gpu, ψ_gpu; storage = HostEnvStorage())
+                @test s_auto_forced.basis isa HostStagedBasisSpec
+
+                # Explicit basis=OrthonormalBasisSpec() overrides adaptive default
+                s_auto_exp = resolve_environment_solver(
+                    MPSKit.Defaults.alg_environments(; basis = KrylovKit.OrthonormalBasisSpec()),
+                    ψ_gpu, H_gpu, ψ_gpu; storage = HostEnvStorage(),
+                )
+                @test s_auto_exp.basis isa KrylovKit.OrthonormalBasisSpec
+            end
+
+            withenv("MPSKIT_KRYLOV_BASIS_HOST_FRACTION" => "Inf") do
+                s_auto_inf = resolve_environment_solver(alg_def, ψ_gpu, H_gpu, ψ_gpu; storage = HostEnvStorage())
+                @test s_auto_inf.basis isa KrylovKit.OrthonormalBasisSpec
+            end
         end
     end
 
@@ -368,6 +405,90 @@ using Random
             vals_hs, _, info_hs = eigsolve(diag_op, ϕ1_gpu, 1, :SR, alg_hs)
             @test info_ref.converged >= 1 && info_hs.converged >= 1
             @test vals_hs[1] ≈ vals_ref[1] rtol = tol
+        end
+    end
+
+    @testset "HostStagedBasis E3: GMRES F32/F64/C32/C64 parity, <=2v/step PCIe, MGS2 BLAS-2" begin
+        rng_e3 = MersenneTwister(31415)
+        for T in (Float32, Float64, ComplexF32, ComplexF64)
+            rtol = (T === Float32 || T === ComplexF32) ? 1e-4 : 1e-10
+            tol = (T === Float32 || T === ComplexF32) ? 1e-5 : 1e-11
+            d = 16
+            V = ℂ^d ← ℂ^d
+            A_mat = randn(rng_e3, T, d * d, d * d)
+            A_mat = (A_mat + A_mat') / 2 + real(T)(40.0) * I
+            A_cu = CuArray(A_mat)
+            op_e3(x) = TensorMap(A_cu * x.data, V)
+            b_rhs = TensorMap(CuArray(randn(rng_e3, T, d * d)), V)
+            x0 = TensorMap(CuArray(zeros(T, d * d)), V)
+
+            alg_ref = GMRES(; tol = tol, krylovdim = 8, maxiter = 30, orth = ModifiedGramSchmidt2())
+            alg_hs = GMRES(;
+                tol = tol, krylovdim = 8, maxiter = 30, orth = ModifiedGramSchmidt2(),
+                basis = HostStagedBasisSpec(; threshold = 0, pool_slots = 2),
+            )
+            sol_ref, info_ref = linsolve(op_e3, b_rhs, x0, alg_ref)
+            sol_hs, info_hs = linsolve(op_e3, b_rhs, x0, alg_hs)
+            @test info_ref.converged == 1 && info_hs.converged == 1
+            @test Array(sol_hs.data) ≈ Array(sol_ref.data) rtol = rtol
+        end
+
+        # Verify MGS2 uses BLAS-2 CGS2 even when coefficient vector `x` is a CuArray (zero fallback)
+        V_m = ℂ^16 ← ℂ^16
+        for T in (Float64, ComplexF64)
+            vecs = [TensorMap(CuArray(randn(rng_e3, T, 256)), V_m) for _ in 1:4]
+            b_m = KrylovKit.allocate_basis(HostStagedBasisSpec(; threshold = 0, pool_slots = 2), vecs[1], 6)
+            v1 = copy(vecs[1]); normalize!(v1); push!(b_m, v1)
+            for j in 2:3
+                vj = copy(vecs[j])
+                c = zeros(T, length(b_m))
+                vj, c = KrylovKit.orthogonalize!!(vj, b_m, c, ModifiedGramSchmidt2())
+                normalize!(vj); push!(b_m, vj)
+            end
+            ext._reset_hs_counters!()
+            vj_cu = copy(vecs[4])
+            c_cu = CUDA.zeros(T, length(b_m))
+            vj_cu, c_cu = KrylovKit.orthogonalize!!(vj_cu, b_m, c_cu, ModifiedGramSchmidt2())
+            @test ext._HS_MGS2_FALLBACK_COUNT[] == 0
+            for i in 1:length(b_m)
+                @test abs(inner(ext._hs_copy_owned_col(b_m, i), vj_cu)) < 1e-13
+            end
+            ext._release_hoststaged!(b_m)
+        end
+
+        # Verify <= 2v PCIe bytes per Arnoldi/GMRES step (D2H 1v + H2D 1v, no redundant D2H/H2D)
+        n_v = 1024
+        V_p = ℂ^32 ← ℂ^32
+        diag_p = CuArray(ComplexF64.(range(2.0, 10.0; length = n_v)))
+        op_p(x) = TensorMap(diag_p .* x.data, V_p)
+        x0_p = TensorMap(CuArray(randn(rng_e3, ComplexF64, n_v)), V_p)
+        v_bytes = n_v * sizeof(ComplexF64)
+        steps = 6
+        iter_p = KrylovKit.ArnoldiIterator(
+            op_p, x0_p, ModifiedGramSchmidt2();
+            basis = HostStagedBasisSpec(; threshold = 0, pool_slots = 2), maxdim = steps + 2,
+        )
+        fact_p = KrylovKit.initialize(iter_p)
+        # First expand! pushes initial r via the uncached fallback path (1v D2H + 1v H2D on its
+        # own pushscaled!!), so warm up 1 step and measure steady-state expand! steps where `r`
+        # came directly from the previous step's `orthogonalize!!`.
+        KrylovKit.expand!(iter_p, fact_p)
+        CUDA.synchronize()
+        ext._HS_TRACE_BYTES[] = true
+        ext._reset_hs_counters!()
+        try
+            for _ in 1:steps
+                KrylovKit.expand!(iter_p, fact_p)
+            end
+            CUDA.synchronize()
+            total_pcie = ext._HS_H2D_BYTES[] + ext._HS_D2H_BYTES[]
+            per_step_v = total_pcie / (steps * v_bytes)
+            println("[E3 PCIe trace] $steps steady-state Arnoldi steps: D2H=$(ext._HS_D2H_BYTES[] ÷ v_bytes)v, H2D=$(ext._HS_H2D_BYTES[] ÷ v_bytes)v, total=$(per_step_v)v/step")
+            @test total_pcie <= 2 * steps * v_bytes
+            @test ext._HS_MGS2_FALLBACK_COUNT[] == 0
+        finally
+            ext._HS_TRACE_BYTES[] = false
+            KrylovKit.release_basis!(KrylovKit.basis(fact_p))
         end
     end
 end

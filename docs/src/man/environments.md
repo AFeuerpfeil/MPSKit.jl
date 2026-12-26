@@ -120,16 +120,52 @@ on GPU → `HostStagedBasisSpec`, `MemoryStorage` → `OrthonormalBasisSpec`):
   `GPUKrylovVec`, for unsupported scalar or non-Euclidean inner products, during active CUDA graph
   capture, when `nbytes < threshold`, or on pinned-host allocation failure when `fallback = true`.
 
-### Opt-in toggle
+#### Memory and PCIe trade-off
 
-Automatic selection of storage-driven Krylov bases inside `MPSKit.resolve_environment_solver` is
-**off by default** so solves retain `KrylovKit.OrthonormalBasisSpec()` unless requested. Any
-explicit `basis` specification passed by the user is always preserved.
+For Krylov dimension `K` and one basis vector of size `v`:
 
-- Environment variable (highest precedence): `MPSKIT_KRYLOV_BASIS_STORAGE` (accepts `"true"`,
-  `"false"`, `"1"`, `"0"`, `"yes"`, `"no"`, `"on"`, `"off"`, case-insensitive and trimmed).
-- Preference key: `"krylov_basis_storage"` in `LocalPreferences.toml` (accepts `Bool` or the same
-  `String` forms; invalid values throw an `ArgumentError`).
+- **Pinned host RAM**: `(K + 2)v` (an `(n, K + 1)` pinned host matrix plus one length-`n` pinned
+  host staging vector, unswappable).
+- **Device VRAM saved** vs. a device-resident basis: `(K - 1)v` at the default `pool_slots = 2`
+  (in general `(K + 1 - pool_slots)v`).
+- **PCIe traffic per GMRES step**: `<= 2v` (one D2H into `scratch_vec` during `orthogonalize!!`,
+  direct host-side scaling into the next column during `pushscaled!`/`push!`, and reuse of the
+  device copy of the normalized vector for the next matvec / `last(V)` without an extra H2D).
+- **Recommended pairing**: pair `HostStagedBasisSpec` with `HostEnvStorage(; disk = true)` (and
+  `MPSKIT_ENV_DIR` on a real node-local disk) so stored environment halves are backed by mmap
+  scratch files rather than competing with the pinned Krylov basis for host RAM.
+
+### Adaptive default (`auto`) and toggle
+
+`MPSKIT_KRYLOV_BASIS_STORAGE` now defaults to **`auto`** (adaptive, active by default with no
+user code changes):
+
+- **`auto` (default)**: for device-backed environment solves, automatically selects
+  `HostStagedBasisSpec` when the projected device basis `(krylovdim + 1) * v` exceeds
+  `MPSKIT_KRYLOV_BASIS_HOST_FRACTION` (default `0.35`) of free CUDA memory at solver construction;
+  otherwise keeps `KrylovKit.OrthonormalBasisSpec()` (so CPU solves and small/medium GPU runs are
+  unchanged).
+- **`on` (`1`/`true`/`yes`/`on`)**: always attaches storage-driven bases (`MmapBasisSpec` for
+  `DiskStorage`, `HostStagedBasisSpec` for `HostEnvStorage` on GPU).
+- **`off` (`0`/`false`/`no`/`off`)**: disables automatic storage-driven basis selection.
+
+Any explicit `basis` specification passed by the user always takes precedence.
+
+- Environment variable (highest precedence): `MPSKIT_KRYLOV_BASIS_STORAGE` (accepts `"auto"`,
+  `"true"`, `"false"`, `"1"`, `"0"`, `"yes"`, `"no"`, `"on"`, `"off"`, case-insensitive and
+  trimmed).
+- VRAM fraction threshold: `MPSKIT_KRYLOV_BASIS_HOST_FRACTION` (non-negative `Float64`, default
+  `0.35`; preference key `"krylov_basis_host_fraction"`, runtime getter/setter
+  `MPSKit.Defaults.krylov_basis_host_fraction()` / `MPSKit.Defaults.set_krylov_basis_host_fraction!`).
+- Preference key: `"krylov_basis_storage"` in `LocalPreferences.toml` (accepts `"auto"`, `Bool`,
+  or the same `String` forms; invalid values throw an `ArgumentError`).
+- Runtime getter/setter: `MPSKit.Defaults.krylov_basis_storage_mode()` (`:auto`/`:on`/`:off`) and
+  `MPSKit.Defaults.set_krylov_basis_storage!(mode)`. `MPSKit.Defaults.krylov_basis_storage()`
+  returns `true` only when the mode is `:on`.
+- Staging ring size: `MPSKIT_KRYLOV_BASIS_POOL_SLOTS` (integer `>= 2`, default `2`; preference
+  key `"krylov_basis_pool_slots"`, runtime getter/setter
+  `MPSKit.Defaults.krylov_basis_pool_slots()` / `MPSKit.Defaults.set_krylov_basis_pool_slots!`),
+  forwarded to `HostStagedBasisSpec(; threshold, pool_slots, fallback)`.
 
 ## `HostEnvStorage` disk backing (`MPSKIT_HOST_ENV_DISK`)
 
