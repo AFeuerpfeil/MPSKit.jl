@@ -7,6 +7,7 @@ println("
 using .TestSetup
 using Test
 using MPSKit
+using KrylovKit: Lanczos
 using TensorKit
 using TensorKit: ℙ
 using LinearAlgebra
@@ -87,8 +88,8 @@ end
     @test ismissing(Hac_never._C_perm)
 
     # RAM budget = 0 skips bulk preparation on :auto, bypassed by :always
-    H_lr = long_range_ising(Float64; g = 1.5)
-    ψ_lr = InfiniteMPS(Float64, ℂ^2, ℂ^6)
+    H_lr = long_range_ising_infinite(Float64; g = 1.5, L = 3)
+    ψ_lr = InfiniteMPS(Float64, fill(ℂ^2, 3), fill(ℂ^6, 3))
     envs_lr = environments(ψ_lr, H_lr, ψ_lr; storage = MPSKit.MemoryStorage())
     withenv("MPSKIT_PREPARE_RAM_FRACTION" => "0") do
         H_skip = MPSKit.AC_hamiltonian(1, ψ_lr, H_lr, ψ_lr, envs_lr; prepare = :auto)

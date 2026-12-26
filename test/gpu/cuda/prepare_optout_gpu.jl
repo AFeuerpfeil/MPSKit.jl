@@ -43,13 +43,12 @@ end
     Z = TensorMap(T[1 0; 0 -1], P ← P)
     Sp = TensorMap(T[0 1; 0 0], P ← P)
     Sm = TensorMap(T[0 0; 1 0], P ← P)
-    lat = InfiniteChain(2)
-    H_cpu = @mpoham sum(
-        (Sp{i} * Sm{i + 1} + Sm{i} * Sp{i + 1} + Z{i} * Z{i + 1}) +
-        T(0.5) * (Sp{i} * Sm{i + 2} + Sm{i} * Sp{i + 2} + Z{i} * Z{i + 2}) +
-        T(0.25) * (Sp{i} * Sm{i + 3} + Sm{i} * Sp{i + 3} + Z{i} * Z{i + 3}) -
-        T(0.5) * X{i}
-        for i in vertices(lat)
+    H_cpu = InfiniteMPOHamiltonian(
+        PeriodicArray(fill(P, 2)),
+        ((i,) => -T(0.5) * X for i in 1:2)...,
+        ((i, i + 1) => Sp ⊗ Sm + Sm ⊗ Sp + Z ⊗ Z for i in 1:2)...,
+        ((i, i + 2) => T(0.5) * (Sp ⊗ Sm + Sm ⊗ Sp + Z ⊗ Z) for i in 1:2)...,
+        ((i, i + 3) => T(0.25) * (Sp ⊗ Sm + Sm ⊗ Sp + Z ⊗ Z) for i in 1:2)...,
     )
     ψ_cpu = InfiniteMPS(randn, T, fill(P, 2), fill(ℂ^128, 2))
 
