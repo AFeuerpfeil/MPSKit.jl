@@ -129,30 +129,34 @@ end
 
 # Read Linux VmRSS / VmHWM from /proc/self/status (bytes); falls back to Sys.maxrss().
 function _read_proc_status_bytes()::Tuple{Int64, Int64}
-    rss = Int64(0)
-    hwm = Int64(0)
-    if isfile("/proc/self/status")
+    rss, hwm = if isfile("/proc/self/status")
         try
             open("/proc/self/status", "r") do io
+                r = Int64(0)
+                h = Int64(0)
                 for line in eachline(io)
                     if startswith(line, "VmRSS:")
                         parts = split(line)
                         if length(parts) >= 2
                             v = tryparse(Int64, parts[2])
-                            v !== nothing && (rss = v * Int64(1024))
+                            v !== nothing && (r = v * Int64(1024))
                         end
                     elseif startswith(line, "VmHWM:")
                         parts = split(line)
                         if length(parts) >= 2
                             v = tryparse(Int64, parts[2])
-                            v !== nothing && (hwm = v * Int64(1024))
+                            v !== nothing && (h = v * Int64(1024))
                         end
                     end
-                    (rss > 0 && hwm > 0) && break
+                    (r > 0 && h > 0) && break
                 end
+                return (r, h)
             end
         catch
+            (Int64(0), Int64(0))
         end
+    else
+        (Int64(0), Int64(0))
     end
     if hwm == 0
         hwm = try
@@ -197,27 +201,25 @@ end
 function _read_proc_smaps_anon_bytes()::Int64
     @static if Sys.islinux()
         isfile("/proc/self/smaps_rollup") || return Int64(0)
-        try
-            anon = Int64(0)
+        return try
             open("/proc/self/smaps_rollup", "r") do io
                 for line in eachline(io)
                     if startswith(line, "Anonymous:")
                         parts = split(line)
                         if length(parts) >= 2
                             v = tryparse(Int64, parts[2])
-                            if v !== nothing
-                                anon = v * Int64(1024)
-                                break
-                            end
+                            v !== nothing && return v * Int64(1024)
                         end
                     end
                 end
+                return Int64(0)
             end
-            return anon
         catch
+            Int64(0)
         end
+    else
+        return Int64(0)
     end
-    return Int64(0)
 end
 
 function _mmap_registry_total_bytes()::Int64
