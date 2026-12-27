@@ -409,6 +409,14 @@ const _HS_TRACE_BYTES = Ref{Bool}(false)
 const _HS_H2D_BYTES = Ref{Int}(0)
 const _HS_D2H_BYTES = Ref{Int}(0)
 const _HS_MGS2_FALLBACK_COUNT = Ref{Int}(0)
+# Live host-memory counters for active `HostStagedBasis` instances (E2 MEMLOG `host_breakdown`).
+const _HS_LIVE_PINNED_BYTES = Threads.Atomic{Int64}(Int64(0))
+const _HS_LIVE_MMAP_BYTES = Threads.Atomic{Int64}(Int64(0))
+
+@inline _host_staged_basis_bytes() = (;
+    pinned_bytes = max(Int64(0), _HS_LIVE_PINNED_BYTES[]),
+    mmap_bytes = max(Int64(0), _HS_LIVE_MMAP_BYTES[]),
+)
 
 function _reset_hs_counters!()
     _HS_H2D_BYTES[] = 0
@@ -453,6 +461,8 @@ mutable struct HostStagedBasis{T <: _HostStagedVec, S <: _GPUKrylovScalar} <: Kr
     cached_col_slot::Int                                     # `stage_ring` slot holding `cached_col_idx` (0 = none)
     const fallback::Bool
     released::Bool
+    accounted_pinned_bytes::Int64
+    accounted_mmap_bytes::Int64
 end
 
 @inline function _invalidate_hs_scratch!(b::HostStagedBasis)
@@ -747,6 +757,10 @@ function _construct_host_staged_basis(
     src_event = CUDA.CuEvent(CUDA.EVENT_DISABLE_TIMING)
     scratch_event = CUDA.CuEvent(CUDA.EVENT_DISABLE_TIMING)
     hbuf = Vector{S}(undef, maxdim)
+    acc_pinned = Int64(scratch_vec.nbytes) + (host_buf === nothing ? Int64(0) : Int64(host_buf.nbytes))
+    acc_mmap = mmap_storage === nothing ? Int64(0) : Int64(length(mmap_storage))
+    acc_pinned > 0 && Threads.atomic_add!(_HS_LIVE_PINNED_BYTES, acc_pinned)
+    acc_mmap > 0 && Threads.atomic_add!(_HS_LIVE_MMAP_BYTES, acc_mmap)
     b = HostStagedBasis{T, S}(
         ctx, ctx_id, v, n, maxdim, 0,
         host_buf, mmap_storage, host_mat_concrete, weights, scratch_vec,
@@ -754,7 +768,21 @@ function _construct_host_staged_basis(
         false, Any[], nothing, hbuf,
         use_disk, spec.dir, spec.orth, spec.chunk_bytes, nothing, 0,
         nothing, UInt(0), 0, 0, spec.fallback, false,
+        acc_pinned, acc_mmap,
     )
+    finalizer(b) do basis
+        ap = basis.accounted_pinned_bytes
+        if ap > 0
+            basis.accounted_pinned_bytes = Int64(0)
+            Threads.atomic_sub!(_HS_LIVE_PINNED_BYTES, ap)
+        end
+        am = basis.accounted_mmap_bytes
+        if am > 0
+            basis.accounted_mmap_bytes = Int64(0)
+            Threads.atomic_sub!(_HS_LIVE_MMAP_BYTES, am)
+        end
+        return nothing
+    end
     return b
 end
 
@@ -763,6 +791,16 @@ end
 function _release_hoststaged!(b::HostStagedBasis)
     b.released && return nothing
     b.released = true
+    ap = b.accounted_pinned_bytes
+    if ap > 0
+        b.accounted_pinned_bytes = Int64(0)
+        Threads.atomic_sub!(_HS_LIVE_PINNED_BYTES, ap)
+    end
+    am = b.accounted_mmap_bytes
+    if am > 0
+        b.accounted_mmap_bytes = Int64(0)
+        Threads.atomic_sub!(_HS_LIVE_MMAP_BYTES, am)
+    end
     b.k = 0
     if _cuda_ctx_isvalid(b.ctx) && !_is_gemm_capturing()
         _with_valid_ctx(b.ctx) do

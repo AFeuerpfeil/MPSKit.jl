@@ -15,8 +15,15 @@ const _CuEnvTensor = Union{_CuEnvTensorMap, _CuEnvBlockTensorMap, _CuEnvSparseBl
 const _HOST_ENV_MAX_PINNED_BYTES_DEFAULT = 64 * 1024 * 1024
 const _HOST_ENV_MIN_CHUNK_PINNED_BYTES = 4096
 const _HOST_ENV_PIPELINE_CHUNK_MAX = 4 * 1024 * 1024
-# Internal test override: when >= 0, overrides ENV["MPSKIT_HOST_ENV_MAX_PINNED_BYTES"] and default.
+const _HOST_ENV_PIPELINE_CHUNK_MT_MAX = 16 * 1024 * 1024
+const _HOST_ENV_MT_MIN_CHUNK_BYTES = 256 * 1024
+const _HOST_ENV_REGISTER_MIN_BYTES = 64 * 1024
+const _HOST_ENV_MAX_REGISTERED_BYTES_DEFAULT_CAP = Int64(64) * 1024 * 1024 * 1024
+# Internal test overrides: when >= 0 (or non-nothing), override ENV and defaults.
 const _HOST_ENV_MAX_PINNED_BYTES_OVERRIDE = Ref{Int}(-1)
+const _HOST_ENV_MAX_REGISTERED_BYTES_OVERRIDE = Ref{Int64}(Int64(-1))
+const _HOST_ENV_REGISTER_MODE_OVERRIDE = Ref{Union{Nothing, Bool}}(nothing)
+const _HOST_ENV_STAGING_THREADS_OVERRIDE = Ref{Int}(-1)
 
 function _host_env_max_pinned_bytes()::Int
     ov = _HOST_ENV_MAX_PINNED_BYTES_OVERRIDE[]
@@ -48,6 +55,445 @@ function _compute_host_env_max_pinned_bytes()::Int
         @info "HostEnvStorage pinned staging cap: $(Base.format_bytes(cap)) per buffer (host memory limit $(Base.format_bytes(limit)), MPSKIT_HOST_ENV_MAX_PINNED_BYTES=$(repr(raw)), drop pages: $(MPSKit._host_env_drop_pages_mode()))"
     end
     return cap
+end
+
+# Control lazy `cuMemHostRegister(PORTABLE)` direct DMA on heap-backed host slots.
+# Default is enabled (`auto` / `1`). File-backed `MmapStorage` ranges are skipped automatically
+# (Linux `FOLL_LONGTERM` disallows writable `MAP_SHARED` file mappings) and use multithreaded
+# ping-pong pinned staging instead.
+function _host_env_register_enabled()::Bool
+    ov = _HOST_ENV_REGISTER_MODE_OVERRIDE[]
+    ov === nothing || return ov
+    raw = lowercase(strip(get(ENV, "MPSKIT_HOST_ENV_REGISTER", "")))
+    (isempty(raw) || raw == "auto" || raw in ("1", "true", "yes", "on")) && return true
+    raw in ("0", "false", "no", "off") && return false
+    throw(
+        ArgumentError(
+            "invalid `MPSKIT_HOST_ENV_REGISTER` value $(repr(raw)), expected \"auto\", \"on\"/\"1\", or \"off\"/\"0\""
+        )
+    )
+end
+
+function _host_env_max_registered_bytes()::Int64
+    ov = _HOST_ENV_MAX_REGISTERED_BYTES_OVERRIDE[]
+    ov >= 0 && return ov
+    limit = Int64(MPSKit.Defaults._host_memory_limit_bytes())
+    raw = get(ENV, "MPSKIT_HOST_ENV_MAX_REGISTERED_BYTES", nothing)
+    parsed = isnothing(raw) ? nothing : tryparse(Int64, strip(raw))
+    if !isnothing(parsed)
+        return min(max(parsed, Int64(0)), limit ÷ Int64(2))
+    end
+    return min(limit ÷ Int64(4), _HOST_ENV_MAX_REGISTERED_BYTES_DEFAULT_CAP)
+end
+
+# Adaptive task count for multithreaded pinned ping-pong memcpy:
+# `min(nthreads, max(2, bytes ÷ 64 MiB), 16)` (scales up to 16 threads for >= 1 GiB slots on
+# multi-core H100/H200 PCIe Gen4/5 nodes; collapses to 1 when `Threads.nthreads() == 1`).
+@inline function _host_env_staging_threads(total_bytes::Int)::Int
+    nt_avail = Threads.nthreads()
+    nt_avail <= 1 && return 1
+    ov = _HOST_ENV_STAGING_THREADS_OVERRIDE[]
+    ov >= 1 && return min(nt_avail, ov)
+    raw = get(ENV, "MPSKIT_HOST_ENV_STAGING_THREADS", "")
+    if !isempty(raw)
+        p = tryparse(Int, strip(raw))
+        if p !== nothing && p >= 1
+            return min(nt_avail, p)
+        end
+    end
+    return min(nt_avail, max(2, total_bytes ÷ (64 * 1024 * 1024)), 16)
+end
+
+# -----------------------------------------------------------------------------
+# Bounded LRU of `cuMemHostRegister(PORTABLE)` Host Ranges (Direct DMA Path)
+# -----------------------------------------------------------------------------
+
+mutable struct _RegisteredHostRange
+    const ctx::CUDA.CuContext
+    const ctx_id::UInt
+    const ptr::UInt
+    const nbytes::Int
+    const mem::CUDA.CUDACore.HostMemory
+    const data_ref::WeakRef
+    const owner_id::UInt
+    unregistered::Bool
+    last_touch::UInt64
+end
+
+mutable struct _RegFinalizerBox
+    reg::Union{Nothing, _RegisteredHostRange}
+end
+
+const _HOST_ENV_REG_LOCK = ReentrantLock()
+const _HOST_ENV_REG_MAP = Dict{Tuple{UInt, UInt}, _RegisteredHostRange}()
+# Weak map from host `Vector` -> `_RegFinalizerBox` so at most one finalizer is ever attached
+# per vector even across LRU evictions and re-registrations. Never touched inside finalizers.
+const _HOST_ENV_REG_FINALIZED = WeakKeyDict{Any, _RegFinalizerBox}()
+const _HOST_ENV_REG_TOTAL_BYTES = Threads.Atomic{Int64}(Int64(0))
+const _HOST_ENV_REG_TICK = Ref{UInt64}(UInt64(0))
+const _HOST_ENV_REG_RETIRED_LOCK = Threads.SpinLock()
+const _HOST_ENV_REG_RETIRED = Tuple{_RegisteredHostRange, Any}[]
+
+@inline _host_env_registered_bytes()::Int64 = max(Int64(0), _HOST_ENV_REG_TOTAL_BYTES[])
+function _host_env_registered_count()::Int
+    return @lock _HOST_ENV_REG_LOCK length(_HOST_ENV_REG_MAP)
+end
+
+function _unregister_host_range!(reg::_RegisteredHostRange)::Nothing
+    reg.unregistered && return nothing
+    reg.unregistered = true
+    if CUDA.functional() && _cuda_ctx_isvalid(reg.ctx) && !_is_host_env_capturing()
+        try
+            _with_valid_ctx(() -> CUDA.CUDACore.unregister(reg.mem), reg.ctx)
+        catch err
+            err isa InterruptException && rethrow()
+            err isa CUDA.CuError || rethrow()
+        end
+    end
+    return nothing
+end
+
+function _drain_retired_host_registrations!()::Int
+    retired = Tuple{_RegisteredHostRange, Any}[]
+    lock(_HOST_ENV_REG_RETIRED_LOCK)
+    try
+        if !isempty(_HOST_ENV_REG_RETIRED)
+            append!(retired, _HOST_ENV_REG_RETIRED)
+            empty!(_HOST_ENV_REG_RETIRED)
+        end
+    finally
+        unlock(_HOST_ENV_REG_RETIRED_LOCK)
+    end
+    isempty(retired) && return 0
+    to_unreg = _RegisteredHostRange[]
+    @lock _HOST_ENV_REG_LOCK begin
+        for (reg, _arr) in retired
+            key = (reg.ctx_id, reg.ptr)
+            cur = get(_HOST_ENV_REG_MAP, key, nothing)
+            if cur === reg
+                delete!(_HOST_ENV_REG_MAP, key)
+                Threads.atomic_sub!(_HOST_ENV_REG_TOTAL_BYTES, Int64(reg.nbytes))
+            end
+            reg.unregistered || push!(to_unreg, reg)
+        end
+    end
+    for reg in to_unreg
+        _unregister_host_range!(reg)
+    end
+    # Keep `retired` (holding strong refs to `_arr`) alive until every `cuMemHostUnregister` returns.
+    GC.@preserve retired begin
+        return length(to_unreg)
+    end
+end
+
+function _unregister_host_ranges_for_owner!(owner_id::UInt)::Int
+    _drain_retired_host_registrations!()
+    evicted = _RegisteredHostRange[]
+    @lock _HOST_ENV_REG_LOCK begin
+        for (k, reg) in collect(_HOST_ENV_REG_MAP)
+            if reg.owner_id == owner_id || reg.data_ref.value === nothing || !_cuda_ctx_isvalid(reg.ctx)
+                delete!(_HOST_ENV_REG_MAP, k)
+                Threads.atomic_sub!(_HOST_ENV_REG_TOTAL_BYTES, Int64(reg.nbytes))
+                arr = reg.data_ref.value
+                if arr !== nothing
+                    box = get(_HOST_ENV_REG_FINALIZED, arr, nothing)
+                    if box !== nothing && box.reg === reg
+                        box.reg = nothing
+                    end
+                end
+                push!(evicted, reg)
+            end
+        end
+    end
+    for reg in evicted
+        _unregister_host_range!(reg)
+    end
+    return length(evicted)
+end
+
+function _unregister_all_host_ranges!()::Int
+    _drain_retired_host_registrations!()
+    evicted = _RegisteredHostRange[]
+    @lock _HOST_ENV_REG_LOCK begin
+        for (k, reg) in collect(_HOST_ENV_REG_MAP)
+            delete!(_HOST_ENV_REG_MAP, k)
+            arr = reg.data_ref.value
+            if arr !== nothing
+                box = get(_HOST_ENV_REG_FINALIZED, arr, nothing)
+                if box !== nothing && box.reg === reg
+                    box.reg = nothing
+                end
+            end
+            push!(evicted, reg)
+        end
+        _HOST_ENV_REG_TOTAL_BYTES[] = Int64(0)
+    end
+    for reg in evicted
+        _unregister_host_range!(reg)
+    end
+    return length(evicted)
+end
+
+function _try_register_host_vector!(
+        d::Vector{T}, owner_id::UInt, ctx::CUDA.CuContext, ctx_id::UInt,
+        protected_ptrs::Union{Nothing, Set{UInt}} = nothing,
+    )::Bool where {T}
+    _host_env_register_enabled() || return false
+    isbitstype(T) || return false
+    nb = length(d) * sizeof(T)
+    nb >= _HOST_ENV_REGISTER_MIN_BYTES || return false
+    max_reg = _host_env_max_registered_bytes()
+    Int64(nb) <= max_reg || return false
+    _is_host_env_capturing() && return false
+
+    ptr = GC.@preserve d UInt(pointer(d))
+    # Never attempt `cuMemHostRegister` on `MmapStorage` file-backed `MAP_SHARED` ranges.
+    MPSKit._is_registered_mmap_range(ptr, nb) && return false
+
+    isempty(_HOST_ENV_REG_RETIRED) || _drain_retired_host_registrations!()
+
+    key = (ctx_id, ptr)
+    evicted = nothing
+    hit = @lock _HOST_ENV_REG_LOCK begin
+        cur = get(_HOST_ENV_REG_MAP, key, nothing)
+        if cur !== nothing
+            if cur.data_ref.value === d && cur.nbytes == nb && !cur.unregistered && cur.ctx == ctx
+                _HOST_ENV_REG_TICK[] += UInt64(1)
+                cur.last_touch = _HOST_ENV_REG_TICK[]
+                true
+            else
+                delete!(_HOST_ENV_REG_MAP, key)
+                Threads.atomic_sub!(_HOST_ENV_REG_TOTAL_BYTES, Int64(cur.nbytes))
+                evicted = _RegisteredHostRange[cur]
+                false
+            end
+        else
+            false
+        end
+    end
+    hit && return true
+
+    # Evict LRU entries if adding `nb` would exceed the registered-host budget.
+    if _HOST_ENV_REG_TOTAL_BYTES[] + Int64(nb) > max_reg
+        @lock _HOST_ENV_REG_LOCK begin
+            # Prune dead entries first
+            for (k, r) in collect(_HOST_ENV_REG_MAP)
+                if r.data_ref.value === nothing || !_cuda_ctx_isvalid(r.ctx)
+                    delete!(_HOST_ENV_REG_MAP, k)
+                    Threads.atomic_sub!(_HOST_ENV_REG_TOTAL_BYTES, Int64(r.nbytes))
+                    evicted === nothing && (evicted = _RegisteredHostRange[])
+                    push!(evicted, r)
+                end
+            end
+            if _HOST_ENV_REG_TOTAL_BYTES[] + Int64(nb) > max_reg
+                cands = _RegisteredHostRange[]
+                for (_, r) in _HOST_ENV_REG_MAP
+                    if protected_ptrs !== nothing && (r.ptr in protected_ptrs)
+                        continue
+                    end
+                    push!(cands, r)
+                end
+                sort!(cands; by = r -> r.last_touch)
+                for r in cands
+                    _HOST_ENV_REG_TOTAL_BYTES[] + Int64(nb) <= max_reg && break
+                    rk = (r.ctx_id, r.ptr)
+                    if get(_HOST_ENV_REG_MAP, rk, nothing) === r
+                        delete!(_HOST_ENV_REG_MAP, rk)
+                        Threads.atomic_sub!(_HOST_ENV_REG_TOTAL_BYTES, Int64(r.nbytes))
+                        arr = r.data_ref.value
+                        if arr !== nothing
+                            box = get(_HOST_ENV_REG_FINALIZED, arr, nothing)
+                            if box !== nothing && box.reg === r
+                                box.reg = nothing
+                            end
+                        end
+                        evicted === nothing && (evicted = _RegisteredHostRange[])
+                        push!(evicted, r)
+                    end
+                end
+            end
+        end
+    end
+
+    if evicted !== nothing
+        for r in evicted
+            _unregister_host_range!(r)
+        end
+    end
+
+    _HOST_ENV_REG_TOTAL_BYTES[] + Int64(nb) <= max_reg || return false
+
+    mem = GC.@preserve d begin
+        try
+            _with_valid_ctx(ctx) do
+                CUDA.CUDACore.register(
+                    CUDA.CUDACore.HostMemory, Ptr{Cvoid}(ptr), nb,
+                    CUDA.CUDACore.MEMHOSTREGISTER_PORTABLE,
+                )
+            end
+        catch err
+            err isa InterruptException && rethrow()
+            if err isa CUDA.CuError
+                # Drain any retired registrations that might have held an overlapping address and retry once.
+                if _drain_retired_host_registrations!() > 0
+                    try
+                        _with_valid_ctx(ctx) do
+                            CUDA.CUDACore.register(
+                                CUDA.CUDACore.HostMemory, Ptr{Cvoid}(ptr), nb,
+                                CUDA.CUDACore.MEMHOSTREGISTER_PORTABLE,
+                            )
+                        end
+                    catch err2
+                        err2 isa InterruptException && rethrow()
+                        err2 isa CUDA.CuError ? nothing : rethrow()
+                    end
+                else
+                    nothing
+                end
+            else
+                rethrow()
+            end
+        end
+    end
+    mem isa CUDA.CUDACore.HostMemory || return false
+
+    dup = false
+    reg = @lock _HOST_ENV_REG_LOCK begin
+        _HOST_ENV_REG_TICK[] += UInt64(1)
+        tick = _HOST_ENV_REG_TICK[]
+        existing = get(_HOST_ENV_REG_MAP, key, nothing)
+        if existing !== nothing && existing.data_ref.value === d && existing.nbytes == nb && !existing.unregistered
+            existing.last_touch = tick
+            dup = true
+            existing
+        else
+            r_new = _RegisteredHostRange(ctx, ctx_id, ptr, nb, mem, WeakRef(d), owner_id, false, tick)
+            _HOST_ENV_REG_MAP[key] = r_new
+            Threads.atomic_add!(_HOST_ENV_REG_TOTAL_BYTES, Int64(nb))
+            box = get(_HOST_ENV_REG_FINALIZED, d, nothing)
+            if box === nothing
+                box_new = _RegFinalizerBox(r_new)
+                _HOST_ENV_REG_FINALIZED[d] = box_new
+                finalizer(d) do arr
+                    rr = box_new.reg
+                    (rr === nothing || rr.unregistered) && return nothing
+                    lock(_HOST_ENV_REG_RETIRED_LOCK)
+                    try
+                        push!(_HOST_ENV_REG_RETIRED, (rr, arr))
+                    finally
+                        unlock(_HOST_ENV_REG_RETIRED_LOCK)
+                    end
+                    return nothing
+                end
+            else
+                box.reg = r_new
+            end
+            r_new
+        end
+    end
+    if dup
+        # Unregister the duplicate handle we just created (unlikely under per-cache lock).
+        try
+            _with_valid_ctx(() -> CUDA.CUDACore.unregister(mem), ctx)
+        catch err
+            err isa CUDA.CuError || rethrow()
+        end
+    end
+    return true
+end
+
+# -----------------------------------------------------------------------------
+# H2D / D2H Staging Throughput Counters (Cumulative, Monotonic for MEMLOG)
+# -----------------------------------------------------------------------------
+
+const _HOST_ENV_H2D_BYTES = Threads.Atomic{Int64}(Int64(0))
+const _HOST_ENV_H2D_NS = Threads.Atomic{Int64}(Int64(0))
+const _HOST_ENV_H2D_CALLS = Threads.Atomic{Int64}(Int64(0))
+const _HOST_ENV_H2D_DIRECT_BYTES = Threads.Atomic{Int64}(Int64(0))
+const _HOST_ENV_D2H_BYTES = Threads.Atomic{Int64}(Int64(0))
+const _HOST_ENV_D2H_NS = Threads.Atomic{Int64}(Int64(0))
+const _HOST_ENV_D2H_CALLS = Threads.Atomic{Int64}(Int64(0))
+const _HOST_ENV_D2H_DIRECT_BYTES = Threads.Atomic{Int64}(Int64(0))
+
+@inline function _record_host_env_h2d!(nbytes::Int, dt_ns::UInt64, direct_bytes::Int)::Nothing
+    nbytes > 0 || return nothing
+    Threads.atomic_add!(_HOST_ENV_H2D_BYTES, Int64(nbytes))
+    Threads.atomic_add!(_HOST_ENV_H2D_NS, Int64(dt_ns))
+    Threads.atomic_add!(_HOST_ENV_H2D_CALLS, Int64(1))
+    direct_bytes > 0 && Threads.atomic_add!(_HOST_ENV_H2D_DIRECT_BYTES, Int64(direct_bytes))
+    return nothing
+end
+
+@inline function _record_host_env_d2h!(nbytes::Int, dt_ns::UInt64, direct_bytes::Int)::Nothing
+    nbytes > 0 || return nothing
+    Threads.atomic_add!(_HOST_ENV_D2H_BYTES, Int64(nbytes))
+    Threads.atomic_add!(_HOST_ENV_D2H_NS, Int64(dt_ns))
+    Threads.atomic_add!(_HOST_ENV_D2H_CALLS, Int64(1))
+    direct_bytes > 0 && Threads.atomic_add!(_HOST_ENV_D2H_DIRECT_BYTES, Int64(direct_bytes))
+    return nothing
+end
+
+function _host_env_stage_stats()
+    return (;
+        h2d_bytes = _HOST_ENV_H2D_BYTES[],
+        h2d_ns = _HOST_ENV_H2D_NS[],
+        h2d_calls = _HOST_ENV_H2D_CALLS[],
+        h2d_direct_bytes = _HOST_ENV_H2D_DIRECT_BYTES[],
+        d2h_bytes = _HOST_ENV_D2H_BYTES[],
+        d2h_ns = _HOST_ENV_D2H_NS[],
+        d2h_calls = _HOST_ENV_D2H_CALLS[],
+        d2h_direct_bytes = _HOST_ENV_D2H_DIRECT_BYTES[],
+    )
+end
+
+function _reset_host_env_stage_stats!()::Nothing
+    _HOST_ENV_H2D_BYTES[] = Int64(0)
+    _HOST_ENV_H2D_NS[] = Int64(0)
+    _HOST_ENV_H2D_CALLS[] = Int64(0)
+    _HOST_ENV_H2D_DIRECT_BYTES[] = Int64(0)
+    _HOST_ENV_D2H_BYTES[] = Int64(0)
+    _HOST_ENV_D2H_NS[] = Int64(0)
+    _HOST_ENV_D2H_CALLS[] = Int64(0)
+    _HOST_ENV_D2H_DIRECT_BYTES[] = Int64(0)
+    return nothing
+end
+
+# Multithreaded host memcpy into/out of pinned staging buffers (zero `Core.Box`, 64B-aligned slices).
+@inline function _mt_memcpy_chunk!(dst::Ptr{UInt8}, src::Ptr{UInt8}, len::Int)::Nothing
+    unsafe_copyto!(dst, src, len)
+    return nothing
+end
+
+function _mt_memcpy!(dst::Ptr{UInt8}, src::Ptr{UInt8}, len::Int, ntasks::Int)::Nothing
+    if ntasks <= 1 || len < 2 * _HOST_ENV_MT_MIN_CHUNK_BYTES
+        unsafe_copyto!(dst, src, len)
+        return nothing
+    end
+    nt = min(ntasks, fld(len, _HOST_ENV_MT_MIN_CHUNK_BYTES))
+    if nt <= 1
+        unsafe_copyto!(dst, src, len)
+        return nothing
+    end
+    chunk = (cld(len, nt) + 63) & ~63
+    @sync begin
+        off = 0
+        t = 1
+        while off < len
+            l = min(chunk, len - off)
+            next_off = off + l
+            if next_off >= len || t >= nt
+                _mt_memcpy_chunk!(dst + off, src + off, len - off)
+                break
+            else
+                d_p = dst + off
+                s_p = src + off
+                Threads.@spawn _mt_memcpy_chunk!(d_p, s_p, l)
+            end
+            off = next_off
+            t += 1
+        end
+    end
+    return nothing
 end
 
 @inline function _is_host_env_capturing()::Bool
@@ -152,36 +598,36 @@ end
 end
 @inline _can_stage_pair(_, _) = false
 
-function _pack_host_bytes!(pinned::Vector{UInt8}, off::Int, src::TensorMap{T})::Int where {T}
+function _pack_host_bytes!(pinned::Vector{UInt8}, off::Int, src::TensorMap{T}, ntasks::Int = 1)::Int where {T}
     sd = src.data
     nb = length(sd) * sizeof(T)
     nb == 0 && return off
     GC.@preserve pinned sd begin
-        unsafe_copyto!(pointer(pinned, off), reinterpret(Ptr{UInt8}, pointer(sd)), nb)
+        _mt_memcpy!(pointer(pinned, off), reinterpret(Ptr{UInt8}, pointer(sd)), nb, ntasks)
     end
     return off + nb
 end
-function _pack_host_bytes!(pinned::Vector{UInt8}, off::Int, src::BlockTensorMap)::Int
+function _pack_host_bytes!(pinned::Vector{UInt8}, off::Int, src::BlockTensorMap, ntasks::Int = 1)::Int
     sp = parent(src)
     @inbounds for i in eachindex(sp)
-        off = _pack_host_bytes!(pinned, off, sp[i])
+        off = _pack_host_bytes!(pinned, off, sp[i], ntasks)
     end
     return off
 end
 
-function _unpack_host_bytes!(dst::TensorMap{T}, pinned::Vector{UInt8}, off::Int)::Int where {T}
+function _unpack_host_bytes!(dst::TensorMap{T}, pinned::Vector{UInt8}, off::Int, ntasks::Int = 1)::Int where {T}
     dd = dst.data
     nb = length(dd) * sizeof(T)
     nb == 0 && return off
     GC.@preserve dst dd pinned begin
-        unsafe_copyto!(reinterpret(Ptr{UInt8}, pointer(dd)), pointer(pinned, off), nb)
+        _mt_memcpy!(reinterpret(Ptr{UInt8}, pointer(dd)), pointer(pinned, off), nb, ntasks)
     end
     return off + nb
 end
-function _unpack_host_bytes!(dst::BlockTensorMap, pinned::Vector{UInt8}, off::Int)::Int
+function _unpack_host_bytes!(dst::BlockTensorMap, pinned::Vector{UInt8}, off::Int, ntasks::Int = 1)::Int
     dp = parent(dst)
     @inbounds for i in eachindex(dp)
-        off = _unpack_host_bytes!(dp[i], pinned, off)
+        off = _unpack_host_bytes!(dp[i], pinned, off, ntasks)
     end
     return off
 end
@@ -290,6 +736,8 @@ mutable struct _DevSlotCache{DT}
     pf_need_use_wait::Bool
     pf_pinned::Union{Nothing, _PinnedHostBuf{UInt8}}
     sync_pinned::Union{Nothing, _PinnedHostBuf{UInt8}}
+    stage_ev0::Union{Nothing, CUDA.CuEvent}
+    stage_ev1::Union{Nothing, CUDA.CuEvent}
     pf_hits::Int
     pf_launches::Int
 end
@@ -391,7 +839,10 @@ end
 # `_HOST_ENV_LRU` entries owned by `c.owner_ref.value` (outside `c.lock`).
 function _clear_dev_slot_cache!(c::_DevSlotCache; free::Bool = true, sync_pf::Bool = false)::Nothing
     owner = c.owner_ref.value
-    owner === nothing || MPSKit._host_env_lru_drop_owner!(owner)
+    if owner !== nothing
+        MPSKit._host_env_lru_drop_owner!(owner)
+        _unregister_host_ranges_for_owner!(objectid(owner))
+    end
     v1, v2, pv, pp, sp, do_free = @lock c.lock begin
         synced = free
         if sync_pf && (c.pf_busy || c.pf_pinned_busy || c.pf_need_use_wait)
@@ -421,6 +872,8 @@ function _clear_dev_slot_cache!(c::_DevSlotCache; free::Bool = true, sync_pf::Bo
         c.pf_need_use_wait = false
         c.pf_pinned = nothing
         c.sync_pinned = nothing
+        c.stage_ev0 = nothing
+        c.stage_ev1 = nothing
         (a, b, p, pbuf, sbuf, synced)
     end
     do_free || return nothing
@@ -470,7 +923,8 @@ function _get_dev_cache(slots, ::Type{DT})::_DevSlotCache{DT} where {DT}
             c_new = _DevSlotCache{DT}(
                 ctx, ctx_id, WeakRef(owner), ReentrantLock(),
                 0, nothing, 0, nothing, 0x00, nothing, false, UInt64(0), false,
-                0, 0, nothing, nothing, nothing, false, false, false, nothing, nothing, 0, 0,
+                0, 0, nothing, nothing, nothing, false, false, false, nothing, nothing,
+                nothing, nothing, 0, 0,
             )
             _HOST_ENV_DEV_CACHES[ckey] = c_new
             c_new
@@ -497,19 +951,31 @@ function _ensure_sync_pinned_locked!(cache::_DevSlotCache, need_bytes::Int)::Uni
     return sp
 end
 
+@inline function _pipeline_sub_bytes(chunk_bytes::Int, ntasks::Int)::Int
+    half = div(chunk_bytes, 2)
+    cap = ntasks <= 1 ? _HOST_ENV_PIPELINE_CHUNK_MAX :
+        clamp(ntasks * 1024 * 1024, _HOST_ENV_PIPELINE_CHUNK_MAX, _HOST_ENV_PIPELINE_CHUNK_MT_MAX)
+    return min(half, cap)
+end
+
 function _chunked_h2d_bytes!(
-        dst::TensorMap{T}, src::TensorMap{T}, sp::_PinnedHostBuf{UInt8}, chunk_bytes::Int, st::CUDA.CuStream
+        dst::TensorMap{T}, src::TensorMap{T}, sp::_PinnedHostBuf{UInt8}, chunk_bytes::Int,
+        st::CUDA.CuStream,
+        ev0::Union{Nothing, CUDA.CuEvent} = nothing,
+        ev1::Union{Nothing, CUDA.CuEvent} = nothing,
+        ntasks::Int = _host_env_staging_threads(length(src.data) * sizeof(T)),
     ) where {T}
     dd = dst.data
     sd = src.data
     nb = length(sd) * sizeof(T)
     nb == 0 && return dst
     pdata = sp.data
-    sub = min(div(chunk_bytes, 2), _HOST_ENV_PIPELINE_CHUNK_MAX)
+    sub = _pipeline_sub_bytes(chunk_bytes, ntasks)
     if sub >= 4096 && nb > sub
-        # Double-buffered ping-pong inside `sp` so CPU memcpy of chunk i+1 overlaps PCIe DMA of chunk i.
-        ev0 = CUDA.CuEvent(CUDA.EVENT_DISABLE_TIMING)
-        ev1 = CUDA.CuEvent(CUDA.EVENT_DISABLE_TIMING)
+        # Double-buffered ping-pong inside `sp` so multithreaded CPU memcpy of chunk i+1
+        # overlaps PCIe DMA of chunk i (and faults cold mmap pages in parallel across threads).
+        e0 = isnothing(ev0) ? CUDA.CuEvent(CUDA.EVENT_DISABLE_TIMING) : ev0
+        e1 = isnothing(ev1) ? CUDA.CuEvent(CUDA.EVENT_DISABLE_TIMING) : ev1
         in_flight0 = false
         in_flight1 = false
         GC.@preserve sp pdata dd sd begin
@@ -522,24 +988,24 @@ function _chunked_h2d_bytes!(
             while off < nb
                 len = min(sub, nb - off)
                 if slot == 0
-                    in_flight0 && CUDA.synchronize(ev0)
-                    unsafe_copyto!(pin0, src_base + off, len)
+                    in_flight0 && CUDA.synchronize(e0)
+                    _mt_memcpy!(pin0, src_base + off, len, ntasks)
                     unsafe_copyto!(dst_base + off, pin0, len; stream = st, async = true)
-                    CUDA.record(ev0, st)
+                    CUDA.record(e0, st)
                     in_flight0 = true
                     slot = 1
                 else
-                    in_flight1 && CUDA.synchronize(ev1)
-                    unsafe_copyto!(pin1, src_base + off, len)
+                    in_flight1 && CUDA.synchronize(e1)
+                    _mt_memcpy!(pin1, src_base + off, len, ntasks)
                     unsafe_copyto!(dst_base + off, pin1, len; stream = st, async = true)
-                    CUDA.record(ev1, st)
+                    CUDA.record(e1, st)
                     in_flight1 = true
                     slot = 0
                 end
                 off += len
             end
-            in_flight0 && CUDA.synchronize(ev0)
-            in_flight1 && CUDA.synchronize(ev1)
+            in_flight0 && CUDA.synchronize(e0)
+            in_flight1 && CUDA.synchronize(e1)
         end
         return dst
     end
@@ -550,7 +1016,7 @@ function _chunked_h2d_bytes!(
         off = 0
         while off < nb
             len = min(chunk_bytes, nb - off)
-            unsafe_copyto!(pin_ptr, src_base + off, len)
+            _mt_memcpy!(pin_ptr, src_base + off, len, ntasks)
             unsafe_copyto!(dst_base + off, pin_ptr, len; stream = st, async = false)
             off += len
         end
@@ -559,28 +1025,36 @@ function _chunked_h2d_bytes!(
 end
 
 function _chunked_h2d_bytes!(
-        dst::BlockTensorMap, src::BlockTensorMap, sp::_PinnedHostBuf{UInt8}, chunk_bytes::Int, st::CUDA.CuStream
+        dst::BlockTensorMap, src::BlockTensorMap, sp::_PinnedHostBuf{UInt8}, chunk_bytes::Int,
+        st::CUDA.CuStream,
+        ev0::Union{Nothing, CUDA.CuEvent} = nothing,
+        ev1::Union{Nothing, CUDA.CuEvent} = nothing,
+        ntasks::Int = _host_env_staging_threads(max(_tensor_stage_nbytes(src), 0)),
     )
     dp, spb = parent(dst), parent(src)
     @inbounds for i in eachindex(dp, spb)
-        _chunked_h2d_bytes!(dp[i], spb[i], sp, chunk_bytes, st)
+        _chunked_h2d_bytes!(dp[i], spb[i], sp, chunk_bytes, st, ev0, ev1, ntasks)
     end
     return dst
 end
 
 function _chunked_d2h_bytes!(
-        dst::TensorMap{T}, src::TensorMap{T}, sp::_PinnedHostBuf{UInt8}, chunk_bytes::Int, st::CUDA.CuStream
+        dst::TensorMap{T}, src::TensorMap{T}, sp::_PinnedHostBuf{UInt8}, chunk_bytes::Int,
+        st::CUDA.CuStream,
+        ev0::Union{Nothing, CUDA.CuEvent} = nothing,
+        ev1::Union{Nothing, CUDA.CuEvent} = nothing,
+        ntasks::Int = _host_env_staging_threads(length(dst.data) * sizeof(T)),
     ) where {T}
     dd = dst.data
     sd = src.data
     nb = length(dd) * sizeof(T)
     nb == 0 && return dst
     pdata = sp.data
-    sub = min(div(chunk_bytes, 2), _HOST_ENV_PIPELINE_CHUNK_MAX)
+    sub = _pipeline_sub_bytes(chunk_bytes, ntasks)
     if sub >= 4096 && nb > sub
-        # Double-buffered ping-pong inside `sp`: launch DMA for chunk i+1 before CPU unpacking chunk i.
-        ev0 = CUDA.CuEvent(CUDA.EVENT_DISABLE_TIMING)
-        ev1 = CUDA.CuEvent(CUDA.EVENT_DISABLE_TIMING)
+        # Double-buffered ping-pong inside `sp`: launch DMA for chunk i+1 before multithreaded CPU unpacking chunk i.
+        e0 = isnothing(ev0) ? CUDA.CuEvent(CUDA.EVENT_DISABLE_TIMING) : ev0
+        e1 = isnothing(ev1) ? CUDA.CuEvent(CUDA.EVENT_DISABLE_TIMING) : ev1
         GC.@preserve sp pdata dd sd begin
             dst_base = reinterpret(Ptr{UInt8}, pointer(dd))
             src_base = convert(CuPtr{UInt8}, pointer(sd))
@@ -589,7 +1063,7 @@ function _chunked_d2h_bytes!(
             off = 0
             len0 = min(sub, nb)
             unsafe_copyto!(pin0, src_base, len0; stream = st, async = true)
-            CUDA.record(ev0, st)
+            CUDA.record(e0, st)
             cur_slot = 0
             cur_off = 0
             cur_len = len0
@@ -598,15 +1072,15 @@ function _chunked_d2h_bytes!(
                 next_len = min(sub, nb - off)
                 if cur_slot == 0
                     unsafe_copyto!(pin1, src_base + off, next_len; stream = st, async = true)
-                    CUDA.record(ev1, st)
-                    CUDA.synchronize(ev0)
-                    unsafe_copyto!(dst_base + cur_off, pin0, cur_len)
+                    CUDA.record(e1, st)
+                    CUDA.synchronize(e0)
+                    _mt_memcpy!(dst_base + cur_off, pin0, cur_len, ntasks)
                     cur_slot = 1
                 else
                     unsafe_copyto!(pin0, src_base + off, next_len; stream = st, async = true)
-                    CUDA.record(ev0, st)
-                    CUDA.synchronize(ev1)
-                    unsafe_copyto!(dst_base + cur_off, pin1, cur_len)
+                    CUDA.record(e0, st)
+                    CUDA.synchronize(e1)
+                    _mt_memcpy!(dst_base + cur_off, pin1, cur_len, ntasks)
                     cur_slot = 0
                 end
                 cur_off = off
@@ -614,11 +1088,11 @@ function _chunked_d2h_bytes!(
                 off += next_len
             end
             if cur_slot == 0
-                CUDA.synchronize(ev0)
-                unsafe_copyto!(dst_base + cur_off, pin0, cur_len)
+                CUDA.synchronize(e0)
+                _mt_memcpy!(dst_base + cur_off, pin0, cur_len, ntasks)
             else
-                CUDA.synchronize(ev1)
-                unsafe_copyto!(dst_base + cur_off, pin1, cur_len)
+                CUDA.synchronize(e1)
+                _mt_memcpy!(dst_base + cur_off, pin1, cur_len, ntasks)
             end
         end
         return dst
@@ -631,7 +1105,7 @@ function _chunked_d2h_bytes!(
         while off < nb
             len = min(chunk_bytes, nb - off)
             unsafe_copyto!(pin_ptr, src_base + off, len; stream = st, async = false)
-            unsafe_copyto!(dst_base + off, pin_ptr, len)
+            _mt_memcpy!(dst_base + off, pin_ptr, len, ntasks)
             off += len
         end
     end
@@ -639,11 +1113,15 @@ function _chunked_d2h_bytes!(
 end
 
 function _chunked_d2h_bytes!(
-        dst::BlockTensorMap, src::BlockTensorMap, sp::_PinnedHostBuf{UInt8}, chunk_bytes::Int, st::CUDA.CuStream
+        dst::BlockTensorMap, src::BlockTensorMap, sp::_PinnedHostBuf{UInt8}, chunk_bytes::Int,
+        st::CUDA.CuStream,
+        ev0::Union{Nothing, CUDA.CuEvent} = nothing,
+        ev1::Union{Nothing, CUDA.CuEvent} = nothing,
+        ntasks::Int = _host_env_staging_threads(max(_tensor_stage_nbytes(dst), 0)),
     )
     dp, spb = parent(dst), parent(src)
     @inbounds for i in eachindex(dp, spb)
-        _chunked_d2h_bytes!(dp[i], spb[i], sp, chunk_bytes, st)
+        _chunked_d2h_bytes!(dp[i], spb[i], sp, chunk_bytes, st, ev0, ev1, ntasks)
     end
     return dst
 end
@@ -665,7 +1143,7 @@ function _collect_host_env_active_keys!(protected::Set{Tuple{UInt, Int}})
     return protected
 end
 
-function _total_host_env_pinned_bytes()::Int64
+function _host_env_pinned_staging_bytes()::Int64
     isempty(_HOST_ENV_DEV_CACHES) && return Int64(0)
     caches = @lock _HOST_ENV_CACHE_LOCK collect(values(_HOST_ENV_DEV_CACHES))
     total = Int64(0)
@@ -680,6 +1158,53 @@ function _total_host_env_pinned_bytes()::Int64
     end
     return total
 end
+
+function _total_host_env_pinned_bytes()::Int64
+    return _host_env_pinned_staging_bytes() + _host_env_registered_bytes()
+end
+
+# Inspect live `HostEnvStorage` containers referenced by `_HOST_ENV_DEV_CACHES` to separate
+# memory-backed host slot bytes from disk-backed (`MmapStorage`) host slot bytes (E2 MEMLOG).
+function _host_env_slot_bytes_breakdown()
+    isempty(_HOST_ENV_DEV_CACHES) && return (; mem_bytes = Int64(0), disk_bytes = Int64(0))
+    caches = @lock _HOST_ENV_CACHE_LOCK collect(values(_HOST_ENV_DEV_CACHES))
+    seen_owners = Set{UInt}()
+    seen_data = IdDict{Any, Nothing}()
+    mem_bytes = Int64(0)
+    disk_bytes = Int64(0)
+    for c in caches
+        owner = c.owner_ref.value
+        owner === nothing && continue
+        oid = objectid(owner)
+        oid in seen_owners && continue
+        push!(seen_owners, oid)
+        owner isa AbstractVector || continue
+        for i in eachindex(owner)
+            isassigned(owner, i) || continue
+            t = @inbounds owner[i]
+            mem_bytes, disk_bytes = _accum_host_slot_bytes(t, seen_data, mem_bytes, disk_bytes)
+        end
+    end
+    return (; mem_bytes, disk_bytes)
+end
+
+function _accum_host_slot_bytes(t::TensorMap, seen::IdDict{Any, Nothing}, mem_b::Int64, disk_b::Int64)
+    d = t.data
+    d isa DenseArray || return mem_b, disk_b
+    haskey(seen, d) && return mem_b, disk_b
+    seen[d] = nothing
+    nb = Int64(sizeof(d))
+    nb > 0 || return mem_b, disk_b
+    is_mm = GC.@preserve d MPSKit._is_registered_mmap_range(UInt(pointer(d)), Int(nb))
+    return is_mm ? (mem_b, disk_b + nb) : (mem_b + nb, disk_b)
+end
+function _accum_host_slot_bytes(t::AbstractBlockTensorMap, seen::IdDict{Any, Nothing}, mem_b::Int64, disk_b::Int64)
+    for b in BlockTensorKit.nonzero_values(t)
+        mem_b, disk_b = _accum_host_slot_bytes(b, seen, mem_b, disk_b)
+    end
+    return mem_b, disk_b
+end
+_accum_host_slot_bytes(x, seen::IdDict{Any, Nothing}, mem_b::Int64, disk_b::Int64) = (mem_b, disk_b)
 
 # Register hooks once when `MPSKitCUDAExt` loads (called lazily on first cache lookup too).
 const _HOST_ENV_LRU_HOOKS_REGISTERED = Ref{Bool}(false)
@@ -710,36 +1235,197 @@ function _copy_host_to_dev_sync_locked!(
     return r
 end
 
-function _copy_host_to_dev_sync_locked_impl!(cache::_DevSlotCache, dst, src)
-    if !cache.multi_task && !_is_host_env_capturing() && _can_stage_pair(dst, src)
-        nbytes = _tensor_stage_nbytes(src)
-        max_bytes = _host_env_max_pinned_bytes()
-        if 0 < nbytes <= max_bytes
-            sp = _ensure_sync_pinned_locked!(cache, nbytes)
-            if !isnothing(sp)
-                try
-                    _pack_host_bytes!(sp.data, 1, src)
-                    _dma_h2d_bytes!(dst, sp, 1, CUDA.stream(), false)
-                    return dst
-                catch err
-                    err isa InterruptException && rethrow()
-                    _is_host_env_alloc_err(err) || rethrow()
-                end
+function _ensure_stage_events_locked!(cache::_DevSlotCache)
+    ev0 = _ensure_event_locked(cache.stage_ev0, cache.ctx)
+    ev1 = _ensure_event_locked(cache.stage_ev1, cache.ctx)
+    cache.stage_ev0 = ev0
+    cache.stage_ev1 = ev1
+    return ev0, ev1
+end
+
+function _collect_host_ptrs!(ptrs::Set{UInt}, t::TensorMap)
+    d = t.data
+    if d isa Vector && !isempty(d)
+        GC.@preserve d push!(ptrs, UInt(pointer(d)))
+    end
+    return ptrs
+end
+function _collect_host_ptrs!(ptrs::Set{UInt}, t::BlockTensorMap)
+    for b in parent(t)
+        _collect_host_ptrs!(ptrs, b)
+    end
+    return ptrs
+end
+
+function _stage_h2d_block_locked!(
+        cache::_DevSlotCache, dst::TensorMap{T}, src::TensorMap{T},
+        owner_id::UInt, max_bytes::Int, ntasks::Int, st::CUDA.CuStream,
+        protected_ptrs::Union{Nothing, Set{UInt}},
+    )::Tuple{Int, Bool} where {T}
+    dd = dst.data
+    sd = src.data
+    nb = length(sd) * sizeof(T)
+    nb == 0 && return (0, false)
+    # Path A: lazy `cuMemHostRegister(PORTABLE)` direct async DMA (zero host memcpy).
+    if _try_register_host_vector!(sd, owner_id, cache.ctx, cache.ctx_id, protected_ptrs)
+        GC.@preserve dd sd begin
+            unsafe_copyto!(
+                convert(CuPtr{UInt8}, pointer(dd)),
+                reinterpret(Ptr{UInt8}, pointer(sd)),
+                nb;
+                stream = st,
+                async = true,
+            )
+        end
+        return (nb, true)
+    end
+    # Path B: multithreaded ping-pong pinned staging (primary path for MmapStorage & fallback).
+    if nb > _HOST_ENV_PIPELINE_CHUNK_MAX && max_bytes >= 2 * _HOST_ENV_MIN_CHUNK_PINNED_BYTES
+        sub = _pipeline_sub_bytes(max_bytes, ntasks)
+        need_buf = min(max_bytes, max(2 * sub, _HOST_ENV_MIN_CHUNK_PINNED_BYTES))
+        sp = _ensure_sync_pinned_locked!(cache, need_buf)
+        if !isnothing(sp)
+            ev0, ev1 = _ensure_stage_events_locked!(cache)
+            try
+                _chunked_h2d_bytes!(dst, src, sp, min(length(sp.data), max_bytes), st, ev0, ev1, ntasks)
+                return (0, false)
+            catch err
+                err isa InterruptException && rethrow()
+                _is_host_env_alloc_err(err) || rethrow()
             end
-        elseif nbytes > max_bytes && max_bytes >= _HOST_ENV_MIN_CHUNK_PINNED_BYTES
-            sp = _ensure_sync_pinned_locked!(cache, max_bytes)
-            if !isnothing(sp)
-                try
-                    _chunked_h2d_bytes!(dst, src, sp, max_bytes, CUDA.stream())
-                    return dst
-                catch err
-                    err isa InterruptException && rethrow()
-                    _is_host_env_alloc_err(err) || rethrow()
-                end
+        end
+    elseif 0 < nb <= max_bytes
+        sp = _ensure_sync_pinned_locked!(cache, nb)
+        if !isnothing(sp)
+            try
+                _pack_host_bytes!(sp.data, 1, src, ntasks)
+                _dma_h2d_bytes!(dst, sp, 1, st, false)
+                return (0, false)
+            catch err
+                err isa InterruptException && rethrow()
+                _is_host_env_alloc_err(err) || rethrow()
+            end
+        end
+    elseif nb > max_bytes && max_bytes >= _HOST_ENV_MIN_CHUNK_PINNED_BYTES
+        sp = _ensure_sync_pinned_locked!(cache, max_bytes)
+        if !isnothing(sp)
+            ev0, ev1 = _ensure_stage_events_locked!(cache)
+            try
+                _chunked_h2d_bytes!(dst, src, sp, max_bytes, st, ev0, ev1, ntasks)
+                return (0, false)
+            catch err
+                err isa InterruptException && rethrow()
+                _is_host_env_alloc_err(err) || rethrow()
             end
         end
     end
-    return MPSKit._copy_tensor_data!(dst, src)
+    MPSKit._copy_tensor_data!(dst, src)
+    return (0, false)
+end
+
+function _stage_d2h_block_locked!(
+        cache::_DevSlotCache, dst::TensorMap{T}, src::TensorMap{T},
+        owner_id::UInt, max_bytes::Int, ntasks::Int, st::CUDA.CuStream,
+        protected_ptrs::Union{Nothing, Set{UInt}},
+    )::Tuple{Int, Bool} where {T}
+    dd = dst.data
+    sd = src.data
+    nb = length(dd) * sizeof(T)
+    nb == 0 && return (0, false)
+    # Path A: lazy `cuMemHostRegister(PORTABLE)` direct async DMA (zero host memcpy).
+    if _try_register_host_vector!(dd, owner_id, cache.ctx, cache.ctx_id, protected_ptrs)
+        GC.@preserve dd sd begin
+            unsafe_copyto!(
+                reinterpret(Ptr{UInt8}, pointer(dd)),
+                convert(CuPtr{UInt8}, pointer(sd)),
+                nb;
+                stream = st,
+                async = true,
+            )
+        end
+        return (nb, true)
+    end
+    # Path B: multithreaded ping-pong pinned staging (primary path for MmapStorage & fallback).
+    if nb > _HOST_ENV_PIPELINE_CHUNK_MAX && max_bytes >= 2 * _HOST_ENV_MIN_CHUNK_PINNED_BYTES
+        sub = _pipeline_sub_bytes(max_bytes, ntasks)
+        need_buf = min(max_bytes, max(2 * sub, _HOST_ENV_MIN_CHUNK_PINNED_BYTES))
+        sp = _ensure_sync_pinned_locked!(cache, need_buf)
+        if !isnothing(sp)
+            ev0, ev1 = _ensure_stage_events_locked!(cache)
+            try
+                _chunked_d2h_bytes!(dst, src, sp, min(length(sp.data), max_bytes), st, ev0, ev1, ntasks)
+                return (0, false)
+            catch err
+                err isa InterruptException && rethrow()
+                _is_host_env_alloc_err(err) || rethrow()
+            end
+        end
+    elseif 0 < nb <= max_bytes
+        sp = _ensure_sync_pinned_locked!(cache, nb)
+        if !isnothing(sp)
+            try
+                _dma_d2h_bytes!(sp, 1, src, st, false)
+                _unpack_host_bytes!(dst, sp.data, 1, ntasks)
+                return (0, false)
+            catch err
+                err isa InterruptException && rethrow()
+                _is_host_env_alloc_err(err) || rethrow()
+            end
+        end
+    elseif nb > max_bytes && max_bytes >= _HOST_ENV_MIN_CHUNK_PINNED_BYTES
+        sp = _ensure_sync_pinned_locked!(cache, max_bytes)
+        if !isnothing(sp)
+            ev0, ev1 = _ensure_stage_events_locked!(cache)
+            try
+                _chunked_d2h_bytes!(dst, src, sp, max_bytes, st, ev0, ev1, ntasks)
+                return (0, false)
+            catch err
+                err isa InterruptException && rethrow()
+                _is_host_env_alloc_err(err) || rethrow()
+            end
+        end
+    end
+    MPSKit._copy_tensor_data!(dst, src)
+    return (0, false)
+end
+
+function _copy_host_to_dev_sync_locked_impl!(cache::_DevSlotCache, dst, src)
+    t0 = time_ns()
+    nbytes = _tensor_stage_nbytes(src)
+    direct_bytes = 0
+    if !cache.multi_task && !_is_host_env_capturing() && _can_stage_pair(dst, src) && nbytes > 0
+        # Kick off async OS readahead for large mmap-backed tensors before staging chunks.
+        nbytes >= _HOST_ENV_PIPELINE_CHUNK_MAX && MPSKit._willneed_host_tensor_pages!(src)
+        owner = cache.owner_ref.value
+        owner_id = owner === nothing ? UInt(0) : objectid(owner)
+        max_bytes = _host_env_max_pinned_bytes()
+        ntasks = _host_env_staging_threads(nbytes)
+        st = CUDA.stream()
+        need_sync = false
+        if dst isa TensorMap && src isa TensorMap
+            db, ns = _stage_h2d_block_locked!(cache, dst, src, owner_id, max_bytes, ntasks, st, nothing)
+            direct_bytes += db
+            need_sync = ns
+        elseif dst isa BlockTensorMap && src isa BlockTensorMap
+            dp, spb = parent(dst), parent(src)
+            protected_ptrs = _host_env_register_enabled() ? _collect_host_ptrs!(Set{UInt}(), src) : nothing
+            @inbounds for i in eachindex(dp, spb)
+                db, ns = _stage_h2d_block_locked!(
+                    cache, dp[i], spb[i], owner_id, max_bytes, ntasks, st, protected_ptrs
+                )
+                direct_bytes += db
+                need_sync |= ns
+            end
+        else
+            MPSKit._copy_tensor_data!(dst, src)
+        end
+        need_sync && CUDA.synchronize(st)
+        _record_host_env_h2d!(nbytes, time_ns() - t0, direct_bytes)
+        return dst
+    end
+    r = MPSKit._copy_tensor_data!(dst, src)
+    _record_host_env_h2d!(max(nbytes, 0), time_ns() - t0, 0)
+    return r
 end
 
 # Caller must hold `cache.lock`. Synchronous D2H copy reusing `cache.sync_pinned`:
@@ -769,35 +1455,40 @@ function _copy_dev_to_host_sync_locked!(
 end
 
 function _copy_dev_to_host_sync_locked_impl!(cache::_DevSlotCache, dst_host, src_dev)
-    if !cache.multi_task && !_is_host_env_capturing() && _can_stage_pair(src_dev, dst_host)
-        nbytes = _tensor_stage_nbytes(dst_host)
+    t0 = time_ns()
+    nbytes = _tensor_stage_nbytes(dst_host)
+    direct_bytes = 0
+    if !cache.multi_task && !_is_host_env_capturing() && _can_stage_pair(src_dev, dst_host) && nbytes > 0
+        owner = cache.owner_ref.value
+        owner_id = owner === nothing ? UInt(0) : objectid(owner)
         max_bytes = _host_env_max_pinned_bytes()
-        if 0 < nbytes <= max_bytes
-            sp = _ensure_sync_pinned_locked!(cache, nbytes)
-            if !isnothing(sp)
-                try
-                    _dma_d2h_bytes!(sp, 1, src_dev, CUDA.stream(), false)
-                    _unpack_host_bytes!(dst_host, sp.data, 1)
-                    return dst_host
-                catch err
-                    err isa InterruptException && rethrow()
-                    _is_host_env_alloc_err(err) || rethrow()
-                end
+        ntasks = _host_env_staging_threads(nbytes)
+        st = CUDA.stream()
+        need_sync = false
+        if dst_host isa TensorMap && src_dev isa TensorMap
+            db, ns = _stage_d2h_block_locked!(cache, dst_host, src_dev, owner_id, max_bytes, ntasks, st, nothing)
+            direct_bytes += db
+            need_sync = ns
+        elseif dst_host isa BlockTensorMap && src_dev isa BlockTensorMap
+            dp, spb = parent(dst_host), parent(src_dev)
+            protected_ptrs = _host_env_register_enabled() ? _collect_host_ptrs!(Set{UInt}(), dst_host) : nothing
+            @inbounds for i in eachindex(dp, spb)
+                db, ns = _stage_d2h_block_locked!(
+                    cache, dp[i], spb[i], owner_id, max_bytes, ntasks, st, protected_ptrs
+                )
+                direct_bytes += db
+                need_sync |= ns
             end
-        elseif nbytes > max_bytes && max_bytes >= _HOST_ENV_MIN_CHUNK_PINNED_BYTES
-            sp = _ensure_sync_pinned_locked!(cache, max_bytes)
-            if !isnothing(sp)
-                try
-                    _chunked_d2h_bytes!(dst_host, src_dev, sp, max_bytes, CUDA.stream())
-                    return dst_host
-                catch err
-                    err isa InterruptException && rethrow()
-                    _is_host_env_alloc_err(err) || rethrow()
-                end
-            end
+        else
+            MPSKit._copy_tensor_data!(dst_host, src_dev)
         end
+        need_sync && CUDA.synchronize(st)
+        _record_host_env_d2h!(nbytes, time_ns() - t0, direct_bytes)
+        return dst_host
     end
-    return MPSKit._copy_tensor_data!(dst_host, src_dev)
+    r = MPSKit._copy_tensor_data!(dst_host, src_dev)
+    _record_host_env_d2h!(max(nbytes, 0), time_ns() - t0, 0)
+    return r
 end
 
 # Speculative 1-step-ahead async H2D prefetch on a dedicated non-blocking copy stream.
@@ -896,7 +1587,10 @@ function _maybe_prefetch_next!(
                             end
                             try
                                 copy_stream = _get_host_env_copy_stream(cache.ctx, cache.ctx_id)
-                                _pack_host_bytes!(target_pinned.data, 1, h_next)
+                                t_pf0 = time_ns()
+                                _pack_host_bytes!(
+                                    target_pinned.data, 1, h_next, _host_env_staging_threads(nbytes)
+                                )
                                 # Keep prefetch buffer warm: in `:auto` mode, record LRU touch (never drop
                                 # the active prefetch target); legacy `:sync`/`:async` drops immediately.
                                 MPSKit._host_env_after_read!(
@@ -908,6 +1602,7 @@ function _maybe_prefetch_next!(
                                 end
                                 _dma_h2d_bytes!(target_val, target_pinned, 1, copy_stream, true)
                                 CUDA.record(ev, copy_stream)
+                                _record_host_env_h2d!(nbytes, time_ns() - t_pf0, 0)
                                 cache.pf_key = next_k
                                 cache.pf_busy = true
                                 cache.pf_pinned_busy = true
@@ -1678,7 +2373,9 @@ end
 
 function _clear_host_env_dev_caches_ext!(slots)::Nothing
     CUDA.functional() && _is_host_env_capturing() && return nothing
-    isempty(_HOST_ENV_DEV_CACHES) && return nothing
+    if isempty(_HOST_ENV_DEV_CACHES) && isempty(_HOST_ENV_REG_MAP) && isempty(_HOST_ENV_REG_RETIRED)
+        return nothing
+    end
     ids = Set{UInt}()
     for (c, _) in slots
         owner = MPSKit._slot_container_key(c)
@@ -1695,20 +2392,24 @@ function _clear_host_env_dev_caches_ext!(slots)::Nothing
             end
         end
     end
-    isempty(evicted) && return nothing
-    ctxs = CUDA.CuContext[]
-    _collect_valid_ctxs!(ctxs, evicted)
-    synced = CUDA.CuContext[]
-    for ctx in ctxs
-        cs_ok = _sync_host_env_copy_stream!(ctx)
-        ctx_ok = _sync_context!(ctx)
-        (cs_ok && ctx_ok) && push!(synced, ctx)
+    if !isempty(evicted)
+        ctxs = CUDA.CuContext[]
+        _collect_valid_ctxs!(ctxs, evicted)
+        synced = CUDA.CuContext[]
+        for ctx in ctxs
+            cs_ok = _sync_host_env_copy_stream!(ctx)
+            ctx_ok = _sync_context!(ctx)
+            (cs_ok && ctx_ok) && push!(synced, ctx)
+        end
+        # Only free the device tensors and pinned buffers of contexts that synced, such that no
+        # pending kernel or async DMA still uses them; caches on contexts that did not sync are only
+        # unlinked, and their buffers left to the garbage collector.
+        for c in evicted
+            _clear_dev_slot_cache!(c; free = any(==(c.ctx), synced))
+        end
     end
-    # Only free the device tensors and pinned buffers of contexts that synced, such that no
-    # pending kernel or async DMA still uses them; caches on contexts that did not sync are only
-    # unlinked, and their buffers left to the garbage collector.
-    for c in evicted
-        _clear_dev_slot_cache!(c; free = any(==(c.ctx), synced))
+    for oid in ids
+        _unregister_host_ranges_for_owner!(oid)
     end
     return nothing
 end
@@ -1938,7 +2639,10 @@ end
 
 function _reclaim_host_env_dev_caches!()::Nothing
     CUDA.functional() && _is_host_env_capturing() && return nothing
-    isempty(_HOST_ENV_DEV_CACHES) && return nothing
+    if isempty(_HOST_ENV_DEV_CACHES)
+        _unregister_all_host_ranges!()
+        return nothing
+    end
     evicted = @lock _HOST_ENV_CACHE_LOCK begin
         out = collect(values(_HOST_ENV_DEV_CACHES))
         empty!(_HOST_ENV_DEV_CACHES)
@@ -1956,6 +2660,7 @@ function _reclaim_host_env_dev_caches!()::Nothing
     for c in evicted
         _clear_dev_slot_cache!(c; free = any(==(c.ctx), synced))
     end
+    _unregister_all_host_ranges!()
     return nothing
 end
 

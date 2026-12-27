@@ -37,10 +37,60 @@ default_allocator(x, scheduler::Scheduler) = default_allocator(storagetype(x), s
 # host-storage test is taken from TensorOperations rather than hardcoded
 const HostStorage = @static isdefined(Core, :Memory) ? Union{Array, Memory} : Array
 
+# Weak registry of MPSKit-owned host `BufferAllocator`s for E2 MEMLOG `host_breakdown`.
+const _TRACKED_HOST_ALLOC_LOCK = ReentrantLock()
+const _TRACKED_HOST_ALLOCATORS = WeakKeyDict{Any, Nothing}()
+
+function _track_host_buffer_allocator(alloc)
+    @lock _TRACKED_HOST_ALLOC_LOCK begin
+        _TRACKED_HOST_ALLOCATORS[alloc] = nothing
+    end
+    return alloc
+end
+
+function _tracked_host_buffer_allocator_bytes()::Int64
+    total = Int64(0)
+    @lock _TRACKED_HOST_ALLOC_LOCK begin
+        for alloc in keys(_TRACKED_HOST_ALLOCATORS)
+            if alloc isa BufferAllocator
+                total += Int64(length(alloc.buffer))
+            end
+        end
+    end
+    return total
+end
+
+# Gated glibc `malloc_trim(0)` on Linux to return freed heap arenas back to the OS (E2).
+# Controlled by `MPSKIT_HOST_MALLOC_TRIM` (`auto` [default, enabled on Linux], `off`/`0`/`false`).
+function _host_malloc_trim_enabled()::Bool
+    @static if Sys.islinux()
+        raw = lowercase(strip(get(ENV, "MPSKIT_HOST_MALLOC_TRIM", "")))
+        (isempty(raw) || raw == "auto" || raw in ("1", "true", "yes", "on")) && return true
+        raw in ("0", "false", "no", "off") && return false
+        return true
+    else
+        return false
+    end
+end
+
+function _host_malloc_trim!()::Bool
+    @static if Sys.islinux()
+        _host_malloc_trim_enabled() || return false
+        return try
+            ccall(:malloc_trim, Cint, (Csize_t,), Csize_t(0)) != 0
+        catch
+            false
+        end
+    else
+        return false
+    end
+end
+
 # The scheduler is what knows whether the allocator will be shared, so it - rather than the author of
 # any individual sweep - decides between a buffer and a manual allocator.
 if Defaults.buffering
-    default_allocator(::Type{<:HostStorage}, ::SerialScheduler) = BufferAllocator()
+    default_allocator(::Type{<:HostStorage}, ::SerialScheduler) =
+        _track_host_buffer_allocator(BufferAllocator())
     default_allocator(::Type{<:HostStorage}, ::Scheduler) = ManualAllocator()
 end
 default_allocator(::Type, ::Scheduler) = DefaultAllocator()

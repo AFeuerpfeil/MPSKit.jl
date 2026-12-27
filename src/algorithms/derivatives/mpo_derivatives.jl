@@ -236,6 +236,29 @@ Base.@assume_effects :foldable function _fused_right_type(
     return (N₃ == 2 && N₄ == 2) ? TensorMap{T, S, 2, 1, M} : TensorMap{T, S, N₃, N₄, M}
 end
 
+# Weak registry of host-backed `PrecomputedDerivative` instances for E2 MEMLOG `host_breakdown`
+# (only populated when `Defaults.memlog_enabled()` is true -> zero overhead when MEMLOG is off).
+const _TRACKED_PREPARED_HOST_LOCK = ReentrantLock()
+const _TRACKED_PREPARED_HOST_OPS = WeakKeyDict{Any, Int64}()
+
+function _track_prepared_host_op!(op, nbytes::Int64)
+    nbytes > 0 || return op
+    @lock _TRACKED_PREPARED_HOST_LOCK begin
+        _TRACKED_PREPARED_HOST_OPS[op] = nbytes
+    end
+    return op
+end
+
+function _tracked_prepared_host_op_bytes()::Int64
+    total = Int64(0)
+    @lock _TRACKED_PREPARED_HOST_LOCK begin
+        for nb in values(_TRACKED_PREPARED_HOST_OPS)
+            total += nb
+        end
+    end
+    return total
+end
+
 struct PrecomputedDerivative{
         T <: Number, S <: ElementarySpace, M <: DenseVector{T},
         N₁, N₂, N₃, N₄, B <: AbstractBackend, A,
@@ -262,9 +285,16 @@ struct PrecomputedDerivative{
             T <: Number, S <: ElementarySpace, M <: DenseVector{T},
             N₁, N₂, N₃, N₄, B <: AbstractBackend, A, LF, RF,
         }
-        return new{T, S, M, N₁, N₂, N₃, N₄, B, A, LF, RF}(
+        op = new{T, S, M, N₁, N₂, N₃, N₄, B, A, LF, RF}(
             leftenv, rightenv, leftenv_fused, rightenv_fused, plan, backend, allocator
         )
+        if M <: HostStorage && Defaults.memlog_enabled()
+            nb = Int64(sizeof(leftenv.data)) + Int64(sizeof(rightenv.data))
+            leftenv_fused.data !== leftenv.data && (nb += Int64(sizeof(leftenv_fused.data)))
+            rightenv_fused.data !== rightenv.data && (nb += Int64(sizeof(rightenv_fused.data)))
+            _track_prepared_host_op!(op, nb)
+        end
+        return op
     end
     function PrecomputedDerivative{T, S, M, N₁, N₂, N₃, N₄, B, A, LF, RF}(
             leftenv::AbstractTensorMap, rightenv::AbstractTensorMap,

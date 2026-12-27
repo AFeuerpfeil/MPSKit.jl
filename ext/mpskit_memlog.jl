@@ -206,3 +206,24 @@ function __init__()
     end
     return nothing
 end
+
+# Cumulative H2D / D2H staging counters for per-phase throughput reporting in MEMLOG (E16b).
+function _gpu_memlog_stage_stats()
+    return _host_env_stage_stats()
+end
+
+# Host-memory breakdown counters owned by `MPSKitCUDAExt` for MEMLOG `host_breakdown` (E2).
+function _gpu_memlog_host_breakdown()
+    hs = _host_staged_basis_bytes()
+    slots = _host_env_slot_bytes_breakdown()
+    return (;
+        pinned_pool_bytes = _total_pinned_pool_bytes(),
+        pinned_staging_bytes = _host_env_pinned_staging_bytes(),
+        registered_host_bytes = _host_env_registered_bytes(),
+        registered_host_count = Int64(_host_env_registered_count()),
+        host_slot_mem_bytes = slots.mem_bytes,
+        host_slot_disk_bytes = slots.disk_bytes,
+        krylov_basis_pinned_bytes = hs.pinned_bytes,
+        krylov_basis_mmap_bytes = hs.mmap_bytes,
+    )
+end

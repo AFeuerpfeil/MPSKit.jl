@@ -183,16 +183,24 @@ include("mpskit_gpu_contract.jl")
 include("mpskit_blockwise_transfer.jl")
 
 # Reusable page-locked host scratch buffers backed by CUDA.CUDACore.HostMemory
+const _PINNED_ALLOC_BYTES = Threads.Atomic{Int64}(Int64(0))
+
 mutable struct _PinnedHostBuf{T}
     data::Vector{T}
     mem::CUDA.CUDACore.HostMemory
     ctx::CUDA.CuContext
+    nbytes::Int64
     freed::Bool
 end
 
 function _free_pinned_buf!(buf::_PinnedHostBuf)
     buf.freed && return nothing
     buf.freed = true
+    nb = buf.nbytes
+    if nb > 0
+        buf.nbytes = Int64(0)
+        Threads.atomic_sub!(_PINNED_ALLOC_BYTES, nb)
+    end
     mem = buf.mem
     if pointer(mem) != C_NULL && _cuda_ctx_isvalid(buf.ctx)
         try
@@ -206,12 +214,16 @@ end
 
 function _alloc_pinned_buf(::Type{T}, n::Int)::_PinnedHostBuf{T} where {T}
     need = max(n, 1); ctx = _cuda_ctx()
-    mem = CUDA.CUDACore.alloc(CUDA.CUDACore.HostMemory, need * sizeof(T))
+    nbytes = Int64(need) * Int64(sizeof(T))
+    mem = CUDA.CUDACore.alloc(CUDA.CUDACore.HostMemory, Int(nbytes))
     data = unsafe_wrap(Array, convert(Ptr{T}, pointer(mem)), (need,); own = false)
-    buf = _PinnedHostBuf{T}(data, mem, ctx, false)
+    Threads.atomic_add!(_PINNED_ALLOC_BYTES, nbytes)
+    buf = _PinnedHostBuf{T}(data, mem, ctx, nbytes, false)
     finalizer(_free_pinned_buf!, buf)
     return buf
 end
+
+@inline _total_pinned_pool_bytes()::Int64 = max(Int64(0), _PINNED_ALLOC_BYTES[])
 
 include("mpskit_krylov_vec.jl")
 include("mpskit_host_staged_basis.jl")
