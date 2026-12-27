@@ -286,8 +286,11 @@ end
 The directory in which [`MPSKit.DiskStorage`](@ref) creates its memory-mapped scratch files by
 default.
 
-This is taken from the environment variable `MPSKIT_ENV_DIR` if it is set, from the `"envdir"`
-preference otherwise - see [`set_envdir!`](@ref) - and falls back on `tempdir()`.
+Precedence:
+1. Environment variable `MPSKIT_ENV_DIR` (if set and non-empty).
+2. `"envdir"` LocalPreference (set via [`set_envdir!`](@ref) or
+   [`MPSKit.set_default_tmpdir_path!`](@ref)).
+3. `tempdir()` (on SLURM clusters, `TMPDIR` typically points to node-local scratch).
 
 !!! warning
     Disk-backed environments only relieve memory if this directory is on an actual disk, preferably
@@ -302,10 +305,124 @@ function envdir()
 end
 
 """
+    envdir_configured() -> Bool
+
+Whether a scratch directory was explicitly configured via either the `MPSKIT_ENV_DIR`
+environment variable or the `"envdir"` LocalPreference (see [`set_envdir!`](@ref) and
+[`MPSKit.set_default_tmpdir_path!`](@ref)).
+"""
+function envdir_configured()::Bool
+    isempty(get(ENV, "MPSKIT_ENV_DIR", "")) || return true
+    dir = cached_preference(ENVDIR_PREFERENCE, "envdir", "")
+    return !isempty(dir)
+end
+
+# Linux statfs(2) filesystem magic numbers (`f_type`) for classifying `envdir()`.
+const _FS_MAGIC_TMPFS = Int64(0x01021994)
+const _FS_MAGIC_RAMFS = Int64(0x858458f6)
+const _FS_MAGIC_NFS = Int64(0x6969)
+const _FS_MAGIC_LUSTRE = Int64(0x0bd00bd0)
+const _FS_MAGIC_CEPH = Int64(0x00c36400)
+const _FS_MAGIC_GPFS = Int64(0x47504653)
+const _FS_MAGIC_CIFS = Int64(0xff534d42)
+const _FS_MAGIC_SMB2 = Int64(0xfe534d42)
+
+# Optional test override returning a Symbol (`:local`, `:tmpfs`, `:network`, `:unknown`).
+const _ENVDIR_FSTYPE_OVERRIDE = Ref{Union{Nothing, Symbol}}(nothing)
+const _ENVDIR_FSTYPE_CACHE = Ref{Tuple{String, Symbol}}(("", :uninit))
+const _ENVDIR_FSTYPE_LOGGED = Threads.Atomic{Bool}(false)
+
+function _classify_statfs_magic(f_type::Integer)::Symbol
+    ft = Int64(f_type)
+    (ft == _FS_MAGIC_TMPFS || ft == _FS_MAGIC_RAMFS) && return :tmpfs
+    (
+        ft == _FS_MAGIC_NFS || ft == _FS_MAGIC_LUSTRE || ft == _FS_MAGIC_CEPH ||
+            ft == _FS_MAGIC_GPFS || ft == _FS_MAGIC_CIFS || ft == _FS_MAGIC_SMB2
+    ) && return :network
+    return :local
+end
+
+# Query Linux `statfs(path, &buf)` and return `f_type` (`Clong`, first field of `struct statfs`
+# on Linux x86_64/aarch64/ppc64le), or `nothing` on error / non-Linux.
+function _statfs_f_type(path::AbstractString)::Union{Nothing, Int64}
+    @static if Sys.islinux()
+        p = abspath(String(path))
+        while !ispath(p)
+            parent = dirname(p)
+            parent == p && break
+            p = parent
+        end
+        buf = zeros(UInt8, 128)
+        rc = GC.@preserve buf ccall(:statfs, Cint, (Cstring, Ptr{Cvoid}), p, pointer(buf))
+        rc == 0 || return nothing
+        ft = GC.@preserve buf unsafe_load(Ptr{Clong}(pointer(buf)))
+        return Int64(ft)
+    else
+        return nothing
+    end
+end
+
+function _detect_envdir_fstype(dir::AbstractString)::Symbol
+    ov = _ENVDIR_FSTYPE_OVERRIDE[]
+    ov !== nothing && return ov
+    ft = _statfs_f_type(dir)
+    ft === nothing && return :unknown
+    return _classify_statfs_magic(ft)
+end
+
+"""
+    envdir_fstype(dir::AbstractString = envdir()) -> Symbol
+
+Classify the filesystem backing `dir` via `statfs(2)` `f_type`:
+- `:tmpfs` — RAM-backed (`tmpfs` / `ramfs`); disk offload gives NO memory relief.
+- `:network` — network filesystem (`NFS`, `Lustre`, `Ceph`, `GPFS`, `CIFS`/`SMB2`).
+- `:local` — real local disk (e.g. `ext4`, `xfs`, `btrfs`, NVMe scratch).
+- `:unknown` — `statfs` unavailable or failed (e.g. non-Linux).
+
+Result is cached per directory path and logged once at `MPSKIT_VERBOSITY >= 2` or when
+`MPSKIT_MEMLOG` is enabled. Warns once if `dir` is on `tmpfs`/`ramfs`.
+"""
+function envdir_fstype(dir::AbstractString = envdir())::Symbol
+    ov = _ENVDIR_FSTYPE_OVERRIDE[]
+    ov !== nothing && return ov
+    d = String(dir)
+    cached_d, cached_t = _ENVDIR_FSTYPE_CACHE[]
+    if cached_t !== :uninit && cached_d == d
+        return cached_t
+    end
+    kind = _detect_envdir_fstype(d)
+    _ENVDIR_FSTYPE_CACHE[] = (d, kind)
+    if kind === :tmpfs
+        @warn "MPSKit envdir $(repr(d)) is on a RAM-backed filesystem (`tmpfs`/`ramfs`); disk-backed environments and Krylov bases will NOT relieve host memory. Set `MPSKIT_ENV_DIR` (or `MPSKit.set_default_tmpdir_path!(dir)`) to a node-local disk (on SLURM, `TMPDIR` usually points to node-local scratch)." _id = (:mpskit_envdir_tmpfs, d) maxlog = 1
+    end
+    if (_memory_log_verbosity() >= 2 || memlog_enabled()) && !Threads.atomic_xchg!(_ENVDIR_FSTYPE_LOGGED, true)
+        @info "MPSKit envdir filesystem" dir = d fstype = kind configured = envdir_configured()
+    end
+    return kind
+end
+
+"""
+    envdir_usable_for_auto_disk() -> Bool
+
+Whether `envdir()` is a usable disk-backed target for automatic offload decisions:
+- `false` when `envdir_fstype()` is `:tmpfs` (RAM-backed; gives no memory relief).
+- `true` when explicitly configured (`envdir_configured() == true`) and not `:tmpfs`.
+- When unconfigured (falling back to `tempdir()`), `true` iff `envdir_fstype()` is `:local`
+  (never `:tmpfs` or `:network` unprompted).
+"""
+function envdir_usable_for_auto_disk()::Bool
+    kind = envdir_fstype()
+    kind === :tmpfs && return false
+    envdir_configured() && return true
+    return kind === :local
+end
+
+"""
     set_envdir!(dir::AbstractString)
 
 Set the default directory for memory-mapped environment scratch files, see [`envdir`](@ref).
-An empty string restores the default, `tempdir()`.
+An empty string restores the default, `tempdir()` (on SLURM clusters, `TMPDIR` usually points to
+node-local scratch).
 
 This setting is stored in a `LocalPreferences.toml` file next to the active `Project.toml`, and
 takes effect immediately. The environment variable `MPSKIT_ENV_DIR` takes precedence over it.
@@ -313,6 +430,8 @@ takes effect immediately. The environment variable `MPSKIT_ENV_DIR` takes preced
 function set_envdir!(dir::AbstractString)
     @set_preferences!("envdir" => String(dir))
     ENVDIR_PREFERENCE[] = String(dir)
+    _ENVDIR_FSTYPE_CACHE[] = ("", :uninit)
+    _ENVDIR_FSTYPE_LOGGED[] = false
     return dir
 end
 

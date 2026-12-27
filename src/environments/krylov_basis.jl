@@ -709,7 +709,7 @@ function _select_krylov_basis_tier(
         free_vram_bytes::Union{Nothing, Integer}, host_fraction::Float64;
         free_ram_bytes::Union{Nothing, Integer} = nothing,
         ram_fraction::Float64 = Defaults._DEFAULT_KRYLOV_BASIS_RAM_FRACTION,
-        env_dir_set::Bool = !isempty(get(ENV, "MPSKIT_ENV_DIR", "")),
+        env_dir_set::Bool = Defaults.envdir_usable_for_auto_disk(),
         env_is_disk::Bool = false,
     )::Symbol
     mode === :off && return :device
@@ -801,7 +801,7 @@ function _maybe_warn_krylov_basis_off_override(
         hfrac::Float64;
         free_ram_bytes::Union{Nothing, Integer} = nothing,
         ram_fraction::Float64 = Defaults._DEFAULT_KRYLOV_BASIS_RAM_FRACTION,
-        env_dir_set::Bool = !isempty(get(ENV, "MPSKIT_ENV_DIR", "")),
+        env_dir_set::Bool = Defaults.envdir_usable_for_auto_disk(),
         env_is_disk::Bool = false,
     )::Bool
     raw = get(ENV, "MPSKIT_KRYLOV_BASIS_STORAGE", "")
@@ -840,7 +840,7 @@ function _attach_storage_basis(
             vbytes = _estimated_env_vec_bytes(below, operator, above)
             hfrac = Defaults.krylov_basis_host_fraction()
             rfrac = Defaults.krylov_basis_ram_fraction()
-            env_dir_set = !isempty(get(ENV, "MPSKIT_ENV_DIR", ""))
+            env_dir_set = Defaults.envdir_usable_for_auto_disk()
             env_is_disk = _storage_uses_disk_backing(storage)
             _maybe_warn_krylov_basis_off_override(
                 kdim, vbytes, free_vram, hfrac;
@@ -882,7 +882,7 @@ function _attach_storage_basis(
         vbytes = _estimated_env_vec_bytes(below, operator, above)
         hfrac = Defaults.krylov_basis_host_fraction()
         rfrac = Defaults.krylov_basis_ram_fraction()
-        env_dir_set = !isempty(get(ENV, "MPSKIT_ENV_DIR", ""))
+        env_dir_set = Defaults.envdir_usable_for_auto_disk()
         env_is_disk = _storage_uses_disk_backing(storage)
         tier = _select_krylov_basis_tier(
             mode, kdim, vbytes, free_vram, hfrac;
@@ -903,7 +903,7 @@ function _attach_storage_basis(
         )
         tier === :device && return alg
         if tier === :host_ram_warn
-            @warn "Krylov basis exceeds MPSKIT_KRYLOV_BASIS_RAM_FRACTION ($(rfrac)) of free host RAM, but MPSKIT_ENV_DIR is not set; staying on pinned host RAM. Set MPSKIT_ENV_DIR to a node-local disk (or MPSKIT_KRYLOV_BASIS_STORAGE=disk) to enable mmap backing." _id = :mpskit_host_staged_ram_tight maxlog = 1
+            @warn "Krylov basis exceeds MPSKIT_KRYLOV_BASIS_RAM_FRACTION ($(rfrac)) of free host RAM, and no usable non-tmpfs envdir is configured; staying on pinned host RAM. Set MPSKIT_ENV_DIR (or `MPSKit.set_default_tmpdir_path!(dir)`) to a node-local disk (on SLURM, `TMPDIR` usually points to node-local scratch), or set MPSKIT_KRYLOV_BASIS_STORAGE=disk." _id = :mpskit_host_staged_ram_tight maxlog = 1
         end
         return Accessors.@set alg.basis = out_spec
     end

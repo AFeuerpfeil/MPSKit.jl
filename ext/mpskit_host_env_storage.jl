@@ -387,8 +387,11 @@ function _invalidate_pf_key_locked!(cache::_DevSlotCache, k::Int)
 end
 
 # Unlink the tensors and staging buffers of `c`, and free them unless `free = false`, which leaves
-# them to the garbage collector (for contexts that could not be synchronized).
+# them to the garbage collector (for contexts that could not be synchronized). Also drop any
+# `_HOST_ENV_LRU` entries owned by `c.owner_ref.value` (outside `c.lock`).
 function _clear_dev_slot_cache!(c::_DevSlotCache; free::Bool = true, sync_pf::Bool = false)::Nothing
+    owner = c.owner_ref.value
+    owner === nothing || MPSKit._host_env_lru_drop_owner!(owner)
     v1, v2, pv, pp, sp, do_free = @lock c.lock begin
         synced = free
         if sync_pf && (c.pf_busy || c.pf_pinned_busy || c.pf_need_use_wait)
@@ -645,15 +648,65 @@ function _chunked_d2h_bytes!(
     return dst
 end
 
+# Collect active `(objectid(owner), slot_idx)` keys from all live `_DevSlotCache` instances
+# (the 2 cached GPU slots + pending prefetch target) so LRU eviction never drops hot slots.
+function _collect_host_env_active_keys!(protected::Set{Tuple{UInt, Int}})
+    isempty(_HOST_ENV_DEV_CACHES) && return protected
+    caches = @lock _HOST_ENV_CACHE_LOCK collect(values(_HOST_ENV_DEV_CACHES))
+    for c in caches
+        owner = c.owner_ref.value
+        owner === nothing && continue
+        oid = objectid(owner)
+        k1, k2, pk = @lock c.lock (c.key1, c.key2, c.pf_key)
+        k1 != 0 && push!(protected, (oid, k1))
+        k2 != 0 && push!(protected, (oid, k2))
+        pk != 0 && push!(protected, (oid, pk))
+    end
+    return protected
+end
+
+function _total_host_env_pinned_bytes()::Int64
+    isempty(_HOST_ENV_DEV_CACHES) && return Int64(0)
+    caches = @lock _HOST_ENV_CACHE_LOCK collect(values(_HOST_ENV_DEV_CACHES))
+    total = Int64(0)
+    for c in caches
+        pp, sp = @lock c.lock (c.pf_pinned, c.sync_pinned)
+        if !isnothing(pp) && !pp.freed
+            total += Int64(length(pp.data))
+        end
+        if !isnothing(sp) && !sp.freed
+            total += Int64(length(sp.data))
+        end
+    end
+    return total
+end
+
+# Register hooks once when `MPSKitCUDAExt` loads (called lazily on first cache lookup too).
+const _HOST_ENV_LRU_HOOKS_REGISTERED = Ref{Bool}(false)
+@inline function _ensure_host_env_lru_hooks!()
+    _HOST_ENV_LRU_HOOKS_REGISTERED[] && return nothing
+    MPSKit._HOST_ENV_ACTIVE_KEYS_HOOK[] = _collect_host_env_active_keys!
+    MPSKit._HOST_ENV_PINNED_BYTES_HOOK[] = _total_host_env_pinned_bytes
+    _HOST_ENV_LRU_HOOKS_REGISTERED[] = true
+    return nothing
+end
+
 # Caller must hold `cache.lock`. Synchronous H2D copy reusing `cache.sync_pinned`:
 # single-shot pinned DMA when `nbytes <= max_bytes`, bounded chunked pinned staging when
 # `nbytes > max_bytes >= _HOST_ENV_MIN_CHUNK_PINNED_BYTES`, else `MPSKit._copy_tensor_data!`.
-# Caller must hold `cache.lock`. Synchronous H2D copy; afterwards the resident pages of a
-# disk-backed (`MmapStorage`) host source are released (`MPSKit._release_host_tensor_pages!`),
-# such that only device-cached slots, not their host copies, stay resident.
+# After staging read: in `:auto` mode, touches LRU WITHOUT dropping hot slots; in legacy `:sync`
+# / `:async`, releases pages immediately; in `:off`, no-op.
 function _copy_host_to_dev_sync_locked!(cache::_DevSlotCache, dst, src)
+    _ensure_host_env_lru_hooks!()
+    return _copy_host_to_dev_sync_locked_impl!(cache, dst, src)
+end
+
+function _copy_host_to_dev_sync_locked!(
+        cache::_DevSlotCache, dst, src, slots, slot_idx::Int
+    )
+    _ensure_host_env_lru_hooks!()
     r = _copy_host_to_dev_sync_locked_impl!(cache, dst, src)
-    MPSKit._release_host_tensor_pages!(src)
+    MPSKit._host_env_after_read!(MPSKit._slot_container_key(slots), slot_idx, src)
     return r
 end
 
@@ -692,11 +745,26 @@ end
 # Caller must hold `cache.lock`. Synchronous D2H copy reusing `cache.sync_pinned`:
 # single-shot pinned DMA when `nbytes <= max_bytes`, bounded chunked pinned staging when
 # `nbytes > max_bytes >= _HOST_ENV_MIN_CHUNK_PINNED_BYTES`, else `MPSKit._copy_tensor_data!`.
-# Caller must hold `cache.lock`. Synchronous D2H write-through; afterwards the (dirty) pages of a
-# disk-backed host destination are written back and released from RSS.
+# After write-through: in `:auto` mode, touches LRU as dirty and evicts cold non-active slots
+# only if over budget (no synchronous `msync` in hot path). In legacy `:sync`/`:async`, drops
+# immediately.
+# Reset `_HOST_ENV_LRU` entry count when dropping a cache (caller must not hold `c.lock`).
 function _copy_dev_to_host_sync_locked!(cache::_DevSlotCache, dst_host, src_dev)
+    _ensure_host_env_lru_hooks!()
     r = _copy_dev_to_host_sync_locked_impl!(cache, dst_host, src_dev)
-    MPSKit._release_host_tensor_pages!(dst_host)
+    owner = cache.owner_ref.value
+    if owner !== nothing
+        MPSKit._host_env_after_write!(owner, cache.key1 == 0 ? cache.key2 : cache.key1, dst_host)
+    end
+    return r
+end
+
+function _copy_dev_to_host_sync_locked!(
+        cache::_DevSlotCache, dst_host, src_dev, slots, slot_idx::Int
+    )
+    _ensure_host_env_lru_hooks!()
+    r = _copy_dev_to_host_sync_locked_impl!(cache, dst_host, src_dev)
+    MPSKit._host_env_after_write!(MPSKit._slot_container_key(slots), slot_idx, dst_host)
     return r
 end
 
@@ -750,6 +818,8 @@ function _maybe_prefetch_next!(
             (false, nothing, 0, false, false, UInt64(0))
         else
             h_next = @inbounds slots[next_k]
+            # Async OS readahead on the next slot before staging overlaps disk I/O with compute.
+            MPSKit._host_env_drop_pages_mode() === :auto && MPSKit._willneed_host_tensor_pages!(h_next)
             nb = _tensor_stage_nbytes(h_next)
             if nb <= 0 || nb > max_bytes
                 (false, nothing, 0, false, false, UInt64(0))
@@ -827,7 +897,11 @@ function _maybe_prefetch_next!(
                             try
                                 copy_stream = _get_host_env_copy_stream(cache.ctx, cache.ctx_id)
                                 _pack_host_bytes!(target_pinned.data, 1, h_next)
-                                MPSKit._release_host_tensor_pages!(h_next)
+                                # Keep prefetch buffer warm: in `:auto` mode, record LRU touch (never drop
+                                # the active prefetch target); legacy `:sync`/`:async` drops immediately.
+                                MPSKit._host_env_after_read!(
+                                    MPSKit._slot_container_key(slots), next_k, h_next
+                                )
                                 if cache.pf_need_use_wait && !isnothing(cache.pf_use_event)
                                     CUDA.wait(cache.pf_use_event, copy_stream)
                                     cache.pf_need_use_wait = false
@@ -964,16 +1038,19 @@ function _write_through_host!(
         backing::MPSKit.EnvironmentStorage, slots, i, x_dev,
         cache::Union{Nothing, _DevSlotCache} = nothing,
     )
+    k = MPSKit._canonical_slot_index(slots, i)
     y_host = @inbounds slots[i]
     if _can_copy_host_inplace(y_host, x_dev)
         if isnothing(cache)
             MPSKit._copy_tensor_data!(y_host, x_dev)
+            MPSKit._host_env_after_write!(MPSKit._slot_container_key(slots), k, y_host)
         else
-            _copy_dev_to_host_sync_locked!(cache, y_host, x_dev)
+            _copy_dev_to_host_sync_locked!(cache, y_host, x_dev, slots, k)
         end
     else
-        @inbounds slots[i] = MPSKit._to_host_tensor(backing, x_dev)
-        MPSKit._release_host_tensor_pages!(@inbounds slots[i])
+        h_new = MPSKit._to_host_tensor(backing, x_dev)
+        @inbounds slots[i] = h_new
+        MPSKit._host_env_after_write!(MPSKit._slot_container_key(slots), k, h_new)
     end
     return nothing
 end
@@ -985,20 +1062,23 @@ function _write_through_host_block!(
         backing::MPSKit.EnvironmentStorage, slots, i, block_idx::Int, x_block::_CuEnvTensorMap,
         cache::Union{Nothing, _DevSlotCache} = nothing,
     )
+    k = MPSKit._canonical_slot_index(slots, i)
     h_full = @inbounds slots[i]
     h_blk = h_full[block_idx]
     if _can_copy_host_inplace(h_blk, x_block)
         if isnothing(cache)
             MPSKit._copy_tensor_data!(h_blk, x_block)
+            MPSKit._host_env_after_write!(MPSKit._slot_container_key(slots), k, h_full)
         else
-            _copy_dev_to_host_sync_locked!(cache, h_blk, x_block)
+            _copy_dev_to_host_sync_locked_impl!(cache, h_blk, x_block)
+            MPSKit._host_env_after_write!(MPSKit._slot_container_key(slots), k, h_full)
         end
     elseif space(h_blk) == space(x_block)
         copy!(h_blk, MPSKit._to_host_tensor(MPSKit.MemoryStorage(), x_block))
-        MPSKit._release_host_tensor_pages!(h_blk)
+        MPSKit._host_env_after_write!(MPSKit._slot_container_key(slots), k, h_full)
     else
         h_full[block_idx] = MPSKit._to_host_tensor(backing, x_block)
-        MPSKit._release_host_tensor_pages!(h_full[block_idx])
+        MPSKit._host_env_after_write!(MPSKit._slot_container_key(slots), k, h_full)
     end
     return nothing
 end
@@ -1261,7 +1341,7 @@ function MPSKit._get_dev_slot(
                         old = cache.val2::DT
                         if _can_reuse_dev_tensor(old, h)
                             cache.key2 = 0
-                            _copy_host_to_dev_sync_locked!(cache, old, h)
+                            _copy_host_to_dev_sync_locked!(cache, old, h, slots, k)
                             cache.key2 = k
                             cache.epoch += UInt64(1)
                             cache.mru = 0x02
@@ -1278,7 +1358,7 @@ function MPSKit._get_dev_slot(
                         old = cache.val1::DT
                         if _can_reuse_dev_tensor(old, h)
                             cache.key1 = 0
-                            _copy_host_to_dev_sync_locked!(cache, old, h)
+                            _copy_host_to_dev_sync_locked!(cache, old, h, slots, k)
                             cache.key1 = k
                             cache.epoch += UInt64(1)
                             cache.mru = 0x01
@@ -1302,7 +1382,7 @@ function MPSKit._get_dev_slot(
                     if !multi && _can_reuse_dev_tensor(old, h)
                         stale_pf = _invalidate_pf_key_locked!(cache, k)
                         cache.key2 = 0
-                        _copy_host_to_dev_sync_locked!(cache, old, h)
+                        _copy_host_to_dev_sync_locked!(cache, old, h, slots, k)
                         cache.key2 = k
                         cache.epoch += UInt64(1)
                         cache.mru = 0x02
@@ -1320,7 +1400,7 @@ function MPSKit._get_dev_slot(
                     if !multi && _can_reuse_dev_tensor(old, h)
                         stale_pf = _invalidate_pf_key_locked!(cache, k)
                         cache.key1 = 0
-                        _copy_host_to_dev_sync_locked!(cache, old, h)
+                        _copy_host_to_dev_sync_locked!(cache, old, h, slots, k)
                         cache.key1 = k
                         cache.epoch += UInt64(1)
                         cache.mru = 0x01
@@ -1364,7 +1444,7 @@ function MPSKit._get_dev_slot(
                     (nothing, v, nothing, true, 0, false)
                 else
                     copied = try
-                        _copy_host_to_dev_sync_locked!(cache, v, h_cur)
+                        _copy_host_to_dev_sync_locked!(cache, v, h_cur, slots, k)
                         true
                     catch
                         MPSKit._free_temp_gpu_tensor!(v)
@@ -1601,7 +1681,9 @@ function _clear_host_env_dev_caches_ext!(slots)::Nothing
     isempty(_HOST_ENV_DEV_CACHES) && return nothing
     ids = Set{UInt}()
     for (c, _) in slots
-        push!(ids, objectid(MPSKit._slot_container_key(c)))
+        owner = MPSKit._slot_container_key(c)
+        push!(ids, objectid(owner))
+        MPSKit._host_env_lru_drop_owner!(owner)
     end
     isempty(ids) && return nothing
     evicted = Any[]

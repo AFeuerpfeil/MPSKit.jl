@@ -232,6 +232,8 @@ function _emit_memlog_event(
     live_heap = Int64(Base.gc_live_bytes())
     gpu = (is_dev && _gpu_memlog_available()) ? _gpu_memlog_snapshot() : nothing
     ts = Base.time()
+    host_env_lru = _host_env_lru_stats(; reset_phase = true)
+    envdir_fs = Defaults.envdir_fstype()
 
     if gpu !== nothing
         peak_bytes = gpu.peak
@@ -244,9 +246,9 @@ function _emit_memlog_event(
             host_rss_bytes = rss, host_hwm_bytes = hwm, live_heap_bytes = live_heap,
         )
         if event === :oom
-            @error "MEMLOG OOM" phase iter site v_bytes peak_bytes peak_over_v current_bytes free_bytes total_bytes host_rss_bytes = rss host_hwm_bytes = hwm live_heap_bytes = live_heap err = typeof(err) _group = :mpskit_memlog
+            @error "MEMLOG OOM" phase iter site v_bytes peak_bytes peak_over_v current_bytes free_bytes total_bytes host_rss_bytes = rss host_hwm_bytes = hwm live_heap_bytes = live_heap host_env_drop_mode = host_env_lru.mode host_env_resident_bytes = host_env_lru.resident_bytes host_env_phase_evictions = host_env_lru.phase_evictions envdir_fstype = envdir_fs err = typeof(err) _group = :mpskit_memlog
         else
-            @info "MEMLOG" phase iter site v_bytes peak_bytes peak_over_v current_bytes free_bytes total_bytes host_rss_bytes = rss host_hwm_bytes = hwm live_heap_bytes = live_heap _group = :mpskit_memlog
+            @info "MEMLOG" phase iter site v_bytes peak_bytes peak_over_v current_bytes free_bytes total_bytes host_rss_bytes = rss host_hwm_bytes = hwm live_heap_bytes = live_heap host_env_drop_mode = host_env_lru.mode host_env_resident_bytes = host_env_lru.resident_bytes host_env_phase_evictions = host_env_lru.phase_evictions envdir_fstype = envdir_fs _group = :mpskit_memlog
         end
         path = Defaults.memlog_path()
         if path !== nothing
@@ -269,6 +271,14 @@ function _emit_memlog_event(
                     :host_rss_bytes => rss,
                     :host_hwm_bytes => hwm,
                     :live_heap_bytes => live_heap,
+                    :host_env_drop_mode => host_env_lru.mode,
+                    :host_env_resident_bytes => host_env_lru.resident_bytes,
+                    :host_env_resident_slots => host_env_lru.resident_slots,
+                    :host_env_phase_evictions => host_env_lru.phase_evictions,
+                    :host_env_phase_pageouts => host_env_lru.phase_pageouts,
+                    :host_env_phase_msyncs => host_env_lru.phase_msyncs,
+                    :host_env_phase_evicted_bytes => host_env_lru.phase_evicted_bytes,
+                    :envdir_fstype => envdir_fs,
                 )
             )
         end
@@ -280,9 +290,9 @@ function _emit_memlog_event(
             host_rss_bytes = rss, host_hwm_bytes = hwm, live_heap_bytes = live_heap,
         )
         if event === :oom
-            @error "MEMLOG OOM" phase iter site host_rss_bytes = rss host_hwm_bytes = hwm live_heap_bytes = live_heap err = typeof(err) _group = :mpskit_memlog
+            @error "MEMLOG OOM" phase iter site host_rss_bytes = rss host_hwm_bytes = hwm live_heap_bytes = live_heap host_env_drop_mode = host_env_lru.mode host_env_resident_bytes = host_env_lru.resident_bytes host_env_phase_evictions = host_env_lru.phase_evictions envdir_fstype = envdir_fs err = typeof(err) _group = :mpskit_memlog
         else
-            @info "MEMLOG" phase iter site host_rss_bytes = rss host_hwm_bytes = hwm live_heap_bytes = live_heap _group = :mpskit_memlog
+            @info "MEMLOG" phase iter site host_rss_bytes = rss host_hwm_bytes = hwm live_heap_bytes = live_heap host_env_drop_mode = host_env_lru.mode host_env_resident_bytes = host_env_lru.resident_bytes host_env_phase_evictions = host_env_lru.phase_evictions envdir_fstype = envdir_fs _group = :mpskit_memlog
         end
         path = Defaults.memlog_path()
         if path !== nothing
@@ -298,6 +308,14 @@ function _emit_memlog_event(
                     :host_rss_bytes => rss,
                     :host_hwm_bytes => hwm,
                     :live_heap_bytes => live_heap,
+                    :host_env_drop_mode => host_env_lru.mode,
+                    :host_env_resident_bytes => host_env_lru.resident_bytes,
+                    :host_env_resident_slots => host_env_lru.resident_slots,
+                    :host_env_phase_evictions => host_env_lru.phase_evictions,
+                    :host_env_phase_pageouts => host_env_lru.phase_pageouts,
+                    :host_env_phase_msyncs => host_env_lru.phase_msyncs,
+                    :host_env_phase_evicted_bytes => host_env_lru.phase_evicted_bytes,
+                    :envdir_fstype => envdir_fs,
                 )
             )
         end

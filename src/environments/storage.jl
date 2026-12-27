@@ -435,8 +435,11 @@ Whether [`HostEnvStorage()`](@ref) defaults to `disk = true` (backing host slots
 [`MemoryStorage`](@ref)).
 
 Controlled by the `MPSKIT_HOST_ENV_DISK` environment variable:
-- `"auto"` or unset / empty (default): `true` whenever `MPSKIT_ENV_DIR` is explicitly set to a
-  non-empty path in `ENV` (and `REFCOUNTED_MMAP` is supported), and `false` otherwise.
+- `"auto"` or unset / empty (default): `true` whenever `Defaults.envdir_configured()` is true
+  (`MPSKIT_ENV_DIR` or `"envdir"` LocalPreference) and `Defaults.envdir_fstype()` is not `:tmpfs`
+  (and `REFCOUNTED_MMAP` is supported), and `false` otherwise. Note: an unconfigured `tempdir()`
+  stays `disk = false` for `HostEnvStorage()` by default, while Krylov basis auto-tiering can
+  still engage a `:local` `tempdir()` under host-RAM pressure.
 - `"1"` / `"true"` / `"yes"` / `"on"`: always `true` (using `Defaults.envdir()`).
 - `"0"` / `"false"` / `"no"` / `"off"`: always `false` (memory-backed, even if `MPSKIT_ENV_DIR`
   is set).
@@ -445,11 +448,13 @@ Controlled by the `MPSKIT_HOST_ENV_DISK` environment variable:
 function _host_env_disk_default()::Bool
     env = get(ENV, "MPSKIT_HOST_ENV_DISK", "")
     if isempty(env)
-        return REFCOUNTED_MMAP && !isempty(get(ENV, "MPSKIT_ENV_DIR", ""))
+        return REFCOUNTED_MMAP && Defaults.envdir_configured() &&
+            Defaults.envdir_fstype() !== :tmpfs
     end
     val = lowercase(strip(env))
     if val == "auto"
-        return REFCOUNTED_MMAP && !isempty(get(ENV, "MPSKIT_ENV_DIR", ""))
+        return REFCOUNTED_MMAP && Defaults.envdir_configured() &&
+            Defaults.envdir_fstype() !== :tmpfs
     end
     val in ("1", "true", "yes", "on") && return true
     val in ("0", "false", "no", "off") && return false
@@ -459,6 +464,27 @@ function _host_env_disk_default()::Bool
         )
     )
 end
+
+"""
+    default_tmpdir_path() -> String
+
+Public alias for [`Defaults.envdir`](@ref MPSKit.Defaults.envdir). Returns the directory used
+for memory-mapped environment and Krylov basis scratch files.
+
+Precedence: `MPSKIT_ENV_DIR` env var > `"envdir"` LocalPreference > `tempdir()` (on SLURM
+clusters, `TMPDIR` typically points to node-local scratch).
+"""
+default_tmpdir_path()::String = Defaults.envdir()
+
+"""
+    set_default_tmpdir_path!(dir::AbstractString)
+
+Public alias for [`Defaults.set_envdir!`](@ref MPSKit.Defaults.set_envdir!). Persistently sets
+the default scratch directory for memory-mapped environments and Krylov bases in
+`LocalPreferences.toml`. Pass `""` to reset to `tempdir()` (on SLURM clusters, `TMPDIR` usually
+points to node-local scratch).
+"""
+set_default_tmpdir_path!(dir::AbstractString) = Defaults.set_envdir!(dir)
 
 """
     HostEnvStorage(backing::EnvironmentStorage = MemoryStorage())
@@ -641,44 +667,161 @@ function _to_host_tensor(backing::EnvironmentStorage, src::SparseBlockTensorMap)
 end
 _to_host_tensor(backing::EnvironmentStorage, src) = materialize(backing, src)
 
-# Dropping resident mmap pages after host write-through / host-to-device staging
+# Dropping / caching resident mmap pages for `HostEnvStorage` disk-backed slots
 # ------------------------------------------------------------------------------
 # Pages of a `MAP_SHARED` scratch mapping that were touched stay mapped into the process (and
-# count towards `VmRSS` / `ru_maxrss` and the cgroup) until the kernel reclaims them. When the
-# host copy of a `HostEnvStorage` slot is only a backing store for a device-resident cache, we
-# explicitly hand these pages back: `msync` (write back dirty pages), `MADV_PAGEOUT` (reclaim the
-# now-clean page-cache pages, Linux >= 5.4, best-effort) and `MADV_DONTNEED` (unmap the PTEs).
-# This is data-preserving for `MAP_SHARED` file mappings: later reads refault from the file.
+# count towards `VmRSS` / `ru_maxrss` and the cgroup) until the kernel reclaims them.
+# Previously (E2 / 93d86b14), `_release_host_tensor_pages!` ran `msync(MS_SYNC)` + `MADV_PAGEOUT`
+# + `MADV_DONTNEED` after every single read and write, stalling on network filesystems and causing
+# immediate re-faults on hot slots.
+#
+# In the default `:auto` mode, we maintain a budgeted LRU registry of disk-backed host slots:
+# - Reads and writes touch the slot's LRU entry without blocking or dropping hot slots.
+# - Eviction runs only when tracked resident disk bytes, or process/cgroup memory usage, exceeds
+#   the configured budget (`MPSKIT_HOST_ENV_RESIDENT_FRACTION` * limit - pinned_bytes).
+# - Active slots (the currently cached GPU slots and prefetch target) are never evicted.
+# - Evicting a cold slot in `:auto` issues `MADV_DONTNEED` alone (data-preserving on `MAP_SHARED`
+#   file mappings; dirty pages remain in the reclaimable page cache and write back asynchronously),
+#   adding `MADV_PAGEOUT` only if still above budget, and `msync(MS_SYNC)` only when the cgroup is
+#   near its hard limit (> 90% of `memory.max`).
+# - Explicit modes `"sync"`, `"async"`, and `"off"` remain supported.
 
 @static if Sys.islinux()
     const _MS_ASYNC = Cint(1)
     const _MS_SYNC = Cint(4)
+    const _MADV_WILLNEED = Cint(3)
     const _MADV_DONTNEED = Cint(4)
     const _MADV_PAGEOUT = Cint(21)
 end
 
+const _HOST_ENV_DEFAULT_RESIDENT_FRACTION = 0.5
+const _HOST_ENV_MSYNC_CGROUP_FRACTION = 0.90
+
+# Optional test overrides (negative / `nothing` disables the override).
+const _HOST_ENV_MEMORY_LIMIT_OVERRIDE = Ref{Int64}(-1)
+const _HOST_ENV_MEMORY_USAGE_OVERRIDE = Ref{Int64}(-1)
+const _HOST_ENV_BUDGET_OVERRIDE = Ref{Int64}(-1)
+const _HOST_ENV_CGROUP_LIMIT_OVERRIDE = Ref{Int64}(-1)
+const _HOST_ENV_CGROUP_USAGE_OVERRIDE = Ref{Int64}(-1)
+
 """
     _host_env_drop_pages_mode() -> Symbol
 
-How host pages of disk-backed (`MmapStorage`) environment tensors are released after a
-`HostEnvStorage` write-through or host-to-device staging, controlled by
-`MPSKIT_HOST_ENV_DROP_PAGES`:
-- `"sync"` (default): `msync(MS_SYNC)` + `madvise(MADV_PAGEOUT)` + `madvise(MADV_DONTNEED)`, which
-  removes the pages from both the process RSS and the (cgroup-charged) page cache.
-- `"async"`: `msync(MS_ASYNC)` + `madvise(MADV_DONTNEED)`; drops RSS without blocking on I/O, but
-  dirty page-cache pages remain charged to the cgroup until written back.
-- `"off"` / `"0"` / `"false"`: never release pages (previous behavior).
+How host pages of disk-backed (`MmapStorage`) environment tensors are managed for
+`HostEnvStorage`, controlled by `MPSKIT_HOST_ENV_DROP_PAGES`:
+- `"auto"` (default): LRU-tracked, budgeted eviction with `MADV_DONTNEED` (no synchronous `msync`
+  in the hot path; `MADV_PAGEOUT` only if still over budget; `msync(MS_SYNC)` only when cgroup
+  usage exceeds 90% of `memory.max`). Reads never drop hot slots.
+- `"sync"`: legacy per-access `msync(MS_SYNC)` + `madvise(MADV_PAGEOUT)` + `madvise(MADV_DONTNEED)`.
+- `"async"`: per-access `msync(MS_ASYNC)` + `madvise(MADV_DONTNEED)`.
+- `"off"` / `"0"` / `"false"` / `"no"`: never release pages.
 """
 function _host_env_drop_pages_mode()::Symbol
     raw = lowercase(strip(get(ENV, "MPSKIT_HOST_ENV_DROP_PAGES", "")))
-    (isempty(raw) || raw in ("sync", "1", "true", "yes", "on")) && return :sync
+    (isempty(raw) || raw == "auto") && return :auto
+    raw in ("sync", "1", "true", "yes", "on") && return :sync
     raw == "async" && return :async
     raw in ("off", "0", "false", "no") && return :off
     throw(
         ArgumentError(
-            "invalid `MPSKIT_HOST_ENV_DROP_PAGES` value $(repr(raw)), expected \"sync\", \"async\" or \"off\""
+            "invalid `MPSKIT_HOST_ENV_DROP_PAGES` value $(repr(raw)), expected \"auto\", \"sync\", \"async\" or \"off\""
         )
     )
+end
+
+"""
+    _host_env_resident_fraction() -> Float64
+
+Fraction of host memory limit (`Defaults._host_memory_limit_bytes()`, minus pinned staging buffers)
+allocated as the resident page-cache budget for `HostEnvStorage` disk-backed slots under
+`MPSKIT_HOST_ENV_DROP_PAGES=auto`. Controlled by `MPSKIT_HOST_ENV_RESIDENT_FRACTION` (default `0.5`).
+"""
+function _host_env_resident_fraction()::Float64
+    raw = strip(get(ENV, "MPSKIT_HOST_ENV_RESIDENT_FRACTION", ""))
+    isempty(raw) && return _HOST_ENV_DEFAULT_RESIDENT_FRACTION
+    val = tryparse(Float64, raw)
+    if val === nothing || !isfinite(val) || val < 0.0 || val > 1.0
+        throw(
+            ArgumentError(
+                "invalid `MPSKIT_HOST_ENV_RESIDENT_FRACTION` value $(repr(raw)), expected Float64 in [0.0, 1.0]"
+            )
+        )
+    end
+    return val
+end
+
+@inline function _host_env_memory_limit_bytes()::Int64
+    ov = _HOST_ENV_MEMORY_LIMIT_OVERRIDE[]
+    ov >= 0 && return ov
+    return Defaults._host_memory_limit_bytes()
+end
+
+@inline function _host_env_memory_usage_bytes()::Int64
+    ov = _HOST_ENV_MEMORY_USAGE_OVERRIDE[]
+    ov >= 0 && return ov
+    # Use cgroup `memory.current` only when an actual cgroup limit applies (otherwise the root
+    # `/sys/fs/cgroup/memory.current` counts unrelated system processes and would falsely exceed
+    # this process's budget). Fall back to process `VmRSS` when there is no enclosing cgroup limit.
+    if Defaults._cgroup_memory_limit_bytes() !== nothing
+        cg = Defaults._cgroup_memory_usage_bytes()
+        cg !== nothing && return cg
+    end
+    return Defaults._self_rss_bytes()
+end
+
+# Returns `(usage, limit)` when a cgroup hard limit applies (or mocked), else `nothing`.
+@inline function _host_env_cgroup_pressure()::Union{Nothing, Tuple{Int64, Int64}}
+    lim_ov = _HOST_ENV_CGROUP_LIMIT_OVERRIDE[]
+    use_ov = _HOST_ENV_CGROUP_USAGE_OVERRIDE[]
+    if lim_ov >= 0 && use_ov >= 0
+        return (use_ov, lim_ov)
+    end
+    lim = lim_ov >= 0 ? lim_ov : Defaults._cgroup_memory_limit_bytes()
+    lim === nothing && return nothing
+    use = use_ov >= 0 ? use_ov : Defaults._cgroup_memory_usage_bytes()
+    use === nothing && return nothing
+    return (use, lim)
+end
+
+@inline function _host_env_cgroup_near_limit()::Bool
+    p = _host_env_cgroup_pressure()
+    p === nothing && return false
+    usage, limit = p
+    limit <= 0 && return false
+    return Float64(usage) > _HOST_ENV_MSYNC_CGROUP_FRACTION * Float64(limit)
+end
+
+function _host_env_resident_budget_bytes(pinned_bytes::Integer = 0)::Int64
+    ov = _HOST_ENV_BUDGET_OVERRIDE[]
+    ov >= 0 && return ov
+    limit = _host_env_memory_limit_bytes()
+    frac = _host_env_resident_fraction()
+    raw_budget = floor(Int64, frac * Float64(limit))
+    return max(Int64(0), raw_budget - Int64(max(pinned_bytes, 0)))
+end
+
+# Checks whether `[p, p + nb)` lies completely within a live registered `MAP_SHARED` mapping.
+# Caller must NOT hold `_MMAP_REGISTRY_LOCK`.
+function _is_registered_mmap_range(p::UInt, nb::Int)::Bool
+    nb > 0 || return false
+    lock(_MMAP_REGISTRY_LOCK)
+    try
+        for (base, len) in _MMAP_REGISTRY
+            if base <= p && p + UInt(nb) <= base + UInt(len)
+                return true
+            end
+        end
+    finally
+        unlock(_MMAP_REGISTRY_LOCK)
+    end
+    return false
+end
+
+@inline function _mmap_page_align(p::UInt, nb::Int)
+    ps = UInt(Mmap.PAGESIZE)
+    lo = p & ~(ps - one(UInt))
+    hi = (p + UInt(nb) + ps - one(UInt)) & ~(ps - one(UInt))
+    return Ptr{Cvoid}(lo), Csize_t(hi - lo)
 end
 
 # Returns `true` iff `[p, p + nb)` lies in a live registered scratch mapping and its pages were
@@ -686,28 +829,26 @@ end
 function _release_mmap_range!(p::UInt, nb::Int, mode::Symbol = _host_env_drop_pages_mode())::Bool
     @static if Sys.islinux()
         (nb > 0 && mode !== :off) || return false
-        found = false
-        lock(_MMAP_REGISTRY_LOCK)
-        try
-            for (base, len) in _MMAP_REGISTRY
-                if base <= p && p + UInt(nb) <= base + UInt(len)
-                    found = true
-                    break
-                end
-            end
-        finally
-            unlock(_MMAP_REGISTRY_LOCK)
-        end
-        found || return false
-        ps = UInt(Mmap.PAGESIZE)
-        lo = p & ~(ps - one(UInt)) # >= base, since mappings are page aligned
-        hi = (p + UInt(nb) + ps - one(UInt)) & ~(ps - one(UInt))
-        ptr, len = Ptr{Cvoid}(lo), Csize_t(hi - lo)
+        _is_registered_mmap_range(p, nb) || return false
+        ptr, len = _mmap_page_align(p, nb)
         if mode === :sync
             ccall(:msync, Cint, (Ptr{Cvoid}, Csize_t, Cint), ptr, len, _MS_SYNC)
             ccall(:madvise, Cint, (Ptr{Cvoid}, Csize_t, Cint), ptr, len, _MADV_PAGEOUT) # EINVAL on < 5.4
-        else
+        elseif mode === :async
             ccall(:msync, Cint, (Ptr{Cvoid}, Csize_t, Cint), ptr, len, _MS_ASYNC)
+        elseif mode === :dontneed
+            # Pure MADV_DONTNEED: zero sync I/O; dirty pages remain in reclaimable page cache.
+        elseif mode === :pageout
+            ccall(:madvise, Cint, (Ptr{Cvoid}, Csize_t, Cint), ptr, len, _MADV_PAGEOUT) # EINVAL on < 5.4
+        elseif mode === :sync_pageout
+            ccall(:msync, Cint, (Ptr{Cvoid}, Csize_t, Cint), ptr, len, _MS_SYNC)
+            ccall(:madvise, Cint, (Ptr{Cvoid}, Csize_t, Cint), ptr, len, _MADV_PAGEOUT)
+        elseif mode === :auto
+            # Direct call in :auto mode behaves like :dontneed (escalating only on cgroup pressure).
+            if _host_env_cgroup_near_limit()
+                ccall(:msync, Cint, (Ptr{Cvoid}, Csize_t, Cint), ptr, len, _MS_SYNC)
+                ccall(:madvise, Cint, (Ptr{Cvoid}, Csize_t, Cint), ptr, len, _MADV_PAGEOUT)
+            end
         end
         ccall(:madvise, Cint, (Ptr{Cvoid}, Csize_t, Cint), ptr, len, _MADV_DONTNEED)
         return true
@@ -715,6 +856,78 @@ function _release_mmap_range!(p::UInt, nb::Int, mode::Symbol = _host_env_drop_pa
         return false
     end
 end
+
+# Issue best-effort `MADV_WILLNEED` readahead on `[p, p + nb)` if registered in `_MMAP_REGISTRY`.
+function _willneed_mmap_range!(p::UInt, nb::Int)::Bool
+    @static if Sys.islinux()
+        nb > 0 || return false
+        _is_registered_mmap_range(p, nb) || return false
+        ptr, len = _mmap_page_align(p, nb)
+        ccall(:madvise, Cint, (Ptr{Cvoid}, Csize_t, Cint), ptr, len, _MADV_WILLNEED)
+        return true
+    else
+        return false
+    end
+end
+
+# Collect `(ptr, nbytes)` pairs for all dense arrays of `t` that reside in live `MmapStorage`
+# mappings. Returns `(ranges, total_bytes)`.
+function _collect_mmap_ranges!(ranges::Vector{Tuple{UInt, Int}}, refs::Vector{Any}, t::TensorMap)::Int
+    d = t.data
+    d isa DenseArray || return 0
+    nb = sizeof(d)
+    nb > 0 || return 0
+    p = UInt(pointer(d))
+    _is_registered_mmap_range(p, nb) || return 0
+    push!(ranges, (p, nb))
+    push!(refs, d)
+    return nb
+end
+function _collect_mmap_ranges!(ranges::Vector{Tuple{UInt, Int}}, refs::Vector{Any}, t::BlockTensorMap)::Int
+    n = 0
+    for b in parent(t)
+        n += _collect_mmap_ranges!(ranges, refs, b)
+    end
+    return n
+end
+function _collect_mmap_ranges!(ranges::Vector{Tuple{UInt, Int}}, refs::Vector{Any}, t::SparseBlockTensorMap)::Int
+    n = 0
+    for b in nonzero_values(t)
+        n += _collect_mmap_ranges!(ranges, refs, b)
+    end
+    return n
+end
+_collect_mmap_ranges!(::Vector{Tuple{UInt, Int}}, ::Vector{Any}, x)::Int = 0
+
+"""
+    _willneed_host_tensor_pages!(t) -> Int
+
+Issue best-effort `madvise(MADV_WILLNEED)` readahead for the disk-backed (`MmapStorage`) ranges
+of `t`, overlapping page-in with ongoing compute/DMA. Never touches heap memory. Returns the
+number of bytes advised.
+"""
+function _willneed_host_tensor_pages!(t::TensorMap)::Int
+    d = t.data
+    d isa DenseArray || return 0
+    nb = sizeof(d)
+    advised = GC.@preserve d _willneed_mmap_range!(UInt(pointer(d)), nb)
+    return advised ? nb : 0
+end
+function _willneed_host_tensor_pages!(t::BlockTensorMap)::Int
+    n = 0
+    for b in parent(t)
+        n += _willneed_host_tensor_pages!(b)
+    end
+    return n
+end
+function _willneed_host_tensor_pages!(t::SparseBlockTensorMap)::Int
+    n = 0
+    for b in nonzero_values(t)
+        n += _willneed_host_tensor_pages!(b)
+    end
+    return n
+end
+_willneed_host_tensor_pages!(x)::Int = 0
 
 """
     _release_host_tensor_pages!(t, mode = _host_env_drop_pages_mode()) -> Int
@@ -748,6 +961,411 @@ function _release_host_tensor_pages!(t::SparseBlockTensorMap, mode::Symbol = _ho
     return n
 end
 _release_host_tensor_pages!(x, ::Symbol = :off)::Int = 0
+
+# LRU tracker for disk-backed `HostEnvStorage` slots (`MPSKIT_HOST_ENV_DROP_PAGES=auto`)
+# --------------------------------------------------------------------------------------
+# Tracks resident slots keyed by `(objectid(container), canonical_slot_idx)`. Holds only a
+# `WeakRef` to the backing host tensor/ranges metadata so it never prevents GC / munmap of
+# retired mappings or cleared environments.
+mutable struct _HostEnvLRUEntry
+    const key::Tuple{UInt, Int}
+    const owner_ref::WeakRef
+    tensor_ref::WeakRef
+    bytes::Int64
+    last_touch::UInt64
+    dirty::Bool
+    pageout_done::Bool
+    # Snapshot of mmap `(ptr, len)` ranges + WeakRefs to data arrays so eviction can release
+    # pages even without holding strong refs to the host tensor.
+    ranges::Vector{Tuple{UInt, Int}}
+    data_refs::Vector{WeakRef}
+end
+
+mutable struct _HostEnvPageLRU
+    const lock::ReentrantLock
+    entries::Dict{Tuple{UInt, Int}, _HostEnvLRUEntry}
+    tick::UInt64
+    resident_bytes::Int64
+    # Cumulative counters (reported in MEMLOG / verbosity >= 2)
+    evictions::Int64
+    pageouts::Int64
+    msyncs::Int64
+    evicted_bytes::Int64
+    # Phase-scoped delta counters (reset when MEMLOG queries/drains phase stats)
+    phase_evictions::Int64
+    phase_pageouts::Int64
+    phase_msyncs::Int64
+    phase_evicted_bytes::Int64
+    logged_policy::Bool
+end
+
+const _HOST_ENV_LRU = _HostEnvPageLRU(
+    ReentrantLock(), Dict{Tuple{UInt, Int}, _HostEnvLRUEntry}(),
+    UInt64(0), Int64(0),
+    Int64(0), Int64(0), Int64(0), Int64(0),
+    Int64(0), Int64(0), Int64(0), Int64(0),
+    false,
+)
+
+# Optional hook registered by `MPSKitCUDAExt` or tests to report active slot keys that MUST NOT
+# be evicted (currently cached GPU slots + prefetch target).
+const _HOST_ENV_ACTIVE_KEYS_HOOK = Ref{Any}(nothing)
+const _HOST_ENV_PINNED_BYTES_HOOK = Ref{Any}(nothing)
+
+function _host_env_lru_reset!()::Nothing
+    @lock _HOST_ENV_LRU.lock begin
+        empty!(_HOST_ENV_LRU.entries)
+        _HOST_ENV_LRU.tick = UInt64(0)
+        _HOST_ENV_LRU.resident_bytes = Int64(0)
+        _HOST_ENV_LRU.evictions = Int64(0)
+        _HOST_ENV_LRU.pageouts = Int64(0)
+        _HOST_ENV_LRU.msyncs = Int64(0)
+        _HOST_ENV_LRU.evicted_bytes = Int64(0)
+        _HOST_ENV_LRU.phase_evictions = Int64(0)
+        _HOST_ENV_LRU.phase_pageouts = Int64(0)
+        _HOST_ENV_LRU.phase_msyncs = Int64(0)
+        _HOST_ENV_LRU.phase_evicted_bytes = Int64(0)
+        _HOST_ENV_LRU.logged_policy = false
+    end
+    return nothing
+end
+
+function _host_env_lru_stats(; reset_phase::Bool = false)
+    return @lock _HOST_ENV_LRU.lock begin
+        st = (;
+            mode = _host_env_drop_pages_mode(),
+            resident_bytes = _HOST_ENV_LRU.resident_bytes,
+            resident_slots = length(_HOST_ENV_LRU.entries),
+            evictions = _HOST_ENV_LRU.evictions,
+            pageouts = _HOST_ENV_LRU.pageouts,
+            msyncs = _HOST_ENV_LRU.msyncs,
+            evicted_bytes = _HOST_ENV_LRU.evicted_bytes,
+            phase_evictions = _HOST_ENV_LRU.phase_evictions,
+            phase_pageouts = _HOST_ENV_LRU.phase_pageouts,
+            phase_msyncs = _HOST_ENV_LRU.phase_msyncs,
+            phase_evicted_bytes = _HOST_ENV_LRU.phase_evicted_bytes,
+        )
+        if reset_phase
+            _HOST_ENV_LRU.phase_evictions = Int64(0)
+            _HOST_ENV_LRU.phase_pageouts = Int64(0)
+            _HOST_ENV_LRU.phase_msyncs = Int64(0)
+            _HOST_ENV_LRU.phase_evicted_bytes = Int64(0)
+        end
+        st
+    end
+end
+
+function _host_env_pinned_total_bytes()::Int64
+    hook = _HOST_ENV_PINNED_BYTES_HOOK[]
+    hook === nothing && return Int64(0)
+    return try
+        Int64(hook())
+    catch
+        Int64(0)
+    end
+end
+
+function _collect_protected_keys!(protected::Set{Tuple{UInt, Int}}, extra_keys)
+    hook = _HOST_ENV_ACTIVE_KEYS_HOOK[]
+    if hook !== nothing
+        try
+            hook(protected)
+        catch
+        end
+    end
+    if extra_keys !== nothing
+        for k in extra_keys
+            push!(protected, k)
+        end
+    end
+    return protected
+end
+
+# Remove entries whose owner container or tensor WeakRef has been collected.
+# Caller must hold `_HOST_ENV_LRU.lock`.
+function _lru_prune_dead_locked!(lru::_HostEnvPageLRU)
+    dead = nothing
+    for (k, e) in lru.entries
+        if e.owner_ref.value === nothing || e.tensor_ref.value === nothing
+            dead === nothing && (dead = Tuple{UInt, Int}[])
+            push!(dead, k)
+        end
+    end
+    if dead !== nothing
+        for k in dead
+            e = pop!(lru.entries, k, nothing)
+            e !== nothing && (lru.resident_bytes = max(Int64(0), lru.resident_bytes - e.bytes))
+        end
+    end
+    return nothing
+end
+
+# Apply `mode` (`:dontneed`, `:pageout`, or `:sync_pageout`) to the still-live mmap ranges of `e`.
+# Verifies every array WeakRef is alive (and `GC.@preserve`s it across `madvise`/`msync`) AND
+# checks `_is_registered_mmap_range` so stale addresses can never be touched after GC/munmap.
+function _apply_lru_entry_advise!(e::_HostEnvLRUEntry, mode::Symbol)::Int64
+    @static if Sys.islinux()
+        live_objs = Any[]
+        sizehint!(live_objs, length(e.data_refs))
+        live_ranges = Tuple{UInt, Int}[]
+        sizehint!(live_ranges, length(e.ranges))
+        for i in eachindex(e.ranges, e.data_refs)
+            arr = e.data_refs[i].value
+            arr === nothing && continue
+            push!(live_objs, arr)
+            push!(live_ranges, e.ranges[i])
+        end
+        isempty(live_ranges) && return Int64(0)
+        released = Int64(0)
+        GC.@preserve live_objs begin
+            for (p, nb) in live_ranges
+                if _release_mmap_range!(p, nb, mode)
+                    released += Int64(nb)
+                end
+            end
+        end
+        return released
+    else
+        return Int64(0)
+    end
+end
+
+"""
+    _host_env_touch_slot!(owner, slot_idx::Int, t; dirty::Bool = false, mode::Symbol = _host_env_drop_pages_mode()) -> Int64
+
+Record a read or write access to disk-backed host slot `(owner, slot_idx)` holding tensor `t`.
+- In `:auto` mode: updates the LRU timestamp and resident byte count without dropping `t`.
+- In `:sync` / `:async` / `:off`: does not insert into the LRU (callers keep legacy behavior).
+Returns the tracked byte size of `t` in live `MmapStorage` mappings (or `0` if heap-backed).
+"""
+function _host_env_touch_slot!(
+        owner, slot_idx::Int, t;
+        dirty::Bool = false, mode::Symbol = _host_env_drop_pages_mode()
+    )::Int64
+    mode === :auto || return Int64(0)
+    ranges = Tuple{UInt, Int}[]
+    refs = Any[]
+    nb = Int64(_collect_mmap_ranges!(ranges, refs, t))
+    nb <= 0 && return Int64(0)
+    data_refs = WeakRef[WeakRef(r) for r in refs]
+    key = (objectid(owner), slot_idx)
+    @lock _HOST_ENV_LRU.lock begin
+        # ... keep track of resident bytes accurately (even for small updates)
+        if !_HOST_ENV_LRU.logged_policy && Defaults._memory_log_verbosity() >= 2
+            _HOST_ENV_LRU.logged_policy = true
+            budget = _host_env_resident_budget_bytes(_host_env_pinned_total_bytes())
+            @info "HostEnvStorage page-cache LRU active (mode=auto, budget=$(Base.format_bytes(budget)), fraction=$(_host_env_resident_fraction()))"
+        end
+        _HOST_ENV_LRU.tick += UInt64(1)
+        tick = _HOST_ENV_LRU.tick
+        prev = get(_HOST_ENV_LRU.entries, key, nothing)
+        if prev === nothing
+            _HOST_ENV_LRU.entries[key] = _HostEnvLRUEntry(
+                key, WeakRef(owner), WeakRef(t), nb, tick, dirty, false, ranges, data_refs
+            )
+            _HOST_ENV_LRU.resident_bytes += nb
+        else
+            _HOST_ENV_LRU.resident_bytes += (nb - prev.bytes)
+            prev.tensor_ref = WeakRef(t)
+            prev.bytes = nb
+            prev.last_touch = tick
+            prev.dirty = prev.dirty || dirty
+            prev.pageout_done = false
+            prev.ranges = ranges
+            prev.data_refs = data_refs
+        end
+    end
+    return nb
+end
+
+# Evict LRU entries outside `protected` until resident_bytes <= budget AND host usage <= budget
+# (or no evictable entries remain). In `:auto`:
+#   Pass 1: `MADV_DONTNEED` on cold slots (no sync I/O; removes RSS, keeps clean/dirty page cache).
+#   Pass 2: if still over budget (or cgroup near hard limit), `MADV_PAGEOUT` on evicted candidates
+#           (plus `msync(MS_SYNC)` when cgroup usage > 90% of `memory.max`).
+function _host_env_evict_if_needed!(;
+        active_keys = nothing,
+        pinned_bytes::Integer = _host_env_pinned_total_bytes(),
+        force::Bool = false,
+        mode::Symbol = _host_env_drop_pages_mode(),
+    )::NamedTuple
+    mode === :auto || return (; evicted = 0, pageouts = 0, msyncs = 0, bytes = Int64(0))
+    budget = _host_env_resident_budget_bytes(pinned_bytes)
+    usage = _host_env_memory_usage_bytes()
+    limit = _host_env_memory_limit_bytes()
+    near_cg = _host_env_cgroup_near_limit()
+    # Threshold to trigger eviction: tracked resident disk bytes > budget, OR total memory use >
+    # budget (when we have tracked disk slots to evict).
+    over_budget = force || (_HOST_ENV_LRU.resident_bytes > budget) ||
+        (usage > budget && _HOST_ENV_LRU.resident_bytes > 0) || near_cg
+    over_budget || return (; evicted = 0, pageouts = 0, msyncs = 0, bytes = Int64(0))
+
+    protected = _collect_protected_keys!(Set{Tuple{UInt, Int}}(), active_keys)
+
+    candidates = @lock _HOST_ENV_LRU.lock begin
+        _lru_prune_dead_locked!(_HOST_ENV_LRU)
+        if !force && _HOST_ENV_LRU.resident_bytes <= budget &&
+                usage <= budget && !near_cg
+            _HostEnvLRUEntry[]
+        else
+            cands = _HostEnvLRUEntry[]
+            for (k, e) in _HOST_ENV_LRU.entries
+                (k in protected) && continue
+                push!(cands, e)
+            end
+            sort!(cands; by = e -> e.last_touch)
+            cands
+        end
+    end
+    isempty(candidates) && return (; evicted = 0, pageouts = 0, msyncs = 0, bytes = Int64(0))
+
+    evicted_count = 0
+    pageout_count = 0
+    msync_count = 0
+    freed_bytes = Int64(0)
+    evicted_entries = _HostEnvLRUEntry[]
+
+    # Determine the bytes we want to shed.
+    excess_res = max(Int64(0), _HOST_ENV_LRU.resident_bytes - budget)
+    excess_use = max(Int64(0), usage - budget)
+    target_drop = force ? typemax(Int64) : max(excess_res, excess_use)
+    if near_cg && !force
+        # Under >90% cgroup pressure, target dropping down below 75% of the limit (at least budget excess).
+        cg_p = _host_env_cgroup_pressure()
+        if cg_p !== nothing
+            cg_use, cg_lim = cg_p
+            target_drop = max(target_drop, cg_use - floor(Int64, 0.75 * Float64(cg_lim)))
+        end
+    end
+    target_drop <= 0 && !near_cg && return (; evicted = 0, pageouts = 0, msyncs = 0, bytes = Int64(0))
+
+    # Also check whether the slot just accessed is explicitly protected; keep it warm!
+    pass1_mode = near_cg ? :sync_pageout : :dontneed
+    for e in candidates
+        (freed_bytes >= target_drop && !force) && break
+        # Remove from LRU first so concurrent touches re-insert cleanly.
+        removed = @lock _HOST_ENV_LRU.lock begin
+            cur = get(_HOST_ENV_LRU.entries, e.key, nothing)
+            if cur === e && cur.last_touch == e.last_touch
+                delete!(_HOST_ENV_LRU.entries, e.key)
+                _HOST_ENV_LRU.resident_bytes = max(Int64(0), _HOST_ENV_LRU.resident_bytes - e.bytes)
+                true
+            else
+                false
+            end
+        end
+        removed || continue
+        nb = _apply_lru_entry_advise!(e, pass1_mode)
+        if nb > 0
+            evicted_count += 1
+            freed_bytes += nb
+            push!(evicted_entries, e)
+            if pass1_mode === :sync_pageout
+                msync_count += 1
+                pageout_count += 1
+            end
+        end
+    end
+
+    # Pass 2: if total host/cgroup usage is still above budget (e.g. reclaimed PTEs alone did not
+    # drop cgroup file cache), escalate the evicted slots to MADV_PAGEOUT (and msync if near limit).
+    if !isempty(evicted_entries) && pass1_mode === :dontneed
+        usage_after = _host_env_memory_usage_bytes()
+        near_cg_after = _host_env_cgroup_near_limit()
+        if usage_after > budget || near_cg_after
+            esc_mode = near_cg_after ? :sync_pageout : :pageout
+            for e in evicted_entries
+                nb = _apply_lru_entry_advise!(e, esc_mode)
+                if nb > 0
+                    pageout_count += 1
+                    esc_mode === :sync_pageout && (msync_count += 1)
+                end
+            end
+        end
+    end
+
+    if evicted_count > 0 || pageout_count > 0 || msync_count > 0
+        @lock _HOST_ENV_LRU.lock begin
+            _HOST_ENV_LRU.evictions += Int64(evicted_count)
+            _HOST_ENV_LRU.pageouts += Int64(pageout_count)
+            _HOST_ENV_LRU.msyncs += Int64(msync_count)
+            _HOST_ENV_LRU.evicted_bytes += freed_bytes
+            _HOST_ENV_LRU.phase_evictions += Int64(evicted_count)
+            _HOST_ENV_LRU.phase_pageouts += Int64(pageout_count)
+            _HOST_ENV_LRU.phase_msyncs += Int64(msync_count)
+            _HOST_ENV_LRU.phase_evicted_bytes += freed_bytes
+        end
+        if Defaults._memory_log_verbosity() >= 2
+            @info "HostEnvStorage LRU eviction" mode = mode evicted = evicted_count pageouts = pageout_count msyncs = msync_count freed = Base.format_bytes(freed_bytes) resident = Base.format_bytes(_HOST_ENV_LRU.resident_bytes) budget = Base.format_bytes(budget) usage = Base.format_bytes(usage) limit = Base.format_bytes(limit) near_cg = near_cg
+        end
+    end
+    return (; evicted = evicted_count, pageouts = pageout_count, msyncs = msync_count, bytes = freed_bytes)
+end
+
+# Remove all LRU entries belonging to a cleared/reset container.
+function _host_env_lru_drop_owner!(owner)::Nothing
+    oid = objectid(owner)
+    @lock _HOST_ENV_LRU.lock begin
+        to_del = nothing
+        for (k, _) in _HOST_ENV_LRU.entries
+            if k[1] == oid
+                to_del === nothing && (to_del = Tuple{UInt, Int}[])
+                push!(to_del, k)
+            end
+        end
+        if to_del !== nothing
+            for k in to_del
+                e = pop!(_HOST_ENV_LRU.entries, k, nothing)
+                e !== nothing && (
+                    _HOST_ENV_LRU.resident_bytes = max(Int64(0), _HOST_ENV_LRU.resident_bytes - e.bytes)
+                )
+            end
+        end
+    end
+    return nothing
+end
+
+# Legacy-compatible wrapper: on writes in `:auto`, touch + evict only if over budget;
+# in `:sync` / `:async`, release immediately; in `:off`, no-op.
+function _host_env_after_write!(owner, slot_idx::Int, t; active_keys = nothing)::Int64
+    mode = _host_env_drop_pages_mode()
+    mode === :off && return Int64(0)
+    if mode === :auto
+        nb = _host_env_touch_slot!(owner, slot_idx, t; dirty = true, mode = :auto)
+        own_key = (objectid(owner), slot_idx)
+        keys = if active_keys === nothing
+            (own_key,)
+        else
+            s = Set{Tuple{UInt, Int}}(active_keys)
+            push!(s, own_key)
+            s
+        end
+        _host_env_evict_if_needed!(; active_keys = keys, mode = :auto)
+        return nb
+    end
+    return Int64(_release_host_tensor_pages!(t, mode))
+end
+
+# Reads in `:auto` NEVER drop hot slots — only touch LRU and evict cold non-active slots if over budget.
+# In `:sync` / `:async`, keep legacy per-access release; in `:off`, no-op.
+function _host_env_after_read!(owner, slot_idx::Int, t; active_keys = nothing)::Int64
+    mode = _host_env_drop_pages_mode()
+    mode === :off && return Int64(0)
+    if mode === :auto
+        nb = _host_env_touch_slot!(owner, slot_idx, t; dirty = false, mode = :auto)
+        own_key = (objectid(owner), slot_idx)
+        keys = if active_keys === nothing
+            (own_key,)
+        else
+            s = Set{Tuple{UInt, Int}}(active_keys)
+            push!(s, own_key)
+            s
+        end
+        _host_env_evict_if_needed!(; active_keys = keys, mode = :auto)
+        return nb
+    end
+    return Int64(_release_host_tensor_pages!(t, mode))
+end
 
 # Allocation
 # ----------
@@ -1028,6 +1646,19 @@ compact!(::MemoryStorage, slots; kwargs...) = false
 function compact!(storage::HostEnvStorage, slots; kwargs...)
     slots_vec = collect(slots)
     _clear_host_env_dev_caches!(slots_vec)
+    # Check if we are in `:auto` mode inside `compact!` — clear old LRU entries for these slots
+    # so stale pointers/bytes are never tracked after compaction relocates blocks.
+    if storage isa HostEnvStorage && _host_env_drop_pages_mode() === :auto
+        seen = Set{UInt}()
+        for (c, _) in slots_vec
+            owner = _slot_container_key(c)
+            oid = objectid(owner)
+            if !(oid in seen)
+                push!(seen, oid)
+                _host_env_lru_drop_owner!(owner)
+            end
+        end
+    end
     return compact!(storage.backing, slots_vec; kwargs...)
 end
 
