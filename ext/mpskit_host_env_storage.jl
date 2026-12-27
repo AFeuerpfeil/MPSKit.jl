@@ -1198,8 +1198,10 @@ function _accum_host_slot_bytes(t::TensorMap, seen::IdDict{Any, Nothing}, mem_b:
     is_mm = GC.@preserve d MPSKit._is_registered_mmap_range(UInt(pointer(d)), Int(nb))
     return is_mm ? (mem_b, disk_b + nb) : (mem_b + nb, disk_b)
 end
-function _accum_host_slot_bytes(t::AbstractBlockTensorMap, seen::IdDict{Any, Nothing}, mem_b::Int64, disk_b::Int64)
-    for b in BlockTensorKit.nonzero_values(t)
+function _accum_host_slot_bytes(
+        t::Union{BlockTensorMap, SparseBlockTensorMap}, seen::IdDict{Any, Nothing}, mem_b::Int64, disk_b::Int64
+    )
+    for b in nonzero_values(t)
         mem_b, disk_b = _accum_host_slot_bytes(b, seen, mem_b, disk_b)
     end
     return mem_b, disk_b

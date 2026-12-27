@@ -134,7 +134,10 @@ end
             withenv("MPSKIT_MEMLOG" => tmp, "MPSKIT_VUMPS_TOL_SCHEDULE" => schedule) do
                 run_fn()
             end
-            return count(l -> occursin("\"phase\":\"vumps_env_init\"", l), _parse_mini_jsonl(tmp))
+            return count(
+                l -> occursin("\"event\":\"phase_end\"", l) && occursin("\"phase\":\"vumps_env_init\"", l),
+                _parse_mini_jsonl(tmp),
+            )
         finally
             isfile(tmp) && rm(tmp; force = true)
         end
@@ -152,6 +155,48 @@ end
     ψ_small = InfiniteMPS(fill(ℂ^2, 2), fill(ℂ^2, 2))
     envs_mis = environments(ψ_small, H_inf, ψ_small; storage = MemoryStorage())
     @test _count_vumps_env_init(() -> find_groundstate(ψ_inf, H_inf, alg, envs_mis); schedule = "auto") == 1
+end
+
+@testset "E2 MEMLOG host_breakdown major-phase & env gating" begin
+    # Default (auto): emits host_breakdown only at major phase boundaries (e.g. :recalculate),
+    # not on minor phases (:unit_test).
+    tmp_auto = tempname() * ".jsonl"
+    try
+        withenv("MPSKIT_MEMLOG" => tmp_auto, "MPSKIT_MEMLOG_HOST_BREAKDOWN" => nothing) do
+            MPSKit._with_memlog(() -> 1, :unit_test)
+            MPSKit._with_memlog(() -> 2, :recalculate)
+        end
+        lines = _parse_mini_jsonl(tmp_auto)
+        @test length(lines) == 3
+        @test count(l -> occursin("\"event\":\"phase_end\"", l), lines) == 2
+        @test count(l -> occursin("\"event\":\"host_breakdown\"", l), lines) == 1
+        hb_line = only(filter(l -> occursin("\"event\":\"host_breakdown\"", l), lines))
+        @test occursin("\"phase\":\"recalculate\"", hb_line)
+        @test occursin("\"host_rss_bytes\":", hb_line)
+        @test occursin("\"malloc_allocated_bytes\":", hb_line)
+    finally
+        isfile(tmp_auto) && rm(tmp_auto; force = true)
+    end
+
+    # Explicit "0" suppresses host_breakdown everywhere; explicit "1" emits on every phase.
+    tmp_off = tempname() * ".jsonl"
+    tmp_all = tempname() * ".jsonl"
+    try
+        withenv("MPSKIT_MEMLOG" => tmp_off, "MPSKIT_MEMLOG_HOST_BREAKDOWN" => "0") do
+            MPSKit._with_memlog(() -> 1, :recalculate)
+        end
+        @test length(_parse_mini_jsonl(tmp_off)) == 1
+
+        withenv("MPSKIT_MEMLOG" => tmp_all, "MPSKIT_MEMLOG_HOST_BREAKDOWN" => "1") do
+            MPSKit._with_memlog(() -> 1, :unit_test)
+        end
+        lines_all = _parse_mini_jsonl(tmp_all)
+        @test length(lines_all) == 2
+        @test any(l -> occursin("\"event\":\"host_breakdown\"", l) && occursin("\"phase\":\"unit_test\"", l), lines_all)
+    finally
+        isfile(tmp_off) && rm(tmp_off; force = true)
+        isfile(tmp_all) && rm(tmp_all; force = true)
+    end
 end
 
 @testset "E3 tier logs respect verbosity and fire once per solve" begin

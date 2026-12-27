@@ -1,6 +1,8 @@
 # Opt-in per-phase memory high-water logging (E11) and once-per-solve tier logging (E3).
 # Zero-allocation fast path when `Defaults.memlog_enabled()` is false.
 
+using Base.Libc: Libdl
+
 const _MEMLOG_LOCK = ReentrantLock()
 const _DECISION_LOG_LOCK = ReentrantLock()
 const _DECISION_LOG_GLOBAL = Set{Any}()
@@ -171,7 +173,8 @@ function _read_glibc_mallinfo2()
         ptr = _MALLINFO2_SYM[]
         if ptr == Ptr{Cvoid}(-1)
             ptr = try
-                Libdl.dlsym_e(Libdl.dlopen(C_NULL), :mallinfo2)
+                h = Libdl.dlopen_e("libc.so.6")
+                h == C_NULL ? C_NULL : Libdl.dlsym_e(h, :mallinfo2)
             catch
                 C_NULL
             end
@@ -195,17 +198,22 @@ function _read_proc_smaps_anon_bytes()::Int64
     @static if Sys.islinux()
         isfile("/proc/self/smaps_rollup") || return Int64(0)
         try
+            anon = Int64(0)
             open("/proc/self/smaps_rollup", "r") do io
                 for line in eachline(io)
                     if startswith(line, "Anonymous:")
                         parts = split(line)
                         if length(parts) >= 2
                             v = tryparse(Int64, parts[2])
-                            v !== nothing && return v * Int64(1024)
+                            if v !== nothing
+                                anon = v * Int64(1024)
+                                break
+                            end
                         end
                     end
                 end
             end
+            return anon
         catch
         end
     end
@@ -266,6 +274,26 @@ function _collect_host_breakdown(is_dev::Bool, rss::Int64, hwm::Int64, live_heap
         malloc_free_arena_bytes = mi.free_arena_bytes,
         malloc_mmap_bytes = mi.mmap_bytes,
     )
+end
+
+const _HOST_BREAKDOWN_MAJOR_PHASES = (
+    :vumps_env_init, :vumps_env, :vumps_env_finalize,
+    :recalculate, :expand_optimal, :changebonds_envs,
+)
+
+function _host_breakdown_mode()::Symbol
+    raw = lowercase(strip(get(ENV, "MPSKIT_MEMLOG_HOST_BREAKDOWN", "")))
+    (isempty(raw) || raw == "auto") && return :auto
+    raw in ("1", "true", "yes", "on") && return :all
+    raw in ("0", "false", "no", "off") && return :off
+    return :auto
+end
+
+@inline function _should_emit_host_breakdown(event::Symbol, phase::Symbol)::Bool
+    m = _host_breakdown_mode()
+    m === :off && return false
+    m === :all && return true
+    return event === :oom || phase in _HOST_BREAKDOWN_MAJOR_PHASES
 end
 
 function _emit_host_breakdown_event(
@@ -579,7 +607,9 @@ function _emit_memlog_event(
             )
         end
     end
-    _emit_host_breakdown_event(phase, iter, site, is_dev, rss, hwm, live_heap, host_env_lru, ts)
+    if _should_emit_host_breakdown(event, phase)
+        _emit_host_breakdown_event(phase, iter, site, is_dev, rss, hwm, live_heap, host_env_lru, ts)
+    end
     return nothing
 end
 

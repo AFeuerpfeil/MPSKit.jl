@@ -193,7 +193,11 @@ end
         end
         @test occursin("\"category\":\"krylov_basis_tier\"", blob)
         lines = filter(!isempty, readlines(tmp))
-        gpu_lines = filter(l -> occursin("\"device\":\"gpu\"", l), lines)
+        gpu_lines = filter(
+            l -> occursin("\"device\":\"gpu\"", l) &&
+                (occursin("\"event\":\"phase_end\"", l) || occursin("\"event\":\"oom\"", l)),
+            lines,
+        )
         @test !isempty(gpu_lines)
         for l in gpu_lines
             ma = match(r"\"pool_alloc_bytes\":(-?\d+)", l)
