@@ -96,6 +96,7 @@ end
 function _qp_benvs(exci, H, lenvs, renvs, envs, storage)
     if isnothing(envs)
         storage = owned_storage(storage)
+        _log_env_storage(:qp, storage)
         lBs = PeriodicVector(
             [allocate_GBL(storage, exci, H, exci, i) for i in 1:length(exci)]
         )
@@ -114,6 +115,7 @@ function right_qp_environments(
     )
     if isnothing(envs)
         storage = owned_storage(storage)
+        _log_env_storage(:right_qp, storage)
         rBs = PeriodicVector(
             [allocate_GBR(storage, exci, H, exci, i) for i in 1:length(exci)]
         )

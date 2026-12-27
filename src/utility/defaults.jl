@@ -326,10 +326,17 @@ const _FS_MAGIC_CEPH = Int64(0x00c36400)
 const _FS_MAGIC_GPFS = Int64(0x47504653)
 const _FS_MAGIC_CIFS = Int64(0xff534d42)
 const _FS_MAGIC_SMB2 = Int64(0xfe534d42)
+const _FS_MAGIC_FUSE = Int64(0x65735546) # FUSE / fuseblk / fuse.* (e.g. fuse.ceph-fuse)
 
-# Optional test override returning a Symbol (`:local`, `:tmpfs`, `:network`, `:unknown`).
+# Optional test overrides.
+# `_ENVDIR_FSTYPE_OVERRIDE`: when non-nothing, directly returns that Symbol (`:local`, `:tmpfs`, `:network`, `:unknown`).
+# `_STATFS_F_TYPE_OVERRIDE`: when non-nothing, an `Integer` or callable `dir -> Union{Nothing, Int64}` mocking `statfs(2)`.
+# `_PROC_SELF_MOUNTINFO`: path to mountinfo table (defaults to `"/proc/self/mountinfo"`).
 const _ENVDIR_FSTYPE_OVERRIDE = Ref{Union{Nothing, Symbol}}(nothing)
+const _STATFS_F_TYPE_OVERRIDE = Ref{Any}(nothing)
+const _PROC_SELF_MOUNTINFO = Ref("/proc/self/mountinfo")
 const _ENVDIR_FSTYPE_CACHE = Ref{Tuple{String, Symbol}}(("", :uninit))
+const _ENVDIR_FSSUBTYPE_CACHE = Ref{Tuple{String, String}}(("", ""))
 const _ENVDIR_FSTYPE_LOGGED = Threads.Atomic{Bool}(false)
 
 function _classify_statfs_magic(f_type::Integer)::Symbol
@@ -337,14 +344,102 @@ function _classify_statfs_magic(f_type::Integer)::Symbol
     (ft == _FS_MAGIC_TMPFS || ft == _FS_MAGIC_RAMFS) && return :tmpfs
     (
         ft == _FS_MAGIC_NFS || ft == _FS_MAGIC_LUSTRE || ft == _FS_MAGIC_CEPH ||
-            ft == _FS_MAGIC_GPFS || ft == _FS_MAGIC_CIFS || ft == _FS_MAGIC_SMB2
+            ft == _FS_MAGIC_GPFS || ft == _FS_MAGIC_CIFS || ft == _FS_MAGIC_SMB2 ||
+            ft == _FS_MAGIC_FUSE
     ) && return :network
     return :local
+end
+
+function _unescape_mountinfo_path(s::AbstractString)::String
+    occursin('\\', s) || return String(s)
+    s2 = replace(
+        String(s),
+        "\\040" => " ",
+        "\\011" => "\t",
+        "\\012" => "\n",
+        "\\043" => "#",
+        "\\134" => "\\",
+    )
+    return s2
+end
+
+# Look up the filesystem type (and subtype, e.g. `"fuse.ceph-fuse"`, `"fuseblk"`, `"ext4"`)
+# backing `path` via longest-prefix match in `/proc/self/mountinfo` (or a test fixture).
+function _mountinfo_fstype(
+        path::AbstractString, mountinfo_path::AbstractString = _PROC_SELF_MOUNTINFO[]
+    )::Union{Nothing, String}
+    if !Sys.islinux() && mountinfo_path == "/proc/self/mountinfo"
+        return nothing
+    end
+    isfile(mountinfo_path) || return nothing
+    p = abspath(String(path))
+    if mountinfo_path == "/proc/self/mountinfo"
+        probe = p
+        while !ispath(probe)
+            parent = dirname(probe)
+            parent == probe && break
+            probe = parent
+        end
+        if ispath(probe)
+            rp = try
+                realpath(probe)
+            catch
+                probe
+            end
+            if rp != probe
+                p = probe == p ? rp : joinpath(rp, relpath(p, probe))
+            end
+        end
+    end
+    p = p == "/" ? "/" : rstrip(p, '/')
+    best_len = -1
+    best_fs = nothing
+    try
+        open(mountinfo_path, "r") do io
+            for line in eachline(io)
+                tokens = split(line)
+                sep = findfirst(==("-"), tokens)
+                (sep === nothing || sep < 6 || sep + 1 > length(tokens)) && continue
+                mp = _unescape_mountinfo_path(tokens[5])
+                mp = mp == "/" ? "/" : rstrip(mp, '/')
+                matched = (mp == "/") || (p == mp) || startswith(p, mp * "/")
+                if matched && ncodeunits(mp) >= best_len
+                    best_len = ncodeunits(mp)
+                    best_fs = String(tokens[sep + 1])
+                end
+            end
+        end
+    catch
+        return nothing
+    end
+    return best_fs
+end
+
+# Classify a `/proc/self/mountinfo` fstype string (including FUSE subtypes like `"fuse.ceph-fuse"`
+# and `"fuseblk"`). Returns `:tmpfs`, `:network`, or `nothing` (defer to `statfs`).
+function _classify_mountinfo_fstype(fstype::AbstractString)::Union{Nothing, Symbol}
+    fs = lowercase(strip(fstype))
+    isempty(fs) && return nothing
+    (fs == "tmpfs" || fs == "ramfs") && return :tmpfs
+    (fs == "fuse" || fs == "fuseblk" || startswith(fs, "fuse.")) && return :network
+    (
+        fs in (
+            "nfs", "nfs4", "lustre", "ceph", "gpfs", "cifs", "smb", "smb2", "smb3",
+            "panfs", "glusterfs", "beegfs", "pvfs2", "9p",
+        )
+    ) && return :network
+    return nothing
 end
 
 # Query Linux `statfs(path, &buf)` and return `f_type` (`Clong`, first field of `struct statfs`
 # on Linux x86_64/aarch64/ppc64le), or `nothing` on error / non-Linux.
 function _statfs_f_type(path::AbstractString)::Union{Nothing, Int64}
+    ov = _STATFS_F_TYPE_OVERRIDE[]
+    if ov !== nothing
+        ov isa Integer && return Int64(ov)
+        r = ov(path)
+        return r === nothing ? nothing : Int64(r)
+    end
     @static if Sys.islinux()
         p = abspath(String(path))
         while !ispath(p)
@@ -362,20 +457,34 @@ function _statfs_f_type(path::AbstractString)::Union{Nothing, Int64}
     end
 end
 
-function _detect_envdir_fstype(dir::AbstractString)::Symbol
+function _detect_envdir_fstype_and_subtype(dir::AbstractString)::Tuple{Symbol, String}
     ov = _ENVDIR_FSTYPE_OVERRIDE[]
-    ov !== nothing && return ov
+    ov !== nothing && return (ov, "")
+    sub = something(_mountinfo_fstype(dir), "")
+    mount_kind = isempty(sub) ? nothing : _classify_mountinfo_fstype(sub)
     ft = _statfs_f_type(dir)
-    ft === nothing && return :unknown
-    return _classify_statfs_magic(ft)
+    magic_kind = ft === nothing ? :unknown : _classify_statfs_magic(ft)
+    if magic_kind === :tmpfs || mount_kind === :tmpfs
+        return (:tmpfs, sub)
+    elseif magic_kind === :network || mount_kind === :network
+        return (:network, sub)
+    elseif magic_kind === :local
+        return (:local, sub)
+    end
+    return (:unknown, sub)
+end
+
+function _detect_envdir_fstype(dir::AbstractString)::Symbol
+    return _detect_envdir_fstype_and_subtype(dir)[1]
 end
 
 """
     envdir_fstype(dir::AbstractString = envdir()) -> Symbol
 
-Classify the filesystem backing `dir` via `statfs(2)` `f_type`:
+Classify the filesystem backing `dir` via `statfs(2)` `f_type` and `/proc/self/mountinfo`:
 - `:tmpfs` — RAM-backed (`tmpfs` / `ramfs`); disk offload gives NO memory relief.
-- `:network` — network filesystem (`NFS`, `Lustre`, `Ceph`, `GPFS`, `CIFS`/`SMB2`).
+- `:network` — network or FUSE filesystem (`NFS`, `Lustre`, `Ceph`, `GPFS`, `CIFS`/`SMB2`,
+  `FUSE` / `fuseblk` / `fuse.*` such as `fuse.ceph-fuse`).
 - `:local` — real local disk (e.g. `ext4`, `xfs`, `btrfs`, NVMe scratch).
 - `:unknown` — `statfs` unavailable or failed (e.g. non-Linux).
 
@@ -390,15 +499,35 @@ function envdir_fstype(dir::AbstractString = envdir())::Symbol
     if cached_t !== :uninit && cached_d == d
         return cached_t
     end
-    kind = _detect_envdir_fstype(d)
+    kind, sub = _detect_envdir_fstype_and_subtype(d)
     _ENVDIR_FSTYPE_CACHE[] = (d, kind)
+    _ENVDIR_FSSUBTYPE_CACHE[] = (d, sub)
     if kind === :tmpfs
         @warn "MPSKit envdir $(repr(d)) is on a RAM-backed filesystem (`tmpfs`/`ramfs`); disk-backed environments and Krylov bases will NOT relieve host memory. Set `MPSKIT_ENV_DIR` (or `MPSKit.set_default_tmpdir_path!(dir)`) to a node-local disk (on SLURM, `TMPDIR` usually points to node-local scratch)." _id = (:mpskit_envdir_tmpfs, d) maxlog = 1
     end
     if (_memory_log_verbosity() >= 2 || memlog_enabled()) && !Threads.atomic_xchg!(_ENVDIR_FSTYPE_LOGGED, true)
-        @info "MPSKit envdir filesystem" dir = d fstype = kind configured = envdir_configured()
+        @info "MPSKit envdir filesystem" dir = d fstype = kind subtype = sub configured = envdir_configured()
     end
     return kind
+end
+
+"""
+    envdir_fs_subtype(dir::AbstractString = envdir()) -> String
+
+Return the `/proc/self/mountinfo` filesystem type/subtype backing `dir` (e.g. `"fuse.ceph-fuse"`,
+`"fuseblk"`, `"ext4"`), or `""` if unavailable or overridden via `_ENVDIR_FSTYPE_OVERRIDE`.
+"""
+function envdir_fs_subtype(dir::AbstractString = envdir())::String
+    _ENVDIR_FSTYPE_OVERRIDE[] !== nothing && return ""
+    d = String(dir)
+    cached_d, cached_t = _ENVDIR_FSTYPE_CACHE[]
+    if cached_t !== :uninit && cached_d == d
+        sub_d, sub = _ENVDIR_FSSUBTYPE_CACHE[]
+        sub_d == d && return sub
+    end
+    envdir_fstype(d)
+    sub_d, sub = _ENVDIR_FSSUBTYPE_CACHE[]
+    return sub_d == d ? sub : ""
 end
 
 """
@@ -431,6 +560,7 @@ function set_envdir!(dir::AbstractString)
     @set_preferences!("envdir" => String(dir))
     ENVDIR_PREFERENCE[] = String(dir)
     _ENVDIR_FSTYPE_CACHE[] = ("", :uninit)
+    _ENVDIR_FSSUBTYPE_CACHE[] = ("", "")
     _ENVDIR_FSTYPE_LOGGED[] = false
     return dir
 end

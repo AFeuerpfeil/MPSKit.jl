@@ -33,6 +33,19 @@ function vmrss_bytes()::Int
     return 0
 end
 
+function proc_io_read_bytes()::Union{Nothing, Int64}
+    isfile("/proc/self/io") || return nothing
+    try
+        for line in eachline("/proc/self/io")
+            if startswith(line, "read_bytes:")
+                return parse(Int64, strip(split(line, ':'; limit = 2)[2]))
+            end
+        end
+    catch
+    end
+    return nothing
+end
+
 const GiB = Int64(1024)^3
 const MiB = Int64(1024)^2
 
@@ -131,13 +144,15 @@ end
 end
 
 @testset "Defaults.envdir_configured, fstype detection, and tmpdir aliases" begin
-    using MPSKit.Defaults: envdir, envdir_configured, envdir_fstype,
-        envdir_usable_for_auto_disk, _classify_statfs_magic,
+    using MPSKit.Defaults: envdir, envdir_configured, envdir_fstype, envdir_fs_subtype,
+        envdir_usable_for_auto_disk, _classify_statfs_magic, _classify_mountinfo_fstype,
+        _mountinfo_fstype,
         _FS_MAGIC_TMPFS, _FS_MAGIC_RAMFS, _FS_MAGIC_NFS, _FS_MAGIC_LUSTRE,
-        _FS_MAGIC_CEPH, _FS_MAGIC_GPFS, _FS_MAGIC_CIFS, _FS_MAGIC_SMB2,
-        _ENVDIR_FSTYPE_OVERRIDE, _ENVDIR_FSTYPE_CACHE, ENVDIR_PREFERENCE
+        _FS_MAGIC_CEPH, _FS_MAGIC_GPFS, _FS_MAGIC_CIFS, _FS_MAGIC_SMB2, _FS_MAGIC_FUSE,
+        _ENVDIR_FSTYPE_OVERRIDE, _ENVDIR_FSTYPE_CACHE, _ENVDIR_FSSUBTYPE_CACHE,
+        _STATFS_F_TYPE_OVERRIDE, _PROC_SELF_MOUNTINFO, ENVDIR_PREFERENCE
 
-    # statfs magic classification
+    # statfs magic classification (including FUSE / fuseblk = 0x65735546 -> :network)
     @test _classify_statfs_magic(_FS_MAGIC_TMPFS) === :tmpfs
     @test _classify_statfs_magic(_FS_MAGIC_RAMFS) === :tmpfs
     @test _classify_statfs_magic(_FS_MAGIC_NFS) === :network
@@ -146,8 +161,94 @@ end
     @test _classify_statfs_magic(_FS_MAGIC_GPFS) === :network
     @test _classify_statfs_magic(_FS_MAGIC_CIFS) === :network
     @test _classify_statfs_magic(_FS_MAGIC_SMB2) === :network
+    @test _classify_statfs_magic(_FS_MAGIC_FUSE) === :network
+    @test _FS_MAGIC_FUSE == Int64(0x65735546)
     @test _classify_statfs_magic(Int64(0xef53)) === :local # ext4
     @test _classify_statfs_magic(Int64(0x58465342)) === :local # xfs
+
+    # mountinfo fstype classification (FUSE subtypes, fuseblk, ceph, nfs4, tmpfs, local)
+    @test _classify_mountinfo_fstype("fuse.ceph-fuse") === :network
+    @test _classify_mountinfo_fstype("fuseblk") === :network
+    @test _classify_mountinfo_fstype("fuse") === :network
+    @test _classify_mountinfo_fstype("fuse.sshfs") === :network
+    @test _classify_mountinfo_fstype("ceph") === :network
+    @test _classify_mountinfo_fstype("nfs4") === :network
+    @test _classify_mountinfo_fstype("lustre") === :network
+    @test _classify_mountinfo_fstype("tmpfs") === :tmpfs
+    @test _classify_mountinfo_fstype("ext4") === nothing
+    @test _classify_mountinfo_fstype("xfs") === nothing
+
+    # E13: mocked statfs + /proc/self/mountinfo fixture
+    mktempdir() do dir
+        mi = joinpath(dir, "mountinfo")
+        write(
+            mi,
+            """
+            20 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw
+            30 20 0:25 / /dev/shm rw,nosuid,nodev - tmpfs tmpfs rw
+            40 20 0:42 / /mnt/ceph rw,relatime shared:2 - fuse.ceph-fuse ceph-fuse rw,allow_other
+            41 40 8:2 / /mnt/ceph/local\\040bind rw,relatime - xfs /dev/nvme0n1 rw
+            42 20 8:3 / /mnt/win rw,relatime - fuseblk /dev/sdb1 rw
+            43 20 0:50 / /mnt/nvme rw,relatime - ext4 /dev/nvme1n1 rw
+            """,
+        )
+        old_ov = _ENVDIR_FSTYPE_OVERRIDE[]
+        old_sf = _STATFS_F_TYPE_OVERRIDE[]
+        old_mi = _PROC_SELF_MOUNTINFO[]
+        old_cache = _ENVDIR_FSTYPE_CACHE[]
+        old_sub = _ENVDIR_FSSUBTYPE_CACHE[]
+        try
+            _ENVDIR_FSTYPE_OVERRIDE[] = nothing
+            _PROC_SELF_MOUNTINFO[] = mi
+
+            # FUSE magic + mountinfo fuse.ceph-fuse -> :network with subtype
+            _STATFS_F_TYPE_OVERRIDE[] = _FS_MAGIC_FUSE
+            _ENVDIR_FSTYPE_CACHE[] = ("", :uninit)
+            @test envdir_fstype("/mnt/ceph/scratch/job1") === :network
+            @test envdir_fs_subtype("/mnt/ceph/scratch/job1") == "fuse.ceph-fuse"
+
+            # mountinfo fuse.ceph-fuse alone classifies as :network even if statfs returns local or nothing
+            for mock_ft in (Int64(0xef53), (p -> nothing))
+                _STATFS_F_TYPE_OVERRIDE[] = mock_ft
+                _ENVDIR_FSTYPE_CACHE[] = ("", :uninit)
+                @test envdir_fstype("/mnt/ceph/scratch/job2") === :network
+                @test envdir_fs_subtype("/mnt/ceph/scratch/job2") == "fuse.ceph-fuse"
+            end
+
+            # fuseblk mountinfo entry -> :network
+            _STATFS_F_TYPE_OVERRIDE[] = _FS_MAGIC_FUSE
+            _ENVDIR_FSTYPE_CACHE[] = ("", :uninit)
+            @test envdir_fstype("/mnt/win/tmp") === :network
+            @test envdir_fs_subtype("/mnt/win/tmp") == "fuseblk"
+
+            # Local ext4 mount -> :local with subtype "ext4"
+            _STATFS_F_TYPE_OVERRIDE[] = Int64(0xef53)
+            _ENVDIR_FSTYPE_CACHE[] = ("", :uninit)
+            @test envdir_fstype("/mnt/nvme/work") === :local
+            @test envdir_fs_subtype("/mnt/nvme/work") == "ext4"
+
+            # Longest-prefix nested local xfs mount with octal-escaped space beats parent fuse.ceph-fuse
+            _STATFS_F_TYPE_OVERRIDE[] = Int64(0x58465342)
+            _ENVDIR_FSTYPE_CACHE[] = ("", :uninit)
+            @test envdir_fstype("/mnt/ceph/local bind/run1") === :local
+            @test envdir_fs_subtype("/mnt/ceph/local bind/run1") == "xfs"
+
+            # FUSE magic alone with empty mountinfo still classifies as :network
+            mi_empty = joinpath(dir, "mountinfo_empty")
+            write(mi_empty, "")
+            _PROC_SELF_MOUNTINFO[] = mi_empty
+            _STATFS_F_TYPE_OVERRIDE[] = _FS_MAGIC_FUSE
+            _ENVDIR_FSTYPE_CACHE[] = ("", :uninit)
+            @test envdir_fstype("/some/fuse/dir") === :network
+            @test envdir_fs_subtype("/some/fuse/dir") == ""
+        finally
+            _ENVDIR_FSTYPE_OVERRIDE[] = old_ov
+            _STATFS_F_TYPE_OVERRIDE[] = old_sf
+            _PROC_SELF_MOUNTINFO[] = old_mi
+            _ENVDIR_FSTYPE_CACHE[] = old_cache
+            _ENVDIR_FSSUBTYPE_CACHE[] = old_sub
+        end
+    end
 
     # public unexported aliases match Defaults.envdir
     @test MPSKit.default_tmpdir_path() == envdir()
@@ -401,6 +502,340 @@ if Sys.islinux() && MPSKit.REFCOUNTED_MMAP
             copy!(tm, th)
             @test MPSKit._release_host_tensor_pages!(tm, :sync) == 0
             @test tm.data == th_ref
+        end
+    end
+
+    @testset "E13: auto mode on :network/FUSE skips MADV_DONTNEED until cgroup > 95% + MEMLOG drop stats" begin
+        mktempdir() do dir
+            nbytes = 8 * MiB
+            n = isqrt(nbytes ÷ sizeof(Float64))
+            V = ℂ^n
+            storage = DiskStorage(; dir, sizehint = 4 * nbytes + 64 * 1024)
+            slots = [
+                allocate_tensor(storage, TensorMap{Float64, ComplexSpace, 1, 1, Vector{Float64}}, V ← V)
+                for _ in 1:3
+            ]
+            refs = UInt64[]
+            for (i, t) in enumerate(slots)
+                randn!(Random.MersenneTwister(300 + i), t.data)
+                push!(refs, hash(t.data))
+            end
+            slot_b = Int64(sizeof(slots[1].data))
+
+            old_ov = MPSKit.Defaults._ENVDIR_FSTYPE_OVERRIDE[]
+            old_lim = MPSKit._HOST_ENV_MEMORY_LIMIT_OVERRIDE[]
+            old_use = MPSKit._HOST_ENV_MEMORY_USAGE_OVERRIDE[]
+            old_bud = MPSKit._HOST_ENV_BUDGET_OVERRIDE[]
+            old_cgl = MPSKit._HOST_ENV_CGROUP_LIMIT_OVERRIDE[]
+            old_cgu = MPSKit._HOST_ENV_CGROUP_USAGE_OVERRIDE[]
+            try
+                MPSKit.Defaults._ENVDIR_FSTYPE_OVERRIDE[] = :network
+                MPSKit._host_env_lru_reset!()
+                # Tight budget (1 slot) and 92% cgroup usage (>90% msync threshold, <95% network-drop threshold)
+                MPSKit._HOST_ENV_MEMORY_LIMIT_OVERRIDE[] = 10 * slot_b
+                MPSKit._HOST_ENV_MEMORY_USAGE_OVERRIDE[] = round(Int64, 9.2 * slot_b)
+                MPSKit._HOST_ENV_BUDGET_OVERRIDE[] = slot_b
+                MPSKit._HOST_ENV_CGROUP_LIMIT_OVERRIDE[] = 10 * slot_b
+                MPSKit._HOST_ENV_CGROUP_USAGE_OVERRIDE[] = round(Int64, 9.2 * slot_b)
+
+                withenv("MPSKIT_HOST_ENV_DROP_PAGES" => "auto") do
+                    # Touch all 3 slots -> over budget, yet on :network (<95% cgroup) ZERO DONTNEED & ZERO warnings
+                    @test_logs min_level = Base.CoreLogging.Warn begin
+                        for i in 1:3
+                            MPSKit._host_env_after_write!(slots, i, slots[i])
+                        end
+                        ev = MPSKit._host_env_evict_if_needed!()
+                        @test ev.evicted == 0
+                        @test ev.msyncs == 0
+                        @test ev.bytes == 0
+                    end
+                    st = MPSKit._host_env_lru_stats()
+                    @test st.mode === :auto
+                    @test st.evictions == 0
+                    @test st.msyncs == 0
+                    @test st.released_bytes == 0
+                    @test st.drop_time_ns == 0
+                    # Direct :auto release and :willneed also refuse on :network below 95%
+                    @test MPSKit._release_host_tensor_pages!(slots[1], :auto) == 0
+                    @test MPSKit._willneed_host_tensor_pages!(slots[1]) == 0
+
+                    # Cross 95% of cgroup hard limit -> warns once and drops cold slots to avoid OOM
+                    MPSKit._HOST_ENV_MEMORY_USAGE_OVERRIDE[] = round(Int64, 9.6 * slot_b)
+                    MPSKit._HOST_ENV_CGROUP_USAGE_OVERRIDE[] = round(Int64, 9.6 * slot_b)
+                    logs_crit, ev_crit = Test.collect_test_logs(; min_level = Base.CoreLogging.Warn) do
+                        MPSKit._host_env_evict_if_needed!(; active_keys = ((objectid(slots), 3),))
+                    end
+                    @test !isempty(logs_crit)
+                    @test any(r -> occursin(r"network/FUSE.*95%.*slow"s, r.message) && get(r.kwargs, :maxlog, 0) == 1, logs_crit)
+                    @test ev_crit.evicted >= 1
+                    @test ev_crit.msyncs >= 1
+                    @test ev_crit.bytes >= slot_b
+                    st_crit = MPSKit._host_env_lru_stats()
+                    @test st_crit.released_bytes >= slot_b
+                    @test st_crit.drop_time_ns > 0
+                    @test st_crit.phase_released_bytes >= slot_b
+                    @test st_crit.phase_drop_time_ns > 0
+                    @test hash(slots[1].data) == refs[1]
+                end
+
+                # MEMLOG reports drop mode, released bytes, and msync/madvise time per phase
+                tmp_log = tempname() * ".jsonl"
+                try
+                    withenv("MPSKIT_MEMLOG" => tmp_log, "MPSKIT_HOST_ENV_DROP_PAGES" => "auto") do
+                        MPSKit._with_memlog(:e13_drop_phase; is_dev = false) do
+                            return nothing
+                        end
+                    end
+                    lines = filter(!isempty, readlines(tmp_log))
+                    @test length(lines) == 1
+                    l = lines[1]
+                    @test occursin("\"host_env_drop_mode\":\"auto\"", l)
+                    @test occursin("\"host_env_phase_released_bytes\":", l)
+                    @test occursin("\"host_env_phase_drop_time_s\":", l)
+                    @test occursin("\"host_env_drop_time_s\":", l)
+                    @test occursin("\"envdir_fstype\":\"network\"", l)
+                    # Phase counters were drained by MEMLOG
+                    st_post = MPSKit._host_env_lru_stats()
+                    @test st_post.phase_released_bytes == 0
+                    @test st_post.phase_drop_time_ns == 0
+                finally
+                    isfile(tmp_log) && rm(tmp_log; force = true)
+                end
+            finally
+                MPSKit.Defaults._ENVDIR_FSTYPE_OVERRIDE[] = old_ov
+                MPSKit._HOST_ENV_MEMORY_LIMIT_OVERRIDE[] = old_lim
+                MPSKit._HOST_ENV_MEMORY_USAGE_OVERRIDE[] = old_use
+                MPSKit._HOST_ENV_BUDGET_OVERRIDE[] = old_bud
+                MPSKit._HOST_ENV_CGROUP_LIMIT_OVERRIDE[] = old_cgl
+                MPSKit._HOST_ENV_CGROUP_USAGE_OVERRIDE[] = old_cgu
+                MPSKit._host_env_lru_reset!()
+            end
+        end
+    end
+
+    @testset "E16: solve-scope protection & multi-site recalculate! zero-eviction counter test" begin
+        mktempdir() do dir
+            # Part 1: Solve-scope protects all slots touched in the current solve over other containers
+            nbytes = 4 * MiB
+            n = isqrt(nbytes ÷ sizeof(Float64))
+            V = ℂ^n
+            storage = DiskStorage(; dir, sizehint = 10 * nbytes + 64 * 1024)
+            GLs = [
+                allocate_tensor(storage, TensorMap{Float64, ComplexSpace, 1, 1, Vector{Float64}}, V ← V)
+                for _ in 1:4
+            ]
+            GRs = [
+                allocate_tensor(storage, TensorMap{Float64, ComplexSpace, 1, 1, Vector{Float64}}, V ← V)
+                for _ in 1:4
+            ]
+            for (i, t) in enumerate(GLs)
+                randn!(Random.MersenneTwister(400 + i), t.data)
+            end
+            for (i, t) in enumerate(GRs)
+                randn!(Random.MersenneTwister(500 + i), t.data)
+            end
+            slot_b = Int64(sizeof(GLs[1].data))
+
+            old_ov = MPSKit.Defaults._ENVDIR_FSTYPE_OVERRIDE[]
+            old_lim = MPSKit._HOST_ENV_MEMORY_LIMIT_OVERRIDE[]
+            old_use = MPSKit._HOST_ENV_MEMORY_USAGE_OVERRIDE[]
+            old_bud = MPSKit._HOST_ENV_BUDGET_OVERRIDE[]
+            old_cgl = MPSKit._HOST_ENV_CGROUP_LIMIT_OVERRIDE[]
+            old_cgu = MPSKit._HOST_ENV_CGROUP_USAGE_OVERRIDE[]
+            try
+                MPSKit.Defaults._ENVDIR_FSTYPE_OVERRIDE[] = :local
+                MPSKit._host_env_lru_reset!()
+                MPSKit._HOST_ENV_MEMORY_LIMIT_OVERRIDE[] = 20 * slot_b
+                MPSKit._HOST_ENV_MEMORY_USAGE_OVERRIDE[] = 0
+                MPSKit._HOST_ENV_CGROUP_LIMIT_OVERRIDE[] = -1
+                MPSKit._HOST_ENV_CGROUP_USAGE_OVERRIDE[] = -1
+                # Budget fits 4.5 slots: holds all 4 GLs slots, NOT GLs + GRs (8 slots)
+                MPSKit._HOST_ENV_BUDGET_OVERRIDE[] = 4 * slot_b + slot_b ÷ 2
+
+                withenv("MPSKIT_HOST_ENV_DROP_PAGES" => "auto") do
+                    # Seed GRs first (outside solve scope)
+                    for i in 1:4
+                        MPSKit._host_env_after_write!(GRs, i, GRs[i])
+                    end
+                    # Enter solve scope and sweep GLs[1..4] repeatedly (only 2 active GPU slots at a time)
+                    MPSKit._with_host_env_solve_scope() do
+                        for sweep in 1:3
+                            for i in 1:4
+                                prev_i = mod1(i - 1, 4)
+                                active = ((objectid(GLs), i), (objectid(GLs), prev_i))
+                                MPSKit._host_env_after_read!(GLs, i, GLs[i]; active_keys = active)
+                                MPSKit._host_env_after_write!(GLs, i, GLs[i]; active_keys = active)
+                            end
+                        end
+                        # All 4 GLs slots stayed resident (zero evictions of GLs); GRs were evicted instead!
+                        for i in 1:4
+                            @test haskey(MPSKit._HOST_ENV_LRU.entries, (objectid(GLs), i))
+                        end
+                        @test count(i -> haskey(MPSKit._HOST_ENV_LRU.entries, (objectid(GRs), i)), 1:4) == 0
+
+                        # Tighten budget below GLs working set (2.5 slots): Stage B evicts cold GLs slots
+                        MPSKit._HOST_ENV_BUDGET_OVERRIDE[] = 2 * slot_b + slot_b ÷ 2
+                        ev = MPSKit._host_env_evict_if_needed!(; active_keys = ((objectid(GLs), 3), (objectid(GLs), 4)))
+                        @test ev.evicted >= 2
+                        @test haskey(MPSKit._HOST_ENV_LRU.entries, (objectid(GLs), 3))
+                        @test haskey(MPSKit._HOST_ENV_LRU.entries, (objectid(GLs), 4))
+                    end
+                end
+
+                # Part 2: Multi-site recalculate! with generous budget -> 0 evictions & ~0 disk read_bytes
+                MPSKit._host_env_lru_reset!()
+                MPSKit._HOST_ENV_MEMORY_LIMIT_OVERRIDE[] = 16 * GiB
+                MPSKit._HOST_ENV_MEMORY_USAGE_OVERRIDE[] = 0
+                MPSKit._HOST_ENV_BUDGET_OVERRIDE[] = 8 * GiB
+                MPSKit._HOST_ENV_CGROUP_LIMIT_OVERRIDE[] = -1
+                MPSKit._HOST_ENV_CGROUP_USAGE_OVERRIDE[] = -1
+
+                L = 4
+                H = repeat(transverse_field_ising(; g = 1.5), L)
+                Random.seed!(1616)
+                ψ = InfiniteMPS(fill(ℂ^2, L), fill(ℂ^8, L))
+                withenv("MPSKIT_HOST_ENV_DROP_PAGES" => "auto", "MPSKIT_ENV_DIR" => dir) do
+                    st_env = MPSKit.HostEnvStorage(; disk = true, dir, sizehint = 4 * MiB)
+                    envs = environments(ψ, H, ψ; storage = st_env)
+                    # Warmup recalculate! so compilation and page allocation settle
+                    MPSKit.recalculate!(envs, ψ, H, ψ)
+                    MPSKit._host_env_lru_reset!()
+                    io_before = proc_io_read_bytes()
+                    MPSKit.recalculate!(envs, ψ, H, ψ)
+                    # Also simulate multi-site staging touches across GLs & GRs under generous budget
+                    MPSKit._with_host_env_solve_scope(envs.storage) do
+                        for _ in 1:3, site in 1:L
+                            MPSKit._host_env_after_read!(parent(envs.GLs), site, envs.GLs[site])
+                            MPSKit._host_env_after_write!(parent(envs.GLs), site, envs.GLs[site])
+                            MPSKit._host_env_after_read!(parent(envs.GRs), site, envs.GRs[site])
+                            MPSKit._host_env_after_write!(parent(envs.GRs), site, envs.GRs[site])
+                        end
+                    end
+                    io_after = proc_io_read_bytes()
+                    st = MPSKit._host_env_lru_stats()
+                    @test st.evictions == 0
+                    @test st.msyncs == 0
+                    @test st.released_bytes == 0
+                    if io_before !== nothing && io_after !== nothing
+                        @test (io_after - io_before) <= 4096
+                    end
+                end
+            finally
+                MPSKit.Defaults._ENVDIR_FSTYPE_OVERRIDE[] = old_ov
+                MPSKit._HOST_ENV_MEMORY_LIMIT_OVERRIDE[] = old_lim
+                MPSKit._HOST_ENV_MEMORY_USAGE_OVERRIDE[] = old_use
+                MPSKit._HOST_ENV_BUDGET_OVERRIDE[] = old_bud
+                MPSKit._HOST_ENV_CGROUP_LIMIT_OVERRIDE[] = old_cgl
+                MPSKit._HOST_ENV_CGROUP_USAGE_OVERRIDE[] = old_cgu
+                MPSKit._host_env_lru_reset!()
+            end
+        end
+    end
+end
+
+@testset "E15: MPSKIT_ENV_STORAGE=memory disables HostEnvStorage disk default, conflict warning, & env storage logging" begin
+    mktempdir() do dir
+        old_ov = MPSKit.Defaults._ENVDIR_FSTYPE_OVERRIDE[]
+        old_pref = MPSKit.Defaults.ENV_STORAGE_PREFERENCE[]
+        try
+            MPSKit.Defaults._ENVDIR_FSTYPE_OVERRIDE[] = :local
+            MPSKit.Defaults.ENV_STORAGE_PREFERENCE[] = "disk"
+
+            # MPSKIT_ENV_STORAGE=memory forces disk=false for HostEnvStorage under unset/auto
+            for auto_val in (nothing, "", "auto", "AUTO")
+                withenv(
+                    "MPSKIT_ENV_DIR" => dir,
+                    "MPSKIT_ENV_STORAGE" => "memory",
+                    "MPSKIT_HOST_ENV_DISK" => auto_val,
+                ) do
+                    @test MPSKit._host_env_disk_default() === false
+                    @test MPSKit.HostEnvStorage() isa MPSKit.HostEnvStorage{MemoryStorage}
+                end
+            end
+
+            # Preference-based env_storage=:memory also forces disk=false
+            MPSKit.Defaults.ENV_STORAGE_PREFERENCE[] = "memory"
+            withenv(
+                "MPSKIT_ENV_DIR" => dir,
+                "MPSKIT_ENV_STORAGE" => nothing,
+                "MPSKIT_HOST_ENV_DISK" => nothing,
+            ) do
+                @test MPSKit._host_env_disk_default() === false
+                @test MPSKit.HostEnvStorage() isa MPSKit.HostEnvStorage{MemoryStorage}
+            end
+            MPSKit.Defaults.ENV_STORAGE_PREFERENCE[] = "disk"
+
+            # Explicit MPSKIT_HOST_ENV_DISK=0 with MPSKIT_ENV_STORAGE=memory -> false, NO warning
+            withenv(
+                "MPSKIT_ENV_DIR" => dir,
+                "MPSKIT_ENV_STORAGE" => "memory",
+                "MPSKIT_HOST_ENV_DISK" => "0",
+            ) do
+                @test_logs min_level = Base.CoreLogging.Warn begin
+                    @test MPSKit._host_env_disk_default() === false
+                end
+            end
+
+            # Explicit MPSKIT_HOST_ENV_DISK=1 with MPSKIT_ENV_STORAGE=memory -> warns (maxlog=1) & honors disk=true
+            withenv(
+                "MPSKIT_ENV_DIR" => dir,
+                "MPSKIT_ENV_STORAGE" => "memory",
+                "MPSKIT_HOST_ENV_DISK" => "1",
+            ) do
+                logs_conf, r1 = Test.collect_test_logs(; min_level = Base.CoreLogging.Warn) do
+                    MPSKit._host_env_disk_default()
+                end
+                @test r1 === true
+                @test length(logs_conf) == 1
+                @test occursin(r"Conflicting environment storage.*MPSKIT_ENV_STORAGE=memory.*MPSKIT_HOST_ENV_DISK"s, logs_conf[1].message)
+                @test get(logs_conf[1].kwargs, :maxlog, 0) == 1
+                if MPSKit.REFCOUNTED_MMAP
+                    st_conf = @test_logs (:warn, r"Conflicting environment storage") begin
+                        MPSKit.HostEnvStorage()
+                    end
+                    @test st_conf isa MPSKit.HostEnvStorage{DiskStorage}
+                end
+            end
+
+            # Per-environment storage logging: silent at default verbosity + MEMLOG off, logged at verbosity >= 2 or MEMLOG
+            H = transverse_field_ising(; g = 1.5, L = 4)
+            ψ = FiniteMPS(4, ℂ^2, ℂ^4)
+            withenv("MPSKIT_MEMLOG" => nothing, "MPSKIT_VERBOSITY" => nothing) do
+                logs, _ = Test.collect_test_logs(; min_level = Base.CoreLogging.Info) do
+                    environments(ψ, H, ψ; storage = MPSKit.HostEnvStorage(; disk = false))
+                end
+                @test isempty(filter(r -> r.message == "Environment storage", logs))
+            end
+            withenv("MPSKIT_MEMLOG" => nothing, "MPSKIT_VERBOSITY" => "2") do
+                logs, _ = Test.collect_test_logs(; min_level = Base.CoreLogging.Info) do
+                    environments(ψ, H, ψ; storage = MPSKit.HostEnvStorage(; disk = false))
+                end
+                es_logs = filter(r -> r.message == "Environment storage", logs)
+                @test length(es_logs) == 1
+                @test es_logs[1].kwargs[:env_kind] === :finite
+                @test es_logs[1].kwargs[:storage] === :host_memory
+                @test es_logs[1].kwargs[:disk] === false
+            end
+            tmp_log = tempname() * ".jsonl"
+            try
+                withenv("MPSKIT_MEMLOG" => tmp_log, "MPSKIT_VERBOSITY" => nothing) do
+                    logs, _ = Test.collect_test_logs(; min_level = Base.CoreLogging.Info) do
+                        environments(ψ, H, ψ; storage = MemoryStorage())
+                    end
+                    es_logs = filter(r -> r.message == "Environment storage", logs)
+                    @test length(es_logs) == 1
+                    @test es_logs[1].kwargs[:storage] === :memory
+                end
+                blob = read(tmp_log, String)
+                @test occursin("\"event\":\"env_storage\"", blob)
+                @test occursin("\"env_kind\":\"finite\"", blob)
+                @test occursin("\"storage\":\"memory\"", blob)
+            finally
+                isfile(tmp_log) && rm(tmp_log; force = true)
+            end
+        finally
+            MPSKit.Defaults._ENVDIR_FSTYPE_OVERRIDE[] = old_ov
+            MPSKit.Defaults.ENV_STORAGE_PREFERENCE[] = old_pref
         end
     end
 end

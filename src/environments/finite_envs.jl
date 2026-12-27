@@ -80,6 +80,7 @@ function initialize_environments(
     above = above === below ? nothing : above
     N = length(below)
     storage = owned_storage(storage)
+    _log_env_storage(:finite, storage)
     leftstart = instorage(storage, leftstart)
     rightstart = instorage(storage, rightstart)
     leftenvs = [i == 0 ? leftstart : similar_instorage(storage, leftstart) for i in 0:N]

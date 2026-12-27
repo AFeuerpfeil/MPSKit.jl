@@ -274,6 +274,9 @@ function _emit_memlog_event(
     ts = Base.time()
     host_env_lru = _host_env_lru_stats(; reset_phase = true)
     envdir_fs = Defaults.envdir_fstype()
+    envdir_sub = Defaults.envdir_fs_subtype()
+    phase_drop_time_s = host_env_lru.phase_drop_time_ns * 1.0e-9
+    total_drop_time_s = host_env_lru.drop_time_ns * 1.0e-9
 
     if gpu !== nothing
         peak_bytes = (pre_captured && gpu_post !== nothing) ? max(gpu_pre.peak, gpu_post.peak) : gpu.peak
@@ -290,9 +293,9 @@ function _emit_memlog_event(
         post_curr = gpu_post !== nothing ? gpu_post.current : Int64(-1)
         post_free = gpu_post !== nothing ? gpu_post.free : Int64(-1)
         if event === :oom
-            @error "MEMLOG OOM" phase iter site v_bytes requested_bytes = req_bytes callsite pre_reclaim_captured = pre_captured peak_bytes peak_over_v current_bytes free_bytes total_bytes pool_alloc_bytes = gpu.pool_alloc_bytes pool_reserved_bytes = gpu.pool_reserved_bytes post_reclaim_current_bytes = post_curr post_reclaim_free_bytes = post_free host_rss_bytes = rss host_hwm_bytes = hwm live_heap_bytes = live_heap host_env_drop_mode = host_env_lru.mode host_env_resident_bytes = host_env_lru.resident_bytes host_env_phase_evictions = host_env_lru.phase_evictions envdir_fstype = envdir_fs err = typeof(err) _group = :mpskit_memlog
+            @error "MEMLOG OOM" phase iter site v_bytes requested_bytes = req_bytes callsite pre_reclaim_captured = pre_captured peak_bytes peak_over_v current_bytes free_bytes total_bytes pool_alloc_bytes = gpu.pool_alloc_bytes pool_reserved_bytes = gpu.pool_reserved_bytes post_reclaim_current_bytes = post_curr post_reclaim_free_bytes = post_free host_rss_bytes = rss host_hwm_bytes = hwm live_heap_bytes = live_heap host_env_drop_mode = host_env_lru.mode host_env_resident_bytes = host_env_lru.resident_bytes host_env_phase_evictions = host_env_lru.phase_evictions host_env_phase_released_bytes = host_env_lru.phase_released_bytes host_env_phase_drop_time_s = phase_drop_time_s envdir_fstype = envdir_fs envdir_fs_subtype = envdir_sub err = typeof(err) _group = :mpskit_memlog
         else
-            @info "MEMLOG" phase iter site v_bytes peak_bytes peak_over_v current_bytes free_bytes total_bytes host_rss_bytes = rss host_hwm_bytes = hwm live_heap_bytes = live_heap host_env_drop_mode = host_env_lru.mode host_env_resident_bytes = host_env_lru.resident_bytes host_env_phase_evictions = host_env_lru.phase_evictions envdir_fstype = envdir_fs _group = :mpskit_memlog
+            @info "MEMLOG" phase iter site v_bytes peak_bytes peak_over_v current_bytes free_bytes total_bytes host_rss_bytes = rss host_hwm_bytes = hwm live_heap_bytes = live_heap host_env_drop_mode = host_env_lru.mode host_env_resident_bytes = host_env_lru.resident_bytes host_env_phase_evictions = host_env_lru.phase_evictions host_env_phase_released_bytes = host_env_lru.phase_released_bytes host_env_phase_drop_time_s = phase_drop_time_s envdir_fstype = envdir_fs envdir_fs_subtype = envdir_sub _group = :mpskit_memlog
         end
         path = Defaults.memlog_path()
         if path !== nothing
@@ -321,7 +324,11 @@ function _emit_memlog_event(
                 :host_env_phase_pageouts => host_env_lru.phase_pageouts,
                 :host_env_phase_msyncs => host_env_lru.phase_msyncs,
                 :host_env_phase_evicted_bytes => host_env_lru.phase_evicted_bytes,
+                :host_env_phase_released_bytes => host_env_lru.phase_released_bytes,
+                :host_env_phase_drop_time_s => phase_drop_time_s,
+                :host_env_drop_time_s => total_drop_time_s,
                 :envdir_fstype => envdir_fs,
+                :envdir_fs_subtype => envdir_sub,
             ]
             if event === :oom
                 push!(base_pairs, :requested_bytes => req_bytes)
@@ -344,9 +351,9 @@ function _emit_memlog_event(
             host_rss_bytes = rss, host_hwm_bytes = hwm, live_heap_bytes = live_heap,
         )
         if event === :oom
-            @error "MEMLOG OOM" phase iter site host_rss_bytes = rss host_hwm_bytes = hwm live_heap_bytes = live_heap host_env_drop_mode = host_env_lru.mode host_env_resident_bytes = host_env_lru.resident_bytes host_env_phase_evictions = host_env_lru.phase_evictions envdir_fstype = envdir_fs err = typeof(err) _group = :mpskit_memlog
+            @error "MEMLOG OOM" phase iter site host_rss_bytes = rss host_hwm_bytes = hwm live_heap_bytes = live_heap host_env_drop_mode = host_env_lru.mode host_env_resident_bytes = host_env_lru.resident_bytes host_env_phase_evictions = host_env_lru.phase_evictions host_env_phase_released_bytes = host_env_lru.phase_released_bytes host_env_phase_drop_time_s = phase_drop_time_s envdir_fstype = envdir_fs envdir_fs_subtype = envdir_sub err = typeof(err) _group = :mpskit_memlog
         else
-            @info "MEMLOG" phase iter site host_rss_bytes = rss host_hwm_bytes = hwm live_heap_bytes = live_heap host_env_drop_mode = host_env_lru.mode host_env_resident_bytes = host_env_lru.resident_bytes host_env_phase_evictions = host_env_lru.phase_evictions envdir_fstype = envdir_fs _group = :mpskit_memlog
+            @info "MEMLOG" phase iter site host_rss_bytes = rss host_hwm_bytes = hwm live_heap_bytes = live_heap host_env_drop_mode = host_env_lru.mode host_env_resident_bytes = host_env_lru.resident_bytes host_env_phase_evictions = host_env_lru.phase_evictions host_env_phase_released_bytes = host_env_lru.phase_released_bytes host_env_phase_drop_time_s = phase_drop_time_s envdir_fstype = envdir_fs envdir_fs_subtype = envdir_sub _group = :mpskit_memlog
         end
         path = Defaults.memlog_path()
         if path !== nothing
@@ -369,7 +376,11 @@ function _emit_memlog_event(
                     :host_env_phase_pageouts => host_env_lru.phase_pageouts,
                     :host_env_phase_msyncs => host_env_lru.phase_msyncs,
                     :host_env_phase_evicted_bytes => host_env_lru.phase_evicted_bytes,
+                    :host_env_phase_released_bytes => host_env_lru.phase_released_bytes,
+                    :host_env_phase_drop_time_s => phase_drop_time_s,
+                    :host_env_drop_time_s => total_drop_time_s,
                     :envdir_fstype => envdir_fs,
+                    :envdir_fs_subtype => envdir_sub,
                 )
             )
         end

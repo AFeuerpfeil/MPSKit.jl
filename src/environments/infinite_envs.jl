@@ -17,6 +17,7 @@ struct InfiniteEnvironments{V <: GenericMPSTensor, S <: EnvironmentStorage} <: A
 end
 function InfiniteEnvironments(GLs, GRs, storage::EnvironmentStorage = MemoryStorage())
     storage = owned_storage(storage)
+    _log_env_storage(:infinite, storage)
     stored(Gs) = PeriodicVector([instorage(storage, Gs[i]) for i in eachindex(Gs)])
     return InfiniteEnvironments(stored(GLs), stored(GRs), storage, EnvironmentScratch())
 end
@@ -121,6 +122,7 @@ function environments(
         storage::EnvironmentStorage = default_storage(below, operator, above)
     )
     storage = owned_storage(storage)
+    _log_env_storage(:infinite, storage)
     GLs, GRs = initialize_environments(below, operator, above; storage)
     envs = InfiniteEnvironments(GLs, GRs, storage, EnvironmentScratch())
     return recalculate!(envs, below, operator, above, alg; timeroutput, backend, scheduler)
@@ -258,31 +260,33 @@ function compute_leftenvs!(
         backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator()
     )
     local λ
-    try
-        # compute eigenvector
-        T = TransferMatrix(above.AL, operator, below.AL; backend, allocator)
-        is_dev = _is_device_storage(TensorKit.storagetype(below)) ||
-            _is_device_storage(TensorKit.storagetype(above))
-        _check_slots_live(envs.GLs)
-        GL_init = getslot(envs.storage, envs.GLs, 1, below)
-        λ, GL, info = fixedpoint(flip(T), GL_init, :LM, alg, allocator)
-        # Precompute per-element non-aliasing residuals BEFORE `setslot!`:
-        # `eigsolve`/`schursolve` return `info.residual` as a `Vector` of tensors, and an eager
-        # `setslot!(::MemoryStorage)` may free `GL_init` (making post-call alias checks on `GL_init` unsafe).
-        res_to_free = _collect_non_aliasing_residuals(is_dev, info, (GL, GL_init))
+    _with_host_env_solve_scope(envs.storage) do
         try
-            setslot!(envs.storage, envs.GLs, 1, GL)
+            # compute eigenvector
+            T = TransferMatrix(above.AL, operator, below.AL; backend, allocator)
+            is_dev = _is_device_storage(TensorKit.storagetype(below)) ||
+                _is_device_storage(TensorKit.storagetype(above))
+            _check_slots_live(envs.GLs)
+            GL_init = getslot(envs.storage, envs.GLs, 1, below)
+            λ, GL, info = fixedpoint(flip(T), GL_init, :LM, alg, allocator)
+            # Precompute per-element non-aliasing residuals BEFORE `setslot!`:
+            # `eigsolve`/`schursolve` return `info.residual` as a `Vector` of tensors, and an eager
+            # `setslot!(::MemoryStorage)` may free `GL_init` (making post-call alias checks on `GL_init` unsafe).
+            res_to_free = _collect_non_aliasing_residuals(is_dev, info, (GL, GL_init))
+            try
+                setslot!(envs.storage, envs.GLs, 1, GL)
+            finally
+                isnothing(res_to_free) || _free_env_residual_list!(res_to_free)
+            end
+            # push through unitcell
+            for i in 2:length(operator)
+                Tᵢ = TransferMatrix(above.AL[i - 1], operator[i - 1], below.AL[i - 1]; backend, allocator)
+                update_slot!(envs.storage, envs.GLs, i, flip(Tᵢ), getslot(envs.storage, envs.GLs, i - 1, below))
+            end
         finally
-            isnothing(res_to_free) || _free_env_residual_list!(res_to_free)
+            envs.storage isa HostEnvStorage &&
+                _clear_host_env_dev_caches!(tensor_slots(envs.GLs))
         end
-        # push through unitcell
-        for i in 2:length(operator)
-            Tᵢ = TransferMatrix(above.AL[i - 1], operator[i - 1], below.AL[i - 1]; backend, allocator)
-            update_slot!(envs.storage, envs.GLs, i, flip(Tᵢ), getslot(envs.storage, envs.GLs, i - 1, below))
-        end
-    finally
-        envs.storage isa HostEnvStorage &&
-            _clear_host_env_dev_caches!(tensor_slots(envs.GLs))
     end
     return λ, envs
 end
@@ -294,31 +298,33 @@ function compute_rightenvs!(
         backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator()
     )
     local λ
-    try
-        # compute eigenvector
-        T = TransferMatrix(above.AR, operator, below.AR; backend, allocator)
-        is_dev = _is_device_storage(TensorKit.storagetype(below)) ||
-            _is_device_storage(TensorKit.storagetype(above))
-        _check_slots_live(envs.GRs)
-        GR_init = getslot(envs.storage, envs.GRs, lastindex(envs.GRs), below)
-        λ, GR, info = fixedpoint(T, GR_init, :LM, alg, allocator)
-        # Precompute per-element non-aliasing residuals BEFORE `setslot!`:
-        # `eigsolve`/`schursolve` return `info.residual` as a `Vector` of tensors, and an eager
-        # `setslot!(::MemoryStorage)` may free `GR_init` (making post-call alias checks on `GR_init` unsafe).
-        res_to_free = _collect_non_aliasing_residuals(is_dev, info, (GR, GR_init))
+    _with_host_env_solve_scope(envs.storage) do
         try
-            setslot!(envs.storage, envs.GRs, lastindex(envs.GRs), GR)
+            # compute eigenvector
+            T = TransferMatrix(above.AR, operator, below.AR; backend, allocator)
+            is_dev = _is_device_storage(TensorKit.storagetype(below)) ||
+                _is_device_storage(TensorKit.storagetype(above))
+            _check_slots_live(envs.GRs)
+            GR_init = getslot(envs.storage, envs.GRs, lastindex(envs.GRs), below)
+            λ, GR, info = fixedpoint(T, GR_init, :LM, alg, allocator)
+            # Precompute per-element non-aliasing residuals BEFORE `setslot!`:
+            # `eigsolve`/`schursolve` return `info.residual` as a `Vector` of tensors, and an eager
+            # `setslot!(::MemoryStorage)` may free `GR_init` (making post-call alias checks on `GR_init` unsafe).
+            res_to_free = _collect_non_aliasing_residuals(is_dev, info, (GR, GR_init))
+            try
+                setslot!(envs.storage, envs.GRs, lastindex(envs.GRs), GR)
+            finally
+                isnothing(res_to_free) || _free_env_residual_list!(res_to_free)
+            end
+            # push through unitcell
+            for i in reverse(1:(length(operator) - 1))
+                Tᵢ = TransferMatrix(above.AR[i + 1], operator[i + 1], below.AR[i + 1]; backend, allocator)
+                update_slot!(envs.storage, envs.GRs, i, Tᵢ, getslot(envs.storage, envs.GRs, i + 1, below))
+            end
         finally
-            isnothing(res_to_free) || _free_env_residual_list!(res_to_free)
+            envs.storage isa HostEnvStorage &&
+                _clear_host_env_dev_caches!(tensor_slots(envs.GRs))
         end
-        # push through unitcell
-        for i in reverse(1:(length(operator) - 1))
-            Tᵢ = TransferMatrix(above.AR[i + 1], operator[i + 1], below.AR[i + 1]; backend, allocator)
-            update_slot!(envs.storage, envs.GRs, i, Tᵢ, getslot(envs.storage, envs.GRs, i + 1, below))
-        end
-    finally
-        envs.storage isa HostEnvStorage &&
-            _clear_host_env_dev_caches!(tensor_slots(envs.GRs))
     end
     return λ, envs
 end
@@ -478,40 +484,42 @@ function _solve_env_level!(
     # downstream memory-aware selectors (e.g. blockwise transfer) can account for it.
     basis_reserve = (is_dev && hasproperty(alg, :basis) && alg.basis isa KrylovKit.OrthonormalBasisSpec) ?
         _krylov_basis_reserved_bytes(alg, _memlog_tensor_bytes(prev)) : Int64(0)
-    if is_dev && storage isa HostEnvStorage && _E1_TRIM_HOST_ENV_CACHE[]
-        # Evict the other cached site (`val2`) and 1-step prefetch (`pf_val`) before taking
-        # an owned device copy of level `level`, then evict `G_site` (`val1`) so `_DevSlotCache`
-        # holds zero GPU buffers during `linsolve_scratch` (−2v..−3v).
-        _trim_host_env_dev_cache!(slots; keep = site)
-        rhs = copy(G_site[level])
-        _trim_host_env_dev_cache!(slots; keep = nothing)
-        x = nothing
-        convhist = nothing
-        try
+    return _with_host_env_solve_scope(storage) do
+        if is_dev && storage isa HostEnvStorage && _E1_TRIM_HOST_ENV_CACHE[]
+            # Evict the other cached site (`val2`) and 1-step prefetch (`pf_val`) before taking
+            # an owned device copy of level `level`, then evict `G_site` (`val1`) so `_DevSlotCache`
+            # holds zero GPU buffers during `linsolve_scratch` (−2v..−3v).
+            _trim_host_env_dev_cache!(slots; keep = site)
+            rhs = copy(G_site[level])
+            _trim_host_env_dev_cache!(slots; keep = nothing)
+            x = nothing
+            convhist = nothing
+            try
+                x, convhist = _with_krylov_basis_reservation(basis_reserve) do
+                    linsolve_scratch(T, rhs, prev, alg, a₀, a₁, level_allocator)
+                end
+                _set_slot_block!(storage, slots, site, level, x)
+                return convhist
+            finally
+                if !isnothing(x) || !isnothing(convhist)
+                    res = (!isnothing(convhist) && hasproperty(convhist, :residual)) ?
+                        convhist.residual : nothing
+                    _free_non_aliasing_gpu_tensor!((x, res), prev, rhs)
+                end
+                _free_non_aliasing_gpu_tensor!(rhs, prev)
+            end
+        else
             x, convhist = _with_krylov_basis_reservation(basis_reserve) do
-                linsolve_scratch(T, rhs, prev, alg, a₀, a₁, level_allocator)
+                linsolve_scratch(T, G_site[level], prev, alg, a₀, a₁, level_allocator)
             end
-            _set_slot_block!(storage, slots, site, level, x)
+            try
+                copy!(G_site[level], x)
+            finally
+                is_dev && _free_env_solver_temps!(x, convhist, prev, G_site[level])
+            end
+            storage isa HostEnvStorage && _set_slot_block!(storage, slots, site, level, G_site[level])
             return convhist
-        finally
-            if !isnothing(x) || !isnothing(convhist)
-                res = (!isnothing(convhist) && hasproperty(convhist, :residual)) ?
-                    convhist.residual : nothing
-                _free_non_aliasing_gpu_tensor!((x, res), prev, rhs)
-            end
-            _free_non_aliasing_gpu_tensor!(rhs, prev)
         end
-    else
-        x, convhist = _with_krylov_basis_reservation(basis_reserve) do
-            linsolve_scratch(T, G_site[level], prev, alg, a₀, a₁, level_allocator)
-        end
-        try
-            copy!(G_site[level], x)
-        finally
-            is_dev && _free_env_solver_temps!(x, convhist, prev, G_site[level])
-        end
-        storage isa HostEnvStorage && _set_slot_block!(storage, slots, site, level, G_site[level])
-        return convhist
     end
 end
 
@@ -533,43 +541,45 @@ function _left_cyclethrough_delta!(
     backend = backend isa DefaultBackend ? _with_cached_cutensor(backend, above.AL[1]) : backend
     K = CartesianIndex(index, 1, 1, index)
     haskey(H[1], K) || return GL
-    src1 = getslot(storage, GL, 1, above)
-    Δ = copy(src1[index])
-    try
-        for site in 1:(L - 1)
-            W = H[site]
-            haskey(W, K) || break
-            O, c = _jordan_entry(W, K)
-            dst_full = getslot(storage, GL, site + 1, above)
-            if site < L - 1 && haskey(H[site + 1], K)
-                Δ_next = similar(dst_full[index])
-                try
+    _with_host_env_solve_scope(storage) do
+        src1 = getslot(storage, GL, 1, above)
+        Δ = copy(src1[index])
+        try
+            for site in 1:(L - 1)
+                W = H[site]
+                haskey(W, K) || break
+                O, c = _jordan_entry(W, K)
+                dst_full = getslot(storage, GL, site + 1, above)
+                if site < L - 1 && haskey(H[site + 1], K)
+                    Δ_next = similar(dst_full[index])
+                    try
+                        transfer_left!(
+                            Δ_next, Δ, O, above.AL[site], below.AL[site], c, Zero();
+                            backend, allocator
+                        )
+                        add!(dst_full[index], Δ_next)
+                        storage isa HostEnvStorage &&
+                            _set_slot_block!(storage, GL, site + 1, index, dst_full[index])
+                    catch
+                        is_dev && _free_temp_gpu_tensor!(Δ_next)
+                        rethrow()
+                    end
+                    is_dev && _free_temp_gpu_tensor!(Δ)
+                    Δ = Δ_next
+                else
+                    # Final active site: accumulate directly into destination with no extra buffer.
                     transfer_left!(
-                        Δ_next, Δ, O, above.AL[site], below.AL[site], c, Zero();
+                        dst_full[index], Δ, O, above.AL[site], below.AL[site], c, One();
                         backend, allocator
                     )
-                    add!(dst_full[index], Δ_next)
                     storage isa HostEnvStorage &&
                         _set_slot_block!(storage, GL, site + 1, index, dst_full[index])
-                catch
-                    is_dev && _free_temp_gpu_tensor!(Δ_next)
-                    rethrow()
+                    break
                 end
-                is_dev && _free_temp_gpu_tensor!(Δ)
-                Δ = Δ_next
-            else
-                # Final active site: accumulate directly into destination with no extra buffer.
-                transfer_left!(
-                    dst_full[index], Δ, O, above.AL[site], below.AL[site], c, One();
-                    backend, allocator
-                )
-                storage isa HostEnvStorage &&
-                    _set_slot_block!(storage, GL, site + 1, index, dst_full[index])
-                break
             end
+        finally
+            is_dev && _free_temp_gpu_tensor!(Δ)
         end
-    finally
-        is_dev && _free_temp_gpu_tensor!(Δ)
     end
     return GL
 end
@@ -585,43 +595,45 @@ function _right_cyclethrough_delta!(
     backend = backend isa DefaultBackend ? _with_cached_cutensor(backend, above.AR[1]) : backend
     K = CartesianIndex(index, 1, 1, index)
     haskey(H[L], K) || return GR
-    srcL = getslot(storage, GR, L, above)
-    Δ = copy(srcL[index])
-    try
-        for site in L:-1:2
-            W = H[site]
-            haskey(W, K) || break
-            O, c = _jordan_entry(W, K)
-            dst_full = getslot(storage, GR, site - 1, above)
-            if site > 2 && haskey(H[site - 1], K)
-                Δ_next = similar(dst_full[index])
-                try
+    _with_host_env_solve_scope(storage) do
+        srcL = getslot(storage, GR, L, above)
+        Δ = copy(srcL[index])
+        try
+            for site in L:-1:2
+                W = H[site]
+                haskey(W, K) || break
+                O, c = _jordan_entry(W, K)
+                dst_full = getslot(storage, GR, site - 1, above)
+                if site > 2 && haskey(H[site - 1], K)
+                    Δ_next = similar(dst_full[index])
+                    try
+                        transfer_right!(
+                            Δ_next, Δ, O, above.AR[site], below.AR[site], c, Zero();
+                            backend, allocator
+                        )
+                        add!(dst_full[index], Δ_next)
+                        storage isa HostEnvStorage &&
+                            _set_slot_block!(storage, GR, site - 1, index, dst_full[index])
+                    catch
+                        is_dev && _free_temp_gpu_tensor!(Δ_next)
+                        rethrow()
+                    end
+                    is_dev && _free_temp_gpu_tensor!(Δ)
+                    Δ = Δ_next
+                else
+                    # Final active site: accumulate directly into destination with no extra buffer.
                     transfer_right!(
-                        Δ_next, Δ, O, above.AR[site], below.AR[site], c, Zero();
+                        dst_full[index], Δ, O, above.AR[site], below.AR[site], c, One();
                         backend, allocator
                     )
-                    add!(dst_full[index], Δ_next)
                     storage isa HostEnvStorage &&
                         _set_slot_block!(storage, GR, site - 1, index, dst_full[index])
-                catch
-                    is_dev && _free_temp_gpu_tensor!(Δ_next)
-                    rethrow()
+                    break
                 end
-                is_dev && _free_temp_gpu_tensor!(Δ)
-                Δ = Δ_next
-            else
-                # Final active site: accumulate directly into destination with no extra buffer.
-                transfer_right!(
-                    dst_full[index], Δ, O, above.AR[site], below.AR[site], c, One();
-                    backend, allocator
-                )
-                storage isa HostEnvStorage &&
-                    _set_slot_block!(storage, GR, site - 1, index, dst_full[index])
-                break
             end
+        finally
+            is_dev && _free_temp_gpu_tensor!(Δ)
         end
-    finally
-        is_dev && _free_temp_gpu_tensor!(Δ)
     end
     return GR
 end
@@ -648,63 +660,65 @@ function compute_leftenvs!(
     # fill_data!(leftutil, one)
     # @plansor backend = backend allocator = allocator GL[1][1][-1 -2; -3] = ρ_left[-1; -3] * leftutil[-2]
 
-    try
-        (L > 1) && left_cyclethrough!(1, GLs, below, operator, above; backend, allocator, storage = envs.storage)
-        is_dev = _is_device_storage(TensorKit.storagetype(below)) ||
-            _is_device_storage(TensorKit.storagetype(above))
+    _with_host_env_solve_scope(envs.storage) do
+        try
+            (L > 1) && left_cyclethrough!(1, GLs, below, operator, above; backend, allocator, storage = envs.storage)
+            is_dev = _is_device_storage(TensorKit.storagetype(below)) ||
+                _is_device_storage(TensorKit.storagetype(above))
 
-        for i in 2:vsize
-            GL1_init = getslot(envs.storage, GLs, 1, below)
-            is_id = isidentitylevel(operator, i)
-            level_allocator = (is_id && allocator isa BufferAllocator && is_dev) ?
-                DefaultAllocator() : allocator
-            with_scratch_copy(GL1_init[i], level_allocator) do prev
-                zerovector!(GL1_init[i])
-                envs.storage isa HostEnvStorage && _zero_slot_block!(envs.storage, GLs, 1, i, GL1_init)
-                left_cyclethrough!(i, GLs, below, operator, above; backend, allocator = level_allocator, storage = envs.storage)
-                GL1 = getslot(envs.storage, GLs, 1, below)
+            for i in 2:vsize
+                GL1_init = getslot(envs.storage, GLs, 1, below)
+                is_id = isidentitylevel(operator, i)
+                level_allocator = (is_id && allocator isa BufferAllocator && is_dev) ?
+                    DefaultAllocator() : allocator
+                with_scratch_copy(GL1_init[i], level_allocator) do prev
+                    zerovector!(GL1_init[i])
+                    envs.storage isa HostEnvStorage && _zero_slot_block!(envs.storage, GLs, 1, i, GL1_init)
+                    left_cyclethrough!(i, GLs, below, operator, above; backend, allocator = level_allocator, storage = envs.storage)
+                    GL1 = getslot(envs.storage, GLs, 1, below)
 
-                if is_id # identity matrices; do the hacky renormalization
-                    T = regularize(TransferMatrix(above.AL, below.AL; backend, allocator = level_allocator), ρ_left, ρ_right)
-                    convhist = _solve_env_level!(
-                        envs.storage, GLs, 1, i, GL1, flip(T), prev, alg, 1, -1, level_allocator, is_dev
-                    )
-                    convhist.converged == 0 &&
-                        @warn "GL$i failed to converge: normres = $(convhist.normres)"
-
-                    (L > 1) && _left_cyclethrough_delta!(
-                        i, GLs, below, operator, above;
-                        backend, allocator = level_allocator, storage = envs.storage, is_dev
-                    )
-
-                    # go through the unitcell, again subtracting fixpoints
-                    for site in 1:L
-                        GL_s = getslot(envs.storage, GLs, site, above)
-                        @plansor backend = backend allocator = level_allocator GL_s[i][-1 -2; -3] -= GL_s[i][1 -2; 2] *
-                            r_LL(above, site - 1)[2; 1] * l_LL(above, site)[-1; -3]
-                        envs.storage isa HostEnvStorage && _set_slot_block!(envs.storage, GLs, site, i, GL_s[i])
-                    end
-
-                else
-                    if !isemptylevel(operator, i)
-                        diag, λ = _diagonal_entries(operator, i)
-                        T = TransferMatrix(above.AL, diag, below.AL; backend, allocator = level_allocator)
+                    if is_id # identity matrices; do the hacky renormalization
+                        T = regularize(TransferMatrix(above.AL, below.AL; backend, allocator = level_allocator), ρ_left, ρ_right)
                         convhist = _solve_env_level!(
-                            envs.storage, GLs, 1, i, GL1, flip(T), prev, alg, 1, -λ, level_allocator, is_dev
+                            envs.storage, GLs, 1, i, GL1, flip(T), prev, alg, 1, -1, level_allocator, is_dev
                         )
                         convhist.converged == 0 &&
                             @warn "GL$i failed to converge: normres = $(convhist.normres)"
+
+                        (L > 1) && _left_cyclethrough_delta!(
+                            i, GLs, below, operator, above;
+                            backend, allocator = level_allocator, storage = envs.storage, is_dev
+                        )
+
+                        # go through the unitcell, again subtracting fixpoints
+                        for site in 1:L
+                            GL_s = getslot(envs.storage, GLs, site, above)
+                            @plansor backend = backend allocator = level_allocator GL_s[i][-1 -2; -3] -= GL_s[i][1 -2; 2] *
+                                r_LL(above, site - 1)[2; 1] * l_LL(above, site)[-1; -3]
+                            envs.storage isa HostEnvStorage && _set_slot_block!(envs.storage, GLs, site, i, GL_s[i])
+                        end
+
+                    else
+                        if !isemptylevel(operator, i)
+                            diag, λ = _diagonal_entries(operator, i)
+                            T = TransferMatrix(above.AL, diag, below.AL; backend, allocator = level_allocator)
+                            convhist = _solve_env_level!(
+                                envs.storage, GLs, 1, i, GL1, flip(T), prev, alg, 1, -λ, level_allocator, is_dev
+                            )
+                            convhist.converged == 0 &&
+                                @warn "GL$i failed to converge: normres = $(convhist.normres)"
+                        end
+                        (L > 1) && _left_cyclethrough_delta!(
+                            i, GLs, below, operator, above;
+                            backend, allocator = level_allocator, storage = envs.storage, is_dev
+                        )
                     end
-                    (L > 1) && _left_cyclethrough_delta!(
-                        i, GLs, below, operator, above;
-                        backend, allocator = level_allocator, storage = envs.storage, is_dev
-                    )
                 end
             end
+        finally
+            envs.storage isa HostEnvStorage &&
+                _clear_host_env_dev_caches!(tensor_slots(GLs))
         end
-    finally
-        envs.storage isa HostEnvStorage &&
-            _clear_host_env_dev_caches!(tensor_slots(GLs))
     end
 
     return GLs
@@ -720,30 +734,32 @@ function left_cyclethrough!(
     # accumulated in place into the existing destination block, visiting only the nonzero
     # MPO entries and without materializing identities or slices of the environments
     backend = backend isa DefaultBackend ? _with_cached_cutensor(backend, above.AL[1]) : backend
-    for site in eachindex(GL)
-        W = H[site]
-        src = getslot(storage, GL, site, above)
-        # for a single-site unit cell the destination is one of the sources
-        dst_full = length(GL) == 1 ? src : getslot(storage, GL, site + 1, above)
-        dst = length(GL) == 1 ? similar(src[index]) : dst_full[index]
-        written = false
-        for j in 1:index
-            K = CartesianIndex(j, 1, 1, index)
-            haskey(W, K) || continue
-            O, c = _jordan_entry(W, K)
-            transfer_left!(
-                dst, src[j], O, above.AL[site], below.AL[site], c, written ? One() : Zero();
-                backend, allocator
-            )
-            written = true
-        end
-        written || zerovector!(dst)
-        if length(GL) == 1
-            copy!(src[index], dst)
-            _free_temp_gpu_tensor!(dst)
-            storage isa HostEnvStorage && _set_slot_block!(storage, GL, site + 1, index, src[index])
-        elseif storage isa HostEnvStorage
-            _set_slot_block!(storage, GL, site + 1, index, dst_full[index])
+    _with_host_env_solve_scope(storage) do
+        for site in eachindex(GL)
+            W = H[site]
+            src = getslot(storage, GL, site, above)
+            # for a single-site unit cell the destination is one of the sources
+            dst_full = length(GL) == 1 ? src : getslot(storage, GL, site + 1, above)
+            dst = length(GL) == 1 ? similar(src[index]) : dst_full[index]
+            written = false
+            for j in 1:index
+                K = CartesianIndex(j, 1, 1, index)
+                haskey(W, K) || continue
+                O, c = _jordan_entry(W, K)
+                transfer_left!(
+                    dst, src[j], O, above.AL[site], below.AL[site], c, written ? One() : Zero();
+                    backend, allocator
+                )
+                written = true
+            end
+            written || zerovector!(dst)
+            if length(GL) == 1
+                copy!(src[index], dst)
+                _free_temp_gpu_tensor!(dst)
+                storage isa HostEnvStorage && _set_slot_block!(storage, GL, site + 1, index, src[index])
+            elseif storage isa HostEnvStorage
+                _set_slot_block!(storage, GL, site + 1, index, dst_full[index])
+            end
         end
     end
     return GL
@@ -771,65 +787,67 @@ function compute_rightenvs!(
     # fill_data!(rightutil, one)
     # @plansor backend = backend allocator = allocator GR[end][end][-1 -2; -3] = r_RR(state)[-1; -3] * rightutil[-2]
 
-    try
-        (L > 1) && right_cyclethrough!(vsize, GRs, below, operator, above; backend, allocator, storage = envs.storage) # populate other sites
-        is_dev = _is_device_storage(TensorKit.storagetype(below)) ||
-            _is_device_storage(TensorKit.storagetype(above))
+    _with_host_env_solve_scope(envs.storage) do
+        try
+            (L > 1) && right_cyclethrough!(vsize, GRs, below, operator, above; backend, allocator, storage = envs.storage) # populate other sites
+            is_dev = _is_device_storage(TensorKit.storagetype(below)) ||
+                _is_device_storage(TensorKit.storagetype(above))
 
-        for i in (vsize - 1):-1:1
-            GRend_init = getslot(envs.storage, GRs, lastindex(GRs), below)
-            is_id = isidentitylevel(operator, i)
-            level_allocator = (is_id && allocator isa BufferAllocator && is_dev) ?
-                DefaultAllocator() : allocator
-            with_scratch_copy(GRend_init[i], level_allocator) do prev
-                zerovector!(GRend_init[i])
-                envs.storage isa HostEnvStorage &&
-                    _zero_slot_block!(envs.storage, GRs, lastindex(GRs), i, GRend_init)
-                right_cyclethrough!(i, GRs, below, operator, above; backend, allocator = level_allocator, storage = envs.storage)
-                GRend = getslot(envs.storage, GRs, lastindex(GRs), below)
+            for i in (vsize - 1):-1:1
+                GRend_init = getslot(envs.storage, GRs, lastindex(GRs), below)
+                is_id = isidentitylevel(operator, i)
+                level_allocator = (is_id && allocator isa BufferAllocator && is_dev) ?
+                    DefaultAllocator() : allocator
+                with_scratch_copy(GRend_init[i], level_allocator) do prev
+                    zerovector!(GRend_init[i])
+                    envs.storage isa HostEnvStorage &&
+                        _zero_slot_block!(envs.storage, GRs, lastindex(GRs), i, GRend_init)
+                    right_cyclethrough!(i, GRs, below, operator, above; backend, allocator = level_allocator, storage = envs.storage)
+                    GRend = getslot(envs.storage, GRs, lastindex(GRs), below)
 
-                if is_id # identity matrices; do the hacky renormalization
-                    # subtract fixpoints
-                    T = regularize(TransferMatrix(above.AR, below.AR; backend, allocator = level_allocator), ρ_left, ρ_right)
-                    convhist = _solve_env_level!(
-                        envs.storage, GRs, lastindex(GRs), i, GRend, T, prev, alg, 1, -1, level_allocator, is_dev
-                    )
-                    convhist.converged == 0 &&
-                        @warn "GR$i failed to converge: normres = $(convhist.normres)"
-
-                    L > 1 && _right_cyclethrough_delta!(
-                        i, GRs, below, operator, above;
-                        backend, allocator = level_allocator, storage = envs.storage, is_dev
-                    )
-
-                    # go through the unitcell, again subtracting fixpoints
-                    for site in 1:L
-                        GR_s = getslot(envs.storage, GRs, site, above)
-                        @plansor backend = backend allocator = level_allocator GR_s[i][-1 -2; -3] -= GR_s[i][1 -2; 2] *
-                            l_RR(above, site + 1)[2; 1] * r_RR(above, site)[-1; -3]
-                        envs.storage isa HostEnvStorage && _set_slot_block!(envs.storage, GRs, site, i, GR_s[i])
-                    end
-                else
-                    if !isemptylevel(operator, i)
-                        diag, λ = _diagonal_entries(operator, i)
-                        T = TransferMatrix(above.AR, diag, below.AR; backend, allocator = level_allocator)
+                    if is_id # identity matrices; do the hacky renormalization
+                        # subtract fixpoints
+                        T = regularize(TransferMatrix(above.AR, below.AR; backend, allocator = level_allocator), ρ_left, ρ_right)
                         convhist = _solve_env_level!(
-                            envs.storage, GRs, lastindex(GRs), i, GRend, T, prev, alg, 1, -λ, level_allocator, is_dev
+                            envs.storage, GRs, lastindex(GRs), i, GRend, T, prev, alg, 1, -1, level_allocator, is_dev
                         )
                         convhist.converged == 0 &&
                             @warn "GR$i failed to converge: normres = $(convhist.normres)"
-                    end
 
-                    (L > 1) && _right_cyclethrough_delta!(
-                        i, GRs, below, operator, above;
-                        backend, allocator = level_allocator, storage = envs.storage, is_dev
-                    )
+                        L > 1 && _right_cyclethrough_delta!(
+                            i, GRs, below, operator, above;
+                            backend, allocator = level_allocator, storage = envs.storage, is_dev
+                        )
+
+                        # go through the unitcell, again subtracting fixpoints
+                        for site in 1:L
+                            GR_s = getslot(envs.storage, GRs, site, above)
+                            @plansor backend = backend allocator = level_allocator GR_s[i][-1 -2; -3] -= GR_s[i][1 -2; 2] *
+                                l_RR(above, site + 1)[2; 1] * r_RR(above, site)[-1; -3]
+                            envs.storage isa HostEnvStorage && _set_slot_block!(envs.storage, GRs, site, i, GR_s[i])
+                        end
+                    else
+                        if !isemptylevel(operator, i)
+                            diag, λ = _diagonal_entries(operator, i)
+                            T = TransferMatrix(above.AR, diag, below.AR; backend, allocator = level_allocator)
+                            convhist = _solve_env_level!(
+                                envs.storage, GRs, lastindex(GRs), i, GRend, T, prev, alg, 1, -λ, level_allocator, is_dev
+                            )
+                            convhist.converged == 0 &&
+                                @warn "GR$i failed to converge: normres = $(convhist.normres)"
+                        end
+
+                        (L > 1) && _right_cyclethrough_delta!(
+                            i, GRs, below, operator, above;
+                            backend, allocator = level_allocator, storage = envs.storage, is_dev
+                        )
+                    end
                 end
             end
+        finally
+            envs.storage isa HostEnvStorage &&
+                _clear_host_env_dev_caches!(tensor_slots(GRs))
         end
-    finally
-        envs.storage isa HostEnvStorage &&
-            _clear_host_env_dev_caches!(tensor_slots(GRs))
     end
 
     return GRs
@@ -844,29 +862,31 @@ function right_cyclethrough!(
     # GR[site - 1][index] = ∑_{j ≥ index} T(AR, H[site][index, 1, 1, j], AR) * GR[site][j],
     # accumulated in place (see `left_cyclethrough!`)
     backend = backend isa DefaultBackend ? _with_cached_cutensor(backend, above.AR[1]) : backend
-    for site in reverse(eachindex(GR))
-        W = operator[site]
-        src = getslot(storage, GR, site, above)
-        dst_full = length(GR) == 1 ? src : getslot(storage, GR, site - 1, above)
-        dst = length(GR) == 1 ? similar(src[index]) : dst_full[index]
-        written = false
-        for j in index:length(src)
-            K = CartesianIndex(index, 1, 1, j)
-            haskey(W, K) || continue
-            O, c = _jordan_entry(W, K)
-            transfer_right!(
-                dst, src[j], O, above.AR[site], below.AR[site], c, written ? One() : Zero();
-                backend, allocator
-            )
-            written = true
-        end
-        written || zerovector!(dst)
-        if length(GR) == 1
-            copy!(src[index], dst)
-            _free_temp_gpu_tensor!(dst)
-            storage isa HostEnvStorage && _set_slot_block!(storage, GR, site - 1, index, src[index])
-        elseif storage isa HostEnvStorage
-            _set_slot_block!(storage, GR, site - 1, index, dst_full[index])
+    _with_host_env_solve_scope(storage) do
+        for site in reverse(eachindex(GR))
+            W = operator[site]
+            src = getslot(storage, GR, site, above)
+            dst_full = length(GR) == 1 ? src : getslot(storage, GR, site - 1, above)
+            dst = length(GR) == 1 ? similar(src[index]) : dst_full[index]
+            written = false
+            for j in index:length(src)
+                K = CartesianIndex(index, 1, 1, j)
+                haskey(W, K) || continue
+                O, c = _jordan_entry(W, K)
+                transfer_right!(
+                    dst, src[j], O, above.AR[site], below.AR[site], c, written ? One() : Zero();
+                    backend, allocator
+                )
+                written = true
+            end
+            written || zerovector!(dst)
+            if length(GR) == 1
+                copy!(src[index], dst)
+                _free_temp_gpu_tensor!(dst)
+                storage isa HostEnvStorage && _set_slot_block!(storage, GR, site - 1, index, src[index])
+            elseif storage isa HostEnvStorage
+                _set_slot_block!(storage, GR, site - 1, index, dst_full[index])
+            end
         end
     end
     return GR
