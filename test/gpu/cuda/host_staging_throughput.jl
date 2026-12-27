@@ -7,7 +7,7 @@ using TensorKit
 using VectorInterface
 using MPSKit
 using MPSKit: HostEnvStorage, MemoryStorage, DiskStorage, Defaults,
-    compact_environments!, release_environments!
+    compact_environments!, release_environments!, recalculate!
 
 const CuVecF32 = CuVector{Float32, CUDA.DeviceMemory}
 const CuVecCF32 = CuVector{ComplexF32, CUDA.DeviceMemory}
@@ -162,14 +162,20 @@ end
         H_gpu = adapt(CuVecCF32, _make_u1_nn_ham_cpu(rng, L, P, ComplexF32))
         ψ_gpu = adapt(CuVecCF32, InfiniteMPS(randn, ComplexF32, fill(P, L), fill(D, L)))
 
-        # 1. Explicit `release_environments!` clears all registrations immediately
+        # 1. Routine `_clear_host_env_dev_caches!` preserves registrations (E2a), while
+        #    explicit `release_environments!` clears all registrations immediately
         envs1 = environments(ψ_gpu, H_gpu, ψ_gpu; storage = HostEnvStorage(; disk = false))
         for i in 1:L
             MPSKit.leftenv(envs1, i, ψ_gpu)
             MPSKit.rightenv(envs1, i, ψ_gpu)
         end
         CUDA.synchronize()
-        @test ext_cuda._host_env_registered_count() > 0
+        reg_before_clear = ext_cuda._host_env_registered_count()
+        @test reg_before_clear > 0
+        @test ext_cuda._host_env_registered_bytes() > 0
+
+        MPSKit._clear_host_env_dev_caches!(MPSKit.tensor_slots(envs1.GLs, envs1.GRs))
+        @test ext_cuda._host_env_registered_count() == reg_before_clear
         @test ext_cuda._host_env_registered_bytes() > 0
 
         release_environments!(envs1)
@@ -290,7 +296,7 @@ end
                     t_hybrid = Float64(time_ns() - t0) * 1.0e-9
 
                     # 1-thread unregistered baseline
-                    MPSKit._clear_host_env_dev_caches!(MPSKit.tensor_slots(envs.GLs, envs.GRs))
+                    MPSKit._clear_host_env_dev_caches!(MPSKit.tensor_slots(envs.GLs, envs.GRs); unregister_host = true)
                     ext_cuda._HOST_ENV_REGISTER_MODE_OVERRIDE[] = false
                     ext_cuda._HOST_ENV_STAGING_THREADS_OVERRIDE[] = 1
                     t1 = time_ns()

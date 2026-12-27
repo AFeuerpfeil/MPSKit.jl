@@ -393,6 +393,7 @@ function Base.iterate(it::IterativeSolver{<:VUMPS}, state::VUMPSState)
             end
         end
     end
+    _maybe_host_gc_trim!()
 
     # update state
     it.state = VUMPSState(

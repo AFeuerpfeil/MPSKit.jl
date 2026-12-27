@@ -177,7 +177,7 @@ compact_environments!(envs::FiniteEnvironments; kwargs...) =
 
 function release_environments!(envs::FiniteEnvironments)
     slots = tensor_slots(envs.GLs, envs.GRs)
-    _clear_host_env_dev_caches!(slots)
+    _clear_host_env_dev_caches!(slots; unregister_host = true)
     # Drop halves before freeing `GLs`/`GRs` so alias checks against `lsources`/`rsources`
     # never inspect already-freed environment tensors.
     if !isnothing(envs.halves)
@@ -205,6 +205,7 @@ function release_environments!(envs::FiniteEnvironments)
         foreach(_release_allocator!, envs.scratch.halves)
         envs.scratch.halves = nothing
     end
+    _maybe_host_gc_trim!()
     return nothing
 end
 

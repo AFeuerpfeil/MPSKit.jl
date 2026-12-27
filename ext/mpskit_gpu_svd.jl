@@ -184,8 +184,9 @@ function _svd_tier1_hybrid_work!(t::TensorMap{T, S, N₁, N₂, <:CuVector{T}}, 
     h_S = Vector{Trw}(undef, TensorKit.reduceddim(V_full))
     lock(_HOST_LOCK)
     did_h2d = false
+    sc_ref = nothing
     try
-        sc = _get_host_scratch_locked(T)
+        sc = _get_host_scratch_locked(T); sc_ref = sc
         h_in = _ensure_pinned!(sc, :in_buf, total_elems).data
         copyto!(h_in, 1, t.data, 1, total_elems)
         _run_sectors!(descs, total_elems) do i
@@ -214,7 +215,12 @@ function _svd_tier1_hybrid_work!(t::TensorMap{T, S, N₁, N₂, <:CuVector{T}}, 
         ns > 0 && copyto!(out_S.data, 1, h_S_out, 1, ns)
         return out_U, out_S, out_Vh, ϵ
     finally
-        try; did_h2d && CUDA.synchronize(CUDA.stream()); finally; unlock(_HOST_LOCK); end
+        try
+            did_h2d && CUDA.synchronize(CUDA.stream())
+            sc_ref !== nothing && _trim_host_scratch_idle_locked!(sc_ref)
+        finally
+            unlock(_HOST_LOCK)
+        end
     end
 end
 

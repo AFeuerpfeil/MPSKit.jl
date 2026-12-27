@@ -64,24 +64,94 @@ function _run_sectors!(f::F, descs::Vector{_BlockDesc}, total_elems::Int) where 
     return nothing
 end
 
+const _HOST_SCRATCH_IDLE_CAP_BYTES = 16 * 1024 * 1024
+const _HOST_SCRATCH_SHRINK_MIN_BYTES = 4 * 1024 * 1024
+const _HOST_SCRATCH_SHRINK_RATIO = 4
+const _HOST_SCRATCH_SHRINK_STREAK = 4
+const _HOST_WORK_IDLE_CAP_BYTES = 4 * 1024 * 1024
+
 mutable struct _HostScratch{T}
     ctx::CUDA.CuContext
     in_buf::Union{Nothing, _PinnedHostBuf{T}}
     out1_buf::Union{Nothing, _PinnedHostBuf{T}}
     out2_buf::Union{Nothing, _PinnedHostBuf{T}}
     work_a::Vector{T}; work_q::Vector{T}; work_r::Vector{T}; tau::Vector{T}
+    in_over::Int; out1_over::Int; out2_over::Int
+    in_recent_max::Int; out1_recent_max::Int; out2_recent_max::Int
 end
 
 const _HOST_LOCK = ReentrantLock()
 const _HOST_SCRATCH = Dict{Tuple{UInt, DataType}, Any}()
 
+@inline function _host_scratch_meta_fields(slot::Symbol)
+    if slot === :in_buf
+        return (:in_over, :in_recent_max)
+    elseif slot === :out1_buf
+        return (:out1_over, :out1_recent_max)
+    else
+        return (:out2_over, :out2_recent_max)
+    end
+end
+
 function _ensure_pinned!(sc::_HostScratch{T}, slot::Symbol, n::Int) where {T}
     need = max(n, 1)
+    over_f, rmax_f = _host_scratch_meta_fields(slot)
     buf = getfield(sc, slot)::Union{Nothing, _PinnedHostBuf{T}}
-    buf !== nothing && !buf.freed && length(buf.data) >= need && return buf
+    if buf !== nothing && !buf.freed && length(buf.data) >= need
+        cap = length(buf.data)
+        if cap * sizeof(T) > _HOST_SCRATCH_SHRINK_MIN_BYTES && cap > _HOST_SCRATCH_SHRINK_RATIO * need
+            streak = (getfield(sc, over_f)::Int) + 1
+            rmax = max(getfield(sc, rmax_f)::Int, need)
+            if streak >= _HOST_SCRATCH_SHRINK_STREAK
+                setfield!(sc, slot, nothing)
+                setfield!(sc, over_f, 0)
+                setfield!(sc, rmax_f, 0)
+                _free_pinned_buf!(buf)
+                nb = _alloc_pinned_buf(T, max(rmax, need))
+                setfield!(sc, slot, nb)
+                return nb
+            else
+                setfield!(sc, over_f, streak)
+                setfield!(sc, rmax_f, rmax)
+                return buf
+            end
+        end
+        setfield!(sc, over_f, 0)
+        setfield!(sc, rmax_f, 0)
+        return buf
+    end
+    setfield!(sc, over_f, 0)
+    setfield!(sc, rmax_f, 0)
     buf !== nothing && (setfield!(sc, slot, nothing); _free_pinned_buf!(buf))
     nb = _alloc_pinned_buf(T, need); setfield!(sc, slot, nb)
     return nb
+end
+
+# Shrink oversized transient pinned/host scratch once DMA has synchronized and the scratch is idle.
+function _trim_host_scratch_idle_locked!(sc::_HostScratch{T})::Nothing where {T}
+    for slot in (:in_buf, :out1_buf, :out2_buf)
+        b = getfield(sc, slot)::Union{Nothing, _PinnedHostBuf{T}}
+        if b !== nothing && !b.freed && length(b.data) * sizeof(T) > _HOST_SCRATCH_IDLE_CAP_BYTES
+            over_f, rmax_f = _host_scratch_meta_fields(slot)
+            setfield!(sc, slot, nothing)
+            setfield!(sc, over_f, 0)
+            setfield!(sc, rmax_f, 0)
+            _free_pinned_buf!(b)
+        end
+    end
+    if length(sc.work_a) * sizeof(T) > _HOST_WORK_IDLE_CAP_BYTES
+        sc.work_a = T[]
+    end
+    if length(sc.work_q) * sizeof(T) > _HOST_WORK_IDLE_CAP_BYTES
+        sc.work_q = T[]
+    end
+    if length(sc.work_r) * sizeof(T) > _HOST_WORK_IDLE_CAP_BYTES
+        sc.work_r = T[]
+    end
+    if length(sc.tau) * sizeof(T) > _HOST_WORK_IDLE_CAP_BYTES
+        sc.tau = T[]
+    end
+    return nothing
 end
 
 function _get_host_scratch_locked(::Type{T})::_HostScratch{T} where {T}
@@ -89,7 +159,7 @@ function _get_host_scratch_locked(::Type{T})::_HostScratch{T} where {T}
     filter!(kv -> _cuda_ctx_isvalid(kv.second.ctx), _HOST_SCRATCH)
     hit = get(_HOST_SCRATCH, key, nothing)
     hit !== nothing && return hit::_HostScratch{T}
-    return (_HOST_SCRATCH[key] = _HostScratch{T}(ctx, nothing, nothing, nothing, T[], T[], T[], T[]))
+    return (_HOST_SCRATCH[key] = _HostScratch{T}(ctx, nothing, nothing, nothing, T[], T[], T[], T[], 0, 0, 0, 0, 0, 0))
 end
 
 function _reclaim_host_scratch!()::Nothing
@@ -429,8 +499,9 @@ function _cpu_hybrid_orth_work!(t::TensorMap{T, S, N₁, N₂, <:CuVector{T}}, o
     nb = length(descs)
     lock(_HOST_LOCK)
     did_h2d = false
+    sc_ref = nothing
     try
-        sc = _get_host_scratch_locked(T); n1, n2 = length(out1.data), length(out2.data)
+        sc = _get_host_scratch_locked(T); sc_ref = sc; n1, n2 = length(out1.data), length(out2.data)
         h_in = _ensure_pinned!(sc, :in_buf, total_elems).data
         h_o1 = _ensure_pinned!(sc, :out1_buf, n1).data
         h_o2 = _ensure_pinned!(sc, :out2_buf, n2).data
@@ -454,7 +525,12 @@ function _cpu_hybrid_orth_work!(t::TensorMap{T, S, N₁, N₂, <:CuVector{T}}, o
             did_h2d = true; n1 > 0 && copyto!(out1.data, 1, h_o1, 1, n1); n2 > 0 && copyto!(out2.data, 1, h_o2, 1, n2)
         end
     finally
-        try; did_h2d && CUDA.synchronize(CUDA.stream()); finally; unlock(_HOST_LOCK); end
+        try
+            did_h2d && CUDA.synchronize(CUDA.stream())
+            sc_ref !== nothing && _trim_host_scratch_idle_locked!(sc_ref)
+        finally
+            unlock(_HOST_LOCK)
+        end
     end
     return out1, out2
 end
@@ -500,10 +576,11 @@ function _cpu_hybrid_orth_subset!(t::TensorMap{T, S, N₁, N₂, <:CuVector{T}},
     d_pout = CUDA.CuVector{T}(undef, max(sum_out, 1))
     lock(_HOST_LOCK)
     did_h2d = false
+    sc_ref = nothing
     try
         max_in > 0 && @cuda threads = 256 blocks = (cld(max_in, 256), nb_s) _pack_blocks_kernel!(
             d_pin, t.data, view(d_meta, 1:nb_s), view(d_meta, nb_s + 1:2nb_s), view(d_meta, 2nb_s + 1:3nb_s))
-        sc = _get_host_scratch_locked(T)
+        sc = _get_host_scratch_locked(T); sc_ref = sc
         h_in, h_out = _ensure_pinned!(sc, :in_buf, small_elems).data, _ensure_pinned!(sc, :out1_buf, sum_out).data
         small_elems > 0 && copyto!(h_in, 1, d_pin, 1, small_elems)
         _run_sectors!(sub_descs, small_elems) do k
@@ -516,7 +593,10 @@ function _cpu_hybrid_orth_subset!(t::TensorMap{T, S, N₁, N₂, <:CuVector{T}},
                 view(d_meta, 5nb_s + 1:6nb_s), view(d_meta, 6nb_s + 1:7nb_s), view(d_meta, 7nb_s + 1:8nb_s), view(d_meta, 8nb_s + 1:9nb_s))
         end
     finally
-        try; did_h2d && CUDA.synchronize(CUDA.stream()); finally
+        try
+            did_h2d && CUDA.synchronize(CUDA.stream())
+            sc_ref !== nothing && _trim_host_scratch_idle_locked!(sc_ref)
+        finally
             unlock(_HOST_LOCK); CUDA.unsafe_free!(d_pout); CUDA.unsafe_free!(d_pin); CUDA.unsafe_free!(d_meta)
         end
     end

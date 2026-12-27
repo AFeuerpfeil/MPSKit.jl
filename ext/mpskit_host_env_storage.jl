@@ -234,6 +234,45 @@ function _unregister_all_host_ranges!()::Int
     return length(evicted)
 end
 
+function _unregister_host_vector!(d::Vector{T})::Nothing where {T}
+    isempty(_HOST_ENV_REG_MAP) && return nothing
+    ptr = GC.@preserve d UInt(pointer(d))
+    evicted = nothing
+    @lock _HOST_ENV_REG_LOCK begin
+        for (k, reg) in collect(_HOST_ENV_REG_MAP)
+            if k[2] == ptr && reg.data_ref.value === d
+                delete!(_HOST_ENV_REG_MAP, k)
+                Threads.atomic_sub!(_HOST_ENV_REG_TOTAL_BYTES, Int64(reg.nbytes))
+                box = get(_HOST_ENV_REG_FINALIZED, d, nothing)
+                if box !== nothing && box.reg === reg
+                    box.reg = nothing
+                end
+                evicted === nothing && (evicted = _RegisteredHostRange[])
+                push!(evicted, reg)
+            end
+        end
+    end
+    if evicted !== nothing
+        for reg in evicted
+            _unregister_host_range!(reg)
+        end
+    end
+    return nothing
+end
+_unregister_host_vector!(::Any)::Nothing = nothing
+
+function _unregister_host_tensor!(t::TensorMap)::Nothing
+    _unregister_host_vector!(t.data)
+    return nothing
+end
+function _unregister_host_tensor!(t::BlockTensorMap)::Nothing
+    for b in parent(t)
+        _unregister_host_tensor!(b)
+    end
+    return nothing
+end
+_unregister_host_tensor!(::Any)::Nothing = nothing
+
 function _try_register_host_vector!(
         d::Vector{T}, owner_id::UInt, ctx::CUDA.CuContext, ctx_id::UInt,
         protected_ptrs::Union{Nothing, Set{UInt}} = nothing,
@@ -837,11 +876,18 @@ end
 # Unlink the tensors and staging buffers of `c`, and free them unless `free = false`, which leaves
 # them to the garbage collector (for contexts that could not be synchronized). Also drop any
 # `_HOST_ENV_LRU` entries owned by `c.owner_ref.value` (outside `c.lock`).
-function _clear_dev_slot_cache!(c::_DevSlotCache; free::Bool = true, sync_pf::Bool = false)::Nothing
+# Host `cuMemHostRegister` ranges are kept across routine device-cache clears so D2H/H2D stays on
+# the direct DMA path across VUMPS/env steps; pass `unregister_host = true` only on environment
+# release, explicit cache reclaim, or compaction.
+function _clear_dev_slot_cache!(
+        c::_DevSlotCache; free::Bool = true, sync_pf::Bool = false, unregister_host::Bool = false
+    )::Nothing
     owner = c.owner_ref.value
     if owner !== nothing
         MPSKit._host_env_lru_drop_owner!(owner)
-        _unregister_host_ranges_for_owner!(objectid(owner))
+        unregister_host && _unregister_host_ranges_for_owner!(objectid(owner))
+    elseif !isempty(_HOST_ENV_REG_RETIRED)
+        _drain_retired_host_registrations!()
     end
     v1, v2, pv, pp, sp, do_free = @lock c.lock begin
         synced = free
@@ -1745,6 +1791,7 @@ function _write_through_host!(
             _copy_dev_to_host_sync_locked!(cache, y_host, x_dev, slots, k)
         end
     else
+        _unregister_host_tensor!(y_host)
         h_new = MPSKit._to_host_tensor(backing, x_dev)
         @inbounds slots[i] = h_new
         MPSKit._host_env_after_write!(MPSKit._slot_container_key(slots), k, h_new)
@@ -1774,6 +1821,7 @@ function _write_through_host_block!(
         copy!(h_blk, MPSKit._to_host_tensor(MPSKit.MemoryStorage(), x_block))
         MPSKit._host_env_after_write!(MPSKit._slot_container_key(slots), k, h_full)
     else
+        _unregister_host_tensor!(h_blk)
         h_full[block_idx] = MPSKit._to_host_tensor(backing, x_block)
         MPSKit._host_env_after_write!(MPSKit._slot_container_key(slots), k, h_full)
     end
@@ -2373,9 +2421,10 @@ function MPSKit._zero_dev_slot!(
     return committed::DT
 end
 
-function _clear_host_env_dev_caches_ext!(slots)::Nothing
+function _clear_host_env_dev_caches_ext!(slots; unregister_host::Bool = false)::Nothing
     CUDA.functional() && _is_host_env_capturing() && return nothing
-    if isempty(_HOST_ENV_DEV_CACHES) && isempty(_HOST_ENV_REG_MAP) && isempty(_HOST_ENV_REG_RETIRED)
+    if isempty(_HOST_ENV_DEV_CACHES) &&
+            (!unregister_host || (isempty(_HOST_ENV_REG_MAP) && isempty(_HOST_ENV_REG_RETIRED)))
         return nothing
     end
     ids = Set{UInt}()
@@ -2407,11 +2456,13 @@ function _clear_host_env_dev_caches_ext!(slots)::Nothing
         # pending kernel or async DMA still uses them; caches on contexts that did not sync are only
         # unlinked, and their buffers left to the garbage collector.
         for c in evicted
-            _clear_dev_slot_cache!(c; free = any(==(c.ctx), synced))
+            _clear_dev_slot_cache!(c; free = any(==(c.ctx), synced), unregister_host)
         end
     end
-    for oid in ids
-        _unregister_host_ranges_for_owner!(oid)
+    if unregister_host
+        for oid in ids
+            _unregister_host_ranges_for_owner!(oid)
+        end
     end
     return nothing
 end
@@ -2660,7 +2711,7 @@ function _reclaim_host_env_dev_caches!()::Nothing
         (cs_ok && ctx_ok) && push!(synced, ctx)
     end
     for c in evicted
-        _clear_dev_slot_cache!(c; free = any(==(c.ctx), synced))
+        _clear_dev_slot_cache!(c; free = any(==(c.ctx), synced), unregister_host = true)
     end
     _unregister_all_host_ranges!()
     return nothing

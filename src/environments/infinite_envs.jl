@@ -63,13 +63,14 @@ end
 
 function release_environments!(envs::InfiniteEnvironments)
     slots = tensor_slots(envs.GLs, envs.GRs)
-    _clear_host_env_dev_caches!(slots)
+    _clear_host_env_dev_caches!(slots; unregister_host = true)
     _free_env_slot_data!(envs.GLs, envs.GRs)
     _reset_disk_storage!(envs.storage)
     if !isnothing(envs.scratch.halves)
         foreach(_release_allocator!, envs.scratch.halves)
         envs.scratch.halves = nothing
     end
+    _maybe_host_gc_trim!()
     return nothing
 end
 

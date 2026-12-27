@@ -326,6 +326,7 @@ function _finish_changebonds_envs(
                 environments(newψ, H, newψ; backend, storage)
         end
         _maybe_auto_reclaim!(newψ)
+        _maybe_host_gc_trim!()
         return out_envs
     end
 end

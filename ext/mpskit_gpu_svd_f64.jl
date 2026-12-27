@@ -22,6 +22,12 @@ const _SVD_F64_POOL_MAX_TOTAL = 8
 const _SVD_F64_LOCK = ReentrantLock()
 const _SVD_F64_POOL = Dict{Tuple{UInt, UInt64, DataType}, Vector{Any}}()
 
+const _SVD_F64_PACK_IDLE_CAP_BYTES = 8 * 1024 * 1024
+const _SVD_F64_PACK_SHRINK_MIN_BYTES = 1 * 1024 * 1024
+const _SVD_F64_PACK_SHRINK_RATIO = 4
+const _SVD_F64_PACK_SHRINK_STREAK = 4
+const _SVD_F64_HOST_VEC_IDLE_CAP_BYTES = 1 * 1024 * 1024
+
 mutable struct _SvdF64Scratch{M}
     const ctx::CUDA.CuContext
     const ctx_id::UInt
@@ -31,9 +37,11 @@ mutable struct _SvdF64Scratch{M}
     const empty_i32::CuVector{Int32, M}
     h_pack::Union{Nothing, _PinnedHostBuf{UInt8}}
     h_qr_info::_PinnedHostBuf{Cint}
-    const h_sinv::Vector{Float64}
-    const h_cols::Vector{Int32}
-    const h_invp::Vector{Int32}
+    h_sinv::Vector{Float64}
+    h_cols::Vector{Int32}
+    h_invp::Vector{Int32}
+    h_pack_over::Int
+    h_pack_recent_max::Int
 end
 
 @inline _aligned_svd_bytes(nbytes::Int)::Int = (nbytes + 255) & ~255
@@ -49,7 +57,29 @@ end
 function _ensure_svd_f64_pack!(sc::_SvdF64Scratch, nbytes::Int)::_PinnedHostBuf{UInt8}
     need = max(nbytes, 1)
     buf = sc.h_pack
-    buf !== nothing && !buf.freed && length(buf.data) >= need && return buf
+    if buf !== nothing && !buf.freed && length(buf.data) >= need
+        cap = length(buf.data)
+        if !_is_gemm_capturing() && cap > _SVD_F64_PACK_SHRINK_MIN_BYTES && cap > _SVD_F64_PACK_SHRINK_RATIO * need
+            sc.h_pack_over += 1
+            sc.h_pack_recent_max = max(sc.h_pack_recent_max, need)
+            if sc.h_pack_over >= _SVD_F64_PACK_SHRINK_STREAK && _sync_context!(sc.ctx)
+                target = max(sc.h_pack_recent_max, need)
+                sc.h_pack = nothing
+                sc.h_pack_over = 0
+                sc.h_pack_recent_max = 0
+                _free_pinned_buf!(buf)
+                nb = _alloc_pinned_buf(UInt8, target)
+                sc.h_pack = nb
+                return nb
+            end
+            return buf
+        end
+        sc.h_pack_over = 0
+        sc.h_pack_recent_max = 0
+        return buf
+    end
+    sc.h_pack_over = 0
+    sc.h_pack_recent_max = 0
     if buf !== nothing
         sc.h_pack = nothing
         if !_is_gemm_capturing() && _sync_context!(sc.ctx)
@@ -59,6 +89,28 @@ function _ensure_svd_f64_pack!(sc::_SvdF64Scratch, nbytes::Int)::_PinnedHostBuf{
     nb = _alloc_pinned_buf(UInt8, need)
     sc.h_pack = nb
     return nb
+end
+
+function _trim_svd_f64_host_idle!(sc::_SvdF64Scratch)::Nothing
+    buf = sc.h_pack
+    if buf !== nothing && !buf.freed && length(buf.data) > _SVD_F64_PACK_IDLE_CAP_BYTES
+        if _sync_context!(sc.ctx)
+            sc.h_pack = nothing
+            sc.h_pack_over = 0
+            sc.h_pack_recent_max = 0
+            _free_pinned_buf!(buf)
+        end
+    end
+    if length(sc.h_sinv) * sizeof(Float64) > _SVD_F64_HOST_VEC_IDLE_CAP_BYTES
+        sc.h_sinv = Float64[]
+    end
+    if length(sc.h_cols) * sizeof(Int32) > _SVD_F64_HOST_VEC_IDLE_CAP_BYTES
+        sc.h_cols = Int32[]
+    end
+    if length(sc.h_invp) * sizeof(Int32) > _SVD_F64_HOST_VEC_IDLE_CAP_BYTES
+        sc.h_invp = Int32[]
+    end
+    return nothing
 end
 
 function _free_svd_f64_scratch!(sc::_SvdF64Scratch; sync::Bool = false)::Nothing
@@ -119,6 +171,8 @@ function _checkout_svd_f64_scratch(::Type{M})::_SvdF64Scratch{M} where {M}
         Float64[],
         Int32[],
         Int32[],
+        0,
+        0,
     )
 end
 
@@ -131,6 +185,7 @@ function _checkin_svd_f64_scratch!(sc::_SvdF64Scratch{M})::Nothing where {M}
         _free_svd_f64_scratch!(sc; sync = !capturing)
         return nothing
     end
+    capturing || _trim_svd_f64_host_idle!(sc)
     key = (sc.ctx_id, sc.stream_id, M)
     evicted = Any[]
     stored = @lock _SVD_F64_LOCK begin

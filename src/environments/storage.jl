@@ -1683,9 +1683,9 @@ file system are rethrown, as is a full file system when there is no buffer yet.
 """
 # Device staging cache hooks for `HostEnvStorage` (delegated via `Base.get_extension` to avoid
 # method overwrites in `MPSKitCUDAExt`, matching `reclaim_gpu_caches!`).
-function _clear_host_env_dev_caches!(slots)::Nothing
+function _clear_host_env_dev_caches!(slots; unregister_host::Bool = false)::Nothing
     ext = Base.get_extension(@__MODULE__, :MPSKitCUDAExt)
-    isnothing(ext) || ext._clear_host_env_dev_caches_ext!(slots)
+    isnothing(ext) || ext._clear_host_env_dev_caches_ext!(slots; unregister_host)
     return nothing
 end
 function _invalidate_host_env_dev_slot!(slots, i)::Nothing
@@ -1781,7 +1781,10 @@ function _update_qp_right_dev_slot!(
     throw(ArgumentError("HostEnvStorage device staging is not implemented for $(typeof(GBR))"))
 end
 
-compact!(::MemoryStorage, slots; kwargs...) = false
+function compact!(::MemoryStorage, slots; release_retired::Bool = false, kwargs...)
+    release_retired && _maybe_host_gc_trim!()
+    return false
+end
 function compact!(storage::HostEnvStorage, slots; kwargs...)
     slots_vec = collect(slots)
     _clear_host_env_dev_caches!(slots_vec)
@@ -1798,7 +1801,10 @@ function compact!(storage::HostEnvStorage, slots; kwargs...)
             end
         end
     end
-    return compact!(storage.backing, slots_vec; kwargs...)
+    compacted = compact!(storage.backing, slots_vec; kwargs...)
+    # Only unregister host DMA ranges if compaction actually relocated slot buffers.
+    compacted && _clear_host_env_dev_caches!(slots_vec; unregister_host = true)
+    return compacted
 end
 
 # Relocate a single compactable block `b` into `newbuffer`, deduplicating shared data vectors
@@ -1880,7 +1886,10 @@ function compact!(
         release_scratch_space!(r, storage.dir)
         compact_step!(storage, slots, force, false)::Bool
     end
-    release_retired && release_retired!(storage)
+    if release_retired
+        release_retired!(storage)
+        _maybe_host_gc_trim!()
+    end
     return compacted
 end
 

@@ -86,6 +86,19 @@ function _host_malloc_trim!()::Bool
     end
 end
 
+# Cheap minor GC followed by glibc `malloc_trim(0)` on Linux to return freed host heap arenas
+# back to the OS at major release/iteration boundaries (E2). No-op on non-Linux or when
+# `MPSKIT_HOST_MALLOC_TRIM=off`.
+@inline function _maybe_host_gc_trim!()::Bool
+    @static if Sys.islinux()
+        _host_malloc_trim_enabled() || return false
+        GC.gc(false)
+        return _host_malloc_trim!()
+    else
+        return false
+    end
+end
+
 # The scheduler is what knows whether the allocator will be shared, so it - rather than the author of
 # any individual sweep - decides between a buffer and a manual allocator.
 if Defaults.buffering
