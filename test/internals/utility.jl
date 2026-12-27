@@ -324,10 +324,10 @@ end
 
     # exact_svd_tol defaults & MPSKIT_EXACT_SVD_TOL env knob
     withenv("MPSKIT_EXACT_SVD_TOL" => nothing) do
-        @test Defaults.exact_svd_tol(Float64) == 1.0e-10
-        @test Defaults.exact_svd_tol(ComplexF64) == 1.0e-10
-        @test Defaults.exact_svd_tol(Float32) == 1.0e-5
-        @test Defaults.exact_svd_tol(ComplexF32) == 1.0e-5
+        @test Defaults.exact_svd_tol(Float64) == 1.0e-6
+        @test Defaults.exact_svd_tol(ComplexF64) == 1.0e-6
+        @test Defaults.exact_svd_tol(Float32) == 1.0e-4
+        @test Defaults.exact_svd_tol(ComplexF32) == 1.0e-4
     end
     withenv("MPSKIT_EXACT_SVD_TOL" => "0") do
         @test Defaults.exact_svd_tol(Float64) == 0.0

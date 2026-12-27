@@ -373,20 +373,58 @@ end
         @test MPSKit._resolve_svd_alg(DefaultAlgorithm(), T_gpu_lg, tr_tight) isa MPSKit.TieredGPUSVD
     end
 
-    # Loose tolerance / pure truncrank / notrunc keep fast TieredGPUSVD
-    @test MPSKit._resolve_svd_alg(DefaultAlgorithm(), T_gpu_lg, trunctol(; rtol = 1.0e-6)) isa MPSKit.TieredGPUSVD
+    # Loose tolerance / pure truncrank / notrunc keep fast TieredGPUSVD;
+    # tight tolerances <= exact_svd_tol_f64 (1e-6, ≈ 67*sqrt(eps)) route to QRIteration.
+    @test MPSKit._resolve_svd_alg(DefaultAlgorithm(), T_gpu_lg, trunctol(; rtol = 1.0e-5)) isa MPSKit.TieredGPUSVD
     @test MPSKit._resolve_svd_alg(DefaultAlgorithm(), T_gpu_lg, truncrank(r_lg)) isa MPSKit.TieredGPUSVD
     @test MPSKit._resolve_svd_alg(DefaultAlgorithm(), T_gpu_lg, notrunc()) isa MPSKit.TieredGPUSVD
-    @test MPSKit._resolve_svd_alg(DefaultAlgorithm(), T_gpu_lg, truncrank(r_lg) & trunctol(; rtol = 1.0e-12)) isa MatrixAlgebraKit.QRIteration
-    @test MPSKit._resolve_svd_alg(DefaultAlgorithm(), T_gpu_lg, truncerror(; atol = 1.0e-12)) isa MatrixAlgebraKit.QRIteration
+    for tight_tol in (1.0e-9, 1.0e-8, 1.0e-7, 1.0e-6)
+        @test MPSKit._resolve_svd_alg(DefaultAlgorithm(), T_gpu_lg, trunctol(; rtol = tight_tol)) isa MatrixAlgebraKit.QRIteration
+    end
+    @test MPSKit._resolve_svd_alg(DefaultAlgorithm(), T_gpu_lg, truncrank(r_lg) & trunctol(; rtol = 1.0e-9)) isa MatrixAlgebraKit.QRIteration
+    @test MPSKit._resolve_svd_alg(DefaultAlgorithm(), T_gpu_lg, truncerror(; atol = 1.0e-9)) isa MatrixAlgebraKit.QRIteration
 
     ψc_cpu = changebonds(ψ_cpu_rd, alg)
     ψc_gpu = changebonds(ψ_gpu_rd, alg)
     @test TensorKit.storagetype(ψc_gpu) == CuVec
     @test dim(right_virtualspace(ψc_gpu, 1)) == dim(right_virtualspace(ψc_cpu, 1)) == r_true
 
-    # Also test Float32 scaling (default threshold 1e-5)
+    # Graded & gapped spectrum rank accuracy at trunctol/truncerror ~ 1e-9 (both resolved & direct TieredGPUSVD)
+    function _make_graded_tm(seed, n_sz, s_vec)
+        r_local = MersenneTwister(seed)
+        U_m = Matrix(qr(randn(r_local, ComplexF64, n_sz, n_sz)).Q)
+        V_m = Matrix(qr(randn(r_local, ComplexF64, n_sz, n_sz)).Q)
+        return TensorMap(U_m * Diagonal(s_vec) * V_m', ℂ^n_sz ← ℂ^n_sz)
+    end
+    # Smooth 1e0..1e-12 (n=512 > cpu_max_elems, inside gram_max_dim=1024)
+    tc_sm = _make_graded_tm(554, 512, 10.0 .^ range(0.0, -12.0; length = 512))
+    tg_sm = adapt(CuVec, tc_sm)
+    for tol in (1.0e-9, 1.0e-8, 1.0e-7)
+        tr = trunctol(; rtol = tol)
+        r_ex = dim(space(svd_trunc(tc_sm; trunc = tr)[2], 1))
+        alg_res = MPSKit._resolve_svd_alg(DefaultAlgorithm(), tg_sm, tr)
+        @test alg_res isa MatrixAlgebraKit.QRIteration
+        @test dim(space(svd_trunc(tg_sm; trunc = tr, alg = alg_res)[2], 1)) == r_ex
+        @test dim(space(svd_trunc(tg_sm; trunc = tr, alg = MPSKit.TieredGPUSVD())[2], 1)) == r_ex
+    end
+    # Single tail mode below sqrt(eps) after gap (previously missed 5/10 seeds due to negative Gram clamp)
+    tc_tail = _make_graded_tm(1, 512, vcat(10.0 .^ range(0.0, -4.0; length = 511), [2.0e-9]))
+    tg_tail = adapt(CuVec, tc_tail)
+    for tr_tail in (trunctol(; rtol = 1.0e-9, p = Inf), trunctol(; atol = 1.0e-9))
+        r_ex = dim(space(svd_trunc(tc_tail; trunc = tr_tail)[2], 1))
+        @test dim(space(svd_trunc(tg_tail; trunc = tr_tail, alg = MPSKit.TieredGPUSVD())[2], 1)) == r_ex == 512
+    end
+    # Rank-deficient gapped spectrum (previously kept 259 vs 202 via Tier-3 gesvdp tail noise)
+    s_rd = vcat(10.0 .^ range(0.0, -4.0; length = 200), [3.0e-9, 2.0e-9, 1.5e-9], zeros(1024 - 203))
+    tc_rd = _make_graded_tm(1066, 1024, s_rd)
+    tg_rd = adapt(CuVec, tc_rd)
+    tr_err = truncerror(; rtol = 1.0e-9)
+    r_ex_rd = dim(space(svd_trunc(tc_rd; trunc = tr_err)[2], 1))
+    @test dim(space(svd_trunc(tg_rd; trunc = tr_err, alg = MPSKit.TieredGPUSVD())[2], 1)) == r_ex_rd
+
+    # Also test Float32 scaling (default threshold 1e-4; 1e-3 stays on F64-promoted TieredGPUSVD)
     T_gpu_f32 = adapt(CuVector{ComplexF32, CUDA.DeviceMemory}, TensorMap(ComplexF32.(M_lg), ℂ^n_lg ← ℂ^n_lg))
+    @test MPSKit._resolve_svd_alg(DefaultAlgorithm(), T_gpu_f32, trunctol(; rtol = 1.0e-4)) isa MatrixAlgebraKit.QRIteration
     @test MPSKit._resolve_svd_alg(DefaultAlgorithm(), T_gpu_f32, trunctol(; rtol = 1.0e-6)) isa MatrixAlgebraKit.QRIteration
     @test MPSKit._resolve_svd_alg(DefaultAlgorithm(), T_gpu_f32, trunctol(; rtol = 1.0e-3)) isa MPSKit.TieredGPUSVD
 end

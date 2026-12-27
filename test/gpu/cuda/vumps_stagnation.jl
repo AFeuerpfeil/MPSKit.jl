@@ -14,6 +14,33 @@ using MPSKit
 using MPSKit: HostEnvStorage, MemoryStorage, VUMPSStagnation, vumps_lbfgs_memory_bytes,
     reclaim_device_memory!, GrassmannMPS, OptimKit
 
+# Method-error trap verifying device-backed Grassmann operations never reach the scalar-indexing
+# `TensorKitManifolds.Grassmann._sincosSV` or `_lmul!` fallbacks. Uses strictly more-specific
+# `CuArray` tensor signatures gated by `_VS_GRASSMANN_TRAP_ON` (zero overwrite warnings, zero
+# effect on CPU tensors or when disabled).
+const _VSCuTM = Union{
+    TensorMap{<:Any, <:Any, <:Any, <:Any, <:CuArray},
+    DiagonalTensorMap{<:Any, <:Any, <:CuArray},
+}
+const _VS_GRASSMANN_TRAP_ON = Ref(false)
+
+struct _VSGrassmannTrapError <: Exception
+    fn::Symbol
+end
+Base.showerror(io::IO, e::_VSGrassmannTrapError) =
+    print(io, "unexpected call to TensorKitManifolds.Grassmann.$(e.fn) on CuArray-backed tensor")
+
+for (Ts, Tv) in ((:_VSCuTM, :_VSCuTM), (:_VSCuTM, :AbstractTensorMap), (:AbstractTensorMap, :_VSCuTM))
+    @eval function GrassmannMPS.Grassmann._sincosSV(α::Real, S::$Ts, V::$Tv)
+        _VS_GRASSMANN_TRAP_ON[] && throw(_VSGrassmannTrapError(:_sincosSV))
+        return invoke(GrassmannMPS.Grassmann._sincosSV, Tuple{Real, AbstractTensorMap, AbstractTensorMap}, α, S, V)
+    end
+    @eval function GrassmannMPS.Grassmann._lmul!(S::$Ts, V::$Tv)
+        _VS_GRASSMANN_TRAP_ON[] && throw(_VSGrassmannTrapError(:_lmul!))
+        return invoke(GrassmannMPS.Grassmann._lmul!, Tuple{AbstractTensorMap, AbstractTensorMap}, S, V)
+    end
+end
+
 function _vs_pool_attr(names::Tuple)
     for mod in (CUDA, isdefined(CUDA, :CUDACore) ? CUDA.CUDACore : CUDA)
         for nm in names
@@ -170,21 +197,26 @@ end
     gal_out = Ref(NaN)
     e_out = Ref(NaN)
     let
-        ψ_lb, e_lb, info_lb = find_groundstate(
-            copy(ψ0), H,
-            VUMPS(; tol = 1.0e-12, maxiter = 10, verbosity = 0, stagnation = stag),
-            deepcopy(envs0),
-        )
-        @test haskey(info_lb, :stagnated) && info_lb.stagnated === true
-        @test info_lb.stagnation_stage === :lbfgs
-        @test info_lb.lbfgs_iter >= 1
-        @test info_lb.vumps_iter + info_lb.lbfgs_iter == info_lb.numiter
-        @test all(t -> TensorKit.storagetype(t) <: CuArray, ψ_lb.AC)
-        @test e_lb.storage isa HostEnvStorage
-        gal_out[] = info_lb.galerkin
-        e_out[] = real(expectation_value(ψ_lb, H, e_lb))
-        @test isfinite(gal_out[])
-        @test isfinite(e_out[])
+        _VS_GRASSMANN_TRAP_ON[] = true
+        try
+            ψ_lb, e_lb, info_lb = find_groundstate(
+                copy(ψ0), H,
+                VUMPS(; tol = 1.0e-12, maxiter = 10, verbosity = 0, stagnation = stag),
+                deepcopy(envs0),
+            )
+            @test haskey(info_lb, :stagnated) && info_lb.stagnated === true
+            @test info_lb.stagnation_stage === :lbfgs
+            @test info_lb.lbfgs_iter >= 1
+            @test info_lb.vumps_iter + info_lb.lbfgs_iter == info_lb.numiter
+            @test all(t -> TensorKit.storagetype(t) <: CuArray, ψ_lb.AC)
+            @test e_lb.storage isa HostEnvStorage
+            gal_out[] = info_lb.galerkin
+            e_out[] = real(expectation_value(ψ_lb, H, e_lb))
+            @test isfinite(gal_out[])
+            @test isfinite(e_out[])
+        finally
+            _VS_GRASSMANN_TRAP_ON[] = false
+        end
     end
     hw_lbfgs = _vs_read_hw()
     _vs_settle!()
@@ -215,6 +247,19 @@ end
 @testset "CUDA GrassmannMPS retract/transport/GradientGrassmann parity vs CPU" begin
     CUDA.allowscalar(false)
 
+    # Confirm the method-error trap itself fires on direct CuArray-backed calls.
+    let
+        S_d = adapt(CuArray{Float64}, DiagonalTensorMap(ones(Float64, 4), ℂ^4))
+        V_d = adapt(CuArray{ComplexF64}, TensorMap(ones(ComplexF64, 4, 4), ℂ^4 ← ℂ^4))
+        _VS_GRASSMANN_TRAP_ON[] = true
+        try
+            @test_throws _VSGrassmannTrapError GrassmannMPS.Grassmann._sincosSV(0.1, S_d, V_d)
+            @test_throws _VSGrassmannTrapError GrassmannMPS.Grassmann._lmul!(S_d, copy(V_d))
+        finally
+            _VS_GRASSMANN_TRAP_ON[] = false
+        end
+    end
+
     T = ComplexF64
     W = 4
     D_per_sec = 8 # small U(1) J1-J2 YC4 for fast exact F64 parity check
@@ -227,45 +272,50 @@ end
     envs_cpu = environments(ψ_cpu, H_cpu, ψ_cpu; storage = MemoryStorage())
     envs_gpu = environments(ψ_gpu, H_gpu, ψ_gpu; storage = HostEnvStorage())
 
-    f_cpu, g_cpu = GrassmannMPS.fg(ψ_cpu, H_cpu, envs_cpu)
-    f_gpu, g_gpu = GrassmannMPS.fg(ψ_gpu, H_gpu, envs_gpu)
-    @test abs(f_gpu - f_cpu) ≤ 1.0e-11
-    for i in 1:W
-        @test norm(adapt(Array, g_gpu[i].Z) - g_cpu[i].Z) ≤ 1.0e-10 * max(1.0, norm(g_cpu[i].Z))
+    _VS_GRASSMANN_TRAP_ON[] = true
+    try
+        f_cpu, g_cpu = GrassmannMPS.fg(ψ_cpu, H_cpu, envs_cpu)
+        f_gpu, g_gpu = GrassmannMPS.fg(ψ_gpu, H_gpu, envs_gpu)
+        @test abs(f_gpu - f_cpu) ≤ 1.0e-11
+        for i in 1:W
+            @test norm(adapt(Array, g_gpu[i].Z) - g_cpu[i].Z) ≤ 1.0e-10 * max(1.0, norm(g_cpu[i].Z))
+        end
+
+        # Precondition & inner parity
+        pg_cpu = GrassmannMPS.precondition(ψ_cpu, g_cpu)
+        pg_gpu = GrassmannMPS.precondition(ψ_gpu, g_gpu)
+        @test abs(GrassmannMPS.inner(ψ_gpu, g_gpu, pg_gpu) - GrassmannMPS.inner(ψ_cpu, g_cpu, pg_cpu)) ≤
+            1.0e-10 * max(1.0, abs(GrassmannMPS.inner(ψ_cpu, g_cpu, pg_cpu)))
+
+        # Retract parity
+        α = -0.05
+        ψr_cpu, hr_cpu = GrassmannMPS.retract(ψ_cpu, pg_cpu, α)
+        ψr_gpu, hr_gpu = GrassmannMPS.retract(ψ_gpu, pg_gpu, α)
+        @test all(t -> TensorKit.storagetype(t) <: CuArray, ψr_gpu.AL)
+        for i in 1:W
+            @test norm(adapt(Array, ψr_gpu.AL[i]) - ψr_cpu.AL[i]) ≤ 1.0e-10
+            @test norm(adapt(Array, hr_gpu[i].Z) - hr_cpu[i].Z) ≤ 1.0e-10 * max(1.0, norm(hr_cpu[i].Z))
+        end
+
+        # Transport parity
+        t_cpu = GrassmannMPS.transport!(deepcopy(g_cpu), ψ_cpu, pg_cpu, α, ψr_cpu)
+        t_gpu = GrassmannMPS.transport!(deepcopy(g_gpu), ψ_gpu, pg_gpu, α, ψr_gpu)
+        for i in 1:W
+            @test norm(adapt(Array, t_gpu[i].Z) - t_cpu[i].Z) ≤ 1.0e-10 * max(1.0, norm(t_cpu[i].Z))
+        end
+
+        # 2. Full GradientGrassmann(LBFGS(4)) energy & gradient-norm parity vs CPU
+        gg = GradientGrassmann(; method = OptimKit.LBFGS(4; maxiter = 6, gradtol = 1.0e-10, verbosity = 0))
+        ψg_cpu, eg_cpu, info_cpu = find_groundstate(copy(ψ_cpu), H_cpu, gg, deepcopy(envs_cpu))
+        ψg_gpu, eg_gpu, info_gpu = find_groundstate(copy(ψ_gpu), H_gpu, gg, deepcopy(envs_gpu))
+
+        E_cpu = real(expectation_value(ψg_cpu, H_cpu, eg_cpu))
+        E_gpu = real(expectation_value(ψg_gpu, H_gpu, eg_gpu))
+        @test all(t -> TensorKit.storagetype(t) <: CuArray, ψg_gpu.AC)
+        @test eg_gpu.storage isa HostEnvStorage
+        @test abs(E_gpu - E_cpu) ≤ 1.0e-10 * max(1.0, abs(E_cpu))
+        @test abs(info_gpu.gradientnorm - info_cpu.gradientnorm) ≤ 1.0e-9 * max(1.0, info_cpu.gradientnorm)
+    finally
+        _VS_GRASSMANN_TRAP_ON[] = false
     end
-
-    # Precondition & inner parity
-    pg_cpu = GrassmannMPS.precondition(ψ_cpu, g_cpu)
-    pg_gpu = GrassmannMPS.precondition(ψ_gpu, g_gpu)
-    @test abs(GrassmannMPS.inner(ψ_gpu, g_gpu, pg_gpu) - GrassmannMPS.inner(ψ_cpu, g_cpu, pg_cpu)) ≤
-        1.0e-10 * max(1.0, abs(GrassmannMPS.inner(ψ_cpu, g_cpu, pg_cpu)))
-
-    # Retract parity
-    α = -0.05
-    ψr_cpu, hr_cpu = GrassmannMPS.retract(ψ_cpu, pg_cpu, α)
-    ψr_gpu, hr_gpu = GrassmannMPS.retract(ψ_gpu, pg_gpu, α)
-    @test all(t -> TensorKit.storagetype(t) <: CuArray, ψr_gpu.AL)
-    for i in 1:W
-        @test norm(adapt(Array, ψr_gpu.AL[i]) - ψr_cpu.AL[i]) ≤ 1.0e-10
-        @test norm(adapt(Array, hr_gpu[i].Z) - hr_cpu[i].Z) ≤ 1.0e-10 * max(1.0, norm(hr_cpu[i].Z))
-    end
-
-    # Transport parity
-    t_cpu = GrassmannMPS.transport!(deepcopy(g_cpu), ψ_cpu, pg_cpu, α, ψr_cpu)
-    t_gpu = GrassmannMPS.transport!(deepcopy(g_gpu), ψ_gpu, pg_gpu, α, ψr_gpu)
-    for i in 1:W
-        @test norm(adapt(Array, t_gpu[i].Z) - t_cpu[i].Z) ≤ 1.0e-10 * max(1.0, norm(t_cpu[i].Z))
-    end
-
-    # 2. Full GradientGrassmann(LBFGS(4)) energy & gradient-norm parity vs CPU
-    gg = GradientGrassmann(; method = OptimKit.LBFGS(4; maxiter = 6, gradtol = 1.0e-10, verbosity = 0))
-    ψg_cpu, eg_cpu, info_cpu = find_groundstate(copy(ψ_cpu), H_cpu, gg, deepcopy(envs_cpu))
-    ψg_gpu, eg_gpu, info_gpu = find_groundstate(copy(ψ_gpu), H_gpu, gg, deepcopy(envs_gpu))
-
-    E_cpu = real(expectation_value(ψg_cpu, H_cpu, eg_cpu))
-    E_gpu = real(expectation_value(ψg_gpu, H_gpu, eg_gpu))
-    @test all(t -> TensorKit.storagetype(t) <: CuArray, ψg_gpu.AC)
-    @test eg_gpu.storage isa HostEnvStorage
-    @test abs(E_gpu - E_cpu) ≤ 1.0e-10 * max(1.0, abs(E_cpu))
-    @test abs(info_gpu.gradientnorm - info_cpu.gradientnorm) ≤ 1.0e-9 * max(1.0, info_cpu.gradientnorm)
 end

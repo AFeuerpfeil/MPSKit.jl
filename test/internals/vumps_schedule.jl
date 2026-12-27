@@ -170,3 +170,73 @@ end
         MPSKit.Defaults.vumps_tol_schedule[] = old
     end
 end
+
+@testset "VUMPS :auto vs :legacy bitwise identity on converged state" begin
+    # Use SerialScheduler and reuse the same planar L=2 Ising space already compiled above
+    # so CPU thread scheduling cannot introduce non-deterministic rounding.
+    with_scheduler(MPSKit.SerialScheduler()) do
+        H = force_planar(transverse_field_ising(; g = 4.0))
+        H2 = repeat(H, 2)
+        Random.seed!(2027)
+        ψ0 = repeat(InfiniteMPS(ℙ^2, ℙ^4), 2)
+        ψ_mid, _, info_mid = find_groundstate(
+            copy(ψ0), H2, VUMPS(; tol = 1.0e-3, maxiter = 50, verbosity = 0)
+        )
+        ψ_conv, _, info_conv = find_groundstate(
+            copy(ψ0), H2, VUMPS(; tol = 1.0e-11, maxiter = 50, verbosity = 0)
+        )
+        @test info_mid.galerkin < 1.0e-2
+        @test info_conv.galerkin < 1.0e-10
+
+        function run_pair(ψ_init; tol = 1.0e-10, miniter = 1, pass_envs = true, static_gauge = false)
+            res = Dict{String, Any}()
+            for mode in ("legacy", "auto")
+                withenv("MPSKIT_VUMPS_TOL_SCHEDULE" => mode) do
+                    alg_g = static_gauge ? MPSKit.Defaults.alg_gauge(; dynamic_tols = false) :
+                        MPSKit.Defaults.alg_gauge()
+                    alg = VUMPS(; tol, maxiter = 20, miniter, verbosity = 0, alg_gauge = alg_g)
+                    ψ = copy(ψ_init)
+                    if pass_envs
+                        envs0 = environments(ψ, H2, ψ; storage = MPSKit.MemoryStorage())
+                        ψ_out, envs_out, info = find_groundstate(ψ, H2, alg, envs0)
+                    else
+                        ψ_out, envs_out, info = find_groundstate(ψ, H2, alg)
+                    end
+                    res[mode] = (ψ_out, expectation_value(ψ_out, H2, envs_out), info)
+                end
+            end
+            return res["legacy"], res["auto"]
+        end
+
+        # 1. Converged state (g <= 1e-10) with passed envs: gauge floor clamps to tol_min (1e-14),
+        #    eigs/envs floors are 0, delta cyclethrough runs in both modes, and neither skips the
+        #    initial recalculate! -> strictly bit-identical (`==`) on E, AC, and C.
+        for miniter in (1, 2)
+            (ψl, El, il), (ψa, Ea, ia) = run_pair(ψ_conv; miniter, pass_envs = true)
+            @test il.numiter == ia.numiter == miniter
+            @test Ea == El
+            @test all(i -> ψa.AC[i] == ψl.AC[i], eachindex(ψl))
+            @test all(i -> ψa.C[i] == ψl.C[i], eachindex(ψl))
+        end
+
+        # 2. Tail state (g < 1e-2) with static gauge and passed envs: also strictly bit-identical,
+        #    isolating `_vumps_gauge_tol_floor` as the sole tolerance difference for g < 1e-2.
+        (ψl, El, il), (ψa, Ea, ia) = run_pair(ψ_mid; pass_envs = true, static_gauge = true)
+        @test il.numiter == ia.numiter
+        @test Ea == El
+        @test all(i -> ψa.AC[i] == ψl.AC[i], eachindex(ψl))
+        @test all(i -> ψa.C[i] == ψl.C[i], eachindex(ψl))
+
+        # 3. Default dynamic gauge in tail (1e-10 < g < 1e-2) and fresh envs (envs_fresh skip)
+        #    agree to near machine precision (~1e-15..1e-12), documenting the known deviations.
+        (ψl, El, _), (ψa, Ea, _) = run_pair(ψ_mid; pass_envs = true, static_gauge = false)
+        @test isapprox(sum(Ea), sum(El); atol = 1.0e-12)
+        @test maximum(i -> norm(ψa.AC[i] - ψl.AC[i]), eachindex(ψl)) ≤ 1.0e-9
+        @test maximum(i -> norm(ψa.C[i] - ψl.C[i]), eachindex(ψl)) ≤ 1.0e-9
+
+        (ψl, El, _), (ψa, Ea, _) = run_pair(ψ_conv; miniter = 1, pass_envs = false)
+        @test isapprox(sum(Ea), sum(El); atol = 1.0e-12)
+        @test maximum(i -> norm(ψa.AC[i] - ψl.AC[i]), eachindex(ψl)) ≤ 1.0e-11
+        @test maximum(i -> norm(ψa.C[i] - ψl.C[i]), eachindex(ψl)) ≤ 1.0e-11
+    end
+end

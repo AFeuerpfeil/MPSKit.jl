@@ -239,7 +239,7 @@ end
 
 function _exact_fallback_block!(
         A_c::StridedCuMatrix{T}, d::_BlockDesc, cpu_thresh::Int, promote_f64::Bool = true,
-        sc::Union{Nothing, _SvdF64Scratch} = nothing,
+        sc::Union{Nothing, _SvdF64Scratch} = nothing, strict_exact::Bool = false,
     ) where {T}
     Tr = real(T)
     if d.len <= cpu_thresh
@@ -247,6 +247,30 @@ function _exact_fallback_block!(
         U, S, Vh = _cpu_exact_svd_block(Matrix{T}(A_c))
         return (:cpu, U, S, Vh)
     elseif promote_f64
+        if strict_exact
+            # `cusolverDnXgesvdp` (polar SVD) can leave spurious ~1e-10 singular values on
+            # rank-deficient matrices, corrupting tight `trunctol`/`truncerror` cutoffs near
+            # `sqrt(eps)`. Use QR-based `cusolverDnXgesvd` directly for exact tail cutoffs.
+            U_d = CuMatrix{T}(undef, d.m, d.minmn)
+            Vh_d = CuMatrix{T}(undef, d.minmn, d.n)
+            own_sc = sc === nothing
+            sc_use = own_sc ? _checkout_svd_f64_scratch(_memory_type(A_c)) : sc
+            ok = false
+            try
+                S_h = _svd_gesvd_f64!(A_c, U_d, Vh_d, sc_use)
+                ok = true
+                return (:gpu, U_d, S_h, Vh_d)
+            catch e
+                (e isa cuSOLVER.CUSOLVERError || e isa LinearAlgebra.LAPACKException) || rethrow()
+                @warn "Tier-3 strict cusolverDnXgesvd failed; computing block on CPU in Float64 LAPACK" size = (d.m, d.n) dtype = T error = sprint(showerror, e) maxlog = 8
+                return _cpu_exact_svd_block_f64(A_c)
+            finally
+                own_sc && _checkin_svd_f64_scratch!(sc_use)
+                if !ok
+                    CUDA.unsafe_free!(Vh_d); CUDA.unsafe_free!(U_d)
+                end
+            end
+        end
         try
             U_d, S_h, Vh_d = _svd_gesvdp_f64!(A_c, sc)
             return (:gpu, U_d, S_h, Vh_d)
@@ -362,19 +386,50 @@ function _MAK.svd_trunc!(t::TensorMap{T, S, N₁, N₂, <:CuVector{T}}, out, alg
     tier0 = Int[d.idx for d in descs if d.minmn == 1]
     tier2 = Int[d.idx for d in descs if 1 < d.minmn <= salg.gram_max_dim]
     tier3 = Int[d.idx for d in descs if d.minmn > salg.gram_max_dim]
-    if isempty(tier0) && isempty(tier2) && !salg.promote_f64
-        qalg = _MAK.TruncatedAlgorithm(_MAK.Jacobi(), trunc_strat)
-        return out === nothing ? _MAK.svd_trunc!(t, qalg) : _MAK.svd_trunc!(t, out, qalg)
-    end
-    nb = length(descs); s_struct = TensorKit.diagonalblockstructure(V_full ← V_full)
-    h_S = zeros(Tr, TensorKit.reduceddim(V_full))
-    eig_meta = fill!(Vector{Any}(undef, nb), nothing)
-    exact_res = fill!(Vector{Any}(undef, nb), nothing)
-    info_ok = trues(nb); tmp_allocs = Any[]
+    nb = length(descs)
+    min_atol, min_rtol = MPSKit._trunc_min_atol_rtol(trunc_strat)
+    cond_tol = Float64(_svd_cond_guard(salg, Tr))
     max_tier2_dim = isempty(tier2) ? 0 : maximum(i -> descs[i].minmn, tier2)
     dev_id = _gemm_device_id(t.data)
     prefer_f32_gram = !isempty(tier2) && _gpu_prefer_f32_first_svd(salg, Tr, nb, max_tier2_dim, dev_id)
     use_f64_gram = salg.promote_f64 && Tr === Float32 && !prefer_f32_gram
+    # When a relative cutoff lies inside the Gram noise floor (`cond_tol` or `sqrt(max(m,n)*eps)`),
+    # skip Tier-2 Gram upfront instead of paying for a doomed `eigh` (or silently dropping a
+    # negatively perturbed tail mode when `s_min_kept` stays above `gram_floor`).
+    if isfinite(min_rtol) && !isempty(tier2)
+        if prefer_f32_gram
+            max_tier2_max_dim = maximum(i -> max(descs[i].m, descs[i].n), tier2)
+            f32_floor = max(cond_tol, sqrt(Float64(max_tier2_max_dim) * Float64(eps(Float32))))
+            if min_rtol <= f32_floor
+                prefer_f32_gram = false
+                use_f64_gram = true
+            end
+        end
+        keep_tier2 = Int[]
+        for i in tier2
+            d = descs[i]
+            eff_floor = use_f64_gram ?
+                max(MPSKit.Defaults.exact_svd_tol_f64, sqrt(Float64(max(d.m, d.n)) * eps(Float64))) :
+                max(cond_tol, sqrt(Float64(max(d.m, d.n)) * Float64(eps(Tr))))
+            if min_rtol <= eff_floor
+                push!(tier3, i)
+            else
+                push!(keep_tier2, i)
+            end
+        end
+        tier2 = keep_tier2
+    end
+    strict_exact_thr = Tr === Float64 ? MPSKit.Defaults.exact_svd_tol_f64 : MPSKit.Defaults.exact_svd_tol_f32
+    strict_exact = isfinite(min_rtol) && min_rtol <= strict_exact_thr
+    if isempty(tier0) && isempty(tier2) && !salg.promote_f64
+        qalg = _MAK.TruncatedAlgorithm(_MAK.Jacobi(), trunc_strat)
+        return out === nothing ? _MAK.svd_trunc!(t, qalg) : _MAK.svd_trunc!(t, out, qalg)
+    end
+    s_struct = TensorKit.diagonalblockstructure(V_full ← V_full)
+    h_S = zeros(Tr, TensorKit.reduceddim(V_full))
+    eig_meta = fill!(Vector{Any}(undef, nb), nothing)
+    exact_res = fill!(Vector{Any}(undef, nb), nothing)
+    info_ok = trues(nb); tmp_allocs = Any[]
     f64_sc = (use_f64_gram && !isempty(tier2)) || (salg.promote_f64 && !isempty(tier3)) ?
         _checkout_svd_f64_scratch(_memory_type(t.data)) : nothing
     try
@@ -394,7 +449,7 @@ function _MAK.svd_trunc!(t::TensorMap{T, S, N₁, N₂, <:CuVector{T}}, out, alg
         for i in tier3
             A_c = TensorKit._blockview(t, sectors[i])
             res = try
-                _exact_fallback_block!(A_c, descs[i], cpu_fb_thresh, salg.promote_f64, f64_sc)
+                _exact_fallback_block!(A_c, descs[i], cpu_fb_thresh, salg.promote_f64, f64_sc, strict_exact)
             finally
                 TensorKit._blockview_releasable(t) && TensorKit._release_blockview!(A_c)
             end
@@ -402,7 +457,6 @@ function _MAK.svd_trunc!(t::TensorMap{T, S, N₁, N₂, <:CuVector{T}}, out, alg
         end
         S_sv = TensorKit.SectorVector{Tr, TensorKit.sectortype(V_full), Vector{Tr}}(h_S, s_struct)
         inds = _MAK.findtruncated_svd(S_sv, trunc_strat)
-        cond_tol = Float64(_svd_cond_guard(salg, Tr))
         has_trunc = !(trunc_strat isa _MAK.NoTruncation)
         escalated_f64_gram = false
         while true
@@ -416,12 +470,18 @@ function _MAK.svd_trunc!(t::TensorMap{T, S, N₁, N₂, <:CuVector{T}}, out, alg
                 smin = isempty(keep) ? one(Tr) : minimum(j -> h_S[first(rs) + j - 1], keep)
                 gram_floor = is_f64_gram ? sqrt(Float64(max(d.m, d.n)) * eps(Float64)) :
                     max(cond_tol, sqrt(Float64(max(d.m, d.n)) * Float64(eps(Tr))))
+                atol_rel = (isfinite(min_atol) && smax > zero(Tr)) ? (min_atol / Float64(smax)) : Inf
+                eff_rel_tol = min(min_rtol, atol_rel)
+                block_strict = strict_exact || eff_rel_tol <= strict_exact_thr
                 cond_bad = !is_f64_gram && !isempty(keep) &&
                     (!(smax > zero(Tr)) || !(smin > zero(Tr)) || Float64(smin) / Float64(smax) < gram_floor)
-                if !cond_bad && prefer_f32_gram && !is_f64_gram && has_trunc && length(keep) < d.minmn
-                    # Guard discarded tail/cutoff against the F32 Gram noise floor so neither
-                    # trunctol rank cutoff nor truncation_error! is corrupted by squared κ(A).
-                    # Scan discarded modes from length(keep)+1:d.minmn (or s_next) when non-prefix keep.
+                # Guard discarded tail/cutoff against the Gram noise floor so neither `trunctol`
+                # rank cutoff (e.g. a single mode below `sqrt(eps)` perturbed negative and clamped
+                # to 0) nor `truncation_error!` is corrupted by squared `κ(A)`. Only active under
+                # `prefer_f32_gram` or when the effective relative tolerance lies below `gram_floor`
+                # (leaves `truncrank`/`notrunc` and loose `trunctol` untouched).
+                if !cond_bad && !is_f64_gram && has_trunc && length(keep) < d.minmn &&
+                        (prefer_f32_gram || eff_rel_tol <= gram_floor)
                     tail_idx = isempty(keep) ? 1 : (maximum(keep) + 1)
                     if tail_idx <= d.minmn
                         s_next = h_S[first(rs) + tail_idx - 1]
@@ -436,7 +496,7 @@ function _MAK.svd_trunc!(t::TensorMap{T, S, N₁, N₂, <:CuVector{T}}, out, alg
                     f64_sc === nothing && salg.promote_f64 && (f64_sc = _checkout_svd_f64_scratch(_memory_type(t.data)))
                     A_c = TensorKit._blockview(t, c)
                     res = try
-                        _exact_fallback_block!(A_c, d, cpu_fb_thresh, salg.promote_f64, f64_sc)
+                        _exact_fallback_block!(A_c, d, cpu_fb_thresh, salg.promote_f64, f64_sc, block_strict)
                     finally
                         TensorKit._blockview_releasable(t) && TensorKit._release_blockview!(A_c)
                     end

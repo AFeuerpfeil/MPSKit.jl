@@ -250,6 +250,26 @@ end
 @inline _trunc_min_tol(t::MatrixAlgebraKit.TruncationUnion)::Float64 =
     isempty(t.components) ? Inf : minimum(_trunc_min_tol, t.components)
 
+# Separate `(min_atol, min_rtol)` extraction for scale-aware Gram guarding inside `TieredGPUSVD`
+# (so an `atol` is normalized by the block's `smax` without rescaling `rtol`).
+@inline _trunc_min_atol_rtol(::MatrixAlgebraKit.TruncationStrategy)::Tuple{Float64, Float64} = (Inf, Inf)
+@inline _trunc_min_atol_rtol(t::MatrixAlgebraKit.TruncationByValue)::Tuple{Float64, Float64} =
+    (t.atol > 0 ? Float64(t.atol) : Inf, t.rtol > 0 ? Float64(t.rtol) : Inf)
+@inline _trunc_min_atol_rtol(t::MatrixAlgebraKit.TruncationByError)::Tuple{Float64, Float64} =
+    (t.atol > 0 ? Float64(t.atol) : Inf, t.rtol > 0 ? Float64(t.rtol) : Inf)
+@inline _trunc_min_atol_rtol(t::MatrixAlgebraKit.TruncationMultiplets)::Tuple{Float64, Float64} =
+    _trunc_min_atol_rtol(t.trunc)
+@inline function _trunc_min_atol_rtol(
+        t::Union{MatrixAlgebraKit.TruncationIntersection, MatrixAlgebraKit.TruncationUnion}
+    )::Tuple{Float64, Float64}
+    a, r = Inf, Inf
+    for c in t.components
+        ac, rc = _trunc_min_atol_rtol(c)
+        a = min(a, ac); r = min(r, rc)
+    end
+    return a, r
+end
+
 @inline function _trunc_needs_exact_svd(trunc, x)::Bool
     _is_device_storage(TensorKit.storagetype(x)) || return false
     min_tol = _trunc_min_tol(trunc)

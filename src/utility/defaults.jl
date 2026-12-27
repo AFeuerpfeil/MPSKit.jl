@@ -1488,6 +1488,13 @@ Default VUMPS subproblem tolerance schedule:
 - `:legacy`: restore the exact pre-E5b tolerance behavior and unconditional initial
   `recalculate!`.
 
+Note on bitwise identity (`:auto` vs `:legacy` on CPU): the diagonal delta environment
+cyclethrough runs unconditionally in both modes. On `Float64`/`ComplexF64`, both modes are
+bit-identical once `g_global <= 1e-10` (so the gauge floor clamps to `tol_min = 1e-14`) **and**
+environments are passed in (`envs !== nothing`). For `1e-10 < g_global < 1e-2` the gauge floor
+remains `1e-4 * g_global` (`100×` looser than `gauge_tolfactor * g_global`), and when
+`envs === nothing` the skipped initial `recalculate!` can introduce `O(1e-15..1e-12)` differences.
+
 Controlled by `MPSKIT_VUMPS_TOL_SCHEDULE` (`auto|legacy`, takes precedence) or
 [`set_vumps_tol_schedule!`](@ref).
 """
@@ -1576,18 +1583,24 @@ end
 
 @noinline _memlog_enabled_slow(raw::AbstractString)::Bool = _parse_memlog_env(raw) !== false
 
-const exact_svd_tol_f64 = 1.0e-10
-const exact_svd_tol_f32 = 1.0e-5
+const exact_svd_tol_f64 = 1.0e-6
+const exact_svd_tol_f32 = 1.0e-4
 
 """
     exact_svd_tol(T = Float64) -> Float64
 
-Tolerance threshold below which GPU SVD resolution automatically switches from the fast tiered
-solver (`TieredGPUSVD`) to the machine-precision exact solver (`_default_gpu_exact_svd_alg`:
-Tier-1 CPU LAPACK for small blocks, cuSOLVER `QRIteration()` for large blocks).
+Tolerance threshold (in singular-value units `σ` / `‖σ_discarded‖_p`, not `σ²` weights) below
+which GPU SVD resolution automatically switches from the fast tiered solver (`TieredGPUSVD`) to
+the machine-precision exact solver (`_default_gpu_exact_svd_alg`: Tier-1 CPU LAPACK for small
+blocks, cuSOLVER `QRIteration()` for large blocks).
 
-- Default: `1e-10` for `Float64`/`ComplexF64`, `1e-5` for `Float32`/`ComplexF32` (and
-  `max(1e-10, 100 * eps(real(T)))` for other real precisions).
+- Default: `1e-6` for `Float64`/`ComplexF64` (`≈ 67 * sqrt(eps(Float64))`, matching the Tier-2
+  Gram `cond_guard` so `trunctol`/`truncerror` cutoffs near `sqrt(eps)` bypass both the Gram
+  noise floor and Tier-3 `gesvdp` rank-deficient tail noise), `1e-4` for `Float32`/`ComplexF32`
+  (tighter than `sqrt(eps(Float32)) ≈ 3.5e-4` because `TieredGPUSVD` defaults to
+  `promote_f64 = true` and runs its Gram tier in `Float64`; when `promote_f64 = false`,
+  `TieredGPUSVD` refuses native `Float32` Gram directly at `1e-2`), and
+  `max(1e-6, 64 * sqrt(eps(real(T))))` for other real precisions.
 - Controlled by `ENV["MPSKIT_EXACT_SVD_TOL"]` (parsed as a non-negative finite `Float64`;
   `0` disables automatic exact routing).
 """
@@ -1607,7 +1620,7 @@ function exact_svd_tol(::Type{T} = Float64)::Float64 where {T <: Number}
     R = real(T)
     R === Float64 && return exact_svd_tol_f64
     R === Float32 && return exact_svd_tol_f32
-    return max(exact_svd_tol_f64, Float64(100 * eps(R)))
+    return max(exact_svd_tol_f64, Float64(64 * sqrt(eps(R))))
 end
 
 """
