@@ -153,6 +153,18 @@ end
         end
         @test caught === oom_err
 
+        # Real forced OOM: verify pre-reclaim hook captures pre-reclaim snapshot + requested_bytes
+        big_req = Int(CUDA.total_memory()) * 2
+        forced_err = try
+            MPSKit._with_memlog(:oom_forced_test; iter = 10, is_dev = true, v_bytes = Int64(1024)) do
+                CUDA.CuVector{UInt8}(undef, big_req)
+            end
+            nothing
+        catch e
+            e
+        end
+        @test forced_err isa CUDA.OutOfGPUMemoryError
+
         blob = read(tmp, String)
         for tok in (
                 "\"phase\":\"vumps_env_init\"",
@@ -165,6 +177,12 @@ end
                 "\"phase\":\"changebonds_envs\"",
                 "\"event\":\"oom\"",
                 "\"phase\":\"oom_test\"",
+                "\"phase\":\"oom_forced_test\"",
+                "\"requested_bytes\":$(big_req)",
+                "\"pre_reclaim_captured\":true",
+                "\"pre_reclaim_current_bytes\":",
+                "\"pre_reclaim_free_bytes\":",
+                "\"callsite\":",
                 "\"device\":\"gpu\"",
                 "\"peak_bytes\":",
                 "\"pool_alloc_bytes\":",
@@ -184,6 +202,8 @@ end
             @test mr !== nothing && parse(Int64, mr.captures[1]) >= 0
         end
         @info "MEMLOG GPU sample lines" first_lines = first(lines, 4) oom_line = last(gpu_lines)
+        oom_lines = filter(l -> occursin("\"phase\":\"oom_forced_test\"", l), lines)
+        isempty(oom_lines) || println("FORCED_OOM_JSON=", first(oom_lines))
     finally
         Defaults.set_memlog!(old_memlog)
         if had_env

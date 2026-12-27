@@ -408,4 +408,82 @@ end
         ext_cuda.reclaim_gpu_caches!(; include_pinned = false)
         @test true
     end
+
+    @testset "E14: right_cyclethrough! / recalculate! & asymmetric blockwise gating under tight VRAM" begin
+        Ts = ComplexF32
+        _, H_gpu = _make_u1_mpo_ham(Ts, 2, 4)
+        P = U1Space(0 => 1, 1 => 1)
+        V = _make_u1_bond(16, 2)
+        Random.seed!(42)
+        ψ_cpu = InfiniteMPS(randn, Ts, [P, P], [V, V])
+        ψ = adapt(CuArray{Ts}, ψ_cpu)
+        alloc = MPSKit.default_allocator(ψ, MPSKit.SerialScheduler())
+        bk = MPSKit.cached_cutensor_backend()
+        env_alg = Defaults.alg_environments(Ts; krylovdim = 8)
+
+        # Reference unchunked environments
+        envs_ref = _with_bw(:off) do
+            MPSKit.environments(ψ, H_gpu, ψ, env_alg; storage = MemoryStorage())
+        end
+
+        # Tight VRAM fraction under :auto -> must engage blockwise and log decision
+        old_frac = Defaults.transfer_blockwise_vram_fraction[]
+        old_memlog = Defaults.memlog[]
+        tmp = tempname() * ".jsonl"
+        try
+            Defaults.set_transfer_blockwise_vram_fraction!(1.0e-9)
+            Defaults.set_memlog!(tmp)
+            MPSKit._reset_decision_log!()
+            envs_bw = _with_bw(:auto; min_bytes = 0) do
+                e = MPSKit.InfiniteEnvironments(
+                    MPSKit.initialize_environments(ψ, H_gpu, ψ; storage = MemoryStorage())...,
+                    MemoryStorage(),
+                    MPSKit.EnvironmentScratch(),
+                )
+                recalculate!(e, ψ, H_gpu, ψ, env_alg)
+                e
+            end
+            for i in 1:2, k in 1:length(envs_ref.GRs[i])
+                a = Array(envs_ref.GRs[i][k].data)
+                b = Array(envs_bw.GRs[i][k].data)
+                @test all(isfinite, b)
+                @test isapprox(b, a; rtol = 1.0f-3, atol = 1.0f-3)
+            end
+            blob = read(tmp, String)
+            @test occursin("\"category\":\"blockwise_transfer\"", blob)
+            @test occursin("\"engaged\":true", blob)
+
+            # Explicit right_cyclethrough! with asymmetric rectangular block (D_in=1 -> D_out=D)
+            MPSKit._reset_decision_log!()
+            GR_bw = MPSKit.PeriodicVector([deepcopy(g) for g in envs_ref.GRs])
+            GR_ref = MPSKit.PeriodicVector([deepcopy(g) for g in envs_ref.GRs])
+            _with_bw(:off) do
+                MPSKit.right_cyclethrough!(2, GR_ref, ψ, H_gpu, ψ; backend = bk, allocator = alloc)
+            end
+            _with_bw(:auto; min_bytes = 0) do
+                MPSKit.right_cyclethrough!(2, GR_bw, ψ, H_gpu, ψ; backend = bk, allocator = alloc)
+            end
+            for i in 1:2
+                @test isapprox(Array(GR_bw[i][2].data), Array(GR_ref[i][2].data); rtol = 1.0f-3, atol = 1.0f-3)
+            end
+
+            # Verify Krylov tier switches to HostStagedBasisSpec under a tiny VRAM fraction
+            old_hf = Defaults.KRYLOV_BASIS_HOST_FRACTION_PREFERENCE[]
+            try
+                withenv("MPSKIT_KRYLOV_BASIS_HOST_FRACTION" => "1e-12") do
+                    alg_sel = MPSKit.resolve_environment_solver(
+                        Defaults.alg_environments(Ts; krylovdim = 8), ψ, H_gpu, ψ;
+                        storage = MemoryStorage(),
+                    )
+                    @test alg_sel.basis isa MPSKit.HostStagedBasisSpec
+                end
+            finally
+                Defaults.KRYLOV_BASIS_HOST_FRACTION_PREFERENCE[] = old_hf
+            end
+        finally
+            Defaults.set_transfer_blockwise_vram_fraction!(old_frac)
+            Defaults.set_memlog!(old_memlog)
+            isfile(tmp) && rm(tmp; force = true)
+        end
+    end
 end

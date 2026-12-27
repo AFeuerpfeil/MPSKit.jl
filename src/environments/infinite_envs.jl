@@ -474,6 +474,10 @@ function _solve_env_level!(
         storage::EnvironmentStorage, slots, site::Int, level::Int, G_site,
         T, prev, alg, a₀, a₁, level_allocator, is_dev::Bool
     )
+    # Publish a task-local reservation when the Krylov basis grows lazily on device so
+    # downstream memory-aware selectors (e.g. blockwise transfer) can account for it.
+    basis_reserve = (is_dev && hasproperty(alg, :basis) && alg.basis isa KrylovKit.OrthonormalBasisSpec) ?
+        _krylov_basis_reserved_bytes(alg, _memlog_tensor_bytes(prev)) : Int64(0)
     if is_dev && storage isa HostEnvStorage && _E1_TRIM_HOST_ENV_CACHE[]
         # Evict the other cached site (`val2`) and 1-step prefetch (`pf_val`) before taking
         # an owned device copy of level `level`, then evict `G_site` (`val1`) so `_DevSlotCache`
@@ -484,7 +488,9 @@ function _solve_env_level!(
         x = nothing
         convhist = nothing
         try
-            x, convhist = linsolve_scratch(T, rhs, prev, alg, a₀, a₁, level_allocator)
+            x, convhist = _with_krylov_basis_reservation(basis_reserve) do
+                linsolve_scratch(T, rhs, prev, alg, a₀, a₁, level_allocator)
+            end
             _set_slot_block!(storage, slots, site, level, x)
             return convhist
         finally
@@ -496,7 +502,9 @@ function _solve_env_level!(
             _free_non_aliasing_gpu_tensor!(rhs, prev)
         end
     else
-        x, convhist = linsolve_scratch(T, G_site[level], prev, alg, a₀, a₁, level_allocator)
+        x, convhist = _with_krylov_basis_reservation(basis_reserve) do
+            linsolve_scratch(T, G_site[level], prev, alg, a₀, a₁, level_allocator)
+        end
         try
             copy!(G_site[level], x)
         finally

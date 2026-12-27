@@ -517,6 +517,31 @@ function _jordan_transfer_bosonic_exec!(
     return y
 end
 
+function _jordan_should_use_general_blockwise(y, x, O::JordanMPOTensor, A)::Bool
+    mode = Defaults.transfer_blockwise_mode()
+    mode === :off && return false
+    isempty(nonzero_keys(O.tensors)) && return false
+    M = storagetype(y)
+    _is_device_storage(M) || return false
+    mode === :always && return true
+    max_bytes = Int64(0)
+    for b in nonzero_values(x)
+        nb = Int64(length(b.data)) * Int64(sizeof(scalartype(b)))
+        nb > max_bytes && (max_bytes = nb)
+    end
+    for b in nonzero_values(y)
+        nb = Int64(length(b.data)) * Int64(sizeof(scalartype(b)))
+        nb > max_bytes && (max_bytes = nb)
+    end
+    min_bytes = Int64(Defaults.transfer_min_bytes())
+    max_bytes < min_bytes && return false
+    free_b = _device_free_vram_bytes(M)
+    free_i64 = isnothing(free_b) ? nothing : Int64(free_b)
+    frac = Defaults.transfer_blockwise_vram_frac()
+    d_in = dim(space(A, 2))
+    return _choose_auto_blockwise_chunks(max_bytes, free_i64, frac, d_in; min_bytes) > 0
+end
+
 function transfer_left!(
         y::BlockTensorMap{<:TensorMap, <:Any, S, 2, 1},
         x::BlockTensorMap{<:TensorMap, <:Any, S, 2, 1},
@@ -527,7 +552,20 @@ function transfer_left!(
     ) where {S}
     backend_eff = backend isa DefaultBackend ? _with_cached_cutensor(backend, A) : backend
     if BraidingStyle(sectortype(S)) isa Bosonic
-        return _jordan_transfer_bosonic!(Val(:left), y, x, O, A, Ab, α, β, backend_eff, allocator)
+        if _jordan_should_use_general_blockwise(y, x, O, A)
+            return _jordan_transfer_general!(Val(:left), y, x, O, A, Ab, α, β, backend_eff, allocator)
+        end
+        if !_is_device_storage(storagetype(y)) || Defaults.transfer_blockwise_mode() === :off
+            return _jordan_transfer_bosonic!(Val(:left), y, x, O, A, Ab, α, β, backend_eff, allocator)
+        end
+        try
+            return _jordan_transfer_bosonic!(Val(:left), y, x, O, A, Ab, α, β, backend_eff, allocator)
+        catch err
+            if _is_oom_error(err) && _iszero_scalar(β) && _transfer_oom_reclaim!()
+                return _jordan_transfer_general!(Val(:left), y, x, O, A, Ab, α, β, backend_eff, allocator)
+            end
+            rethrow()
+        end
     else
         return _jordan_transfer_general!(Val(:left), y, x, O, A, Ab, α, β, backend_eff, allocator)
     end
@@ -542,7 +580,20 @@ function transfer_right!(
     ) where {S}
     backend_eff = backend isa DefaultBackend ? _with_cached_cutensor(backend, A) : backend
     if BraidingStyle(sectortype(S)) isa Bosonic
-        return _jordan_transfer_bosonic!(Val(:right), y, x, O, A, Ab, α, β, backend_eff, allocator)
+        if _jordan_should_use_general_blockwise(y, x, O, A)
+            return _jordan_transfer_general!(Val(:right), y, x, O, A, Ab, α, β, backend_eff, allocator)
+        end
+        if !_is_device_storage(storagetype(y)) || Defaults.transfer_blockwise_mode() === :off
+            return _jordan_transfer_bosonic!(Val(:right), y, x, O, A, Ab, α, β, backend_eff, allocator)
+        end
+        try
+            return _jordan_transfer_bosonic!(Val(:right), y, x, O, A, Ab, α, β, backend_eff, allocator)
+        catch err
+            if _is_oom_error(err) && _iszero_scalar(β) && _transfer_oom_reclaim!()
+                return _jordan_transfer_general!(Val(:right), y, x, O, A, Ab, α, β, backend_eff, allocator)
+            end
+            rethrow()
+        end
     else
         return _jordan_transfer_general!(Val(:right), y, x, O, A, Ab, α, β, backend_eff, allocator)
     end

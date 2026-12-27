@@ -696,14 +696,72 @@ function _estimated_env_vec_bytes(below, operator, above)::Int
     end
 end
 
+# Reserve headroom for the two environment slots (GL/GR) and transfer temporaries still needed
+# on device during the environment Krylov solve before sizing the device Krylov basis.
+const _KRYLOV_BASIS_ENV_RESERVE_SLOTS = 2
+const _KRYLOV_BASIS_TRANSFER_TEMP_SLOTS = 4
+
+"""
+    _krylov_basis_reserved_bytes(krylovdim, vec_bytes; tier=:device, pool_slots=Defaults.krylov_basis_pool_slots()) -> Int64
+    _krylov_basis_reserved_bytes(alg, vec_bytes) -> Int64
+    _krylov_basis_reserved_bytes(alg, below, operator, above) -> Int64
+    _krylov_basis_reserved_bytes() -> Int64
+
+Return the estimated device VRAM (in bytes) reserved for a Krylov basis of dimension `krylovdim`
+and vector size `vec_bytes`: `(krylovdim + 2) * vec_bytes` for a device-resident basis (covering
+the `krylovdim + 1` basis vectors plus one active working/residual vector), or
+`pool_slots * vec_bytes` for a host-staged basis. The zero-argument form returns the active
+task-local reservation set by [`_with_krylov_basis_reservation`](@ref) (`0` outside a solve).
+"""
+function _krylov_basis_reserved_bytes(
+        krylovdim::Integer, vec_bytes::Integer;
+        tier::Symbol = :device,
+        pool_slots::Integer = Defaults.krylov_basis_pool_slots(),
+    )::Int64
+    (krylovdim <= 0 || vec_bytes <= 0) && return Int64(0)
+    slots = tier === :device ? (Int64(krylovdim) + Int64(2)) : max(Int64(pool_slots), Int64(0))
+    return slots * Int64(vec_bytes)
+end
+
+function _krylov_basis_reserved_bytes(alg, vec_bytes::Integer)::Int64
+    vec_bytes <= 0 && return Int64(0)
+    kdim = hasproperty(alg, :krylovdim) ? Int(alg.krylovdim) : Defaults.device_krylovdim
+    if hasproperty(alg, :basis) && alg.basis isa HostStagedBasisSpec
+        return _krylov_basis_reserved_bytes(kdim, vec_bytes; tier = :host_ram, pool_slots = alg.basis.pool_slots)
+    end
+    return _krylov_basis_reserved_bytes(kdim, vec_bytes; tier = :device)
+end
+
+function _krylov_basis_reserved_bytes(alg, below, operator, above)::Int64
+    return _krylov_basis_reserved_bytes(alg, _estimated_env_vec_bytes(below, operator, above))
+end
+
+@inline function _krylov_basis_reserved_bytes()::Int64
+    tls = current_task().storage
+    tls === nothing && return Int64(0)
+    return get(tls, :mpskit_krylov_basis_reserved_bytes, Int64(0))::Int64
+end
+
+@inline function _with_krylov_basis_reservation(f::F, bytes::Integer) where {F}
+    b = Int64(bytes)
+    b <= 0 && return f()
+    return task_local_storage(f, :mpskit_krylov_basis_reserved_bytes, b)
+end
+
 # Pure 3-tier decision function (unit-testable with mocked sizes):
 # Given `mode ∈ (:auto, :on, :off, :disk)`, `krylovdim`, estimated vector bytes `vec_bytes`,
 # `free_vram_bytes` (or `nothing`), `host_fraction`, `free_ram_bytes` (or `nothing`),
-# `ram_fraction`, `env_dir_set::Bool`, and `env_is_disk::Bool`, returns one of:
+# `ram_fraction`, `env_dir_set::Bool`, `env_is_disk::Bool`, `env_reserve_bytes`, and
+# `transfer_temp_bytes`, returns one of:
 #   - `:device`    — keep device `OrthonormalBasisSpec()`
 #   - `:host_ram`  — use `HostStagedBasisSpec(; disk = false)`
 #   - `:host_disk` — use `HostStagedBasisSpec(; disk = true)`
 #   - `:host_ram_warn` — RAM is tight and `MPSKIT_ENV_DIR` is not set; use `disk = false` with warning
+#
+# Under `:auto`, reserves `env_reserve_bytes` (default `2v` for GL/GR slots) plus
+# `transfer_temp_bytes` (default `4v` for transfer intermediates/workspace) from `free_vram_bytes`
+# before checking whether `(krylovdim + 2) * v <= host_fraction * effective_free_vram` (and that
+# the basis plus reserved headroom fit in `free_vram_bytes`).
 function _select_krylov_basis_tier(
         mode::Symbol, krylovdim::Int, vec_bytes::Int,
         free_vram_bytes::Union{Nothing, Integer}, host_fraction::Float64;
@@ -711,6 +769,8 @@ function _select_krylov_basis_tier(
         ram_fraction::Float64 = Defaults._DEFAULT_KRYLOV_BASIS_RAM_FRACTION,
         env_dir_set::Bool = Defaults.envdir_usable_for_auto_disk(),
         env_is_disk::Bool = false,
+        env_reserve_bytes::Integer = Int64(_KRYLOV_BASIS_ENV_RESERVE_SLOTS) * Int64(max(vec_bytes, 0)),
+        transfer_temp_bytes::Integer = Int64(_KRYLOV_BASIS_TRANSFER_TEMP_SLOTS) * Int64(max(vec_bytes, 0)),
     )::Symbol
     mode === :off && return :device
     mode === :disk && return :host_disk
@@ -726,8 +786,11 @@ function _select_krylov_basis_tier(
         false
     else
         free_f = Float64(free_vram_bytes)
-        free_f <= 0.0 && return :device
-        Float64(krylovdim + 1) * Float64(vec_bytes) <= host_fraction * free_f
+        basis_f = Float64(krylovdim + 2) * Float64(vec_bytes)
+        headroom_f = Float64(max(Int64(env_reserve_bytes), Int64(0))) +
+            Float64(max(Int64(transfer_temp_bytes), Int64(0)))
+        eff_free = free_f - headroom_f
+        eff_free > 0.0 && basis_f <= host_fraction * eff_free && (basis_f + headroom_f) <= free_f
     end
     fits_vram && return :device
 
@@ -892,11 +955,14 @@ function _attach_storage_basis(
         out_spec = tier === :device ? alg.basis : _device_host_staged_spec(
             storage; disk = (tier === :host_disk)
         )
+        basis_bytes = _krylov_basis_reserved_bytes(kdim, vbytes; tier)
+        headroom_bytes = Int64(_KRYLOV_BASIS_ENV_RESERVE_SLOTS + _KRYLOV_BASIS_TRANSFER_TEMP_SLOTS) * Int64(max(vbytes, 0))
         _log_tier_decision(
             :krylov_basis_tier, (tier, kdim, vbytes, mode, env_is_disk),
             "Krylov basis tier";
             tier, mode, spec = typeof(out_spec), is_device = true,
             krylovdim = kdim, vec_bytes = vbytes,
+            basis_bytes, headroom_bytes,
             free_vram_bytes = free_vram, free_ram_bytes = free_ram,
             host_fraction = hfrac, ram_fraction = rfrac,
             env_is_disk, env_dir_set,

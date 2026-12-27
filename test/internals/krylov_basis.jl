@@ -191,6 +191,29 @@ using Random
         @test MPSKit._should_host_stage_basis(:auto, 10, 10^12, nothing, 0.35) === false               # unknown VRAM -> safe false
         @test MPSKit._should_host_stage_basis(:auto, 10, 0, 10^9, 0.35) === false
         @test MPSKit._should_host_stage_basis(:auto, 0, 10^9, 10^9, 0.35) === false
+        # E14: (krylovdim + 2) * v plus GL/GR (2v) + transfer temp (4v) headroom
+        # K=8, v=2 GB, free=62 GB, frac=0.35:
+        #   basis = 10*2 = 20 GB, headroom = 6*2 = 12 GB, eff_free = 50 GB, 0.35*50 = 17.5 GB -> host-staged
+        @test MPSKit._select_krylov_basis_tier(:auto, 8, 2_000_000_000, 62_000_000_000, 0.35; free_ram_bytes = 10^12) === :host_ram
+        # K=8, v=1.5 GB, free=62 GB, frac=0.35:
+        #   basis = 15 GB, headroom = 9 GB, eff_free = 53 GB, 0.35*53 = 18.55 GB -> device
+        @test MPSKit._select_krylov_basis_tier(:auto, 8, 1_500_000_000, 62_000_000_000, 0.35; free_ram_bytes = 10^12) === :device
+        # Without headroom (env_reserve=0, transfer_temp=0), 20 GB <= 0.35*62 = 21.7 GB -> device
+        @test MPSKit._select_krylov_basis_tier(:auto, 8, 2_000_000_000, 62_000_000_000, 0.35; env_reserve_bytes = 0, transfer_temp_bytes = 0) === :device
+        # a9-scale: K=8, v=4.74 GB, free=80 GB -> host-staged
+        @test MPSKit._select_krylov_basis_tier(:auto, 8, 4_740_000_000, 80_000_000_000, 0.35; free_ram_bytes = 10^12) === :host_ram
+        # `_krylov_basis_reserved_bytes` and task-local reservation helper
+        @test MPSKit._krylov_basis_reserved_bytes() == 0
+        @test MPSKit._krylov_basis_reserved_bytes(8, 1000) == 10_000
+        @test MPSKit._krylov_basis_reserved_bytes(8, 1000; tier = :host_ram, pool_slots = 2) == 2_000
+        @test MPSKit._krylov_basis_reserved_bytes(0, 1000) == 0
+        @test MPSKit._krylov_basis_reserved_bytes(8, 0) == 0
+        @test MPSKit._krylov_basis_reserved_bytes(GMRES(; krylovdim = 8), 1000) == 10_000
+        @test MPSKit._krylov_basis_reserved_bytes(GMRES(; krylovdim = 8, basis = HostStagedBasisSpec(; pool_slots = 3)), 1000) == 3_000
+        @test MPSKit._with_krylov_basis_reservation(12_345) do
+            MPSKit._krylov_basis_reserved_bytes()
+        end == 12_345
+        @test MPSKit._krylov_basis_reserved_bytes() == 0
 
         # MPSKIT_KRYLOV_BASIS_POOL_SLOTS validation & HostEnvStorage forwarding
         withenv("MPSKIT_KRYLOV_BASIS_POOL_SLOTS" => nothing) do

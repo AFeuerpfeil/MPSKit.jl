@@ -263,3 +263,17 @@ end
         @test real(λc) ≈ real(λc_ref) rtol = 1.0e-5
     end
 end
+
+@testset "E14 MEMLOG OOM helper fallbacks (CPU)" begin
+    @test MPSKit._oom_requested_bytes(ErrorException("boom")) == Int64(-1)
+    @test MPSKit._memlog_innermost_callsite(nothing) == ""
+    bt = try
+        MPSKit._with_verbosity_hint(0) do
+            error("boom")
+        end
+    catch
+        catch_backtrace()
+    end
+    cs = MPSKit._memlog_innermost_callsite(bt)
+    @test cs isa String
+end

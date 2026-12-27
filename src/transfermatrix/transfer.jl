@@ -171,28 +171,171 @@ end
 
 transfer_left(v, ::Nothing, A, B; kwargs...) = transfer_left(v, A, B; kwargs...);
 transfer_right(v, ::Nothing, A, B; kwargs...) = transfer_right(v, A, B; kwargs...);
+# Helpers for asymmetric (rectangular MPO) blockwise gating and single OOM retry on the
+# dense transfer fallback path (CPU path remains completely untouched and bit-identical).
+@inline function _blockwise_eligible_inplace(y, x, O, A, Ab)::Bool
+    (y isa TensorMap && sectortype(y) == sectortype(x)) || return false
+    (numout(y) == 2 && numin(y) == 1) || return false
+    _blockwise_eligible_common(x, O, A, Ab) || return false
+    return !(
+        y === x || _may_alias_conservative(y, x) || _may_alias_conservative(y, O) ||
+            _may_alias_conservative(y, A) || _may_alias_conservative(y, Ab)
+    )
+end
+
+function _select_blockwise_chunks_with_out(
+        y::MPSTensor, x::MPSTensor, O::MPOTensor, A::MPSTensor, Ab::MPSTensor
+    )::Int
+    k = _select_blockwise_chunks(y, x, O, A, Ab)
+    k > 0 && return k
+    Defaults.transfer_blockwise_mode() === :auto || return 0
+    M = storagetype(y)
+    _is_device_storage(M) || return 0
+    _blockwise_eligible_inplace(y, x, O, A, Ab) || return 0
+    x_bytes = Int64(length(x.data)) * Int64(sizeof(scalartype(x)))
+    y_bytes = Int64(length(y.data)) * Int64(sizeof(scalartype(y)))
+    y_bytes > x_bytes || return 0
+    min_bytes = Int64(Defaults.transfer_min_bytes())
+    y_bytes < min_bytes && return 0
+    free_b = _device_free_vram_bytes(M)
+    free_i64 = isnothing(free_b) ? nothing : Int64(free_b)
+    frac = Defaults.transfer_blockwise_vram_frac()
+    d_in = dim(space(A, 2))
+    k_out = _choose_auto_blockwise_chunks(y_bytes, free_i64, frac, d_in; min_bytes)
+    if k_out > 0
+        _log_tier_decision(
+            :blockwise_transfer, (:inplace_out, :auto, true, k_out, y_bytes, d_in),
+            "Blockwise transfer decision";
+            path = :inplace, engaged = true, chunks = k_out, mode = :auto,
+            reason = :output_bytes, v_bytes = y_bytes, x_bytes, y_bytes,
+            free_vram_bytes = free_i64, vram_fraction = frac, d_in, is_device = true,
+        )
+    end
+    return k_out
+end
+
+function _select_blockwise_chunks_oop_with_out(
+        ::Val{dir}, x::MPSTensor, O::MPOTensor, A::MPSTensor, Ab::MPSTensor
+    )::Int where {dir}
+    k = _select_blockwise_chunks_oop(x, O, A, Ab)
+    k > 0 && return k
+    Defaults.transfer_blockwise_mode() === :auto || return 0
+    M = storagetype(x)
+    _is_device_storage(M) || return 0
+    _blockwise_eligible_common(x, O, A, Ab) || return 0
+    V_out = dir === :left ? _transfer_left_space(space(x), O, A, Ab) :
+        _transfer_right_space(space(x), O, A, Ab)
+    isnothing(V_out) && return 0
+    x_bytes = Int64(length(x.data)) * Int64(sizeof(scalartype(x)))
+    y_bytes = Int64(TensorKit.dim(V_out)) * Int64(sizeof(_transfer_scalartype(x, O, A, Ab)))
+    y_bytes > x_bytes || return 0
+    min_bytes = Int64(Defaults.transfer_min_bytes())
+    y_bytes < min_bytes && return 0
+    free_b = _device_free_vram_bytes(M)
+    free_i64 = isnothing(free_b) ? nothing : Int64(free_b)
+    frac = Defaults.transfer_blockwise_vram_frac()
+    d_in = dim(space(A, 2))
+    k_out = _choose_auto_blockwise_chunks(y_bytes, free_i64, frac, d_in; min_bytes)
+    if k_out > 0
+        _log_tier_decision(
+            :blockwise_transfer, (:oop_out, :auto, true, k_out, y_bytes, d_in),
+            "Blockwise transfer decision";
+            path = :oop, engaged = true, chunks = k_out, mode = :auto,
+            reason = :output_bytes, v_bytes = y_bytes, x_bytes, y_bytes,
+            free_vram_bytes = free_i64, vram_fraction = frac, d_in, is_device = true,
+        )
+    end
+    return k_out
+end
+
+@noinline function _transfer_oom_reclaim!()::Bool
+    ext = Base.get_extension(@__MODULE__, :MPSKitCUDAExt)
+    (isnothing(ext) || ext._is_cuda_stream_capturing()) && return false
+    reclaim_device_memory!(; gc = false)
+    return true
+end
+
+@inline _transfer_retry_chunks()::Int =
+    max(Defaults.transfer_chunk_count(), last(_BLOCKWISE_CHUNK_CANDIDATES))
+
 #mpo transfer
 function transfer_left(x::MPSTensor, O::MPOTensor, A::MPSTensor, Ab::MPSTensor; backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator())
-    k = _select_blockwise_chunks_oop(x, O, A, Ab)
+    k = _select_blockwise_chunks_oop_with_out(Val(:left), x, O, A, Ab)
     if k > 0
         y = _alloc_transfer_out(Val(:left), x, O, A, Ab)
         return _blockwise_transfer_left!(y, x, O, A, Ab, One(), Zero(), backend, allocator; chunks = k)
     end
-    if BraidingStyle(sectortype(x)) isa Bosonic
-        return @tensor backend = backend allocator = allocator y[-1 -2; -3] := x[1 2; 4] * A[4 5; -3] * O[2 3; 5 -2] * conj(Ab[1 3; -1])
+    is_bos = BraidingStyle(sectortype(x)) isa Bosonic
+    if !_is_device_storage(storagetype(x)) || Defaults.transfer_blockwise_mode() === :off
+        if is_bos
+            return @tensor backend = backend allocator = allocator y[-1 -2; -3] := x[1 2; 4] * A[4 5; -3] * O[2 3; 5 -2] * conj(Ab[1 3; -1])
+        end
+        return @plansor backend = backend allocator = allocator y[-1 -2; -3] := x[1 2; 4] * A[4 5; -3] * O[2 3; 5 -2] * conj(Ab[1 3; -1])
     end
-    return @plansor backend = backend allocator = allocator y[-1 -2; -3] := x[1 2; 4] * A[4 5; -3] * O[2 3; 5 -2] * conj(Ab[1 3; -1])
+    try
+        if is_bos
+            return @tensor backend = backend allocator = allocator y[-1 -2; -3] := x[1 2; 4] * A[4 5; -3] * O[2 3; 5 -2] * conj(Ab[1 3; -1])
+        end
+        return @plansor backend = backend allocator = allocator y[-1 -2; -3] := x[1 2; 4] * A[4 5; -3] * O[2 3; 5 -2] * conj(Ab[1 3; -1])
+    catch err
+        if _is_oom_error(err) && is_bos && _blockwise_eligible_common(x, O, A, Ab) &&
+                _transfer_oom_reclaim!()
+            k_retry = _transfer_retry_chunks()
+            _log_tier_decision(
+                :blockwise_transfer, (:oom_retry, :oop, :left, k_retry),
+                "Blockwise transfer OOM retry";
+                path = :oop, dir = :left, engaged = true, chunks = k_retry,
+                reason = :oom_retry, is_device = true,
+            )
+            y = _alloc_transfer_out(Val(:left), x, O, A, Ab)
+            try
+                return _blockwise_transfer_left!(y, x, O, A, Ab, One(), Zero(), backend, allocator; chunks = k_retry)
+            catch
+                _free_temp_gpu_tensor!(y)
+                rethrow()
+            end
+        end
+        rethrow()
+    end
 end
 function transfer_right(v::MPSTensor, O::MPOTensor, A::MPSTensor, Ab::MPSTensor; backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator())
-    k = _select_blockwise_chunks_oop(v, O, A, Ab)
+    k = _select_blockwise_chunks_oop_with_out(Val(:right), v, O, A, Ab)
     if k > 0
         y = _alloc_transfer_out(Val(:right), v, O, A, Ab)
         return _blockwise_transfer_right!(y, v, O, A, Ab, One(), Zero(), backend, allocator; chunks = k)
     end
-    if BraidingStyle(sectortype(v)) isa Bosonic
-        return @tensor backend = backend allocator = allocator v[-1 -2; -3] := A[-1 2; 1] * O[-2 4; 2 3] * conj(Ab[-3 4; 5]) * v[1 3; 5]
+    is_bos = BraidingStyle(sectortype(v)) isa Bosonic
+    if !_is_device_storage(storagetype(v)) || Defaults.transfer_blockwise_mode() === :off
+        if is_bos
+            return @tensor backend = backend allocator = allocator v[-1 -2; -3] := A[-1 2; 1] * O[-2 4; 2 3] * conj(Ab[-3 4; 5]) * v[1 3; 5]
+        end
+        return @plansor backend = backend allocator = allocator v[-1 -2; -3] := A[-1 2; 1] * O[-2 4; 2 3] * conj(Ab[-3 4; 5]) * v[1 3; 5]
     end
-    return @plansor backend = backend allocator = allocator v[-1 -2; -3] := A[-1 2; 1] * O[-2 4; 2 3] * conj(Ab[-3 4; 5]) * v[1 3; 5]
+    try
+        if is_bos
+            return @tensor backend = backend allocator = allocator v[-1 -2; -3] := A[-1 2; 1] * O[-2 4; 2 3] * conj(Ab[-3 4; 5]) * v[1 3; 5]
+        end
+        return @plansor backend = backend allocator = allocator v[-1 -2; -3] := A[-1 2; 1] * O[-2 4; 2 3] * conj(Ab[-3 4; 5]) * v[1 3; 5]
+    catch err
+        if _is_oom_error(err) && is_bos && _blockwise_eligible_common(v, O, A, Ab) &&
+                _transfer_oom_reclaim!()
+            k_retry = _transfer_retry_chunks()
+            _log_tier_decision(
+                :blockwise_transfer, (:oom_retry, :oop, :right, k_retry),
+                "Blockwise transfer OOM retry";
+                path = :oop, dir = :right, engaged = true, chunks = k_retry,
+                reason = :oom_retry, is_device = true,
+            )
+            y = _alloc_transfer_out(Val(:right), v, O, A, Ab)
+            try
+                return _blockwise_transfer_right!(y, v, O, A, Ab, One(), Zero(), backend, allocator; chunks = k_retry)
+            catch
+                _free_temp_gpu_tensor!(y)
+                rethrow()
+            end
+        end
+        rethrow()
+    end
 end
 
 #mpo transfer, but with A an excitation-tensor
@@ -459,28 +602,84 @@ function transfer_left!(
         α::Number, β::Number;
         backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator()
     )
-    k = _select_blockwise_chunks(y, x, O, A, Ab)
+    k = _select_blockwise_chunks_with_out(y, x, O, A, Ab)
     if k > 0
         return _blockwise_transfer_left!(y, x, O, A, Ab, α, β, backend, allocator; chunks = k)
     end
-    if BraidingStyle(sectortype(y)) isa Bosonic
-        return @_tensor_inplace backend allocator α β y[-1 -2; -3] := x[1 2; 4] * A[4 5; -3] * O[2 3; 5 -2] * conj(Ab[1 3; -1])
+    is_bos = BraidingStyle(sectortype(y)) isa Bosonic
+    if !_is_device_storage(storagetype(y)) || Defaults.transfer_blockwise_mode() === :off
+        if is_bos
+            return @_tensor_inplace backend allocator α β y[-1 -2; -3] := x[1 2; 4] * A[4 5; -3] * O[2 3; 5 -2] * conj(Ab[1 3; -1])
+        end
+        return @_plansor_inplace backend allocator α β y[-1 -2; -3] := x[1 2; 4] * A[4 5; -3] * O[2 3; 5 -2] * conj(Ab[1 3; -1])
     end
-    return @_plansor_inplace backend allocator α β y[-1 -2; -3] := x[1 2; 4] * A[4 5; -3] * O[2 3; 5 -2] * conj(Ab[1 3; -1])
+    # Scale `y` by `β` once before the contraction so an OOM retry never double-scales `y`.
+    β_zero = _iszero_scalar(β)
+    if !β_zero && !isone(β)
+        _scale_tensor!(y, β)
+    end
+    β_eff = β_zero ? Zero() : One()
+    try
+        if is_bos
+            return @_tensor_inplace backend allocator α β_eff y[-1 -2; -3] := x[1 2; 4] * A[4 5; -3] * O[2 3; 5 -2] * conj(Ab[1 3; -1])
+        end
+        return @_plansor_inplace backend allocator α β_eff y[-1 -2; -3] := x[1 2; 4] * A[4 5; -3] * O[2 3; 5 -2] * conj(Ab[1 3; -1])
+    catch err
+        if _is_oom_error(err) && is_bos && _blockwise_eligible_inplace(y, x, O, A, Ab) &&
+                _transfer_oom_reclaim!()
+            k_retry = _transfer_retry_chunks()
+            _log_tier_decision(
+                :blockwise_transfer, (:oom_retry, :inplace, :left, k_retry),
+                "Blockwise transfer OOM retry";
+                path = :inplace, dir = :left, engaged = true, chunks = k_retry,
+                reason = :oom_retry, is_device = true,
+            )
+            return _blockwise_transfer_left!(y, x, O, A, Ab, α, β_eff, backend, allocator; chunks = k_retry)
+        end
+        rethrow()
+    end
 end
 function transfer_right!(
         y::MPSTensor, v::MPSTensor, O::MPOTensor, A::MPSTensor, Ab::MPSTensor,
         α::Number, β::Number;
         backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator()
     )
-    k = _select_blockwise_chunks(y, v, O, A, Ab)
+    k = _select_blockwise_chunks_with_out(y, v, O, A, Ab)
     if k > 0
         return _blockwise_transfer_right!(y, v, O, A, Ab, α, β, backend, allocator; chunks = k)
     end
-    if BraidingStyle(sectortype(y)) isa Bosonic
-        return @_tensor_inplace backend allocator α β y[-1 -2; -3] := A[-1 2; 1] * O[-2 4; 2 3] * conj(Ab[-3 4; 5]) * v[1 3; 5]
+    is_bos = BraidingStyle(sectortype(y)) isa Bosonic
+    if !_is_device_storage(storagetype(y)) || Defaults.transfer_blockwise_mode() === :off
+        if is_bos
+            return @_tensor_inplace backend allocator α β y[-1 -2; -3] := A[-1 2; 1] * O[-2 4; 2 3] * conj(Ab[-3 4; 5]) * v[1 3; 5]
+        end
+        return @_plansor_inplace backend allocator α β y[-1 -2; -3] := A[-1 2; 1] * O[-2 4; 2 3] * conj(Ab[-3 4; 5]) * v[1 3; 5]
     end
-    return @_plansor_inplace backend allocator α β y[-1 -2; -3] := A[-1 2; 1] * O[-2 4; 2 3] * conj(Ab[-3 4; 5]) * v[1 3; 5]
+    # Scale `y` by `β` once before the contraction so an OOM retry never double-scales `y`.
+    β_zero = _iszero_scalar(β)
+    if !β_zero && !isone(β)
+        _scale_tensor!(y, β)
+    end
+    β_eff = β_zero ? Zero() : One()
+    try
+        if is_bos
+            return @_tensor_inplace backend allocator α β_eff y[-1 -2; -3] := A[-1 2; 1] * O[-2 4; 2 3] * conj(Ab[-3 4; 5]) * v[1 3; 5]
+        end
+        return @_plansor_inplace backend allocator α β_eff y[-1 -2; -3] := A[-1 2; 1] * O[-2 4; 2 3] * conj(Ab[-3 4; 5]) * v[1 3; 5]
+    catch err
+        if _is_oom_error(err) && is_bos && _blockwise_eligible_inplace(y, v, O, A, Ab) &&
+                _transfer_oom_reclaim!()
+            k_retry = _transfer_retry_chunks()
+            _log_tier_decision(
+                :blockwise_transfer, (:oom_retry, :inplace, :right, k_retry),
+                "Blockwise transfer OOM retry";
+                path = :inplace, dir = :right, engaged = true, chunks = k_retry,
+                reason = :oom_retry, is_device = true,
+            )
+            return _blockwise_transfer_right!(y, v, O, A, Ab, α, β_eff, backend, allocator; chunks = k_retry)
+        end
+        rethrow()
+    end
 end
 
 # QP mpo transfers (kicked-bond excitation tensor `A::MPOTensor` and propagating `v::MPOTensor`)

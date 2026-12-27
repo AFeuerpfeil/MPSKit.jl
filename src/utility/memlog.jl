@@ -30,7 +30,43 @@ end
     ext = Base.get_extension(@__MODULE__, :MPSKitCUDAExt)
     return isnothing(ext) ? nothing : ext._gpu_memlog_snapshot()
 end
+@inline function _gpu_memlog_clear_oom_snapshot!()::Nothing
+    ext = Base.get_extension(@__MODULE__, :MPSKitCUDAExt)
+    isnothing(ext) || ext._gpu_memlog_clear_oom_snapshot!()
+    return nothing
+end
+@inline function _gpu_memlog_take_oom_snapshot!(err)
+    ext = Base.get_extension(@__MODULE__, :MPSKitCUDAExt)
+    return isnothing(ext) ? nothing : ext._gpu_memlog_take_oom_snapshot!(err)
+end
 @inline _is_oom_error(err)::Bool = false
+@inline _oom_requested_bytes(err)::Int64 = Int64(-1)
+
+# Extract the innermost non-memlog MPSKit/MPSKitCUDAExt frame from a raw backtrace.
+function _memlog_innermost_callsite(bt)::String
+    isnothing(bt) && return ""
+    try
+        for ip in bt
+            for sf in Base.StackTraces.lookup(ip)
+                file = String(sf.file)
+                (endswith(file, "memlog.jl") || endswith(file, "mpskit_memlog.jl")) && continue
+                linfo = sf.linfo
+                modname = if linfo isa Core.MethodInstance && linfo.def isa Method
+                    String(nameof(linfo.def.module))
+                elseif linfo isa Core.CodeInfo
+                    ""
+                else
+                    ""
+                end
+                if modname == "MPSKit" || modname == "MPSKitCUDAExt" || occursin("MPSKit", file)
+                    return "$(sf.func) at $(basename(file)):$(sf.line)"
+                end
+            end
+        end
+    catch
+    end
+    return ""
+end
 
 @inline function _effective_verbosity()::Int
     tls = current_task().storage
@@ -226,17 +262,21 @@ end
 
 function _emit_memlog_event(
         event::Symbol, phase::Symbol, iter::Int, site::Int, v_bytes::Int64, is_dev::Bool,
-        err = nothing,
+        err = nothing, bt = nothing,
     )
     rss, hwm = _read_proc_status_bytes()
     live_heap = Int64(Base.gc_live_bytes())
-    gpu = (is_dev && _gpu_memlog_available()) ? _gpu_memlog_snapshot() : nothing
+    gpu_post = (is_dev && _gpu_memlog_available()) ? _gpu_memlog_snapshot() : nothing
+    gpu_pre = (event === :oom && is_dev && _gpu_memlog_available()) ?
+        _gpu_memlog_take_oom_snapshot!(err) : nothing
+    gpu = isnothing(gpu_pre) ? gpu_post : gpu_pre
+    pre_captured = !isnothing(gpu_pre)
     ts = Base.time()
     host_env_lru = _host_env_lru_stats(; reset_phase = true)
     envdir_fs = Defaults.envdir_fstype()
 
     if gpu !== nothing
-        peak_bytes = gpu.peak
+        peak_bytes = (pre_captured && gpu_post !== nothing) ? max(gpu_pre.peak, gpu_post.peak) : gpu.peak
         current_bytes = gpu.current
         free_bytes = gpu.free
         total_bytes = gpu.total
@@ -245,42 +285,56 @@ function _emit_memlog_event(
             phase, iter, site, peak_bytes, current_bytes, free_bytes, total_bytes,
             host_rss_bytes = rss, host_hwm_bytes = hwm, live_heap_bytes = live_heap,
         )
+        req_bytes = event === :oom ? _oom_requested_bytes(err) : Int64(-1)
+        callsite = event === :oom ? _memlog_innermost_callsite(bt) : ""
+        post_curr = gpu_post !== nothing ? gpu_post.current : Int64(-1)
+        post_free = gpu_post !== nothing ? gpu_post.free : Int64(-1)
         if event === :oom
-            @error "MEMLOG OOM" phase iter site v_bytes peak_bytes peak_over_v current_bytes free_bytes total_bytes host_rss_bytes = rss host_hwm_bytes = hwm live_heap_bytes = live_heap host_env_drop_mode = host_env_lru.mode host_env_resident_bytes = host_env_lru.resident_bytes host_env_phase_evictions = host_env_lru.phase_evictions envdir_fstype = envdir_fs err = typeof(err) _group = :mpskit_memlog
+            @error "MEMLOG OOM" phase iter site v_bytes requested_bytes = req_bytes callsite pre_reclaim_captured = pre_captured peak_bytes peak_over_v current_bytes free_bytes total_bytes pool_alloc_bytes = gpu.pool_alloc_bytes pool_reserved_bytes = gpu.pool_reserved_bytes post_reclaim_current_bytes = post_curr post_reclaim_free_bytes = post_free host_rss_bytes = rss host_hwm_bytes = hwm live_heap_bytes = live_heap host_env_drop_mode = host_env_lru.mode host_env_resident_bytes = host_env_lru.resident_bytes host_env_phase_evictions = host_env_lru.phase_evictions envdir_fstype = envdir_fs err = typeof(err) _group = :mpskit_memlog
         else
             @info "MEMLOG" phase iter site v_bytes peak_bytes peak_over_v current_bytes free_bytes total_bytes host_rss_bytes = rss host_hwm_bytes = hwm live_heap_bytes = live_heap host_env_drop_mode = host_env_lru.mode host_env_resident_bytes = host_env_lru.resident_bytes host_env_phase_evictions = host_env_lru.phase_evictions envdir_fstype = envdir_fs _group = :mpskit_memlog
         end
         path = Defaults.memlog_path()
         if path !== nothing
-            _append_memlog_json(
-                path, (
-                    :timestamp => ts,
-                    :event => event,
-                    :phase => phase,
-                    :iter => iter,
-                    :site => site,
-                    :device => :gpu,
-                    :v_bytes => v_bytes,
-                    :peak_bytes => peak_bytes,
-                    :peak_over_v => peak_over_v,
-                    :current_bytes => current_bytes,
-                    :free_bytes => free_bytes,
-                    :total_bytes => total_bytes,
-                    :pool_alloc_bytes => gpu.pool_alloc_bytes,
-                    :pool_reserved_bytes => gpu.pool_reserved_bytes,
-                    :host_rss_bytes => rss,
-                    :host_hwm_bytes => hwm,
-                    :live_heap_bytes => live_heap,
-                    :host_env_drop_mode => host_env_lru.mode,
-                    :host_env_resident_bytes => host_env_lru.resident_bytes,
-                    :host_env_resident_slots => host_env_lru.resident_slots,
-                    :host_env_phase_evictions => host_env_lru.phase_evictions,
-                    :host_env_phase_pageouts => host_env_lru.phase_pageouts,
-                    :host_env_phase_msyncs => host_env_lru.phase_msyncs,
-                    :host_env_phase_evicted_bytes => host_env_lru.phase_evicted_bytes,
-                    :envdir_fstype => envdir_fs,
-                )
-            )
+            base_pairs = Any[
+                :timestamp => ts,
+                :event => event,
+                :phase => phase,
+                :iter => iter,
+                :site => site,
+                :device => :gpu,
+                :v_bytes => v_bytes,
+                :peak_bytes => peak_bytes,
+                :peak_over_v => peak_over_v,
+                :current_bytes => current_bytes,
+                :free_bytes => free_bytes,
+                :total_bytes => total_bytes,
+                :pool_alloc_bytes => gpu.pool_alloc_bytes,
+                :pool_reserved_bytes => gpu.pool_reserved_bytes,
+                :host_rss_bytes => rss,
+                :host_hwm_bytes => hwm,
+                :live_heap_bytes => live_heap,
+                :host_env_drop_mode => host_env_lru.mode,
+                :host_env_resident_bytes => host_env_lru.resident_bytes,
+                :host_env_resident_slots => host_env_lru.resident_slots,
+                :host_env_phase_evictions => host_env_lru.phase_evictions,
+                :host_env_phase_pageouts => host_env_lru.phase_pageouts,
+                :host_env_phase_msyncs => host_env_lru.phase_msyncs,
+                :host_env_phase_evicted_bytes => host_env_lru.phase_evicted_bytes,
+                :envdir_fstype => envdir_fs,
+            ]
+            if event === :oom
+                push!(base_pairs, :requested_bytes => req_bytes)
+                push!(base_pairs, :callsite => callsite)
+                push!(base_pairs, :pre_reclaim_captured => pre_captured)
+                push!(base_pairs, :pre_reclaim_current_bytes => (pre_captured ? gpu_pre.current : Int64(-1)))
+                push!(base_pairs, :pre_reclaim_free_bytes => (pre_captured ? gpu_pre.free : Int64(-1)))
+                push!(base_pairs, :pre_reclaim_pool_alloc_bytes => (pre_captured ? gpu_pre.pool_alloc_bytes : Int64(-1)))
+                push!(base_pairs, :pre_reclaim_pool_reserved_bytes => (pre_captured ? gpu_pre.pool_reserved_bytes : Int64(-1)))
+                push!(base_pairs, :post_reclaim_current_bytes => post_curr)
+                push!(base_pairs, :post_reclaim_free_bytes => post_free)
+            end
+            _append_memlog_json(path, base_pairs)
         end
     else
         _LAST_MEMLOG_INFO[] = (;
@@ -326,17 +380,24 @@ end
 function _with_memlog_active(
         f::F, phase::Symbol, iter::Int, v_bytes::Int64, is_dev::Bool, site::Int,
     ) where {F}
-    if is_dev && _gpu_memlog_available()
+    tls = current_task().storage
+    depth = tls === nothing ? 0 : get(tls, :mpskit_memlog_depth, 0)::Int
+    gpu_on = is_dev && _gpu_memlog_available()
+    if gpu_on
         _gpu_memlog_reset_hwm!()
+        depth == 0 && _gpu_memlog_clear_oom_snapshot!()
     end
-    res = try
-        f()
-    catch err
-        if _is_oom_error(err)
-            _emit_memlog_event(:oom, phase, iter, site, v_bytes, is_dev, err)
+    res = task_local_storage(:mpskit_memlog_depth, depth + 1) do
+        try
+            f()
+        catch err
+            if _is_oom_error(err)
+                _emit_memlog_event(:oom, phase, iter, site, v_bytes, is_dev, err, catch_backtrace())
+            end
+            rethrow()
         end
-        rethrow()
     end
+    gpu_on && depth == 0 && _gpu_memlog_clear_oom_snapshot!()
     _emit_memlog_event(:phase_end, phase, iter, site, v_bytes, is_dev)
     return res
 end
