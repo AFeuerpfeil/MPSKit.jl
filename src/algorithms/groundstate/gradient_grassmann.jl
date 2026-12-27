@@ -117,8 +117,14 @@ function find_groundstate(
             "the sites are handled concurrently (`$(typeof(sched_eff))`)"
         )
     end : envs
+    # When keeping disk/host-backed environments (e.g. `disk_environments = true` or VUMPS
+    # stagnation hand-off), use `SerialScheduler()` inside `fg` so sites are visited one at a
+    # time instead of paging all environments concurrently.
+    run_scheduler = convert_envs && envs_in === envs &&
+        environment_storage(envs_in) isa Union{DiskStorage, HostEnvStorage} ?
+        SerialScheduler() : scheduler
 
-    return _find_groundstate(ψ, H, alg, envs_in, scheduler, timeroutput, method_verbosity)
+    return _find_groundstate(ψ, H, alg, envs_in, run_scheduler, timeroutput, method_verbosity)
 end
 
 function _find_groundstate(ψ, H, alg::GradientGrassmann, envs, scheduler, timeroutput, method_verbosity)

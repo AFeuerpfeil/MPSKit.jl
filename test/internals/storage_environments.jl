@@ -225,17 +225,91 @@ if MPSKit.REFCOUNTED_MMAP
         H = repeat(transverse_field_ising(; g = 3.0), 2)
         ψ₀ = InfiniteMPS(fill(ℂ^2, 2), fill(ℂ^8, 2))
         envs₀ = environments(ψ₀, H, ψ₀; storage = DiskStorage())
-        _, envs, = find_groundstate(ψ₀, H, VUMPS(; verbosity = 0, sequential = true), envs₀)
-        @test envs.storage isa DiskStorage
-
         old = MPSKit.Defaults.scheduler[]
         try
+            # Even under a dynamic scheduler, sequential VUMPS (and any stagnation hand-off)
+            # must preserve DiskStorage without pulling environments into MemoryStorage.
+            MPSKit.Defaults.set_scheduler!(:dynamic)
+            _, envs, = find_groundstate(ψ₀, H, VUMPS(; verbosity = 0, sequential = true), envs₀)
+            @test envs.storage isa DiskStorage
+
             MPSKit.Defaults.set_scheduler!(:serial)
             _, envs, = find_groundstate(ψ₀, H, GradientGrassmann(; verbosity = 0), envs₀)
             @test envs.storage isa DiskStorage
             MPSKit.Defaults.set_scheduler!(:dynamic)
             _, envs, = find_groundstate(ψ₀, H, GradientGrassmann(; verbosity = 0), envs₀)
             @test envs.storage isa MemoryStorage
+        finally
+            MPSKit.Defaults.set_scheduler!(old)
+        end
+    end
+
+    @testset "VUMPS stagnation L-BFGS hand-off preserves DiskStorage without RSS spike" begin
+        function _rss_bytes()
+            Sys.islinux() || return 0
+            for line in eachline("/proc/self/status")
+                startswith(line, "VmRSS:") && return parse(Int, split(line)[2]) * 1024
+            end
+            return 0
+        end
+
+        old = MPSKit.Defaults.scheduler[]
+        try
+            MPSKit.Defaults.set_scheduler!(:dynamic)
+            H = repeat(transverse_field_ising(; g = 1.0), 2)
+            ψ₀ = InfiniteMPS(fill(ℂ^2, 2), fill(ℂ^12, 2))
+            stag = MPSKit.VUMPSStagnation(;
+                window = 1, factor = 0.1, min_iter = 1,
+                enable_sequential = false, enable_lbfgs = true, lbfgs_m = 4,
+            )
+
+            # Force stagnation hand-off with DiskStorage under DynamicScheduler
+            envs_d = environments(ψ₀, H, ψ₀; storage = DiskStorage())
+            env_bytes = sum(MPSKit._tensor_storage_bytes, envs_d.GLs) +
+                sum(MPSKit._tensor_storage_bytes, envs_d.GRs)
+            GC.gc()
+            rss_before = _rss_bytes()
+            ψ_d, envs_out, info_d = find_groundstate(
+                copy(ψ₀), H,
+                VUMPS(; verbosity = 0, tol = 1.0e-12, maxiter = 10, sequential = true, stagnation = stag),
+                envs_d,
+            )
+            rss_after = _rss_bytes()
+            @test haskey(info_d, :stagnated) && info_d.stagnated === true
+            @test info_d.stagnation_stage === :lbfgs
+            @test envs_out === envs_d
+            @test envs_out.storage isa DiskStorage
+            @test envs_d.storage isa DiskStorage
+            @test isfinite(real(expectation_value(ψ_d, H, envs_out)))
+            if Sys.islinux()
+                # Allow generous headroom for L-BFGS tangents and JIT overhead while catching full-env duplication.
+                lbfgs_budget = MPSKit.vumps_lbfgs_memory_bytes(ψ₀; m = 4)
+                @test (rss_after - rss_before) < max(env_bytes, lbfgs_budget) + 256 * 1024^2
+            end
+
+            # Also verify non-sequential VUMPS with explicit disk_environments = true keeps DiskStorage on hand-off
+            envs_d2 = environments(ψ₀, H, ψ₀; storage = DiskStorage())
+            _, envs_out2, info_d2 = find_groundstate(
+                copy(ψ₀), H,
+                VUMPS(; verbosity = 0, tol = 1.0e-12, maxiter = 10, disk_environments = true, stagnation = stag),
+                envs_d2,
+            )
+            @test haskey(info_d2, :stagnated) && info_d2.stagnated === true
+            @test info_d2.stagnation_stage === :lbfgs
+            @test envs_out2 === envs_d2
+            @test envs_out2.storage isa DiskStorage
+
+            # Also verify HostEnvStorage{DiskStorage} is preserved on stagnation hand-off
+            envs_h = environments(ψ₀, H, ψ₀; storage = MPSKit.HostEnvStorage(; disk = true))
+            _, envs_outh, info_h = find_groundstate(
+                copy(ψ₀), H,
+                VUMPS(; verbosity = 0, tol = 1.0e-12, maxiter = 10, stagnation = stag),
+                envs_h,
+            )
+            @test haskey(info_h, :stagnated) && info_h.stagnated === true
+            @test info_h.stagnation_stage === :lbfgs
+            @test envs_outh === envs_h
+            @test envs_outh.storage isa MPSKit.HostEnvStorage{DiskStorage}
         finally
             MPSKit.Defaults.set_scheduler!(old)
         end

@@ -213,7 +213,10 @@ function _vumps_lbfgs_handoff(
     method = OptimKit.LBFGS(
         cfg.lbfgs_m; maxiter = remaining, gradtol, verbosity = method_verbosity, linesearch = ls
     )
-    gg_alg = GradientGrassmann(; method, backend = alg.backend, disk_environments = alg.disk_environments)
+    st = environment_storage(envs)
+    preserve_disk = alg.disk_environments || alg.sequential ||
+        st isa Union{DiskStorage, HostEnvStorage}
+    gg_alg = GradientGrassmann(; method, backend = alg.backend, disk_environments = preserve_disk)
 
     if alg.verbosity >= 2
         est_mib = vumps_lbfgs_memory_bytes(mps; m = cfg.lbfgs_m) / (1024^2)
