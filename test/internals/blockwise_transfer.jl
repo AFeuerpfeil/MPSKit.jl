@@ -127,22 +127,43 @@ end
     @test Defaults.transfer_chunk_count() == 8
     @test Defaults.transfer_blockwise_vram_frac() == 0.5
 
-    # Memory-aware auto chunk selector unit tests (mocked v_bytes / free_bytes)
+    # Memory-aware auto chunk selector unit tests (mocked v_bytes / free_bytes / reserve_bytes)
+    # Formula: est(k) = o_bytes + ceil(2.2 * d_in / k * v_bytes); for d_in=2:
+    #   K=2 -> 2.2v, K=4 -> 1.1v, K=8 -> 0.55v, K=16 -> 0.275v, K=32 -> 0.1375v, K=64 -> 0.06875v.
     let MiB = Int64(1 << 20), GiB = Int64(1 << 30)
         @test MPSKit._choose_auto_blockwise_chunks(100 * MiB, 40 * GiB, 0.5, 2; min_bytes = MiB) == 0
         @test MPSKit._choose_auto_blockwise_chunks(512 * 1024, 1 * MiB, 0.5, 2; min_bytes = MiB) == 0
         @test MPSKit._choose_auto_blockwise_chunks(1 * GiB, nothing, 0.5, 2; min_bytes = MiB) == 0
         @test MPSKit._choose_auto_blockwise_chunks(1 * GiB, 4 * GiB, Inf, 2; min_bytes = MiB) == 0
-        # v = 1 GiB, free = 8 GiB, frac = 0.5 -> budget = 4 GiB < 8 GiB; K=2 est = 3.25 GiB fits
+        # v = 1 GiB, free = 8 GiB, frac = 0.5 -> budget = 4 GiB < 8 GiB; K=2 est = 2.2 GiB fits
         @test MPSKit._choose_auto_blockwise_chunks(1 * GiB, 8 * GiB, 0.5, 2; min_bytes = MiB) == 2
-        # v = 1 GiB, free = 5 GiB, frac = 0.5 -> budget = 2.5 GiB; K=4 est = 2.125 GiB fits
-        @test MPSKit._choose_auto_blockwise_chunks(1 * GiB, 5 * GiB, 0.5, 2; min_bytes = MiB) == 4
-        # v = 1 GiB, free = 3.6 GiB, frac = 0.5 -> budget = 1.8 GiB; K=8 est = 1.5625 GiB fits
-        @test MPSKit._choose_auto_blockwise_chunks(1 * GiB, Int64(3686) * MiB, 0.5, 2; min_bytes = MiB) == 8
-        # v = 1 GiB, free = 2.8 GiB, frac = 0.5 -> budget = 1.4 GiB; K=16 est = 1.28125 GiB fits
-        @test MPSKit._choose_auto_blockwise_chunks(1 * GiB, Int64(2867) * MiB, 0.5, 2; min_bytes = MiB) == 16
-        # Very tight VRAM -> clamps to max chunk count 16
-        @test MPSKit._choose_auto_blockwise_chunks(1 * GiB, 500 * MiB, 0.5, 2; min_bytes = MiB) == 16
+        # v = 1 GiB, free = 3 GiB, frac = 0.5 -> budget = 1.5 GiB; K=4 est = 1.1 GiB fits
+        @test MPSKit._choose_auto_blockwise_chunks(1 * GiB, 3 * GiB, 0.5, 2; min_bytes = MiB) == 4
+        # v = 1 GiB, free = 1.6 GiB, frac = 0.5 -> budget = 0.8 GiB; K=8 est = 0.55 GiB fits
+        @test MPSKit._choose_auto_blockwise_chunks(1 * GiB, Int64(1638) * MiB, 0.5, 2; min_bytes = MiB) == 8
+        # v = 1 GiB, free = 0.8 GiB, frac = 0.5 -> budget = 0.4 GiB; K=16 est = 0.275 GiB fits
+        @test MPSKit._choose_auto_blockwise_chunks(1 * GiB, Int64(820) * MiB, 0.5, 2; min_bytes = MiB) == 16
+        # v = 1 GiB, free = 0.4 GiB, frac = 0.5 -> budget = 0.2 GiB; K=32 est = 0.1375 GiB fits
+        @test MPSKit._choose_auto_blockwise_chunks(1 * GiB, Int64(410) * MiB, 0.5, 2; min_bytes = MiB) == 32
+        # v = 1 GiB, free = 0.2 GiB, frac = 0.5 -> budget = 0.1 GiB; K=64 est = 0.06875 GiB fits
+        @test MPSKit._choose_auto_blockwise_chunks(1 * GiB, Int64(205) * MiB, 0.5, 2; min_bytes = MiB) == 64
+        # Very tight VRAM -> clamps to max chunk count 64
+        @test MPSKit._choose_auto_blockwise_chunks(1 * GiB, 50 * MiB, 0.5, 2; min_bytes = MiB) == 64
+        # Krylov basis reserve reduces effective free VRAM:
+        # v = 4 GiB, free = 25 GiB, reserve = 5*4 = 20 GiB -> eff_free = 5 GiB -> budget = 2.5 GiB -> K=8 (est 2.2 GiB)
+        @test MPSKit._choose_auto_blockwise_chunks(
+            4 * GiB, 25 * GiB, 0.5, 2; min_bytes = MiB, reserve_bytes = 20 * GiB
+        ) == 8
+        # Budget override caps scratch selection directly
+        @test MPSKit._choose_auto_blockwise_chunks(
+            1 * GiB, 40 * GiB, 0.5, 2; min_bytes = MiB, budget_override = 300 * MiB
+        ) == 16
+        # Task-local Krylov basis reservation from `_with_krylov_basis_reservation` is reused directly
+        MPSKit._with_krylov_basis_reservation(6 * GiB) do
+            @test MPSKit._blockwise_krylov_reserve_bytes(1 * GiB) == 6 * GiB
+        end
+        # Outside a solve, falls back to conservative `(Defaults.device_krylovdim + 1) * v_bytes`
+        @test MPSKit._blockwise_krylov_reserve_bytes(1 * GiB) == Int64(Defaults.device_krylovdim + 1) * GiB
     end
 
     # 1. U1Irrep (with duals and non-equal bonds)

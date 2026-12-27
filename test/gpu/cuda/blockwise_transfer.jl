@@ -486,4 +486,175 @@ end
             isfile(tmp) && rm(tmp; force = true)
         end
     end
+
+    @testset "E14 scratch 1/chunks scaling (incl. skewed U1 & K up to 64)" begin
+        ext_cuda = Base.get_extension(MPSKit, :MPSKitCUDAExt)
+        rng = MersenneTwister(2027)
+        # Skewed U1 bond where q=0 holds ~45% of χ (previously floored peak at ~1.8v regardless of K!)
+        V = U1Space(-2 => 24, -1 => 80, 0 => 220, 1 => 80, 2 => 24)
+        W = _make_u1_bond(48, 3)
+        P = U1Space(0 => 1, 1 => 1)
+        x = adapt(CuArray{ComplexF32}, randn(rng, ComplexF32, V ⊗ W' ← V))
+        A = adapt(CuArray{ComplexF32}, randn(rng, ComplexF32, V ⊗ P ← V))
+        Ab = adapt(CuArray{ComplexF32}, randn(rng, ComplexF32, V ⊗ P ← V))
+        OL = adapt(CuArray{ComplexF32}, randn(rng, ComplexF32, W ⊗ P ← P ⊗ W))
+        OR = adapt(CuArray{ComplexF32}, randn(rng, ComplexF32, W' ⊗ P ← P ⊗ W'))
+        y_ref_L = similar(x)
+        y_ref_R = similar(x)
+        alloc = MPSKit.default_allocator(x, MPSKit.SerialScheduler())
+        bk = MPSKit.cached_cutensor_backend()
+        v_bytes = Int64(length(x.data) * sizeof(ComplexF32))
+
+        _with_bw(:off) do
+            transfer_left!(y_ref_L, x, OL, A, Ab, One(), Zero(); backend = bk, allocator = alloc)
+            transfer_right!(y_ref_R, x, OR, A, Ab, One(), Zero(); backend = bk, allocator = alloc)
+        end
+
+        peaks_L = Dict{Int, Int64}()
+        peaks_R = Dict{Int, Int64}()
+        for K in (1, 4, 8, 16, 32, 64)
+            yL = similar(x); fill!(yL.data, ComplexF32(NaN))
+            yR = similar(x); fill!(yR.data, ComplexF32(NaN))
+            # Warmup plan outside high-water window
+            _with_bw(:always; chunks = K) do
+                transfer_left!(yL, x, OL, A, Ab, One(), Zero(); backend = bk, allocator = alloc)
+                transfer_right!(yR, x, OR, A, Ab, One(), Zero(); backend = bk, allocator = alloc)
+            end
+            @test isapprox(Array(yL.data), Array(y_ref_L.data); rtol = 1.0f-5, atol = 1.0f-5)
+            @test isapprox(Array(yR.data), Array(y_ref_R.data); rtol = 1.0f-5, atol = 1.0f-5)
+
+            _bw_settle!()
+            base_L = _bw_read_cur()
+            _bw_reset_hw!()
+            _with_bw(:always; chunks = K) do
+                transfer_left!(yL, x, OL, A, Ab, One(), Zero(); backend = bk, allocator = alloc)
+            end
+            peaks_L[K] = _bw_read_hw() - base_L
+
+            _bw_settle!()
+            base_R = _bw_read_cur()
+            _bw_reset_hw!()
+            _with_bw(:always; chunks = K) do
+                transfer_right!(yR, x, OR, A, Ab, One(), Zero(); backend = bk, allocator = alloc)
+            end
+            peaks_R[K] = _bw_read_hw() - base_R
+        end
+        @info "Skewed U1 peak/v scaling" v_MiB = v_bytes / 2^20 peaks_L_over_v = [k => round(peaks_L[k] / v_bytes; digits = 3) for k in (1, 4, 8, 16, 32, 64)] peaks_R_over_v = [k => round(peaks_R[k] / v_bytes; digits = 3) for k in (1, 4, 8, 16, 32, 64)]
+        # Verify monotonic 1/K reduction (K=4 < K=1/2.5, K=16 < K=4/2.5, K=64 <= 0.25v)
+        @test peaks_L[4] < 0.45 * peaks_L[1]
+        @test peaks_L[16] < 0.45 * peaks_L[4]
+        @test peaks_L[64] <= 0.25 * v_bytes
+        @test peaks_R[4] < 0.45 * peaks_R[1]
+        @test peaks_R[16] < 0.45 * peaks_R[4]
+        @test peaks_R[64] <= 0.25 * v_bytes
+    end
+
+    @testset "E14 parity vs unchunked (F64 <= 1e-12, F32 <= 1e-5, K up to 64)" begin
+        rng = MersenneTwister(2028)
+        V = U1Space(-2 => 10, -1 => 24, 0 => 50, 1 => 24, 2 => 10)
+        W = U1Space(-1 => 4, 0 => 8, 1 => 4)
+        P = U1Space(0 => 1, 1 => 1)
+        for (Ts, tol) in ((ComplexF64, 1.0e-12), (Float64, 1.0e-12), (ComplexF32, 1.0f-5), (Float32, 1.0f-5))
+            x = adapt(CuArray{Ts}, randn(rng, Ts, V ⊗ W' ← V))
+            A = adapt(CuArray{Ts}, randn(rng, Ts, V ⊗ P ← V))
+            Ab = adapt(CuArray{Ts}, randn(rng, Ts, V ⊗ P ← V))
+            OL = adapt(CuArray{Ts}, randn(rng, Ts, W ⊗ P ← P ⊗ W))
+            OR = adapt(CuArray{Ts}, randn(rng, Ts, W' ⊗ P ← P ⊗ W'))
+            alloc = MPSKit.default_allocator(x, MPSKit.SerialScheduler())
+            bk = MPSKit.cached_cutensor_backend()
+            yL_ref = similar(x); yR_ref = similar(x)
+            _with_bw(:off) do
+                transfer_left!(yL_ref, x, OL, A, Ab, One(), Zero(); backend = bk, allocator = alloc)
+                transfer_right!(yR_ref, x, OR, A, Ab, One(), Zero(); backend = bk, allocator = alloc)
+            end
+            hL_ref = Array(yL_ref.data)
+            hR_ref = Array(yR_ref.data)
+            for K in (1, 4, 8, 16, 32, 64)
+                yL = similar(x); fill!(yL.data, Ts(NaN))
+                yR = similar(x); fill!(yR.data, Ts(NaN))
+                _with_bw(:always; chunks = K) do
+                    transfer_left!(yL, x, OL, A, Ab, One(), Zero(); backend = bk, allocator = alloc)
+                    transfer_right!(yR, x, OR, A, Ab, One(), Zero(); backend = bk, allocator = alloc)
+                end
+                @test isapprox(Array(yL.data), hL_ref; rtol = tol, atol = tol)
+                @test isapprox(Array(yR.data), hR_ref; rtol = tol, atol = tol)
+            end
+        end
+    end
+
+    @testset "E14 forced-OOM retry & budget override hooks" begin
+        ext_cuda = Base.get_extension(MPSKit, :MPSKitCUDAExt)
+        rng = MersenneTwister(2029)
+        V = U1Space(-2 => 16, -1 => 48, 0 => 112, 1 => 48, 2 => 16)
+        W = _make_u1_bond(32, 3)
+        P = U1Space(0 => 1, 1 => 1)
+        x = adapt(CuArray{ComplexF64}, randn(rng, ComplexF64, V ⊗ W' ← V))
+        A = adapt(CuArray{ComplexF64}, randn(rng, ComplexF64, V ⊗ P ← V))
+        Ab = adapt(CuArray{ComplexF64}, randn(rng, ComplexF64, V ⊗ P ← V))
+        OL = adapt(CuArray{ComplexF64}, randn(rng, ComplexF64, W ⊗ P ← P ⊗ W))
+        OR = adapt(CuArray{ComplexF64}, randn(rng, ComplexF64, W' ⊗ P ← P ⊗ W'))
+        alloc = MPSKit.default_allocator(x, MPSKit.SerialScheduler())
+        bk = MPSKit.cached_cutensor_backend()
+        v_bytes = Int64(length(x.data) * sizeof(ComplexF64))
+
+        yL_ref = similar(x); yR_ref = similar(x)
+        _with_bw(:off) do
+            transfer_left!(yL_ref, x, OL, A, Ab, One(), Zero(); backend = bk, allocator = alloc)
+            transfer_right!(yR_ref, x, OR, A, Ab, One(), Zero(); backend = bk, allocator = alloc)
+        end
+
+        # (1) Forced OOM via MPSKIT_TRANSFER_BLOCKWISE_VRAM_BUDGET_BYTES:
+        # Start at chunks=2 (scratch ~2.0v), set budget = 0.75v -> fails at K=2 & K=4, succeeds at K=8 (2 retries).
+        budget_2retries = Int64(round(0.75 * v_bytes))
+        yL_retry = similar(x); yR_retry = similar(x)
+        c0 = ext_cuda._BW_OOM_RETRY_COUNT[]
+        withenv("MPSKIT_TRANSFER_BLOCKWISE_VRAM_BUDGET_BYTES" => string(budget_2retries)) do
+            _with_bw(:always; chunks = 2) do
+                MPSKit._reset_decision_log!()
+                MPSKit._with_verbosity_hint(2) do
+                    transfer_left!(yL_retry, x, OL, A, Ab, One(), Zero(); backend = bk, allocator = alloc)
+                    transfer_right!(yR_retry, x, OR, A, Ab, One(), Zero(); backend = bk, allocator = alloc)
+                end
+            end
+        end
+        @test ext_cuda._BW_OOM_RETRY_COUNT[] - c0 >= 4
+        @test isapprox(Array(yL_retry.data), Array(yL_ref.data); rtol = 1.0e-12, atol = 1.0e-12)
+        @test isapprox(Array(yR_retry.data), Array(yR_ref.data); rtol = 1.0e-12, atol = 1.0e-12)
+
+        # (2) Budget impossibly tiny -> exhausts 2 retries and rethrows OutOfGPUMemoryError
+        c1 = ext_cuda._BW_OOM_RETRY_COUNT[]
+        withenv("MPSKIT_TRANSFER_BLOCKWISE_VRAM_BUDGET_BYTES" => "1024") do
+            _with_bw(:always; chunks = 2) do
+                @test_throws CUDA.OutOfGPUMemoryError transfer_left!(
+                    yL_retry, x, OL, A, Ab, One(), Zero(); backend = bk, allocator = alloc
+                )
+            end
+        end
+        @test ext_cuda._BW_OOM_RETRY_COUNT[] - c1 == 2
+
+        # (3) Mocked allocator failure on first 2 attempts -> recovers on 3rd attempt (2 retries)
+        yL_mock = similar(x)
+        c2 = ext_cuda._BW_OOM_RETRY_COUNT[]
+        ext_cuda._BW_TEST_FAIL_ALLOCS[] = 2
+        try
+            _with_bw(:always; chunks = 2) do
+                transfer_left!(yL_mock, x, OL, A, Ab, One(), Zero(); backend = bk, allocator = alloc)
+            end
+        finally
+            ext_cuda._BW_TEST_FAIL_ALLOCS[] = 0
+        end
+        @test ext_cuda._BW_OOM_RETRY_COUNT[] - c2 == 2
+        @test isapprox(Array(yL_mock.data), Array(yL_ref.data); rtol = 1.0e-12, atol = 1.0e-12)
+
+        # (4) :auto mode with MPSKIT_TRANSFER_BLOCKWISE_VRAM_BUDGET_BYTES selects chunks without OOM
+        yL_auto = similar(x)
+        c3 = ext_cuda._BW_OOM_RETRY_COUNT[]
+        withenv("MPSKIT_TRANSFER_BLOCKWISE_VRAM_BUDGET_BYTES" => string(Int64(round(0.35 * v_bytes)))) do
+            _with_bw(:auto; min_bytes = 0) do
+                transfer_left!(yL_auto, x, OL, A, Ab, One(), Zero(); backend = bk, allocator = alloc)
+            end
+        end
+        @test ext_cuda._BW_OOM_RETRY_COUNT[] == c3
+        @test isapprox(Array(yL_auto.data), Array(yL_ref.data); rtol = 1.0e-12, atol = 1.0e-12)
+    end
 end

@@ -182,10 +182,41 @@ end
     return nothing
 end
 
-@inline _alloc_cu_temp(::Type{T}, sz::NTuple{N, Int}, ::Type{M}, allocator::TensorOperations.BufferAllocator{<:CuArray}) where {T, N, M} =
-    (TensorOperations.tensoralloc(CuArray{T, N}, sz, Val(true), allocator), true)
-@inline _alloc_cu_temp(::Type{T}, sz::NTuple{N, Int}, ::Type{M}, allocator) where {T, N, M} =
-    (CuArray{T, N, M}(undef, sz), false)
+const _BW_TEST_FAIL_ALLOCS = Ref{Int}(0)
+
+@noinline function _alloc_cu_temp_oom_retry(::Type{T}, sz::NTuple{N, Int}, ::Type{M}) where {T, N, M}
+    if !_is_gemm_capturing()
+        GC.gc(false)
+        CUDA.reclaim()
+    end
+    return CuArray{T, N, M}(undef, sz)
+end
+
+@inline function _alloc_cu_temp(
+        ::Type{T}, sz::NTuple{N, Int}, ::Type{M},
+        allocator::TensorOperations.BufferAllocator{<:CuArray};
+        reclaim_on_oom::Bool = true,
+    ) where {T, N, M}
+    return (TensorOperations.tensoralloc(CuArray{T, N}, sz, Val(true), allocator), true)
+end
+@inline function _alloc_cu_temp(
+        ::Type{T}, sz::NTuple{N, Int}, ::Type{M}, allocator;
+        reclaim_on_oom::Bool = true,
+    ) where {T, N, M}
+    if _BW_TEST_FAIL_ALLOCS[] > 0
+        _BW_TEST_FAIL_ALLOCS[] -= 1
+        throw(CUDA.OutOfGPUMemoryError(UInt64(prod(sz)) * UInt64(sizeof(T))))
+    end
+    if !reclaim_on_oom
+        return (CuArray{T, N, M}(undef, sz), false)
+    end
+    try
+        return (CuArray{T, N, M}(undef, sz), false)
+    catch err
+        err isa CUDA.OutOfGPUMemoryError || rethrow()
+        return (_alloc_cu_temp_oom_retry(T, sz, M), false)
+    end
+end
 @inline _free_cu_temp(arr::CuArray, from_buf::Bool, allocator) =
     (from_buf ? TensorOperations.tensorfree!(arr, allocator) : CUDA.unsafe_free!(arr); nothing)
 

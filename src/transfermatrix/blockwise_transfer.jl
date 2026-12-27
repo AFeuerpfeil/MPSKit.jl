@@ -26,37 +26,81 @@
 # and freed via `TensorOperations.tensorfree!(..., allocator)` in `try/finally` blocks wrapped
 # with `allocator_checkpoint!`/`allocator_reset!`, keeping the path CUDA Graph-capture safe.
 
-const _BLOCKWISE_CHUNK_CANDIDATES = (2, 4, 8, 16)
+const _BLOCKWISE_CHUNK_CANDIDATES = (2, 4, 8, 16, 32, 64)
+const _BLOCKWISE_MAX_CHUNKS = 64
 
-# Estimated peak intermediate multiplier (in units of `v_bytes`) for streamlined blockwise transfer
-# with `K` chunks and physical dimension `d_in`. Measured on A100-40GB U1 `ComplexF32` (`d_in=2`):
-#   K=1: ~5.0v, K=2: ~3.0v, K=4: ~2.1v, K=8: ~1.5v, K=16: ~1.4v  (vs unchunked ~6.0v–8.0v).
-# We add a conservative headroom margin (+1.0v for chunked cuBLAS/cuTENSOR scratch).
-@inline function _estimate_blockwise_peak_bytes(v_bytes::Int64, d_in::Int, k::Int)::Int64
-    f_c = 1.0 / max(k, 1)
-    mult = (d_in + 2.5) * f_c + 1.0
-    return Int64(ceil(Float64(v_bytes) * mult))
+function _transfer_vram_budget_override_bytes()::Union{Nothing, Int64}
+    raw = strip(get(ENV, "MPSKIT_TRANSFER_BLOCKWISE_VRAM_BUDGET_BYTES", ""))
+    isempty(raw) && return nothing
+    val = tryparse(Int64, raw)
+    if val === nothing || val < Int64(0)
+        throw(ArgumentError("invalid MPSKIT_TRANSFER_BLOCKWISE_VRAM_BUDGET_BYTES=$(repr(raw)), expected non-negative integer bytes"))
+    end
+    return val
+end
+
+# Device VRAM reserved for the active Krylov basis during chunk selection:
+# reuses `MPSKit._krylov_basis_reserved_bytes()` (task-local reservation set by
+# `_with_krylov_basis_reservation` around environment solves), falling back to a conservative
+# `(Defaults.device_krylovdim + 1) * v_bytes` outside a solve unless Krylov basis storage is
+# forced off-device (`:on` / `:disk`).
+@inline function _blockwise_krylov_reserve_bytes(v_bytes::Int64)::Int64
+    v_bytes <= 0 && return Int64(0)
+    reserved = _krylov_basis_reserved_bytes()
+    reserved > 0 && return reserved
+    kmode = Defaults.krylov_basis_storage_mode()
+    (kmode === :on || kmode === :disk) && return Int64(0)
+    return Int64(Defaults.device_krylovdim + 1) * v_bytes
+end
+
+# Estimated peak scratch bytes for chunked GPU blockwise transfer with `k` chunks,
+# physical dimension `d_in`, and MPO operand size `o_bytes`.
+# With per-chunk `M` in the idle ping-pong slot and outer-bond sub-sector slicing,
+# the GPU executor allocates `align(dim(O)) + 2 * align(max_c max(dim(M_c), dim(T_c)))`
+# ≈ `o_bytes + (2 * d_in / k) * v_bytes`. We apply a 1.1x headroom factor (2.2 * d_in / k).
+@inline function _estimate_blockwise_peak_bytes(
+        v_bytes::Int64, d_in::Int, k::Int; o_bytes::Int64 = Int64(0),
+    )::Int64
+    f_c = 1.0 / Float64(max(k, 1))
+    mult = 2.2 * Float64(max(d_in, 1)) * f_c
+    return o_bytes + Int64(ceil(Float64(v_bytes) * mult))
 end
 
 """
-    _choose_auto_blockwise_chunks(v_bytes, free_bytes, frac, d_in; min_bytes=0) -> Int
+    _choose_auto_blockwise_chunks(v_bytes, free_bytes, frac, d_in;
+                                  min_bytes=0, reserve_bytes=0, o_bytes=0,
+                                  budget_override=nothing) -> Int
 
 Pure memory-aware selector returning `0` (use fast unchunked path) or the smallest
-chunk count `K ∈ (2, 4, 8, 16)` whose estimated peak fits in `frac * free_bytes`.
-Returns `16` (maximum chunking) if `v_bytes >= min_bytes` and even `K = 16` exceeds budget.
+chunk count `K ∈ (2, 4, 8, 16, 32, 64)` whose estimated peak fits in
+`frac * max(free_bytes - reserve_bytes, 0)` (capped by `budget_override` if set).
+Returns `64` (maximum chunking) if `v_bytes >= min_bytes` and even `K = 64` exceeds budget.
 """
 function _choose_auto_blockwise_chunks(
         v_bytes::Int64, free_bytes::Union{Nothing, Int64}, frac::Float64, d_in::Int;
         min_bytes::Int64 = Int64(0),
+        reserve_bytes::Int64 = Int64(0),
+        o_bytes::Int64 = Int64(0),
+        budget_override::Union{Nothing, Int64} = nothing,
     )::Int
     (v_bytes <= 0 || v_bytes < min_bytes) && return 0
-    isnothing(free_bytes) && return 0
-    isinf(frac) && return 0
-    budget = Int64(floor(frac * Float64(max(free_bytes, Int64(0)))))
+    isnothing(free_bytes) && isnothing(budget_override) && return 0
+    isinf(frac) && isnothing(budget_override) && return 0
+    budget = if !isnothing(budget_override)
+        if isnothing(free_bytes) || isinf(frac)
+            budget_override
+        else
+            eff_free = max(free_bytes - max(reserve_bytes, Int64(0)), Int64(0))
+            min(budget_override, Int64(floor(frac * Float64(eff_free))))
+        end
+    else
+        eff_free = max(free_bytes - max(reserve_bytes, Int64(0)), Int64(0))
+        Int64(floor(frac * Float64(eff_free)))
+    end
     unchunked_est = Int64(8) * v_bytes
     unchunked_est <= budget && return 0
     for k in _BLOCKWISE_CHUNK_CANDIDATES
-        if _estimate_blockwise_peak_bytes(v_bytes, d_in, k) <= budget
+        if _estimate_blockwise_peak_bytes(v_bytes, d_in, k; o_bytes) <= budget
             return k
         end
     end
@@ -101,7 +145,8 @@ function _select_blockwise_chunks(y::MPSTensor, x::MPSTensor, O::MPOTensor, A::M
     _is_device_storage(M) || return 0
     v_bytes = Int64(length(x.data)) * Int64(sizeof(scalartype(x)))
     min_bytes = Int64(Defaults.transfer_min_bytes())
-    if v_bytes < min_bytes
+    budget_override = _transfer_vram_budget_override_bytes()
+    if v_bytes < min_bytes && isnothing(budget_override)
         _log_tier_decision(
             :blockwise_transfer, (:inplace, mode, false, 0, :below_min_bytes),
             "Blockwise transfer decision";
@@ -113,16 +158,21 @@ function _select_blockwise_chunks(y::MPSTensor, x::MPSTensor, O::MPOTensor, A::M
     free_b = _device_free_vram_bytes(M)
     free_i64 = isnothing(free_b) ? nothing : Int64(free_b)
     frac = Defaults.transfer_blockwise_vram_frac()
-    d_in = dim(space(A, 2))
+    d_in = max(dim(space(A, 2)), dim(space(Ab, 2)))
+    o_bytes = Int64(length(O.data)) * Int64(sizeof(scalartype(O)))
+    reserve_bytes = _blockwise_krylov_reserve_bytes(v_bytes)
     chunks = _choose_auto_blockwise_chunks(
         v_bytes, free_i64, frac, d_in;
-        min_bytes = min_bytes,
+        min_bytes = isnothing(budget_override) ? min_bytes : Int64(0),
+        reserve_bytes, o_bytes, budget_override,
     )
     _log_tier_decision(
         :blockwise_transfer, (:inplace, mode, chunks > 0, chunks, v_bytes, d_in),
         "Blockwise transfer decision";
         path = :inplace, engaged = chunks > 0, chunks, mode,
-        v_bytes, free_vram_bytes = free_i64, vram_fraction = frac, d_in, is_device = true,
+        v_bytes, o_bytes, reserve_bytes,
+        free_vram_bytes = free_i64, vram_fraction = frac,
+        budget_override, d_in, is_device = true,
     )
     return chunks
 end
@@ -145,7 +195,8 @@ function _select_blockwise_chunks_oop(x::MPSTensor, O::MPOTensor, A::MPSTensor, 
     _is_device_storage(M) || return 0
     v_bytes = Int64(length(x.data)) * Int64(sizeof(scalartype(x)))
     min_bytes = Int64(Defaults.transfer_min_bytes())
-    if v_bytes < min_bytes
+    budget_override = _transfer_vram_budget_override_bytes()
+    if v_bytes < min_bytes && isnothing(budget_override)
         _log_tier_decision(
             :blockwise_transfer, (:oop, mode, false, 0, :below_min_bytes),
             "Blockwise transfer decision";
@@ -157,16 +208,21 @@ function _select_blockwise_chunks_oop(x::MPSTensor, O::MPOTensor, A::MPSTensor, 
     free_b = _device_free_vram_bytes(M)
     free_i64 = isnothing(free_b) ? nothing : Int64(free_b)
     frac = Defaults.transfer_blockwise_vram_frac()
-    d_in = dim(space(A, 2))
+    d_in = max(dim(space(A, 2)), dim(space(Ab, 2)))
+    o_bytes = Int64(length(O.data)) * Int64(sizeof(scalartype(O)))
+    reserve_bytes = _blockwise_krylov_reserve_bytes(v_bytes)
     chunks = _choose_auto_blockwise_chunks(
         v_bytes, free_i64, frac, d_in;
-        min_bytes = min_bytes,
+        min_bytes = isnothing(budget_override) ? min_bytes : Int64(0),
+        reserve_bytes, o_bytes, budget_override,
     )
     _log_tier_decision(
         :blockwise_transfer, (:oop, mode, chunks > 0, chunks, v_bytes, d_in),
         "Blockwise transfer decision";
         path = :oop, engaged = chunks > 0, chunks, mode,
-        v_bytes, free_vram_bytes = free_i64, vram_fraction = frac, d_in, is_device = true,
+        v_bytes, o_bytes, reserve_bytes,
+        free_vram_bytes = free_i64, vram_fraction = frac,
+        budget_override, d_in, is_device = true,
     )
     return chunks
 end

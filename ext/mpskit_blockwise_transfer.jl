@@ -10,16 +10,17 @@
 #
 # Instead:
 # - Partitions the outer domain bond (`Vm3` for `:left`, `V5` for `:right`) into `K`
-#   balanced *contiguous* sorted-sector chunks (minimizing active coupled blocks and
-#   writing directly into disjoint blocks of `y` on `:left` — cutting `:left` peak
-#   VRAM from `~1.70v` to `~0.65v` at `K=8`).
-# - Allocates a single flat scratch buffer (`O_p` + packed `A_C_p`/`Ab_C_p` + two
-#   ping-pong intermediate slots) via `_alloc_cu_temp` (1 alloc/free per call, or 0
-#   under `CUDABufferAllocator` during CUDA Graph capture).
-# - Executes each chunk via 3 cached `TensorKitCUDAExt._GemmPlan` calls and 3
-#   coalesced warp-tiled batched permute kernels (leg 1 stays stride-1 in all large
-#   permutes), with all metadata uploaded on the helper stream and pinned on active
-#   capture streams.
+#   balanced contiguous chunks (slicing heavy sectors along their degeneracy index when
+#   needed so every chunk has weight `≈ 1/K` up to `K = 64`), writing directly into
+#   disjoint output slices of `y` on `:left`.
+# - Allocates a single flat scratch buffer (`O_p` + two ping-pong intermediate slots)
+#   via `_alloc_cu_temp` (1 alloc/free per call, or 0 under `CUDABufferAllocator` during
+#   CUDA Graph capture). `A_C_p`/`Ab_C_p` is permuted per chunk directly into the idle
+#   ping-pong slot (`off_b2` on `:left`, `off_b1` on `:right`), so `scratch_len` scales as
+#   `align(dim(O)) + 2 * align(max_c max(dim(M_c), dim(T_c))) ≈ dim(O) + (2*d/K)*v`.
+# - Executes each chunk via 3 cached `TensorKitCUDAExt._GemmPlan` / grouped-32 GEMM calls
+#   and coalesced warp-tiled batched permute kernels (leg 1 stays stride-1 in all large
+#   permutes), with budget capping and 2×-chunk OOM retry on `OutOfGPUMemoryError`.
 
 const _BW_ALIGN_ELEMS = Int64(256)
 const _BW_PERM_MAX_BLOCKS = 2048
@@ -483,7 +484,9 @@ end
 function _append_perm3_descs!(
         descs::Vector{_BwPerm3Desc}, warps::Vector{Int32},
         V_iter, sbs_src, sbs_dst, p::TensorOperations.Index2Tuple,
-        off_dst_base::Int64, off_src_base::Int64,
+        off_dst_base::Int64, off_src_base::Int64;
+        src_leg3_offs::Union{Nothing, Dict} = nothing,
+        dst_leg3_offs::Union{Nothing, Dict} = nothing,
     )::Bool
     perm = (p[1]..., p[2]...)
     for (f1, f2) in fusiontrees(V_iter)
@@ -494,14 +497,33 @@ function _append_perm3_descs!(
         haskey(sbs_dst, (fd1, fd2)) || return false
         sz_s, str_s, off_s = sbs_src[(f1, f2)]
         sz_d, str_d, off_d = sbs_dst[(fd1, fd2)]
-        n1, n2, n3 = Int64(sz_d[1]), Int64(sz_d[2]), Int64(sz_d[3])
-        (n1 == 0 || n2 == 0 || n3 == 0) && continue
-        (sz_s[perm[1]] == n1 && sz_s[perm[2]] == n2 && sz_s[perm[3]] == n3) || return false
+        src_off_extra = Int64(0)
+        dst_off_extra = Int64(0)
+        if src_leg3_offs !== nothing
+            q3 = length(f2.uncoupled) == 1 ? f2.uncoupled[1] : f2.uncoupled[end]
+            col_off = get(src_leg3_offs, q3, 0)
+            n1, n2, n3 = Int64(sz_d[1]), Int64(sz_d[2]), Int64(sz_d[3])
+            (n1 == 0 || n2 == 0 || n3 == 0) && continue
+            (sz_s[perm[1]] == n1 && sz_s[perm[2]] == n2 && col_off >= 0 && col_off + n3 <= sz_s[perm[3]]) || return false
+            src_off_extra = Int64(col_off) * Int64(str_s[perm[3]])
+        elseif dst_leg3_offs !== nothing
+            q3 = length(fd2.uncoupled) == 1 ? fd2.uncoupled[1] : fd2.uncoupled[end]
+            col_off = get(dst_leg3_offs, q3, 0)
+            n1, n2, n3 = Int64(sz_s[perm[1]]), Int64(sz_s[perm[2]]), Int64(sz_s[perm[3]])
+            (n1 == 0 || n2 == 0 || n3 == 0) && continue
+            (sz_d[1] == n1 && sz_d[2] == n2 && col_off >= 0 && col_off + n3 <= sz_d[3]) || return false
+            dst_off_extra = Int64(col_off) * Int64(str_d[3])
+        else
+            n1, n2, n3 = Int64(sz_d[1]), Int64(sz_d[2]), Int64(sz_d[3])
+            (n1 == 0 || n2 == 0 || n3 == 0) && continue
+            (sz_s[perm[1]] == n1 && sz_s[perm[2]] == n2 && sz_s[perm[3]] == n3) || return false
+        end
         n1_tiles = cld(n1, Int64(32))
         tw = n1_tiles * n2 * n3
         (n1 <= typemax(Int32) && n2 <= typemax(Int32) && n3 <= typemax(Int32) && tw <= typemax(Int32)) || return false
         push!(descs, _BwPerm3Desc(
-            off_dst_base + Int64(off_d), off_src_base + Int64(off_s),
+            off_dst_base + Int64(off_d) + dst_off_extra,
+            off_src_base + Int64(off_s) + src_off_extra,
             Int32(n1), Int32(n2), Int32(n3), Int32(n1_tiles), Int32(tw),
             Int64(str_d[1]), Int64(str_d[2]), Int64(str_d[3]),
             Int64(str_s[perm[1]]), Int64(str_s[perm[2]]), Int64(str_s[perm[3]]),
@@ -636,8 +658,115 @@ function _plan_contiguous_sector_chunks(secs::Vector{I}, weights::Vector{Int}, m
     return chunks
 end
 
+function _graded_subspace_from_slices(V::GradedSpace{I}, slices::Vector{Tuple{I, UnitRange{Int}}}) where {I <: Sector}
+    du = isdual(V)
+    dims_pairs = Pair{I, Int}[(du ? dual(q) : q) => length(r) for (q, r) in slices if !isempty(r)]
+    return Vect[I](dims_pairs; dual = du)
+end
+
+# Partition sorted sectors of `V` into at most `max_chunks` balanced contiguous chunks,
+# slicing heavy sectors along their degeneracy index `1:dim(V, q)` whenever whole-sector
+# partitioning cannot achieve within 15% of `total_weight / max_chunks` (e.g. a dominant
+# U(1) charge sector holding 30–45% of χ, or `max_chunks > length(secs)` up to K = 64).
+# Every sector appears at most once per chunk, and ranges across all chunks partition
+# `1:dim(V, q)` exactly.
+function _plan_balanced_sector_slices(
+        V::GradedSpace{I}, secs::Vector{I}, weights::Vector{Int}, max_chunks::Int,
+    )::Vector{Vector{Tuple{I, UnitRange{Int}}}} where {I <: Sector}
+    active_secs = I[]
+    active_dims = Int[]
+    active_w = Int64[]
+    for (i, q) in enumerate(secs)
+        d = dim(V, q)
+        d > 0 || continue
+        push!(active_secs, q)
+        push!(active_dims, d)
+        push!(active_w, max(Int64(weights[i]), Int64(1)))
+    end
+    isempty(active_secs) && return Vector{Vector{Tuple{I, UnitRange{Int}}}}()
+    k = clamp(max_chunks, 1, sum(active_dims))
+    if k <= 1
+        return [[(q, 1:d) for (q, d) in zip(active_secs, active_dims)]]
+    end
+    total_w = sum(active_w)
+    target = cld(total_w, Int64(k))
+    tol_load = Int64(ceil(1.15 * Float64(target)))
+    if length(active_secs) >= k && maximum(active_w) <= tol_load
+        whole = _plan_contiguous_sector_chunks(active_secs, [Int(w) for w in active_w], k)
+        idx_map = Dict{I, Int}(q => i for (i, q) in enumerate(active_secs))
+        max_whole = Int64(0)
+        for ch in whole
+            s = Int64(0)
+            for q in ch
+                s += active_w[idx_map[q]]
+            end
+            s > max_whole && (max_whole = s)
+        end
+        if max_whole <= tol_load
+            return [[(q, 1:active_dims[idx_map[q]]) for q in ch] for ch in whole]
+        end
+    end
+
+    chunks = Vector{Tuple{I, UnitRange{Int}}}[]
+    sizehint!(chunks, k)
+    rem_w = Float64(total_w)
+    rem_k = k
+    cur = Tuple{I, UnitRange{Int}}[]
+    cur_w = 0.0
+    for i in eachindex(active_secs)
+        q = active_secs[i]
+        d = active_dims[i]
+        u = Float64(active_w[i]) / Float64(d)
+        lo = 1
+        while lo <= d
+            if rem_k <= 1
+                push!(cur, (q, lo:d))
+                dw = Float64(d - lo + 1) * u
+                cur_w += dw
+                rem_w -= dw
+                lo = d + 1
+                break
+            end
+            goal = max(rem_w / Float64(rem_k), u)
+            need = goal - cur_w
+            if need <= 0.0 && !isempty(cur)
+                push!(chunks, cur)
+                cur = Tuple{I, UnitRange{Int}}[]
+                cur_w = 0.0
+                rem_k -= 1
+                continue
+            end
+            avail = d - lo + 1
+            take = isempty(cur) ? max(1, Int(floor(need / u + 1.0e-9))) : Int(floor(need / u + 1.0e-9))
+            if take <= 0
+                push!(chunks, cur)
+                cur = Tuple{I, UnitRange{Int}}[]
+                cur_w = 0.0
+                rem_k -= 1
+                continue
+            end
+            take = min(take, avail)
+            hi = lo + take - 1
+            push!(cur, (q, lo:hi))
+            dw = Float64(take) * u
+            cur_w += dw
+            rem_w -= dw
+            lo = hi + 1
+            if hi < d || (cur_w >= goal - 0.5 * u && i < length(active_secs))
+                push!(chunks, cur)
+                cur = Tuple{I, UnitRange{Int}}[]
+                cur_w = 0.0
+                rem_k -= 1
+            end
+        end
+    end
+    isempty(cur) || push!(chunks, cur)
+    return chunks
+end
+
 struct _BwChunkPlan
     perm_in::_BwPermPlan{_BwPerm3Desc}   # unused on :left; `v -> v_C_p` on :right
+    perm_M::_BwPermPlan{_BwPerm3Desc}    # per-chunk `A_C -> A_C_p` (:left, into off_b2) or `Ab_C -> Ab_C_p` (:right, into off_b1)
     gemm1::_BwGemmPlan
     perm1::_BwPermPlan{_BwPerm4Desc}
     gemm2::_BwGemmPlan
@@ -651,7 +780,6 @@ mutable struct _BwTransferPlan
     supported::Bool
     scratch_len::Int64
     pre_O::_BwPermPlan{_BwPerm4Desc}
-    pre_M::_BwPermPlan{_BwPerm3Desc}     # `A -> A_C_p` (:left) or `Ab -> Ab_C_p` (:right)
     chunks::Vector{_BwChunkPlan}
     in_flight::Int
     pinned_for_graph::Bool
@@ -662,9 +790,9 @@ end
 function _free_bw_plan!(p::_BwTransferPlan)::Nothing
     p.supported || return nothing
     _free_perm_plan!(p.pre_O)
-    _free_perm_plan!(p.pre_M)
     for ch in p.chunks
         _free_perm_plan!(ch.perm_in)
+        _free_perm_plan!(ch.perm_M)
         _free_bw_gemm_plan!(ch.gemm1)
         _free_perm_plan!(ch.perm1)
         _free_bw_gemm_plan!(ch.gemm2)
@@ -801,7 +929,7 @@ function _cache_bw_plan!(key, plan::_BwTransferPlan)::_BwTransferPlan
 end
 
 _unsupported_bw_plan(ctx::CUDA.CuContext) = _BwTransferPlan(
-    ctx, false, Int64(0), _empty_perm_plan(_BwPerm4Desc), _empty_perm_plan(_BwPerm3Desc),
+    ctx, false, Int64(0), _empty_perm_plan(_BwPerm4Desc),
     _BwChunkPlan[], 0, false, nothing, UInt64(0),
 )
 
@@ -816,12 +944,11 @@ function _build_bw_transfer_plan(
 
     if dir === :left
         # y[-1 -2; -3] := x[1 2; 4] * A[4 5; -3] * O[2 3; 5 -2] * conj(Ab[1 3; -1])
-        # Chunk outer domain leg `Vm3` (leg -3).
+        # Chunk outer domain leg `Vm3` (leg -3), slicing heavy sectors along 1:dim(Vm3, q).
         Vm3 = domain(VA)[1]
         secs = MPSKit._sorted_sectors(Vm3)
         weights = MPSKit._outer_sector_weights(Vy, 1, false, secs)
-        chunk_list = k <= 1 ? (isempty(secs) ? Vector{typeof(secs)}() : [secs]) :
-            _plan_contiguous_sector_chunks(secs, weights, k)
+        chunk_list = _plan_balanced_sector_slices(Vm3, secs, weights, k)
 
         V_Op = _bw_permute_homspace(VO, (1, 3), (2, 4))
         V_A_chunks = Any[]
@@ -832,11 +959,10 @@ function _build_bw_transfer_plan(
         V_T2_chunks = Any[]
         V_yp_chunks = Any[]
         V_yc_chunks = Any[]
+        col_offs_chunks = Any[]
         max_buf = Int64(0)
-        off_Ap_list = Int64[]
-        cur_M = Int64(0)
         for ch in chunk_list
-            Vm3_c = MPSKit._graded_subspace(Vm3, ch)
+            Vm3_c = _graded_subspace_from_slices(Vm3, ch)
             V_Ac = codomain(VA) ← Vm3_c
             V_Apc = _bw_permute_homspace(V_Ac, (1,), (2, 3))
             V_T1 = codomain(Vx) ← domain(V_Apc)
@@ -848,17 +974,22 @@ function _build_bw_transfer_plan(
             dim(V_yc) == 0 && continue
             (domain(Vx) == codomain(V_Apc) && domain(V_T1p) == codomain(V_Op) && codomain(VAb) == codomain(V_T2)) ||
                 return _unsupported_bw_plan(ctx)
+            has_split = any(pair -> first(pair[2]) != 1 || last(pair[2]) != dim(Vm3, pair[1]), ch)
+            col_offs = has_split ? Dict(q => first(r) - 1 for (q, r) in ch) : nothing
             push!(V_A_chunks, V_Ac); push!(V_Ap_chunks, V_Apc)
             push!(V_T1_chunks, V_T1); push!(V_T1p_chunks, V_T1p)
             push!(V_T2p_chunks, V_T2p); push!(V_T2_chunks, V_T2)
             push!(V_yp_chunks, V_yp); push!(V_yc_chunks, V_yc)
-            push!(off_Ap_list, cur_M)
-            cur_M += _bw_align(Int64(dim(V_Apc)))
-            max_buf = max(max_buf, Int64(dim(V_T1)), Int64(dim(V_T1p)), Int64(dim(V_T2p)), Int64(dim(V_T2)), Int64(dim(V_yp)))
+            push!(col_offs_chunks, col_offs)
+            # `A_c_p` is permuted per chunk into idle ping-pong slot `off_b2` before `gemm1`.
+            max_buf = max(
+                max_buf,
+                Int64(dim(V_Apc)),
+                Int64(dim(V_T1)), Int64(dim(V_T1p)), Int64(dim(V_T2p)), Int64(dim(V_T2)), Int64(dim(V_yp)),
+            )
         end
         off_O = Int64(0)
-        off_M = _bw_align(Int64(dim(V_Op)))
-        off_b1 = off_M + cur_M
+        off_b1 = _bw_align(Int64(dim(V_Op)))
         buf_stride = _bw_align(max_buf)
         off_b2 = off_b1 + buf_stride
         total_len = off_b2 + buf_stride
@@ -866,15 +997,17 @@ function _build_bw_transfer_plan(
         pre_O_d, pre_O_w = _BwPerm4Desc[], Int32[]
         _append_perm4_descs!(pre_O_d, pre_O_w, VO, sbs_O, TensorKit.subblockstructure(V_Op), ((1, 3), (2, 4)), off_O, Int64(0)) ||
             return _unsupported_bw_plan(ctx)
-        pre_M_d, pre_M_w = _BwPerm3Desc[], Int32[]
         chunk_specs = Any[]
         for i in eachindex(V_A_chunks)
-            off_Ap = off_M + off_Ap_list[i]
             V_Ac, V_Apc = V_A_chunks[i], V_Ap_chunks[i]
             V_T1, V_T1p, V_T2p, V_T2, V_yp = V_T1_chunks[i], V_T1p_chunks[i], V_T2p_chunks[i], V_T2_chunks[i], V_yp_chunks[i]
-            _append_perm3_descs!(pre_M_d, pre_M_w, V_Ac, sbs_A, TensorKit.subblockstructure(V_Apc), ((1,), (2, 3)), off_Ap, Int64(0)) ||
-                return _unsupported_bw_plan(ctx)
-            g1, ok1 = _build_block_gemm_descs(Vx, V_Apc, V_T1, Int64(0), off_Ap, off_b1, false, false)
+            col_offs = col_offs_chunks[i]
+            pm_d, pm_w = _BwPerm3Desc[], Int32[]
+            _append_perm3_descs!(
+                pm_d, pm_w, V_Ac, sbs_A, TensorKit.subblockstructure(V_Apc), ((1,), (2, 3)),
+                off_b2, Int64(0); src_leg3_offs = col_offs,
+            ) || return _unsupported_bw_plan(ctx)
+            g1, ok1 = _build_block_gemm_descs(Vx, V_Apc, V_T1, Int64(0), off_b2, off_b1, false, false)
             ok1 || return _unsupported_bw_plan(ctx)
             p1_d, p1_w = _BwPerm4Desc[], Int32[]
             _append_perm4_descs!(p1_d, p1_w, V_T1, TensorKit.subblockstructure(V_T1), TensorKit.subblockstructure(V_T1p), ((1, 4), (2, 3)), off_b2, off_b1) ||
@@ -887,18 +1020,19 @@ function _build_bw_transfer_plan(
             g3, ok3 = _build_block_gemm_descs(VAb, V_T2, V_yp, Int64(0), off_b2, off_b1, true, false)
             ok3 || return _unsupported_bw_plan(ctx)
             po_d, po_w = _BwPerm3Desc[], Int32[]
-            _append_perm3_descs!(po_d, po_w, V_yp, TensorKit.subblockstructure(V_yp), sbs_y, ((1, 2), (3,)), Int64(0), off_b1) ||
-                return _unsupported_bw_plan(ctx)
-            push!(chunk_specs, (nothing, g1, (p1_d, p1_w), g2, (p2_d, p2_w), g3, (po_d, po_w)))
+            _append_perm3_descs!(
+                po_d, po_w, V_yp, TensorKit.subblockstructure(V_yp), sbs_y, ((1, 2), (3,)),
+                Int64(0), off_b1; dst_leg3_offs = col_offs,
+            ) || return _unsupported_bw_plan(ctx)
+            push!(chunk_specs, (nothing, (pm_d, pm_w), g1, (p1_d, p1_w), g2, (p2_d, p2_w), g3, (po_d, po_w)))
         end
     else
         # y[-1 -2; -3] := A[-1 2; 1] * O[-2 4; 2 3] * conj(Ab[-3 4; 5]) * v[1 3; 5]
-        # Chunk outer domain leg `V5` (leg 5).
+        # Chunk outer domain leg `V5` (leg 5), slicing heavy sectors along 1:dim(V5, q).
         V5 = domain(Vx)[1]
         secs = MPSKit._sorted_sectors(V5)
         weights = MPSKit._outer_sector_weights(Vx, 1, false, secs)
-        chunk_list = k <= 1 ? (isempty(secs) ? Vector{typeof(secs)}() : [secs]) :
-            _plan_contiguous_sector_chunks(secs, weights, k)
+        chunk_list = _plan_balanced_sector_slices(V5, secs, weights, k)
 
         V_Op = _bw_permute_homspace(VO, (3, 4), (1, 2))
         V_Ab_chunks = Any[]
@@ -909,11 +1043,10 @@ function _build_bw_transfer_plan(
         V_T1p_chunks = Any[]
         V_T2p_chunks = Any[]
         V_T2_chunks = Any[]
+        col_offs_chunks = Any[]
         max_buf = Int64(0)
-        off_Abp_list = Int64[]
-        cur_M = Int64(0)
         for ch in chunk_list
-            V5_c = MPSKit._graded_subspace(V5, ch)
+            V5_c = _graded_subspace_from_slices(V5, ch)
             V_vc = codomain(Vx) ← V5_c
             dim(V_vc) == 0 && continue
             V_Abc = codomain(VAb) ← V5_c
@@ -926,17 +1059,22 @@ function _build_bw_transfer_plan(
             (domain(VA) == codomain(V_vcp) && domain(V_T1p) == codomain(V_Op) &&
                 domain(V_T2) == domain(V_Abpc) && codomain(V_T2) == codomain(Vy) && codomain(V_Abpc) == domain(Vy)) ||
                 return _unsupported_bw_plan(ctx)
+            has_split = any(pair -> first(pair[2]) != 1 || last(pair[2]) != dim(V5, pair[1]), ch)
+            col_offs = has_split ? Dict(q => first(r) - 1 for (q, r) in ch) : nothing
             push!(V_Ab_chunks, V_Abc); push!(V_Abp_chunks, V_Abpc)
             push!(V_vc_chunks, V_vc); push!(V_vcp_chunks, V_vcp)
             push!(V_T1_chunks, V_T1); push!(V_T1p_chunks, V_T1p)
             push!(V_T2p_chunks, V_T2p); push!(V_T2_chunks, V_T2)
-            push!(off_Abp_list, cur_M)
-            cur_M += _bw_align(Int64(dim(V_Abpc)))
-            max_buf = max(max_buf, Int64(dim(V_vcp)), Int64(dim(V_T1)), Int64(dim(V_T1p)), Int64(dim(V_T2p)), Int64(dim(V_T2)))
+            push!(col_offs_chunks, col_offs)
+            # `Ab_c_p` is permuted per chunk into idle ping-pong slot `off_b1` right before `gemm3`.
+            max_buf = max(
+                max_buf,
+                Int64(dim(V_Abpc)),
+                Int64(dim(V_vcp)), Int64(dim(V_T1)), Int64(dim(V_T1p)), Int64(dim(V_T2p)), Int64(dim(V_T2)),
+            )
         end
         off_O = Int64(0)
-        off_M = _bw_align(Int64(dim(V_Op)))
-        off_b1 = off_M + cur_M
+        off_b1 = _bw_align(Int64(dim(V_Op)))
         buf_stride = _bw_align(max_buf)
         off_b2 = off_b1 + buf_stride
         total_len = off_b2 + buf_stride
@@ -944,18 +1082,22 @@ function _build_bw_transfer_plan(
         pre_O_d, pre_O_w = _BwPerm4Desc[], Int32[]
         _append_perm4_descs!(pre_O_d, pre_O_w, VO, sbs_O, TensorKit.subblockstructure(V_Op), ((3, 4), (1, 2)), off_O, Int64(0)) ||
             return _unsupported_bw_plan(ctx)
-        pre_M_d, pre_M_w = _BwPerm3Desc[], Int32[]
         chunk_specs = Any[]
         for i in eachindex(V_vc_chunks)
-            off_Abp = off_M + off_Abp_list[i]
             V_Abc, V_Abpc = V_Ab_chunks[i], V_Abp_chunks[i]
             V_vc, V_vcp = V_vc_chunks[i], V_vcp_chunks[i]
             V_T1, V_T1p, V_T2p, V_T2 = V_T1_chunks[i], V_T1p_chunks[i], V_T2p_chunks[i], V_T2_chunks[i]
-            _append_perm3_descs!(pre_M_d, pre_M_w, V_Abc, sbs_Ab, TensorKit.subblockstructure(V_Abpc), ((1,), (2, 3)), off_Abp, Int64(0)) ||
-                return _unsupported_bw_plan(ctx)
+            col_offs = col_offs_chunks[i]
             pi_d, pi_w = _BwPerm3Desc[], Int32[]
-            _append_perm3_descs!(pi_d, pi_w, V_vc, sbs_x, TensorKit.subblockstructure(V_vcp), ((1,), (2, 3)), off_b2, Int64(0)) ||
-                return _unsupported_bw_plan(ctx)
+            _append_perm3_descs!(
+                pi_d, pi_w, V_vc, sbs_x, TensorKit.subblockstructure(V_vcp), ((1,), (2, 3)),
+                off_b2, Int64(0); src_leg3_offs = col_offs,
+            ) || return _unsupported_bw_plan(ctx)
+            pm_d, pm_w = _BwPerm3Desc[], Int32[]
+            _append_perm3_descs!(
+                pm_d, pm_w, V_Abc, sbs_Ab, TensorKit.subblockstructure(V_Abpc), ((1,), (2, 3)),
+                off_b1, Int64(0); src_leg3_offs = col_offs,
+            ) || return _unsupported_bw_plan(ctx)
             g1, ok1 = _build_block_gemm_descs(VA, V_vcp, V_T1, Int64(0), off_b2, off_b1, false, false)
             ok1 || return _unsupported_bw_plan(ctx)
             p1_d, p1_w = _BwPerm4Desc[], Int32[]
@@ -966,43 +1108,61 @@ function _build_bw_transfer_plan(
             p2_d, p2_w = _BwPerm4Desc[], Int32[]
             _append_perm4_descs!(p2_d, p2_w, V_T2p, TensorKit.subblockstructure(V_T2p), TensorKit.subblockstructure(V_T2), ((1, 3), (4, 2)), off_b2, off_b1) ||
                 return _unsupported_bw_plan(ctx)
-            g3, ok3 = _build_block_gemm_descs(V_T2, V_Abpc, Vy, off_b2, off_Abp, Int64(0), false, true)
+            g3, ok3 = _build_block_gemm_descs(V_T2, V_Abpc, Vy, off_b2, off_b1, Int64(0), false, true)
             ok3 || return _unsupported_bw_plan(ctx)
-            push!(chunk_specs, ((pi_d, pi_w), g1, (p1_d, p1_w), g2, (p2_d, p2_w), g3, nothing))
+            push!(chunk_specs, ((pi_d, pi_w), (pm_d, pm_w), g1, (p1_d, p1_w), g2, (p2_d, p2_w), g3, nothing))
         end
     end
 
     # Upload all permute metadata on the helper stream (synchronized before returning)
     # so CUDA Graph capture never stamps `Managed.stream = cap_stream`.
-    pre_O_plan, pre_M_plan, perm_plans = _alloc_on_helper_stream(ctx) do
+    pre_O_plan, perm_plans = _alloc_on_helper_stream(ctx) do
         pO = _upload_perm_plan(pre_O_d, pre_O_w)
-        pM = _upload_perm_plan(pre_M_d, pre_M_w)
         pp = map(chunk_specs) do spec
             pi = spec[1] === nothing ? _empty_perm_plan(_BwPerm3Desc) : _upload_perm_plan(spec[1][1], spec[1][2])
-            p1 = _upload_perm_plan(spec[3][1], spec[3][2])
-            p2 = _upload_perm_plan(spec[5][1], spec[5][2])
-            po = spec[7] === nothing ? _empty_perm_plan(_BwPerm3Desc) : _upload_perm_plan(spec[7][1], spec[7][2])
-            (pi, p1, p2, po)
+            pm = _upload_perm_plan(spec[2][1], spec[2][2])
+            p1 = _upload_perm_plan(spec[4][1], spec[4][2])
+            p2 = _upload_perm_plan(spec[6][1], spec[6][2])
+            po = spec[8] === nothing ? _empty_perm_plan(_BwPerm3Desc) : _upload_perm_plan(spec[8][1], spec[8][2])
+            (pi, pm, p1, p2, po)
         end
-        (pO, pM, pp)
+        (pO, pp)
     end
     ch_plans = Vector{_BwChunkPlan}(undef, length(chunk_specs))
     for i in eachindex(chunk_specs)
         spec = chunk_specs[i]
-        pi, p1, p2, po = perm_plans[i]
+        pi, pm, p1, p2, po = perm_plans[i]
         ch_plans[i] = _BwChunkPlan(
             pi,
-            _build_bw_gemm_plan(spec[2], T, ctx),
+            pm,
+            _build_bw_gemm_plan(spec[3], T, ctx),
             p1,
-            _build_bw_gemm_plan(spec[4], T, ctx),
+            _build_bw_gemm_plan(spec[5], T, ctx),
             p2,
-            _build_bw_gemm_plan(spec[6], T, ctx),
+            _build_bw_gemm_plan(spec[7], T, ctx),
             po,
         )
     end
     _ensure_gemm_scalars_seeded!(ctx, T)
     _drain_retired_streams!()
-    return _BwTransferPlan(ctx, true, total_len, pre_O_plan, pre_M_plan, ch_plans, 0, false, nothing, UInt64(0))
+    return _BwTransferPlan(ctx, true, total_len, pre_O_plan, ch_plans, 0, false, nothing, UInt64(0))
+end
+
+const _BW_OOM_RETRY_COUNT = Ref{Int}(0)
+
+function _acquire_bw_plan(
+        dir::Symbol, Vy, Vx, VO, VA, VAb, ::Type{T}, k::Int, ctx::CUDA.CuContext,
+        cid::UInt64, st::CUDA.CuStream, capturing::Bool, sid::UInt64,
+    )::_BwTransferPlan where {T <: _GEMM_SUPPORTED_T}
+    key = (dir, Vy, Vx, VO, VA, VAb, T, k, cid)
+    plan = _lookup_bw_plan(key, st, capturing, sid)
+    if plan === nothing
+        capturing && throw(
+            ErrorException("MPSKit: blockwise transfer plan cache miss during CUDA stream capture (warm up outside capture first)")
+        )
+        plan = _cache_bw_plan!(key, _build_bw_transfer_plan(dir, Vy, Vx, VO, VA, VAb, T, k, ctx))
+    end
+    return plan
 end
 
 function MPSKit._blockwise_transfer_gpu!(
@@ -1033,67 +1193,155 @@ function MPSKit._blockwise_transfer_gpu!(
 
     α_t = _gemm_scalar(T, α)
     β_t = _gemm_scalar(T, β)
-    k = max(chunks, 1)
+    max_k = MPSKit._BLOCKWISE_MAX_CHUNKS
+    k_cur = max(chunks, 1)
+    v_bytes = Int64(length(dX)) * Int64(sizeof(T))
+    max_retries = 2
 
     return _with_gemm_dev(did) do
         ctx = _cuda_ctx()
         cid = _gemm_ctx_id(ctx)
-        key = (dir, space(y), space(x), space(O), space(A), space(Ab), T, k, cid)
         st = CUDA.stream()
         capturing = _is_gemm_capturing()
         sid = _gemm_stream_id(st)
-        plan = _lookup_bw_plan(key, st, capturing, sid)
-        if plan === nothing
-            capturing && throw(
-                ErrorException("MPSKit: blockwise transfer plan cache miss during CUDA stream capture (warm up outside capture first)")
-            )
-            plan = _cache_bw_plan!(key, _build_bw_transfer_plan(dir, space(y), space(x), space(O), space(A), space(Ab), T, k, ctx))
-        end
-        try
-            plan.supported || return false
-            if isempty(plan.chunks)
-                if iszero(β_t)
-                    fill!(dY, zero(T))
-                elseif β_t != one(T)
-                    MPSKit._scale_tensor!(y, β_t)
-                end
-                return true
-            end
-            M = _memory_type(dY)
-            cp = TensorOperations.allocator_checkpoint!(allocator)
-            scratch, from_buf = _alloc_cu_temp(T, (Int(plan.scratch_len),), M, allocator)
+        Vy, Vx, VO, VA, VAb = space(y), space(x), space(O), space(A), space(Ab)
+        M = _memory_type(dY)
+        mode = MPSKit.Defaults.transfer_blockwise_mode()
+        budget_override = MPSKit._transfer_vram_budget_override_bytes()
+        did_gc = false
+
+        for attempt in 0:max_retries
+            plan = nothing
+            retry_needed = false
+            retry_req_bytes = Int64(0)
+            y_mutated = false
             try
-                one_t = one(T)
-                zero_t = zero(T)
-                _launch_bw_perm4!(scratch, dO, plan.pre_O)
-                if dir === :left
-                    _launch_bw_perm3!(scratch, dA, plan.pre_M, one_t, zero_t)
-                    for ch in plan.chunks
-                        _execute_bw_gemm_plan!(ch.gemm1, scratch, dX, scratch, one_t, zero_t, Val(false), Val(false))
-                        _launch_bw_perm4!(scratch, scratch, ch.perm1)
-                        _execute_bw_gemm_plan!(ch.gemm2, scratch, scratch, scratch, one_t, zero_t, Val(false), Val(false))
-                        _launch_bw_perm4!(scratch, scratch, ch.perm2)
-                        _execute_bw_gemm_plan!(ch.gemm3, scratch, dAb, scratch, one_t, zero_t, Val(true), Val(false))
-                        _launch_bw_perm3!(dY, scratch, ch.perm_out, α_t, β_t)
+                plan = _acquire_bw_plan(dir, Vy, Vx, VO, VA, VAb, T, k_cur, ctx, cid, st, capturing, sid)
+                # In `:auto` mode (outside graph capture), cap `_alloc_cu_temp` at what actually fits
+                # in free VRAM (minus a 10% safety headroom) by stepping `k_cur` up before allocating.
+                if !capturing && attempt == 0 && mode === :auto && plan.supported && !isempty(plan.chunks) && k_cur < max_k
+                    free_now = MPSKit._device_free_vram_bytes(typeof(dY))
+                    cap_bytes = if free_now !== nothing
+                        Int64(floor(0.9 * Float64(max(Int64(free_now), Int64(0)))))
+                    else
+                        nothing
                     end
-                else
-                    _launch_bw_perm3!(scratch, dAb, plan.pre_M, one_t, zero_t)
-                    for (ci, ch) in enumerate(plan.chunks)
-                        _launch_bw_perm3!(scratch, dX, ch.perm_in, one_t, zero_t)
-                        _execute_bw_gemm_plan!(ch.gemm1, scratch, dA, scratch, one_t, zero_t, Val(false), Val(false))
-                        _launch_bw_perm4!(scratch, scratch, ch.perm1)
-                        _execute_bw_gemm_plan!(ch.gemm2, scratch, scratch, scratch, one_t, zero_t, Val(false), Val(false))
-                        _launch_bw_perm4!(scratch, scratch, ch.perm2)
-                        _execute_bw_gemm_plan!(ch.gemm3, dY, scratch, scratch, α_t, ci == 1 ? β_t : one_t, Val(false), Val(true))
+                    if budget_override !== nothing
+                        cap_bytes = cap_bytes === nothing ? budget_override : min(cap_bytes, budget_override)
+                    end
+                    if cap_bytes !== nothing
+                        req_now = plan.scratch_len * Int64(sizeof(T))
+                        k_orig = k_cur
+                        while req_now > cap_bytes && k_cur < max_k
+                            _release_bw_plan!(plan)
+                            plan = nothing
+                            k_cur = min(2 * k_cur, max_k)
+                            plan = _acquire_bw_plan(dir, Vy, Vx, VO, VA, VAb, T, k_cur, ctx, cid, st, capturing, sid)
+                            plan.supported || break
+                            req_now = plan.scratch_len * Int64(sizeof(T))
+                        end
+                        if k_cur != k_orig
+                            MPSKit._log_tier_decision(
+                                :blockwise_transfer_cap,
+                                (dir, k_orig, k_cur, req_now, cap_bytes),
+                                "Blockwise transfer scratch capped to fit VRAM";
+                                path = dir, chunks_prev = k_orig, chunks_next = k_cur,
+                                req_bytes = req_now, cap_bytes, v_bytes,
+                                free_vram_bytes = free_now, is_device = true,
+                            )
+                        end
                     end
                 end
+
+                plan.supported || return false
+                if isempty(plan.chunks)
+                    if iszero(β_t)
+                        fill!(dY, zero(T))
+                    elseif β_t != one(T)
+                        MPSKit._scale_tensor!(y, β_t)
+                    end
+                    return true
+                end
+                req_bytes = plan.scratch_len * Int64(sizeof(T))
+                retry_req_bytes = req_bytes
+                cp = TensorOperations.allocator_checkpoint!(allocator)
+                scratch = nothing
+                from_buf = false
+                try
+                    if budget_override !== nothing && req_bytes > budget_override
+                        throw(CUDA.OutOfGPUMemoryError(UInt64(req_bytes)))
+                    end
+                    scratch, from_buf = _alloc_cu_temp(
+                        T, (Int(plan.scratch_len),), M, allocator;
+                        reclaim_on_oom = false,
+                    )
+                    one_t = one(T)
+                    zero_t = zero(T)
+                    _launch_bw_perm4!(scratch, dO, plan.pre_O)
+                    if dir === :left
+                        for ch in plan.chunks
+                            _launch_bw_perm3!(scratch, dA, ch.perm_M, one_t, zero_t)
+                            _execute_bw_gemm_plan!(ch.gemm1, scratch, dX, scratch, one_t, zero_t, Val(false), Val(false))
+                            _launch_bw_perm4!(scratch, scratch, ch.perm1)
+                            _execute_bw_gemm_plan!(ch.gemm2, scratch, scratch, scratch, one_t, zero_t, Val(false), Val(false))
+                            _launch_bw_perm4!(scratch, scratch, ch.perm2)
+                            _execute_bw_gemm_plan!(ch.gemm3, scratch, dAb, scratch, one_t, zero_t, Val(true), Val(false))
+                            y_mutated = true
+                            _launch_bw_perm3!(dY, scratch, ch.perm_out, α_t, β_t)
+                        end
+                    else
+                        for (ci, ch) in enumerate(plan.chunks)
+                            _launch_bw_perm3!(scratch, dX, ch.perm_in, one_t, zero_t)
+                            _execute_bw_gemm_plan!(ch.gemm1, scratch, dA, scratch, one_t, zero_t, Val(false), Val(false))
+                            _launch_bw_perm4!(scratch, scratch, ch.perm1)
+                            _execute_bw_gemm_plan!(ch.gemm2, scratch, scratch, scratch, one_t, zero_t, Val(false), Val(false))
+                            _launch_bw_perm4!(scratch, scratch, ch.perm2)
+                            _launch_bw_perm3!(scratch, dAb, ch.perm_M, one_t, zero_t)
+                            y_mutated = true
+                            _execute_bw_gemm_plan!(ch.gemm3, dY, scratch, scratch, α_t, ci == 1 ? β_t : one_t, Val(false), Val(true))
+                        end
+                    end
+                    return true
+                finally
+                    if scratch !== nothing
+                        _free_cu_temp(scratch, from_buf, allocator)
+                    end
+                    TensorOperations.allocator_reset!(allocator, cp)
+                end
+            catch err
+                if !(err isa CUDA.OutOfGPUMemoryError) || capturing || attempt >= max_retries || (y_mutated && !iszero(β_t))
+                    rethrow()
+                end
+                retry_needed = true
             finally
-                _free_cu_temp(scratch, from_buf, allocator)
-                TensorOperations.allocator_reset!(allocator, cp)
+                plan !== nothing && _release_bw_plan!(plan)
             end
-            return true
-        finally
-            _release_bw_plan!(plan)
+
+            if retry_needed
+                k_prev = k_cur
+                k_next = min(2 * k_cur, max_k)
+                _BW_OOM_RETRY_COUNT[] += 1
+                if !did_gc
+                    GC.gc(false)
+                    did_gc = true
+                end
+                _reclaim_blockwise_plans!(; include_pinned = false)
+                CUDA.reclaim()
+                free_after = MPSKit._device_free_vram_bytes(typeof(dY))
+                MPSKit._log_tier_decision(
+                    :blockwise_transfer_oom_retry,
+                    (dir, attempt + 1, k_prev, k_next, retry_req_bytes),
+                    "Blockwise transfer OOM retry";
+                    path = dir, attempt = attempt + 1, max_retries,
+                    chunks_prev = k_prev, chunks_next = k_next,
+                    req_bytes = retry_req_bytes, v_bytes,
+                    free_vram_bytes = free_after,
+                    vram_fraction = MPSKit.Defaults.transfer_blockwise_vram_frac(),
+                    budget_override, did_gc, is_device = true,
+                )
+                k_cur = k_next
+            end
         end
+        return false
     end
 end
