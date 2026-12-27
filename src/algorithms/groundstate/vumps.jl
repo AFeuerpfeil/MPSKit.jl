@@ -141,12 +141,21 @@ function dominant_eigsolve(
     return _with_decision_log_scope() do
         _with_verbosity_hint(alg.verbosity) do
             envs_fresh = isnothing(envs)
-            envs_eff = envs_fresh ?
-                environments(
-                    mps, operator, mps, alg.alg_environments;
-                    storage = alg.sequential ? default_storage(mps, operator, mps) : MemoryStorage(),
-                    alg.backend
-                ) : envs
+            envs_eff = if envs_fresh
+                is_dev = _is_device_storage(TensorKit.storagetype(mps))
+                _with_memlog(
+                    :vumps_env_init; iter = 0, is_dev,
+                    v_bytes = Defaults.memlog_enabled() ? _memlog_v_bytes(nothing, mps) : Int64(0),
+                ) do
+                    environments(
+                        mps, operator, mps, alg.alg_environments;
+                        storage = alg.sequential ? default_storage(mps, operator, mps) : MemoryStorage(),
+                        alg.backend
+                    )
+                end
+            else
+                envs
+            end
             # all sites are used at once: convert disk-backed environments (a fresh binding keeps `envs` unboxed)
             envs_in = alg.sequential ? envs_eff : with_verbosity(; alg.verbosity) do
                 in_memory_environments(
@@ -212,11 +221,16 @@ function _dominant_eigsolve_impl(operator, mps, alg::VUMPS, envs; which, envs_fr
             alg.alg_environments; iter, g_global = one(real(scalartype(mps))),
             tol_floor = real(scalartype(mps)) === Float64 ? 0.0 : Defaults.default_tol_min(scalartype(mps)),
         )
-        _with_memlog(:vumps_env_init; iter, is_dev, v_bytes = Defaults.memlog_enabled() ? _memlog_v_bytes(envs, mps) : Int64(0)) do
-            recalculate!(
-                envs, mps, operator, mps, alg_env0;
-                timeroutput, alg.backend
-            )
+        # When `envs_fresh`, `:vumps_env_init` was already emitted around `environments(...)`.
+        if envs_fresh
+            recalculate!(envs, mps, operator, mps, alg_env0; timeroutput, alg.backend)
+        else
+            _with_memlog(:vumps_env_init; iter, is_dev, v_bytes = Defaults.memlog_enabled() ? _memlog_v_bytes(envs, mps) : Int64(0)) do
+                recalculate!(
+                    envs, mps, operator, mps, alg_env0;
+                    timeroutput, alg.backend
+                )
+            end
         end
         ϵ = try
             calc_galerkin(mps, operator, mps, envs; alg.backend, allocator = scratch.serial)
@@ -236,11 +250,16 @@ function _dominant_eigsolve_impl(operator, mps, alg::VUMPS, envs; which, envs_fr
                 alg.alg_environments; iter, g_global = ϵ,
                 tol_floor = real(scalartype(mps)) === Float64 ? 0.0 : Defaults.default_tol_min(scalartype(mps)),
             )
-            _with_memlog(:vumps_env_init; iter, is_dev, v_bytes = Defaults.memlog_enabled() ? _memlog_v_bytes(envs, mps) : Int64(0)) do
-                recalculate!(
-                    envs, mps, operator, mps, alg_environments;
-                    timeroutput, alg.backend
-                )
+            # When `envs_fresh`, `:vumps_env_init` was already emitted around `environments(...)`.
+            if envs_fresh
+                recalculate!(envs, mps, operator, mps, alg_environments; timeroutput, alg.backend)
+            else
+                _with_memlog(:vumps_env_init; iter, is_dev, v_bytes = Defaults.memlog_enabled() ? _memlog_v_bytes(envs, mps) : Int64(0)) do
+                    recalculate!(
+                        envs, mps, operator, mps, alg_environments;
+                        timeroutput, alg.backend
+                    )
+                end
             end
         end
     end

@@ -122,6 +122,38 @@ end
     end
 end
 
+@testset "E11 vumps_env_init emitted exactly once across init paths" begin
+    Random.seed!(13)
+    H_inf = repeat(transverse_field_ising(; g = 1.5), 2)
+    ψ_inf = InfiniteMPS(fill(ℂ^2, 2), fill(ℂ^4, 2))
+    alg = VUMPS(; verbosity = 0, maxiter = 1)
+
+    function _count_vumps_env_init(run_fn; schedule::String = "auto")
+        tmp = tempname() * ".jsonl"
+        try
+            withenv("MPSKIT_MEMLOG" => tmp, "MPSKIT_VUMPS_TOL_SCHEDULE" => schedule) do
+                run_fn()
+            end
+            return count(l -> occursin("\"phase\":\"vumps_env_init\"", l), _parse_mini_jsonl(tmp))
+        finally
+            isfile(tmp) && rm(tmp; force = true)
+        end
+    end
+
+    # Fresh build under :auto (initial recalculate! skipped) and :legacy (recalculate! also runs)
+    @test _count_vumps_env_init(() -> find_groundstate(ψ_inf, H_inf, alg); schedule = "auto") == 1
+    @test _count_vumps_env_init(() -> find_groundstate(ψ_inf, H_inf, alg); schedule = "legacy") == 1
+
+    # User-supplied same-space environments
+    envs_same = environments(ψ_inf, H_inf, ψ_inf; storage = MemoryStorage())
+    @test _count_vumps_env_init(() -> find_groundstate(ψ_inf, H_inf, alg, envs_same); schedule = "auto") == 1
+
+    # User-supplied mismatched-space environments
+    ψ_small = InfiniteMPS(fill(ℂ^2, 2), fill(ℂ^2, 2))
+    envs_mis = environments(ψ_small, H_inf, ψ_small; storage = MemoryStorage())
+    @test _count_vumps_env_init(() -> find_groundstate(ψ_inf, H_inf, alg, envs_mis); schedule = "auto") == 1
+end
+
 @testset "E3 tier logs respect verbosity and fire once per solve" begin
     Random.seed!(11)
     H_inf = repeat(transverse_field_ising(; g = 1.5), 2)
