@@ -747,7 +747,7 @@ function _release_host_tensor_pages!(t::SparseBlockTensorMap, mode::Symbol = _ho
     end
     return n
 end
-_release_host_tensor_pages!(_, ::Symbol = :off)::Int = 0
+_release_host_tensor_pages!(x, ::Symbol = :off)::Int = 0
 
 # Allocation
 # ----------
