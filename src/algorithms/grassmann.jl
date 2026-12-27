@@ -17,7 +17,7 @@ using ..MPSKit: AbstractMPSEnvironments, InfiniteEnvironments, MultilineEnvironm
     _is_device_storage, _resolve_svd_alg, _resolve_exact_svd_alg
 using TensorOperations: AbstractBackend, DefaultBackend
 using TensorKit
-using MatrixAlgebraKit: MatrixAlgebraKit, DefaultAlgorithm, PolarViaSVD
+using MatrixAlgebraKit: MatrixAlgebraKit, DefaultAlgorithm, notrunc
 using OhMyThreads
 import TensorKitManifolds
 import TensorKitManifolds.Grassmann
@@ -37,13 +37,23 @@ using OptimKit: OptimKit
 @inline _grassmann_scheduler(state) =
     _is_device_state(state) ? SerialScheduler() : MPSKit.Defaults.scheduler[]
 
+# Compact SVD on device-backed tensors routed through `svd_trunc` with `notrunc()` so
+# `TieredGPUSVD` (which implements `svd_trunc!(..., TruncatedAlgorithm{TieredGPUSVD})`) is
+# dispatched directly without touching MatrixAlgebraKit's `alg.kwargs` field.
+function _device_svd_compact(t::AbstractTensorMap; exact::Bool = false)
+    svd_alg = exact ?
+        _resolve_exact_svd_alg(DefaultAlgorithm(), t) :
+        _resolve_svd_alg(DefaultAlgorithm(), t)
+    U, S, V, _ = svd_trunc(t; trunc = notrunc(), alg = svd_alg)
+    return U, S, V
+end
+
 function _grassmann_svd_device(Δ::GrassmannTangent)
     U = Base.getfield(Δ, :U)
     S = Base.getfield(Δ, :S)
     V = Base.getfield(Δ, :V)
     if U === nothing || S === nothing || V === nothing
-        svd_alg = _resolve_svd_alg(DefaultAlgorithm(), Δ.Z)
-        U, S, V = svd_compact(Δ.Z; alg = svd_alg)
+        U, S, V = _device_svd_compact(Δ.Z)
         Base.setfield!(Δ, :U, U)
         Base.setfield!(Δ, :S, S)
         Base.setfield!(Δ, :V, V)
@@ -64,9 +74,10 @@ function _sincosSV_device(α::Real, S::DiagonalTensorMap, V::AbstractTensorMap)
     return sS * V, cS * V
 end
 
+# Isometric projection via polar factor `W_iso = U * Vᴴ` using `_device_svd_compact(; exact = true)`.
 function _grassmann_project_isometric_device!(W::AbstractTensorMap)
-    svd_alg = _resolve_exact_svd_alg(DefaultAlgorithm(), W)
-    return project_isometric!(W, PolarViaSVD(svd_alg))
+    U, _, Vᴴ = _device_svd_compact(W; exact = true)
+    return mul!(W, U, Vᴴ)
 end
 
 function _grassmann_retract_device(W::AbstractTensorMap, Δ::GrassmannTangent, α::Real)
@@ -352,9 +363,7 @@ explicit matrix `U * inv(S² + δ²) * U'` is no longer numerically positive def
 the preconditioned gradient need not be a descent direction.
 """
 function rmul_rho_inv_regularized(Δ::GrassmannTangent, C; rtol = eps(real(scalartype(C)))^(3 / 4))
-    U, S, _ = _is_device_tensor(C) ?
-        svd_compact(C; alg = _resolve_svd_alg(DefaultAlgorithm(), C)) :
-        svd_compact(C)
+    U, S, _ = _is_device_tensor(C) ? _device_svd_compact(C) : svd_compact(C)
     # the diagonal scaling has to happen before mixing back with U' to preserve definiteness
     Z′ = (Δ.Z * U) * pinv_tikhonov!!(S; rtol)
     return GrassmannTangent(Δ.W, Z′ * U')
