@@ -173,6 +173,20 @@ function _vumps_ac_bytes(mps)::Int
     return total
 end
 
+# Estimate resident bytes of one `InfiniteMPS` state (`AL`, `AR`, `AC`, `C`) across the unit cell.
+function _vumps_state_bytes(mps)::Int
+    total = 0
+    for fld in (:AL, :AR, :AC, :C)
+        hasproperty(mps, fld) || continue
+        arr = getproperty(mps, fld)
+        tensors = mps isa Multiline ? eachcol(arr) : arr
+        for t in tensors
+            total += _tensor_storage_bytes(t)
+        end
+    end
+    return total
+end
+
 # Run the Stage 2 `GradientGrassmann(; method = LBFGS(...))` hand-off using the remaining
 # iteration budget. Returns `(mps, envs, info)` matching `VUMPS`'s return contract.
 function _vumps_lbfgs_handoff(
@@ -202,8 +216,7 @@ function _vumps_lbfgs_handoff(
     gg_alg = GradientGrassmann(; method, backend = alg.backend, disk_environments = alg.disk_environments)
 
     if alg.verbosity >= 2
-        ac_mib = _vumps_ac_bytes(mps) / (1024^2)
-        est_mib = (2 * cfg.lbfgs_m + 4) * ac_mib
+        est_mib = vumps_lbfgs_memory_bytes(mps; m = cfg.lbfgs_m) / (1024^2)
         @info "VUMPS stagnation detected at iter $iter_used (galerkin = $(round(ϵ_vumps; sigdigits = 3))); handing off to GradientGrassmann(LBFGS($(cfg.lbfgs_m))) for $remaining iters (est. memory ≈ $(round(est_mib; digits = 1)) MiB)" _group = :mpskit_convergence
     end
 
@@ -230,9 +243,8 @@ function _vumps_lbfgs_handoff(
 end
 
 # Check whether an environment / operator / state pair supports the Stage 2 `GradientGrassmann` hand-off.
-# Device-backed states require a GPU-safe Grassmann retraction (TensorKitManifolds' CPU `_sincosSV`
-# does scalar indexing); guarded by `_supports_device_grassmann()`.
-@inline _supports_device_grassmann()::Bool = false
+# Device-backed states use MPSKit's scalar-indexing-free Grassmann retraction (`GrassmannMPS._grassmann_retract_device`).
+@inline _supports_device_grassmann()::Bool = true
 
 @inline function _supports_lbfgs_handoff(mps, operator, which::Symbol)::Bool
     which === :SR || return false
@@ -248,8 +260,18 @@ end
 """
     vumps_lbfgs_memory_bytes(mps; m::Int = 4) -> Int
 
-Estimate the extra memory (in bytes) required by the Stage 2 `GradientGrassmann(LBFGS(m))`
-hand-off on `mps`: `2m` stored `(s, y)` tangent pairs plus 4 working tangents `(g, gprev, ηprev, Pg)`,
-each of the size of `mps.AC`.
+Estimate the extra resident memory (in bytes) required by the Stage 2
+`GradientGrassmann(LBFGS(m))` hand-off on `mps`:
+- `2m` stored `(s, y)` `GrassmannTangent` pairs plus 5 working tangents
+  `(g, gprev, ηprev, Pg, ξ)` (each of size `AC`, plus cached `U, S, V` SVD factors on the
+  active search direction `η` ≈ `2 * sizeof(AC)`);
+- 2 extra `InfiniteMPS` trial/previous states (`xprev`, line-search trial `x`) held alongside
+  the current state during `HagerZhangLineSearch`.
+
+Note: on CUDA devices, the observed high-water mark also includes transient un-GC'd device
+allocations from repeated `retract`/`transport!`/line-search steps and cuTENSOR/cuSOLVER
+workspaces, which are reclaimed on exit (`retained_after_exit ≈ 0`).
 """
-vumps_lbfgs_memory_bytes(mps; m::Int = 4) = (2 * m + 4) * _vumps_ac_bytes(mps)
+function vumps_lbfgs_memory_bytes(mps; m::Int = 4)::Int
+    return (2 * m + 7) * _vumps_ac_bytes(mps) + 2 * _vumps_state_bytes(mps)
+end
