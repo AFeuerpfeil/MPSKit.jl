@@ -131,19 +131,20 @@ end
 function _cu_strided_copy_3d_kernel!(
         dst::CuDeviceVector{T}, d_s1::Int64, d_s2::Int64, d_s3::Int64, d_off::Int64,
         src::CuDeviceVector{T}, s_s1::Int64, s_s2::Int64, s_s3::Int64, s_off::Int64,
-        n1::Int64, n2::Int64, n3::Int64, total::Int64,
-    ) where {T}
-    tid = (Int64(CUDA.blockIdx().x) - 1) * Int64(CUDA.blockDim().x) + Int64(CUDA.threadIdx().x)
-    stride = Int64(CUDA.gridDim().x) * Int64(CUDA.blockDim().x)
+        n1::I, n2::I, n3::I, total::I,
+    ) where {T, I <: Integer}
+    tid = (I(CUDA.blockIdx().x) - one(I)) * I(CUDA.blockDim().x) + I(CUDA.threadIdx().x)
+    stride = I(CUDA.gridDim().x) * I(CUDA.blockDim().x)
     n12 = n1 * n2
     while tid <= total
-        idx0 = tid - 1
+        idx0 = tid - one(I)
         i3 = idx0 ÷ n12
         rem = idx0 - i3 * n12
         i2 = rem ÷ n1
         i1 = rem - i2 * n1
-        @inbounds dst[d_off + i1 * d_s1 + i2 * d_s2 + i3 * d_s3] =
-            src[s_off + i1 * s_s1 + i2 * s_s2 + i3 * s_s3]
+        i1_64, i2_64, i3_64 = Int64(i1), Int64(i2), Int64(i3)
+        @inbounds dst[d_off + i1_64 * d_s1 + i2_64 * d_s2 + i3_64 * d_s3] =
+            src[s_off + i1_64 * s_s1 + i2_64 * s_s2 + i3_64 * s_s3]
         tid += stride
     end
     return nothing
@@ -152,19 +153,20 @@ end
 function _cu_strided_axpy_3d_kernel!(
         dst::CuDeviceVector{Td}, d_s1::Int64, d_s2::Int64, d_s3::Int64, d_off::Int64,
         src::CuDeviceVector{Ts}, s_s1::Int64, s_s2::Int64, s_s3::Int64, s_off::Int64,
-        α::Td, n1::Int64, n2::Int64, n3::Int64, total::Int64,
-    ) where {Td, Ts}
-    tid = (Int64(CUDA.blockIdx().x) - 1) * Int64(CUDA.blockDim().x) + Int64(CUDA.threadIdx().x)
-    stride = Int64(CUDA.gridDim().x) * Int64(CUDA.blockDim().x)
+        α::Td, n1::I, n2::I, n3::I, total::I,
+    ) where {Td, Ts, I <: Integer}
+    tid = (I(CUDA.blockIdx().x) - one(I)) * I(CUDA.blockDim().x) + I(CUDA.threadIdx().x)
+    stride = I(CUDA.gridDim().x) * I(CUDA.blockDim().x)
     n12 = n1 * n2
     while tid <= total
-        idx0 = tid - 1
+        idx0 = tid - one(I)
         i3 = idx0 ÷ n12
         rem = idx0 - i3 * n12
         i2 = rem ÷ n1
         i1 = rem - i2 * n1
-        di = d_off + i1 * d_s1 + i2 * d_s2 + i3 * d_s3
-        si = s_off + i1 * s_s1 + i2 * s_s2 + i3 * s_s3
+        i1_64, i2_64, i3_64 = Int64(i1), Int64(i2), Int64(i3)
+        di = d_off + i1_64 * d_s1 + i2_64 * d_s2 + i3_64 * d_s3
+        si = s_off + i1_64 * s_s1 + i2_64 * s_s2 + i3_64 * s_s3
         @inbounds dst[di] = muladd(α, convert(Td, src[si]), dst[di])
         tid += stride
     end
@@ -174,22 +176,23 @@ end
 function _cu_strided_copy_4d_kernel!(
         dst::CuDeviceVector{T}, d_s1::Int64, d_s2::Int64, d_s3::Int64, d_s4::Int64, d_off::Int64,
         src::CuDeviceVector{T}, s_s1::Int64, s_s2::Int64, s_s3::Int64, s_s4::Int64, s_off::Int64,
-        n1::Int64, n2::Int64, n3::Int64, n4::Int64, total::Int64,
-    ) where {T}
-    tid = (Int64(CUDA.blockIdx().x) - 1) * Int64(CUDA.blockDim().x) + Int64(CUDA.threadIdx().x)
-    stride = Int64(CUDA.gridDim().x) * Int64(CUDA.blockDim().x)
+        n1::I, n2::I, n3::I, n4::I, total::I,
+    ) where {T, I <: Integer}
+    tid = (I(CUDA.blockIdx().x) - one(I)) * I(CUDA.blockDim().x) + I(CUDA.threadIdx().x)
+    stride = I(CUDA.gridDim().x) * I(CUDA.blockDim().x)
     n12 = n1 * n2
     n123 = n12 * n3
     while tid <= total
-        idx0 = tid - 1
+        idx0 = tid - one(I)
         i4 = idx0 ÷ n123
         r1 = idx0 - i4 * n123
         i3 = r1 ÷ n12
         r2 = r1 - i3 * n12
         i2 = r2 ÷ n1
         i1 = r2 - i2 * n1
-        @inbounds dst[d_off + i1 * d_s1 + i2 * d_s2 + i3 * d_s3 + i4 * d_s4] =
-            src[s_off + i1 * s_s1 + i2 * s_s2 + i3 * s_s3 + i4 * s_s4]
+        i1_64, i2_64, i3_64, i4_64 = Int64(i1), Int64(i2), Int64(i3), Int64(i4)
+        @inbounds dst[d_off + i1_64 * d_s1 + i2_64 * d_s2 + i3_64 * d_s3 + i4_64 * d_s4] =
+            src[s_off + i1_64 * s_s1 + i2_64 * s_s2 + i3_64 * s_s3 + i4_64 * s_s4]
         tid += stride
     end
     return nothing
@@ -213,11 +216,19 @@ function MPSKit._strided_subblock_copy!(
     ds = Int64.(strides(dst))
     ss = Int64.(strides(src))
     threads, blocks = _cu_launch_dims(total)
-    CUDA.@cuda threads = threads blocks = blocks _cu_strided_copy_3d_kernel!(
-        dst.parent, ds[1], ds[2], ds[3], Int64(dst.offset + 1),
-        src.parent, ss[1], ss[2], ss[3], Int64(src.offset + 1),
-        n1, n2, n3, total,
-    )
+    if total <= Int64(typemax(Int32)) - Int64(threads) * Int64(blocks)
+        CUDA.@cuda threads = threads blocks = blocks _cu_strided_copy_3d_kernel!(
+            dst.parent, ds[1], ds[2], ds[3], Int64(dst.offset + 1),
+            src.parent, ss[1], ss[2], ss[3], Int64(src.offset + 1),
+            Int32(n1), Int32(n2), Int32(n3), Int32(total),
+        )
+    else
+        CUDA.@cuda threads = threads blocks = blocks _cu_strided_copy_3d_kernel!(
+            dst.parent, ds[1], ds[2], ds[3], Int64(dst.offset + 1),
+            src.parent, ss[1], ss[2], ss[3], Int64(src.offset + 1),
+            n1, n2, n3, total,
+        )
+    end
     return dst
 end
 
@@ -233,11 +244,19 @@ function MPSKit._strided_subblock_axpy!(
     ss = Int64.(strides(src))
     α_d = convert(Td, α)
     threads, blocks = _cu_launch_dims(total)
-    CUDA.@cuda threads = threads blocks = blocks _cu_strided_axpy_3d_kernel!(
-        dst.parent, ds[1], ds[2], ds[3], Int64(dst.offset + 1),
-        src.parent, ss[1], ss[2], ss[3], Int64(src.offset + 1),
-        α_d, n1, n2, n3, total,
-    )
+    if total <= Int64(typemax(Int32)) - Int64(threads) * Int64(blocks)
+        CUDA.@cuda threads = threads blocks = blocks _cu_strided_axpy_3d_kernel!(
+            dst.parent, ds[1], ds[2], ds[3], Int64(dst.offset + 1),
+            src.parent, ss[1], ss[2], ss[3], Int64(src.offset + 1),
+            α_d, Int32(n1), Int32(n2), Int32(n3), Int32(total),
+        )
+    else
+        CUDA.@cuda threads = threads blocks = blocks _cu_strided_axpy_3d_kernel!(
+            dst.parent, ds[1], ds[2], ds[3], Int64(dst.offset + 1),
+            src.parent, ss[1], ss[2], ss[3], Int64(src.offset + 1),
+            α_d, n1, n2, n3, total,
+        )
+    end
     return dst
 end
 
@@ -253,11 +272,19 @@ function MPSKit._strided_slice_copy!(
     ss = Int64.(strides(src))
     s_off = Int64(src.offset + 1) + Int64(idx - 1) * ss[2]
     threads, blocks = _cu_launch_dims(total)
-    CUDA.@cuda threads = threads blocks = blocks _cu_strided_copy_3d_kernel!(
-        dst.parent, ds[1], ds[2], ds[3], Int64(dst.offset + 1),
-        src.parent, ss[1], ss[2], ss[3], s_off,
-        n1, n2, n3, total,
-    )
+    if total <= Int64(typemax(Int32)) - Int64(threads) * Int64(blocks)
+        CUDA.@cuda threads = threads blocks = blocks _cu_strided_copy_3d_kernel!(
+            dst.parent, ds[1], ds[2], ds[3], Int64(dst.offset + 1),
+            src.parent, ss[1], ss[2], ss[3], s_off,
+            Int32(n1), Int32(n2), Int32(n3), Int32(total),
+        )
+    else
+        CUDA.@cuda threads = threads blocks = blocks _cu_strided_copy_3d_kernel!(
+            dst.parent, ds[1], ds[2], ds[3], Int64(dst.offset + 1),
+            src.parent, ss[1], ss[2], ss[3], s_off,
+            n1, n2, n3, total,
+        )
+    end
     return dst
 end
 
@@ -273,10 +300,18 @@ function MPSKit._strided_slice2_copy!(
     ss = Int64.(strides(src))
     s_off = Int64(src.offset + 1) + Int64(idx2 - 1) * ss[2] + Int64(idx3 - 1) * ss[3]
     threads, blocks = _cu_launch_dims(total)
-    CUDA.@cuda threads = threads blocks = blocks _cu_strided_copy_4d_kernel!(
-        dst.parent, ds[1], ds[2], ds[3], ds[4], Int64(dst.offset + 1),
-        src.parent, ss[1], ss[2], ss[3], ss[4], s_off,
-        n1, n2, n3, n4, total,
-    )
+    if total <= Int64(typemax(Int32)) - Int64(threads) * Int64(blocks)
+        CUDA.@cuda threads = threads blocks = blocks _cu_strided_copy_4d_kernel!(
+            dst.parent, ds[1], ds[2], ds[3], ds[4], Int64(dst.offset + 1),
+            src.parent, ss[1], ss[2], ss[3], ss[4], s_off,
+            Int32(n1), Int32(n2), Int32(n3), Int32(n4), Int32(total),
+        )
+    else
+        CUDA.@cuda threads = threads blocks = blocks _cu_strided_copy_4d_kernel!(
+            dst.parent, ds[1], ds[2], ds[3], ds[4], Int64(dst.offset + 1),
+            src.parent, ss[1], ss[2], ss[3], ss[4], s_off,
+            n1, n2, n3, n4, total,
+        )
+    end
     return dst
 end

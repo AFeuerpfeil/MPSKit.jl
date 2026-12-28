@@ -72,27 +72,27 @@ const _CuStageAllocator = Union{
     )
 end
 
-@inline _strided_linear_offset(::Int, ::Tuple{}, ::Tuple{}, off::Int) = off + 1
-@inline _strided_linear_offset(k::Int, ::Tuple{Int}, st::Tuple{Int}, off::Int) = off + 1 + k * st[1]
-@inline function _strided_linear_offset(k::Int, sz::NTuple{N, Int}, st::NTuple{N, Int}, off::Int)::Int where {N}
+@inline _strided_linear_offset(::I, ::Tuple{}, ::Tuple{}, off::Int) where {I <: Integer} = off + 1
+@inline _strided_linear_offset(k::I, ::Tuple{I}, st::Tuple{Int}, off::Int) where {I <: Integer} = off + 1 + Int(k) * st[1]
+@inline function _strided_linear_offset(k::I, sz::NTuple{N, I}, st::NTuple{N, Int}, off::Int)::Int where {I <: Integer, N}
     coord = k % sz[1]
     rem = k ÷ sz[1]
-    return coord * st[1] + _strided_linear_offset(rem, Base.tail(sz), Base.tail(st), off)
+    return Int(coord) * st[1] + _strided_linear_offset(rem, Base.tail(sz), Base.tail(st), off)
 end
 
 function _copy_strided_kernel!(
-        dense, strided, sz::NTuple{N, Int}, st::NTuple{N, Int}, off::Int, len::Int,
+        dense, strided, sz::NTuple{N, I}, st::NTuple{N, Int}, off::Int, len::I,
         ::Val{TO_DENSE}, ::Val{DO_CONJ},
-    ) where {N, TO_DENSE, DO_CONJ}
-    idx = (Int(blockIdx().x) - 1) * Int(blockDim().x) + Int(threadIdx().x)
-    stride_x = Int(gridDim().x) * Int(blockDim().x)
+    ) where {N, I <: Integer, TO_DENSE, DO_CONJ}
+    idx = (I(blockIdx().x) - one(I)) * I(blockDim().x) + I(threadIdx().x)
+    stride_x = I(gridDim().x) * I(blockDim().x)
     while idx <= len
-        pidx = _strided_linear_offset(idx - 1, sz, st, off)
+        pidx = _strided_linear_offset(idx - one(I), sz, st, off)
         if TO_DENSE
             @inbounds v = strided[pidx]
-            @inbounds dense[idx] = DO_CONJ ? conj(v) : v
+            @inbounds dense[Int(idx)] = DO_CONJ ? conj(v) : v
         else
-            @inbounds v = dense[idx]
+            @inbounds v = dense[Int(idx)]
             @inbounds strided[pidx] = DO_CONJ ? conj(v) : v
         end
         idx += stride_x
@@ -112,12 +112,21 @@ end
     threads = min(256, len)
     blocks = min(cld(len, threads), 65535)
     GC.@preserve buf P begin
-        CUDA.@cuda threads = threads blocks = blocks _copy_strided_kernel!(
-            _raw_device_flat_as(T, buf),
-            _raw_device_flat_as(T, P),
-            sz, st, off, len,
-            Val(TO_DENSE), Val(DO_CONJ),
-        )
+        if len <= Int(typemax(Int32)) - threads * blocks
+            CUDA.@cuda threads = threads blocks = blocks _copy_strided_kernel!(
+                _raw_device_flat_as(T, buf),
+                _raw_device_flat_as(T, P),
+                Int32.(sz), st, off, Int32(len),
+                Val(TO_DENSE), Val(DO_CONJ),
+            )
+        else
+            CUDA.@cuda threads = threads blocks = blocks _copy_strided_kernel!(
+                _raw_device_flat_as(T, buf),
+                _raw_device_flat_as(T, P),
+                sz, st, off, len,
+                Val(TO_DENSE), Val(DO_CONJ),
+            )
+        end
     end
     return nothing
 end
@@ -722,7 +731,6 @@ function _upgrade_backend(op::MPSKit.LazySum{O}, backend) where {O}
         MPSKit.LazySum{MPSKit.DerivativeOrMultiplied}(ops′) : MPSKit.LazySum(ops′)
 end
 
-function MPSKit._with_cached_cutensor(op, x::AbstractTensorMap)
-    TensorKit.storagetype(x) <: CuArray || return op
+function MPSKit._with_cached_cutensor(op, ::_CuGemmTensor)
     return _upgrade_backend(op, MPSKit.cached_cutensor_backend())
 end
