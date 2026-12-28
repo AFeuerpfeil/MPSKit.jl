@@ -536,8 +536,10 @@ const _UNKNOWN_MEM_PREPARE_LIMIT_BYTES = 64 * 1024 * 1024
 
 # Optional test hook invoked right before `prepare_operator!!` / `hamiltonian_from_halves`
 # inside `_try_prepare_operator(op_tag, ...)`. Set to a callable `tag -> nothing` (which may
-# throw `OutOfMemoryError()` or `CUDA.OutOfGPUMemoryError(...)`) in tests only.
+# throw `OutOfMemoryError()` or `CUDA.OutOfGPUMemoryError(...)`) in tests only; honored only
+# inside `Defaults._with_test_hooks(...)`.
 const _PREPARE_OOM_HOOK = Ref{Any}(nothing)
+@inline _prepare_oom_hook() = Defaults._test_hooks_enabled() ? _PREPARE_OOM_HOOK[] : nothing
 
 @inline _device_free_vram_bytes(::Type{M}) where {M} = device_free_bytes(M)
 @inline _is_prepare_oom_error(err)::Bool = err isa OutOfMemoryError || _is_oom_error(err)
@@ -564,7 +566,7 @@ end
 end
 
 function _try_prepare_operator(op_tag::Symbol, f_prepare::F1, f_fallback::F2, is_dev::Bool) where {F1, F2}
-    hook = _PREPARE_OOM_HOOK[]
+    hook = _prepare_oom_hook()
     try
         isnothing(hook) || hook(op_tag)
         return f_prepare()
@@ -578,7 +580,7 @@ function _try_prepare_operator(op_tag::Symbol, f_prepare::F1, f_fallback::F2, is
 end
 
 function _try_prepare_op(op_tag::Symbol, H, is_dev::Bool)
-    hook = _PREPARE_OOM_HOOK[]
+    hook = _prepare_oom_hook()
     try
         isnothing(hook) || hook(op_tag)
         return prepare_operator!!(H)
@@ -594,7 +596,7 @@ end
 function _try_hamiltonian_from_halves(
         op_tag::Symbol, n::Val{N}, site::Int, below, envs, backend, allocator, is_dev::Bool
     ) where {N}
-    hook = _PREPARE_OOM_HOOK[]
+    hook = _prepare_oom_hook()
     try
         isnothing(hook) || hook(op_tag)
         return hamiltonian_from_halves(n, site, below, envs, backend, allocator)
@@ -619,11 +621,19 @@ end
 const _CACHE_PREPARE_VRAM_FRAC = Defaults._CachedConfig{Float64}(_DEFAULT_PREPARE_VRAM_FRACTION)
 const _CACHE_PREPARE_RAM_FRAC = Defaults._CachedConfig{Float64}(_DEFAULT_PREPARE_RAM_FRACTION)
 
-@inline _prepare_vram_fraction()::Float64 = Defaults._get_cached_config(_CACHE_PREPARE_VRAM_FRAC) do
-    _prepare_fraction("MPSKIT_PREPARE_VRAM_FRACTION", _DEFAULT_PREPARE_VRAM_FRACTION)
+@inline function _prepare_vram_fraction()::Float64
+    ov = Defaults._current_config_override(:prepare_vram_fraction)
+    ov !== nothing && return Defaults._parse_host_fraction_setting(ov, "with_config(prepare_vram_fraction)")
+    return Defaults._get_cached_config(_CACHE_PREPARE_VRAM_FRAC) do
+        _prepare_fraction("MPSKIT_PREPARE_VRAM_FRACTION", _DEFAULT_PREPARE_VRAM_FRACTION)
+    end
 end
-@inline _prepare_ram_fraction()::Float64 = Defaults._get_cached_config(_CACHE_PREPARE_RAM_FRAC) do
-    _prepare_fraction("MPSKIT_PREPARE_RAM_FRACTION", _DEFAULT_PREPARE_RAM_FRACTION)
+@inline function _prepare_ram_fraction()::Float64
+    ov = Defaults._current_config_override(:prepare_ram_fraction)
+    ov !== nothing && return Defaults._parse_host_fraction_setting(ov, "with_config(prepare_ram_fraction)")
+    return Defaults._get_cached_config(_CACHE_PREPARE_RAM_FRAC) do
+        _prepare_fraction("MPSKIT_PREPARE_RAM_FRACTION", _DEFAULT_PREPARE_RAM_FRACTION)
+    end
 end
 
 @inline _collapse_sumspace(s) = s isa SumSpace ? BlockTensorKit.oplus(s) : s

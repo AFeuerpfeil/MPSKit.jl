@@ -30,6 +30,7 @@ Messages in other groups pass through unchanged. As with `LoggingExtras.withleve
 the current logger's severity threshold is temporarily overridden to `Info`.
 """
 function with_verbosity(f; verbosity::Integer)
+    parentmodule(@__MODULE__).Defaults._refresh_config_if_env_changed!()
     v = Int(verbosity)
     return LoggingExtras.withlevel() do
         logger = EarlyFilteredLogger(current_logger()) do args

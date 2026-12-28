@@ -32,6 +32,22 @@ Controlled by `MPSKIT_HOST_ENV_DISK` and `MPSKIT_ENV_STORAGE` (`Defaults.environ
 - Any other non-empty value throws an `ArgumentError`.
 """
 function _host_env_disk_default()::Bool
+    ov = Defaults._current_config_override(:host_env_disk)
+    if ov !== nothing
+        mode = ov::Symbol
+        if mode === :auto
+            Defaults.environment_storage_kind() === :memory && return false
+            return REFCOUNTED_MMAP && Defaults.envdir_configured() &&
+                Defaults.envdir_fstype() !== :tmpfs
+        elseif mode === :on
+            if Defaults.environment_storage_kind() === :memory
+                @warn "Conflicting environment storage settings: `MPSKIT_ENV_STORAGE=memory` (or `env_storage=:memory` preference) is active, but `with_config(host_env_disk=:on)` explicitly requests disk-backed `HostEnvStorage`. Honoring explicit `host_env_disk` (`disk = true`)." _id = :mpskit_host_env_disk_storage_conflict maxlog = 1
+            end
+            return true
+        else
+            return false
+        end
+    end
     env = get(ENV, "MPSKIT_HOST_ENV_DISK", "")
     val = lowercase(strip(env))
     if isempty(env) || val == "auto"
@@ -100,6 +116,8 @@ How host pages of disk-backed (`MmapStorage`) environment tensors are managed fo
 const _CACHE_HOST_ENV_DROP_PAGES = Defaults._CachedConfig{Symbol}(:auto)
 
 @inline function _host_env_drop_pages_mode()::Symbol
+    ov = Defaults._current_config_override(:host_env_drop_pages)
+    ov !== nothing && return ov::Symbol
     return Defaults._get_cached_config(_CACHE_HOST_ENV_DROP_PAGES) do
         raw = lowercase(strip(get(ENV, "MPSKIT_HOST_ENV_DROP_PAGES", "")))
         (isempty(raw) || raw == "auto") && return :auto
@@ -124,6 +142,18 @@ allocated as the resident page-cache budget for `HostEnvStorage` disk-backed slo
 const _CACHE_HOST_ENV_RESIDENT_FRAC = Defaults._CachedConfig{Float64}(_HOST_ENV_DEFAULT_RESIDENT_FRACTION)
 
 @inline function _host_env_resident_fraction()::Float64
+    ov = Defaults._current_config_override(:host_env_resident_fraction)
+    if ov !== nothing
+        val = Defaults._parse_float_override(ov, "with_config(host_env_resident_fraction)")
+        if !isfinite(val) || val < 0.0 || val > 1.0
+            throw(
+                ArgumentError(
+                    "invalid `host_env_resident_fraction` value $(repr(ov)), expected Float64 in [0.0, 1.0]"
+                )
+            )
+        end
+        return val
+    end
     return Defaults._get_cached_config(_CACHE_HOST_ENV_RESIDENT_FRAC) do
         raw = strip(get(ENV, "MPSKIT_HOST_ENV_RESIDENT_FRACTION", ""))
         isempty(raw) && return _HOST_ENV_DEFAULT_RESIDENT_FRACTION
@@ -207,6 +237,8 @@ variable (takes precedence) or the `"env_eager_free"` preference.
 const _CACHE_ENV_EAGER_FREE = Defaults._CachedConfig{Int8}(Int8(-1))
 
 @inline function _env_eager_free()::Bool
+    ov = Defaults._current_config_override(:env_eager_free)
+    ov !== nothing && return ov::Bool
     env = Defaults._get_cached_config(_CACHE_ENV_EAGER_FREE) do
         raw = get(ENV, "MPSKIT_ENV_EAGER_FREE", "")
         isempty(raw) && return Int8(-1)

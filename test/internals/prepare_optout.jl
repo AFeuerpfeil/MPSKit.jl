@@ -141,7 +141,9 @@ end
     old_hook = MPSKit._PREPARE_OOM_HOOK[]
     try
         MPSKit._PREPARE_OOM_HOOK[] = _ -> throw(OutOfMemoryError())
-        Hac2_fin_oom = MPSKit.AC2_hamiltonian(2, ψ_fin, H_fin, ψ_fin, envs_fin3; prepare = :auto)
+        Hac2_fin_oom = MPSKit.Defaults._with_test_hooks() do
+            MPSKit.AC2_hamiltonian(2, ψ_fin, H_fin, ψ_fin, envs_fin3; prepare = :auto)
+        end
         @test ismissing(Hac2_fin_oom._CA_perm) && ismissing(Hac2_fin_oom._AB_perm)
         @test all(isnothing, envs_fin3.halves.AC2.left)
         @test all(isnothing, envs_fin3.halves.AC2.right)

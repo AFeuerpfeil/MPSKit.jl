@@ -48,6 +48,7 @@ function excitations(
         H, alg::ChepigaAnsatz, ψ::FiniteMPS, envs = environments(ψ, H, ψ; storage = MemoryStorage());
         sector = leftunit(ψ), num::Int = 1, pos::Int = length(ψ) ÷ 2
     )
+    Defaults._refresh_config_if_env_changed!()
     1 ≤ pos ≤ length(ψ) || throw(ArgumentError("invalid position $pos"))
     isunit(sector) || error("not yet implemented for charged excitations")
     allocator = default_allocator(ψ, SerialScheduler())
@@ -129,6 +130,7 @@ function excitations(
         H, alg::ChepigaAnsatz2, ψ::FiniteMPS, envs = environments(ψ, H, ψ; storage = MemoryStorage());
         sector = leftunit(ψ), num::Int = 1, pos::Int = length(ψ) ÷ 2
     )
+    Defaults._refresh_config_if_env_changed!()
     1 ≤ pos ≤ length(ψ) - 1 || throw(ArgumentError("invalid position $pos"))
     isunit(sector) || error("not yet implemented for charged excitations")
     allocator = default_allocator(ψ, SerialScheduler())

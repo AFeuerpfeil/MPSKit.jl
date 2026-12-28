@@ -96,6 +96,7 @@ function approximate(
         tol = Defaults.tol, maxiter = Defaults.maxiter,
         verbosity = Defaults.verbosity, trunc = nothing
     )
+    Defaults._refresh_config_if_env_changed!()
     if isa(ψ, InfiniteMPS)
         alg = VOMPS(; tol, verbosity, maxiter)
         if !isnothing(trunc)

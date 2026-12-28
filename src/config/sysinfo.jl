@@ -385,18 +385,16 @@ end
 
 # Memory-sizing diagnostics are logged when the effective verbosity is `>= 2` (default `1`).
 # Honors task-local `with_verbosity` overrides (`:mpskit_verbosity`) and `with_config(; verbosity=...)`
-# over `MPSKIT_VERBOSITY`.
+# over `MPSKIT_VERBOSITY` (cold knob: reads `ENV` directly on each call).
 @inline function _memory_log_verbosity()::Int
     tls = current_task().storage
     if tls !== nothing && haskey(tls, :mpskit_verbosity)
         return tls[:mpskit_verbosity]::Int
     end
     ov = _current_config_override(:verbosity)
-    ov !== nothing && return Int(ov)
-    return _get_cached_config(_CACHE_VERBOSITY) do
-        v = tryparse(Int, strip(get(ENV, "MPSKIT_VERBOSITY", "")))
-        return isnothing(v) ? 1 : v
-    end
+    ov !== nothing && return _parse_int_override(ov, "with_config(verbosity)")
+    v = tryparse(Int, strip(get(ENV, "MPSKIT_VERBOSITY", "")))
+    return isnothing(v) ? 1 : v
 end
 
 const _HOST_MEMORY_LIMIT_LOGGED = Threads.Atomic{Bool}(false)

@@ -129,6 +129,7 @@ function recalculate!(
         timeroutput = NoTimerOutput(),
         backend::AbstractBackend = DefaultBackend(), scheduler = Defaults.scheduler[],
     )
+    Defaults._refresh_config_if_env_changed!()
     is_dev = is_device(TensorKit.storagetype(below)) || is_device(TensorKit.storagetype(above))
     return _with_memlog(:recalculate; is_dev, v_bytes = Defaults.memlog_enabled() ? _memlog_v_bytes(envs, below) : Int64(0)) do
         _recalculate_impl!(envs, below, operator, above, alg; timeroutput, backend, scheduler)

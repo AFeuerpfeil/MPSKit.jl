@@ -8,6 +8,8 @@ using Test
 using .TestSetup
 using MPSKit
 using MPSKit: Defaults
+using TensorKit
+using TensorKit: ℙ
 
 const _fast_tests = @isdefined(fast_tests) ? fast_tests : false
 
@@ -252,9 +254,20 @@ end
                     @test Defaults.memlog_enabled() === true
                 end
                 @test Defaults.prepare_mode() === :never
-                # Spawned task does not inherit parent override
-                other = fetch(Threads.@spawn Defaults.prepare_mode())
-                @test other === :auto
+                # Spawned tasks inherit parent override:
+                # - On Julia 1.11+, `Base.ScopedValues` propagates automatically across `Threads.@spawn`.
+                # - Across Julia 1.10–1.13, `Defaults._spawn_with_config` and `MPSKit.tforeach`/`tmap`/`tmap!`
+                #   always propagate overrides to worker tasks.
+                @static if isdefined(Base, :ScopedValues)
+                    other = fetch(Threads.@spawn Defaults.prepare_mode())
+                    @test other === :never
+                end
+                other_helper = fetch(Defaults._spawn_with_config(() -> Defaults.prepare_mode()))
+                @test other_helper === :never
+                cfg = Defaults._capture_config()
+                @test cfg !== nothing
+                @test Defaults._with_inherited_config(() -> Defaults.prepare_mode(), cfg) === :never
+                @test Defaults._with_inherited_config(() -> Defaults.prepare_mode())() === :never
             end
             @test Defaults.prepare_mode() === :auto
             @test Defaults.memlog_enabled() === false
@@ -270,6 +283,9 @@ end
 
             # Unknown knob rejected
             @test_throws ArgumentError Defaults.with_config(() -> nothing; nonexistent_knob = 1)
+            # Compile-time preference knobs rejected
+            @test_throws ArgumentError Defaults.with_config(() -> nothing; buffering = false)
+            @test_throws ArgumentError Defaults.with_config(() -> nothing; precompile_workload = :off)
         finally
             Defaults.prepare[] = old_p
             Defaults.memlog[] = old_m
@@ -301,6 +317,311 @@ end
             MPSKit._transfer_vram_budget_override_bytes()
         end == Int64(1024)
         @test MPSKit._transfer_vram_budget_override_bytes() === nothing
+    end
+
+    # _PREPARE_OOM_HOOK is ignored outside _with_test_hooks and honored inside it
+    old_oom_hook = MPSKit._PREPARE_OOM_HOOK[]
+    try
+        called = Ref(false)
+        MPSKit._PREPARE_OOM_HOOK[] = _ -> (called[] = true; throw(OutOfMemoryError()))
+        @test MPSKit._prepare_oom_hook() === nothing
+        L = 4
+        H_fin = transverse_field_ising(; g = 1.5, L)
+        ψ_fin = FiniteMPS(L, ℂ^2, ℂ^4)
+        envs_fin = environments(ψ_fin, H_fin, ψ_fin; storage = MPSKit.MemoryStorage())
+        _ = MPSKit.AC_hamiltonian(2, ψ_fin, H_fin, ψ_fin, envs_fin; prepare = :auto)
+        @test !called[]
+        Defaults._with_test_hooks() do
+            @test MPSKit._prepare_oom_hook() !== nothing
+            _ = MPSKit.AC_hamiltonian(2, ψ_fin, H_fin, ψ_fin, envs_fin; prepare = :auto)
+        end
+        @test called[]
+    finally
+        MPSKit._PREPARE_OOM_HOOK[] = old_oom_hook
+        MPSKit._reset_decision_log!()
+    end
+end
+
+@testset "Runtime ENV semantics: cold knobs immediate, hot knobs auto-refresh at algorithm entry" begin
+    # 1. Cold knobs (hot = false) reflect runtime ENV changes immediately WITHOUT reload_config!()
+    old_graph = Defaults.graph_capture[]
+    try
+        Defaults.set_graph_capture!(false)
+        withenv("MPSKIT_ENV_DIR" => nothing, "MPSKIT_CUDA_GRAPH" => nothing, "MPSKIT_ENV_STORAGE" => nothing, "MPSKIT_VERBOSITY" => nothing, "MPSKIT_VUMPS_STAGNATION" => nothing, "MPSKIT_TRANSFER_CHUNKS" => nothing, "MPSKIT_TK_CACHE_TRIM_BYTES" => nothing, "MPSKIT_GPU_FP64_MODE" => nothing, "MPSKIT_CUTENSOR_CACHE_BYTES" => nothing, "MPSKIT_HOST_ENV_REGISTER" => nothing) do
+            base_dir = Defaults.envdir()
+            @test Defaults.graph_capture_enabled() === false
+            @test Defaults._memory_log_verbosity() == 1
+            @test MPSKit.resolve_vumps_stagnation(:auto).enabled === true
+
+            custom_dir = joinpath(tempdir(), "mpskit_cold_env_dir_test")
+            withenv(
+                "MPSKIT_ENV_DIR" => custom_dir,
+                "MPSKIT_ENV_STORAGE" => "memory",
+                "MPSKIT_CUDA_GRAPH" => "1",
+                "MPSKIT_VERBOSITY" => "3",
+                "MPSKIT_VUMPS_STAGNATION" => "off",
+                "MPSKIT_TRANSFER_CHUNKS" => "4",
+                "MPSKIT_TK_CACHE_TRIM_BYTES" => "1024",
+                "MPSKIT_GPU_FP64_MODE" => "low_fp64",
+                "MPSKIT_CUTENSOR_CACHE_BYTES" => "2048",
+                "MPSKIT_HOST_ENV_REGISTER" => "off",
+            ) do
+                @test Defaults.envdir() == custom_dir
+                @test MPSKit.default_tmpdir_path() == custom_dir
+                @test Defaults.envdir_configured() === true
+                @test Defaults.environment_storage_kind() === :memory
+                @test Defaults.graph_capture_enabled() === true
+                @test Defaults._memory_log_verbosity() == 3
+                @test MPSKit.resolve_vumps_stagnation(:auto).enabled === false
+                @test Defaults.transfer_chunk_count() == 4
+                @test Defaults.tk_cache_trim_threshold_bytes() == 1024
+                @test Defaults._gpu_fp64_mode() === :low_fp64
+                @test Defaults._cutensor_cache_bytes() == 2048
+                @test Defaults._host_env_register_mode() === :off
+
+                # Downstream pattern (QSMPS bench_mpskit_gpu_vs_cpu.jl:530-536):
+                # delete ENV["MPSKIT_CUDA_GRAPH"], read graph_capture_enabled(), toggle via setter, restore ENV.
+                prev_env = get(ENV, "MPSKIT_CUDA_GRAPH", nothing)
+                delete!(ENV, "MPSKIT_CUDA_GRAPH")
+                @test Defaults.graph_capture_enabled() === false
+                Defaults.set_graph_capture!(true)
+                @test Defaults.graph_capture_enabled() === true
+                Defaults.set_graph_capture!(false)
+                ENV["MPSKIT_CUDA_GRAPH"] = prev_env
+                @test Defaults.graph_capture_enabled() === true
+            end
+
+            # Immediately reverted after withenv without reload_config!()
+            @test Defaults.envdir() == base_dir
+            @test Defaults.graph_capture_enabled() === false
+            @test Defaults._memory_log_verbosity() == 1
+            @test MPSKit.resolve_vumps_stagnation(:auto).enabled === true
+        end
+    finally
+        Defaults.set_graph_capture!(old_graph)
+        MPSKit.reload_config!()
+    end
+
+    # 2. Hot knobs auto-refresh on runtime ENV change at coarse algorithm / environment entries
+    withenv_config("MPSKIT_PREPARE" => nothing, "MPSKIT_DERIVATIVE_BLOCKWISE" => nothing) do
+        old_p = Defaults.prepare[]
+        old_db = Defaults.derivative_blockwise[]
+        Defaults.set_prepare!(:auto)
+        Defaults.set_derivative_blockwise!(:auto)
+        try
+            L = 4
+            H_fin = transverse_field_ising(; g = 1.5, L)
+            ψ_fin = FiniteMPS(L, ℂ^2, ℂ^4)
+            envs_fin = environments(ψ_fin, H_fin, ψ_fin; storage = MPSKit.MemoryStorage())
+
+            @test Defaults.prepare_mode() === :auto
+            withenv("MPSKIT_PREPARE" => "never") do
+                # Direct hot read still sees cache before algorithm entry
+                @test Defaults.prepare_mode() === :auto
+                # Entering find_groundstate automatically refreshes hot ENV cache
+                find_groundstate(copy(ψ_fin), H_fin, DMRG(; maxiter = 1, verbosity = 0), envs_fin)
+                @test Defaults.prepare_mode() === :never
+            end
+            # Entering timestep refreshes back to :auto automatically
+            timestep(ψ_fin, H_fin, 0.0, 0.05, TDVP(), envs_fin)
+            @test Defaults.prepare_mode() === :auto
+
+            # Entering environments refreshes hot ENV cache
+            withenv("MPSKIT_DERIVATIVE_BLOCKWISE" => "off") do
+                @test Defaults.derivative_blockwise_mode() === :auto
+                environments(ψ_fin, H_fin, ψ_fin; storage = MPSKit.MemoryStorage())
+                @test Defaults.derivative_blockwise_mode() === :off
+            end
+            environments(ψ_fin, H_fin, ψ_fin; storage = MPSKit.MemoryStorage())
+            @test Defaults.derivative_blockwise_mode() === :auto
+
+            # Entering excitations refreshes hot ENV cache
+            @test Defaults.prepare_mode() === :auto
+            withenv("MPSKIT_PREPARE" => "always") do
+                @test Defaults.prepare_mode() === :auto
+                excitations(
+                    H_fin, FiniteExcited(; gsalg = DMRG(; maxiter = 1, verbosity = 0)),
+                    (ψ_fin,); num = 0,
+                )
+                @test Defaults.prepare_mode() === :always
+            end
+            # Entering leading_boundary refreshes hot ENV cache
+            O_cl = classical_ising()
+            ψ_inf = InfiniteMPS([ℂ^2], [ℂ^2])
+            leading_boundary(ψ_inf, O_cl, VUMPS(; maxiter = 1, verbosity = 0))
+            @test Defaults.prepare_mode() === :auto
+        finally
+            Defaults.prepare[] = old_p
+            Defaults.derivative_blockwise[] = old_db
+            MPSKit.reload_config!()
+        end
+    end
+end
+
+@testset "Every knob in Defaults.KNOBS honors with_config or rejects compile-time knobs" begin
+    # Explicit override value + (accessor, expected) check for every runtime knob in Defaults.KNOBS.
+    custom_dir = joinpath(tempdir(), "mpskit_with_config_all_knobs")
+    knob_checks = Dict{Symbol, Tuple{Any, Function}}(
+        :env_dir => (custom_dir, () -> Defaults.envdir() == custom_dir),
+        :env_storage => (:memory, () -> Defaults.environment_storage_kind() === :memory),
+        :env_eager_free => (false, () -> MPSKit._env_eager_free() === false),
+        :host_env_disk => (:on, () -> MPSKit._host_env_disk_default() === true),
+        :host_env_drop_pages => (:async, () -> MPSKit._host_env_drop_pages_mode() === :async),
+        :host_env_resident_fraction => (0.25, () -> MPSKit._host_env_resident_fraction() == 0.25),
+        :host_env_max_pinned_bytes => (65536, () -> Defaults._host_env_max_pinned_bytes_setting() == 65536),
+        :host_env_register => (:off, () -> Defaults._host_env_register_mode() === :off),
+        :host_env_max_registered_bytes => (Int64(131072), () -> Defaults._host_env_max_registered_bytes_setting() == Int64(131072)),
+        :host_env_staging_threads => (3, () -> Defaults._host_env_staging_threads_setting() == 3),
+        :krylov_basis_storage => (:disk, () -> Defaults.krylov_basis_storage_mode() === :disk),
+        :krylov_basis_ram_fraction => (0.2, () -> Defaults.krylov_basis_ram_fraction() == 0.2),
+        :krylov_basis_host_fraction => (0.15, () -> Defaults.krylov_basis_host_fraction() == 0.15),
+        :krylov_basis_pool_slots => (4, () -> Defaults.krylov_basis_pool_slots() == 4),
+        :device_krylov_basis => (:strided, () -> Defaults.device_krylov_basis_kind() === :strided),
+        :strided_basis_chunk_cols => (3, () -> Defaults.strided_basis_chunk_cols() == 3),
+        :krylov_scratch => (:off, () -> Defaults.krylov_scratch_mode() === :off),
+        :prepare => (:never, () -> Defaults.prepare_mode() === :never),
+        :prepare_vram_fraction => (0.125, () -> MPSKit._prepare_vram_fraction() == 0.125),
+        :prepare_ram_fraction => (0.125, () -> MPSKit._prepare_ram_fraction() == 0.125),
+        :transfer_blockwise => (:always, () -> Defaults.transfer_blockwise_mode() === :always),
+        :transfer_chunks => (5, () -> Defaults.transfer_chunk_count() == 5),
+        :transfer_min_bytes => (2048, () -> Defaults.transfer_min_bytes() == 2048),
+        :transfer_blockwise_vram_fraction => (0.3, () -> Defaults.transfer_blockwise_vram_frac() == 0.3),
+        :derivative_blockwise => (:on, () -> Defaults.derivative_blockwise_mode() === :on),
+        :derivative_chunks => (6, () -> Defaults.derivative_chunk_count() == 6),
+        :derivative_min_bytes => (4096, () -> Defaults.derivative_min_bytes() == 4096),
+        :derivative_blockwise_vram_fraction => (0.4, () -> Defaults.derivative_blockwise_vram_frac() == 0.4),
+        :cpu_buffer_trim => (:off, () -> Defaults.cpu_buffer_trim_mode() === :off),
+        :cpu_buffer_trim_bytes => (4096, () -> MPSKit._cpu_buffer_trim_threshold_bytes() == 4096),
+        :cpu_buffer_trim_global_bytes => (Int64(8192), () -> MPSKit._cpu_buffer_global_trim_budget_bytes() == Int64(8192)),
+        :cpu_temp_allocator => (:manual, () -> Defaults.cpu_temp_allocator_mode() === :manual),
+        :host_malloc_trim => (:off, () -> MPSKit._host_malloc_trim_enabled() === false),
+        :host_malloc_trim_growth_bytes => (Int64(8192), () -> MPSKit._host_malloc_trim_growth_bytes() == Int64(8192)),
+        :tk_cache_trim => (:off, () -> Defaults.tk_cache_trim_mode() === :off),
+        :tk_cache_trim_bytes => (16384, () -> Defaults.tk_cache_trim_threshold_bytes() == 16384),
+        :tk_device_cache_trim_bytes => (32768, () -> Defaults.tk_device_cache_trim_threshold_bytes() == 32768),
+        :auto_reclaim => (:off, () -> MPSKit._auto_reclaim_mode() === :off),
+        :vumps_tol_schedule => (:legacy, () -> Defaults.vumps_tol_schedule_mode() === :legacy),
+        :vumps_stagnation => (:off, () -> MPSKit.resolve_vumps_stagnation(:auto).enabled === false),
+        :cuda_graph => (true, () -> Defaults.graph_capture_enabled() === true),
+        :exact_svd_tol => (1.0e-5, () -> Defaults.exact_svd_tol() == 1.0e-5),
+        :gpu_fp64_mode => (:low_fp64, () -> Defaults._gpu_fp64_mode() === :low_fp64),
+        :cutensor_cache_bytes => (65536, () -> Defaults._cutensor_cache_bytes() == 65536),
+        :verbosity => (4, () -> Defaults._memory_log_verbosity() == 4),
+        :memlog => (true, () -> Defaults.memlog_enabled() === true),
+        :memlog_host_breakdown => (:all, () -> MPSKit._host_breakdown_mode() === :all),
+        :transfer_blockwise_vram_budget_bytes => (
+            Int64(99999),
+            () -> Defaults._with_test_hooks(() -> MPSKit._transfer_vram_budget_override_bytes() == Int64(99999)),
+        ),
+    )
+
+    for spec in Defaults.KNOBS
+        if !spec.overridable
+            @test_throws ArgumentError Defaults.with_config(() -> nothing; (spec.name => false,)...)
+        else
+            @test haskey(knob_checks, spec.name)
+            val, check_fn = knob_checks[spec.name]
+            observed = Defaults.with_config(; (spec.name => val,)...) do
+                check_fn()
+            end
+            @test observed
+        end
+    end
+    @test Defaults._ACTIVE_CONFIG_OVERRIDES[] == 0
+end
+
+@testset "_RELOAD_HOOKS and host memory limit cache reset" begin
+    hook_calls = Ref(0)
+    my_hook = () -> (hook_calls[] += 1; nothing)
+    try
+        Defaults._register_reload_hook!(my_hook)
+        # Deduplication by identity
+        Defaults._register_reload_hook!(my_hook)
+        MPSKit.reload_config!()
+        @test hook_calls[] == 1
+        MPSKit.reload_config!()
+        @test hook_calls[] == 2
+    finally
+        @lock Defaults._CONFIG_LOCK filter!(h -> h !== my_hook, Defaults._RELOAD_HOOKS)
+    end
+
+    # reload_config!() resets allocator's cached host memory limit
+    MPSKit._HOST_TRIM_MEM_LIMIT_CACHE[] = Int64(123456789)
+    @test MPSKit._HOST_TRIM_MEM_LIMIT_CACHE[] == Int64(123456789)
+    MPSKit.reload_config!()
+    @test MPSKit._HOST_TRIM_MEM_LIMIT_CACHE[] == Int64(0)
+
+    # _prepare_host_limit_bytes() reflects updated SLURM limit after reload_config!()
+    withenv_config("SLURM_MEM_PER_NODE" => "512") do
+        @test MPSKit._prepare_host_limit_bytes() <= Int64(512) * Int64(1024)^2
+    end
+end
+
+@testset "Multi-threaded with_config inheritance across schedulers and algorithms" begin
+    withenv_config("MPSKIT_PREPARE" => nothing, "MPSKIT_VUMPS_TOL_SCHEDULE" => nothing) do
+        old_p = Defaults.prepare[]
+        old_v = Defaults.vumps_tol_schedule[]
+        Defaults.set_prepare!(:auto)
+        Defaults.set_vumps_tol_schedule!(:auto)
+        try
+            for sched in (
+                    MPSKit.SerialScheduler(),
+                    MPSKit.DynamicScheduler(),
+                    MPSKit.StaticScheduler(),
+                    MPSKit.GreedyScheduler(),
+                )
+                seen_foreach = Vector{Symbol}(undef, 8)
+                Defaults.with_config(; prepare = :never, vumps_tol_schedule = :legacy) do
+                    MPSKit.tforeach(1:8; scheduler = sched) do i
+                        seen_foreach[i] = Defaults.prepare_mode()
+                    end
+                end
+                @test all(==( :never ), seen_foreach)
+            end
+
+            seen_map = Defaults.with_config(; prepare = :never) do
+                MPSKit.tmap(1:8; scheduler = MPSKit.DynamicScheduler()) do _
+                    Defaults.prepare_mode()
+                end
+            end
+            @test all(==( :never ), seen_map)
+
+            seen_map! = Vector{Symbol}(undef, 8)
+            Defaults.with_config(; prepare = :always) do
+                MPSKit.tmap!(seen_map!, 1:8; scheduler = MPSKit.DynamicScheduler()) do _
+                    Defaults.prepare_mode()
+                end
+            end
+            @test all(==( :always ), seen_map!)
+
+            # Concurrent tasks with distinct overrides remain isolated from each other
+            t1 = Defaults.with_config(; prepare = :never) do
+                Defaults._spawn_with_config(() -> (sleep(0.01); Defaults.prepare_mode()))
+            end
+            t2 = Defaults.with_config(; prepare = :always) do
+                Defaults._spawn_with_config(() -> (sleep(0.01); Defaults.prepare_mode()))
+            end
+            @test fetch(t1) === :never
+            @test fetch(t2) === :always
+            @test Defaults.prepare_mode() === :auto
+
+            # End-to-end multi-threaded VUMPS & GradientGrassmann under DynamicScheduler + with_config
+            H_inf = repeat(transverse_field_ising(; g = 1.5), 2)
+            ψ0 = InfiniteMPS(fill(ℂ^2, 2), fill(ℂ^2, 2))
+            with_scheduler(MPSKit.DynamicScheduler()) do
+                Defaults.with_config(; prepare = :never, vumps_tol_schedule = :legacy) do
+                    ψ1, envs1, _ = find_groundstate(ψ0, H_inf, VUMPS(; maxiter = 1, verbosity = 0))
+                    @test isfinite(real(expectation_value(ψ1, H_inf, envs1)))
+                    ψ2, envs2, _ = find_groundstate(ψ1, H_inf, GradientGrassmann(; maxiter = 1, verbosity = 0), envs1)
+                    @test isfinite(real(expectation_value(ψ2, H_inf, envs2)))
+                end
+            end
+            @test Defaults._ACTIVE_CONFIG_OVERRIDES[] == 0
+        finally
+            Defaults.prepare[] = old_p
+            Defaults.vumps_tol_schedule[] = old_v
+            MPSKit.reload_config!()
+        end
     end
 end
 

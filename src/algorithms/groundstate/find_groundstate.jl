@@ -75,6 +75,7 @@ function find_groundstate(
         tol = Defaults.tol, maxiter = Defaults.maxiter,
         verbosity = Defaults.verbosity, trunc = nothing
     )
+    Defaults._refresh_config_if_env_changed!()
     if isa(ψ, InfiniteMPS)
         alg = VUMPS(; tol = max(1.0e-4, tol), verbosity, maxiter)
         if tol < 1.0e-4

@@ -5,9 +5,12 @@
 All runtime configuration knobs (`MPSKIT_*` environment variables and `Preferences.jl` keys)
 are declared in a single table (`MPSKit.Defaults.KNOBS` in `src/config/knobs.jl`).
 
-- **Precedence:** task-local `Defaults.with_config(f; kw...)` > environment variable (`MPSKIT_*`) > `LocalPreferences.toml` > built-in default.
-- **Runtime reloads:** after mutating `ENV["MPSKIT_*"]` in a running Julia process, call `MPSKit.reload_config!()` (or `withenv_config` in tests).
-- **Hot-path caching:** knobs marked **hot** are stored in the lock-free generation-invalidated `_CachedConfig` table (zero allocation on warm reads).
+- **Precedence:** scoped `MPSKit.with_config(f; kw...)` > environment variable (`MPSKIT_*`) > `LocalPreferences.toml` > built-in default.
+- **Task inheritance (`with_config`):** overrides set via `MPSKit.with_config` are inherited by MPSKit worker tasks (`OhMyThreads` `tforeach`/`tmap`/`tmap!` on Julia 1.10+, and all `Threads.@spawn` tasks on Julia 1.11+ via `Base.ScopedValues`). Compile-time preference knobs (`buffering`, `precompile_workload`) throw `ArgumentError` if passed to `with_config`.
+- **Runtime `ENV["MPSKIT_*"]` semantics:**
+  - **Cold knobs (`Hot = no`):** read `ENV` directly on every call; runtime `ENV` mutations take effect **immediately** without calling `reload_config!()`.
+  - **Hot knobs (`Hot = yes`):** cached in lock-free `_CachedConfig` slots (zero allocations on warm reads). Runtime `ENV` changes to hot knobs are detected and refreshed **automatically** at coarse algorithm, environment, and Krylov solve entries (`find_groundstate`, `leading_boundary`, `timestep`/`timestep!`, `excitations`, `approximate`, `environments`, `recalculate!`, `fixedpoint`/`integrate`). Call `MPSKit.reload_config!()` (or `withenv_config` in tests) if you mutate a hot `ENV["MPSKIT_*"]` variable and query its low-level accessor directly before entering an algorithm.
+- **Reload hooks:** `MPSKit.reload_config!()` also clears cached `envdir_fstype` and cgroup/SLURM host memory limit caches registered in `Defaults._RELOAD_HOOKS`.
 
 ## Storage & Host Environments
 
@@ -84,7 +87,7 @@ are declared in a single table (`MPSKit.Defaults.KNOBS` in `src/config/knobs.jl`
 
 | Environment Variable | Preference | Default | Valid Modes | Hot | Description |
 | :--- | :--- | :--- | :--- | :---: | :--- |
-| `MPSKIT_CUDA_GRAPH` | — | `false` | — | yes | Opt-in CUDA Graph capture inside `fixedpoint` and `integrate` for GPU operators. |
+| `MPSKIT_CUDA_GRAPH` | — | `false` | — | no | Opt-in CUDA Graph capture inside `fixedpoint` and `integrate` for GPU operators. |
 | `MPSKIT_EXACT_SVD_TOL` | — | `1e-6 (F64) / 1e-4 (F32)` | — | yes | Singular-value tolerance threshold below which GPU SVD automatically switches from `TieredGPUSVD` to the machine-precision exact solver (`0` disables). |
 | `MPSKIT_GPU_FP64_MODE` | — | `:auto` | `:auto` \| `:always` \| `:low_fp64` | no | Overrides the runtime GPU FP32/FP64 throughput probe: `:auto` (probe hardware), `:always` (ratio `1.0`), or `:low_fp64` (ratio `64.0`). |
 | `MPSKIT_CUTENSOR_CACHE_BYTES` | — | `256 MiB` | — | no | Maximum shared workspace byte size (`256 MiB`) for cached cuTENSOR contraction plans. |
@@ -93,7 +96,7 @@ are declared in a single table (`MPSKit.Defaults.KNOBS` in `src/config/knobs.jl`
 
 | Environment Variable | Preference | Default | Valid Modes | Hot | Description |
 | :--- | :--- | :--- | :--- | :---: | :--- |
-| `MPSKIT_VERBOSITY` | — | `1` | — | yes | Default memory/sizing diagnostic verbosity level (honors task-local `with_verbosity` overrides). |
+| `MPSKIT_VERBOSITY` | — | `1` | — | no | Default memory/sizing diagnostic verbosity level (honors task-local `with_verbosity` overrides). |
 | `MPSKIT_MEMLOG` | — | `false` | — | yes | Opt-in per-phase memory high-water logging and forced tier-decision logging (`false`, `true`, or path to a JSON-lines output file). |
 | `MPSKIT_MEMLOG_HOST_BREAKDOWN` | — | `:auto` | `:auto` \| `:all` \| `:off` (aliases: `:1` → `:all`, `:true` → `:all`, `:yes` → `:all`, `:on` → `:all`, `:0` → `:off`, `:false` → `:off`, `:no` → `:off`) | yes | Controls emitting detailed `host_breakdown` records when `MPSKIT_MEMLOG` is active: `:auto` (major phases and OOM), `:all` (every phase), or `:off`. |
 
@@ -107,5 +110,5 @@ are declared in a single table (`MPSKit.Defaults.KNOBS` in `src/config/knobs.jl`
 
 | Environment Variable | Preference | Default | Valid Modes | Hot | Description |
 | :--- | :--- | :--- | :--- | :---: | :--- |
-| `MPSKIT_TRANSFER_BLOCKWISE_VRAM_BUDGET_BYTES` | — | `nothing` | — | yes | Test-only override forcing the free-VRAM budget (bytes) for blockwise transfer chunk selection and OOM-retry testing. Honored only inside `Defaults._with_test_hooks`. |
+| `MPSKIT_TRANSFER_BLOCKWISE_VRAM_BUDGET_BYTES` | — | `nothing` | — | no | Test-only override forcing the free-VRAM budget (bytes) for blockwise transfer chunk selection and OOM-retry testing. Honored only inside `Defaults._with_test_hooks`. |
 

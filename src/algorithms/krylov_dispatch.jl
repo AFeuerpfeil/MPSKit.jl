@@ -201,6 +201,7 @@ function _with_krylov_context(
         extra_scalars::Tuple = (),
         graph_capture::Bool = true,
     ) where {F, O}
+    Defaults._refresh_config_if_env_changed!()
     x₀ = _lead_vec(vecs)
     op_cached = _with_cached_cutensor(op, x₀)
     scratch_eff = Defaults.krylov_scratch_mode() === :off ? DefaultAllocator() : scratch

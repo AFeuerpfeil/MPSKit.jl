@@ -255,7 +255,9 @@ end
         old_hook = MPSKit._PREPARE_OOM_HOOK[]
         try
             MPSKit._PREPARE_OOM_HOOK[] = _ -> throw(CUDA.OutOfGPUMemoryError(UInt64(1024)))
-            H_oom = MPSKit.AC2_hamiltonian(1, ψ_g, H_g, ψ_g, envs_g; prepare = :auto, allocator = alloc_g)
+            H_oom = MPSKit.Defaults._with_test_hooks() do
+                MPSKit.AC2_hamiltonian(1, ψ_g, H_g, ψ_g, envs_g; prepare = :auto, allocator = alloc_g)
+            end
             @test !(H_oom.AA isa MPSKit.PrecomputedDerivative)
             @test ismissing(H_oom._CA_perm) && ismissing(H_oom._AB_perm)
             ac2_g = MPSKit.AC2(ψ_g, 1)

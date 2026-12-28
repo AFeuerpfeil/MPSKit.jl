@@ -28,31 +28,37 @@ const _HOST_ENV_STAGING_THREADS_OVERRIDE = Ref{Int}(-1)
 function _host_env_max_pinned_bytes()::Int
     ov = _HOST_ENV_MAX_PINNED_BYTES_OVERRIDE[]
     ov >= 0 && return ov
-    cap = _HOST_ENV_PINNED_CAP_CACHE[]
-    cap >= 0 && return cap
-    cap = _compute_host_env_max_pinned_bytes()
-    _HOST_ENV_PINNED_CAP_CACHE[] = cap
-    return cap
+    return _compute_host_env_max_pinned_bytes()
 end
 
-# Lazily computed (cgroup files are read once per process) per-buffer pinned cap.
+# Lazily computed host memory limit cache for pinned-cap sizing; invalidated via
+# `MPSKit.Defaults._RELOAD_HOOKS` on `reload_config!()`.
 const _HOST_ENV_PINNED_CAP_CACHE = Ref{Int}(-1)
+const _HOST_ENV_PINNED_CAP_LOGGED = Threads.Atomic{Bool}(false)
+_reset_host_env_pinned_cap_cache!() = (_HOST_ENV_PINNED_CAP_CACHE[] = -1; nothing)
+
+function _cached_pinned_host_limit_bytes()::Int
+    lim = _HOST_ENV_PINNED_CAP_CACHE[]
+    lim > 0 && return lim
+    lim = Int(MPSKit.Defaults._host_memory_limit_bytes())
+    lim > 0 && (_HOST_ENV_PINNED_CAP_CACHE[] = lim)
+    return lim
+end
 
 # Default per-buffer pinned cap: `min(64 MiB, limit / 512)` (≥ `_HOST_ENV_MIN_CHUNK_PINNED_BYTES`)
 # where `limit = MPSKit.Defaults._host_memory_limit_bytes()` (cgroup/SLURM aware, NOT the node's
-# free memory). Explicit `MPSKIT_HOST_ENV_MAX_PINNED_BYTES` values are clamped to `limit / 8`, since
-# page-locked memory cannot be reclaimed and every cache holds up to two such buffers.
+# free memory). Explicit `MPSKIT_HOST_ENV_MAX_PINNED_BYTES` / `with_config` values are clamped to
+# `limit / 8`, since page-locked memory cannot be reclaimed and every cache holds up to two buffers.
 function _compute_host_env_max_pinned_bytes()::Int
-    limit = Int(MPSKit.Defaults._host_memory_limit_bytes())
-    raw = get(ENV, "MPSKIT_HOST_ENV_MAX_PINNED_BYTES", nothing)
-    parsed = isnothing(raw) ? nothing : tryparse(Int, strip(raw))
+    limit = _cached_pinned_host_limit_bytes()
+    parsed = MPSKit.Defaults._host_env_max_pinned_bytes_setting()
     cap = if !isnothing(parsed)
         min(max(parsed, 0), limit ÷ 8)
     else
         clamp(limit ÷ 512, _HOST_ENV_MIN_CHUNK_PINNED_BYTES, _HOST_ENV_MAX_PINNED_BYTES_DEFAULT)
     end
-    if MPSKit.Defaults._memory_log_verbosity() >= 2
-        @info "HostEnvStorage pinned staging cap: $(Base.format_bytes(cap)) per buffer (host memory limit $(Base.format_bytes(limit)), MPSKIT_HOST_ENV_MAX_PINNED_BYTES=$(repr(raw)), drop pages: $(MPSKit._host_env_drop_pages_mode()))"
+    if MPSKit.Defaults._memory_log_verbosity() >= 2 && !Threads.atomic_xchg!(_HOST_ENV_PINNED_CAP_LOGGED, true)
+        @info "HostEnvStorage pinned staging cap: $(Base.format_bytes(cap)) per buffer (host memory limit $(Base.format_bytes(limit)), setting=$(repr(parsed)), drop pages: $(MPSKit._host_env_drop_pages_mode()))"
     end
     return cap
 end
@@ -64,22 +70,14 @@ end
 function _host_env_register_enabled()::Bool
     ov = _HOST_ENV_REGISTER_MODE_OVERRIDE[]
     ov === nothing || return ov
-    raw = lowercase(strip(get(ENV, "MPSKIT_HOST_ENV_REGISTER", "")))
-    (isempty(raw) || raw == "auto" || raw in ("1", "true", "yes", "on")) && return true
-    raw in ("0", "false", "no", "off") && return false
-    throw(
-        ArgumentError(
-            "invalid `MPSKIT_HOST_ENV_REGISTER` value $(repr(raw)), expected \"auto\", \"on\"/\"1\", or \"off\"/\"0\""
-        )
-    )
+    return MPSKit.Defaults._host_env_register_mode() !== :off
 end
 
 function _host_env_max_registered_bytes()::Int64
     ov = _HOST_ENV_MAX_REGISTERED_BYTES_OVERRIDE[]
     ov >= 0 && return ov
-    limit = Int64(MPSKit.Defaults._host_memory_limit_bytes())
-    raw = get(ENV, "MPSKIT_HOST_ENV_MAX_REGISTERED_BYTES", nothing)
-    parsed = isnothing(raw) ? nothing : tryparse(Int64, strip(raw))
+    limit = Int64(_cached_pinned_host_limit_bytes())
+    parsed = MPSKit.Defaults._host_env_max_registered_bytes_setting()
     if !isnothing(parsed)
         return min(max(parsed, Int64(0)), limit ÷ Int64(2))
     end
@@ -94,13 +92,8 @@ end
     nt_avail <= 1 && return 1
     ov = _HOST_ENV_STAGING_THREADS_OVERRIDE[]
     ov >= 1 && return min(nt_avail, ov)
-    raw = get(ENV, "MPSKIT_HOST_ENV_STAGING_THREADS", "")
-    if !isempty(raw)
-        p = tryparse(Int, strip(raw))
-        if p !== nothing && p >= 1
-            return min(nt_avail, p)
-        end
-    end
+    p = MPSKit.Defaults._host_env_staging_threads_setting()
+    p !== nothing && return min(nt_avail, p)
     return min(nt_avail, max(2, total_bytes ÷ (64 * 1024 * 1024)), 16)
 end
 

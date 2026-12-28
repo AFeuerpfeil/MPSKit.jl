@@ -22,7 +22,8 @@ Fields:
 - `parser`: parser kind (`:mode`, `:bool`, `:int`, `:float`, `:string`, `:memlog`, or `nothing`).
 - `modes`: canonical allowed `Symbol` modes for `:mode` knobs (empty otherwise).
 - `mode_aliases`: `old => canonical` pairs accepted with a one-time deprecation warning.
-- `hot`: `true` if read in hot/per-iteration paths (cached via `_CachedConfig`).
+- `hot`: `true` if read in hot/per-iteration paths (cached via `_CachedConfig`; refreshed automatically on `ENV` change at coarse algorithm/environment boundaries or via `reload_config!()`). Cold knobs (`hot = false`) read `ENV` directly on every call.
+- `overridable`: `true` if the knob can be overridden dynamically via `with_config` (`false` for compile-time preferences such as `:buffering` and `:precompile_workload`).
 - `test_only`: `true` if gated behind the internal test-hook switch (`_with_test_hooks`).
 - `category`: logical grouping used when rendering documentation.
 - `doc`: concise description of behavior and defaults.
@@ -38,6 +39,7 @@ struct KnobSpec
     modes::Tuple{Vararg{Symbol}}
     mode_aliases::Tuple{Vararg{Pair{Symbol, Symbol}}}
     hot::Bool
+    overridable::Bool
     test_only::Bool
     category::Symbol
     doc::String
@@ -54,13 +56,14 @@ function KnobSpec(;
         modes::Tuple{Vararg{Symbol}} = (),
         mode_aliases::Tuple{Vararg{Pair{Symbol, Symbol}}} = (),
         hot::Bool = false,
+        overridable::Bool = true,
         test_only::Bool = false,
         category::Symbol = :general,
         doc::String = "",
     )
     return KnobSpec(
         name, env, env_aliases, pref, type, default, parser, modes, mode_aliases,
-        hot, test_only, category, doc,
+        hot, overridable, test_only, category, doc,
     )
 end
 
@@ -93,6 +96,7 @@ const KNOBS = KnobSpec[
         default = true,
         parser = :bool,
         hot = false,
+        overridable = false,
         category = :storage,
         doc = "Compile-time preference enabling dedicated CPU `BufferAllocator` scratch space for local updates. Restart Julia after changing via `Defaults.set_buffering!`.",
     ),
@@ -551,7 +555,7 @@ const KNOBS = KnobSpec[
         type = Bool,
         default = false,
         parser = :bool,
-        hot = true,
+        hot = false,
         category = :gpu,
         doc = "Opt-in CUDA Graph capture inside `fixedpoint` and `integrate` for GPU operators.",
     ),
@@ -594,7 +598,7 @@ const KNOBS = KnobSpec[
         type = Int,
         default = 1,
         parser = :int,
-        hot = true,
+        hot = false,
         category = :logging,
         doc = "Default memory/sizing diagnostic verbosity level (honors task-local `with_verbosity` overrides).",
     ),
@@ -631,6 +635,7 @@ const KNOBS = KnobSpec[
         modes = (:full, :lean, :off),
         mode_aliases = (Symbol("true") => :full, Symbol("false") => :off),
         hot = false,
+        overridable = false,
         category = :precompile,
         doc = "Compile-time preference controlling the `PrecompileTools` workload (`\"full\"` default, `\"lean\"` finite Hamiltonian/MPS/environments + expectation/SVD for faster dev precompilation, or `\"off\"`/`false`). Unknown values warn once and fall back to `\"lean\"`. Restart Julia after changing via `Preferences.set_preferences!(MPSKit, \"precompile_workload\" => ...)`.",
     ),
@@ -642,7 +647,7 @@ const KNOBS = KnobSpec[
         type = Union{Nothing, Int64},
         default = nothing,
         parser = :int,
-        hot = true,
+        hot = false,
         test_only = true,
         category = :internal,
         doc = "Test-only override forcing the free-VRAM budget (bytes) for blockwise transfer chunk selection and OOM-retry testing. Honored only inside `Defaults._with_test_hooks`.",

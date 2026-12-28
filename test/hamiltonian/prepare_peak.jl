@@ -303,13 +303,15 @@ _fast_tests || @testset "Transient peak estimator, unknown-memory fail-closed, p
             calls[] += 1
             throw(OutOfMemoryError())
         end
-        logs, (Hac_fb1, Hac_fb2, Hac2_fb, Hc_fb) = Test.collect_test_logs(; min_level = Base.CoreLogging.Warn) do
-            (
-                AC_hamiltonian(1, ψ, H, ψ, envs; prepare = :auto),
-                AC_hamiltonian(1, ψ, H, ψ, envs; prepare = :auto),
-                AC2_hamiltonian(1, ψ, H, ψ, envs; prepare = :auto),
-                C_hamiltonian(1, ψ, H, ψ, envs; prepare = :auto),
-            )
+        logs, (Hac_fb1, Hac_fb2, Hac2_fb, Hc_fb) = MPSKit.Defaults._with_test_hooks() do
+            Test.collect_test_logs(; min_level = Base.CoreLogging.Warn) do
+                (
+                    AC_hamiltonian(1, ψ, H, ψ, envs; prepare = :auto),
+                    AC_hamiltonian(1, ψ, H, ψ, envs; prepare = :auto),
+                    AC2_hamiltonian(1, ψ, H, ψ, envs; prepare = :auto),
+                    C_hamiltonian(1, ψ, H, ψ, envs; prepare = :auto),
+                )
+            end
         end
         @test calls[] == 4
         @test !(Hac_fb1.A isa MPSKit.PrecomputedDerivative)

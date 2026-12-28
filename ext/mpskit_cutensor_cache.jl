@@ -142,15 +142,7 @@ end
 function _default_cutensor_max_workspace_bytes()::Int
     ov = _CUTENSOR_MAX_WORKSPACE_BYTES_OVERRIDE[]
     ov >= 0 && return ov
-    raw = get(ENV, "MPSKIT_CUTENSOR_CACHE_BYTES", nothing)
-    if raw !== nothing && !isempty(strip(raw))
-        parsed = _parse_cutensor_cache_bytes(raw)
-        if parsed !== nothing
-            return parsed
-        end
-        @warn "Ignoring invalid MPSKIT_CUTENSOR_CACHE_BYTES (expected non-negative integer bytes)" value = raw maxlog = 1
-    end
-    return _CUTENSOR_DEFAULT_MAX_WORKSPACE_BYTES
+    return MPSKit.Defaults._cutensor_cache_bytes()
 end
 
 # Plan handle without a private device workspace: contractions and reductions on the same

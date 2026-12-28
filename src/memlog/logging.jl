@@ -68,6 +68,7 @@ end
 end
 
 @inline function _with_verbosity_hint(f::F, verbosity::Integer) where {F}
+    Defaults._refresh_config_if_env_changed!()
     return task_local_storage(f, :mpskit_verbosity, Int(verbosity))
 end
 
@@ -76,6 +77,7 @@ end
 end
 
 function _with_decision_log_scope(f::F) where {F}
+    Defaults._refresh_config_if_env_changed!()
     return task_local_storage(f, :mpskit_decision_log, Set{Any}())
 end
 
@@ -161,6 +163,8 @@ const _HOST_BREAKDOWN_MAJOR_PHASES = (
 const _CACHE_HOST_BREAKDOWN = Defaults._CachedConfig{Symbol}(:auto)
 
 @inline function _host_breakdown_mode()::Symbol
+    ov = Defaults._current_config_override(:memlog_host_breakdown)
+    ov !== nothing && return ov::Symbol
     return Defaults._get_cached_config(_CACHE_HOST_BREAKDOWN) do
         raw = lowercase(strip(get(ENV, "MPSKIT_MEMLOG_HOST_BREAKDOWN", "")))
         (isempty(raw) || raw == "auto") && return :auto

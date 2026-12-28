@@ -526,6 +526,8 @@ end
 const _CACHE_AUTO_RECLAIM = Defaults._CachedConfig{Symbol}(:auto)
 
 @inline function _auto_reclaim_mode()::Symbol
+    ov = Defaults._current_config_override(:auto_reclaim)
+    ov !== nothing && return ov::Symbol
     return Defaults._get_cached_config(_CACHE_AUTO_RECLAIM) do
         raw = get(ENV, "MPSKIT_AUTO_RECLAIM", "")
         isempty(raw) && return :auto

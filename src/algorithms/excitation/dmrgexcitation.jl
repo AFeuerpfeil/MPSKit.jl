@@ -39,6 +39,7 @@ function excitations(
         init = _perturbed_state(first(states)), num = 1,
         storage::EnvironmentStorage = MemoryStorage()
     ) where {T <: FiniteMPS}
+    Defaults._refresh_config_if_env_changed!()
     # the scope is opened once here rather than inside `_excitations_finite`: the recursion is
     # what determines the return type, and a closure at every level would defeat inference
     return _excitations_finite(H, alg, states; init, num, storage)

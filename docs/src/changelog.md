@@ -154,6 +154,32 @@ When releasing a new version, move the "Unreleased" changes to a new version sec
 
 ### Changed
 
+- **Runtime configuration cache semantics, `with_config` coverage & task inheritance**:
+  - **Cold vs. hot `ENV["MPSKIT_*"]` semantics**: only knobs marked `hot = true` in
+    `Defaults.KNOBS` are cached in lock-free `_CachedConfig` slots (zero-alloc warm reads). Cold
+    knobs (`hot = false`, including `MPSKIT_ENV_DIR`, `MPSKIT_ENV_STORAGE`, `MPSKIT_CUDA_GRAPH`,
+    `MPSKIT_VERBOSITY`, `MPSKIT_VUMPS_STAGNATION`, `MPSKIT_GPU_FP64_MODE`,
+    `MPSKIT_CUTENSOR_CACHE_BYTES`, and chunk/threshold knobs) now read `ENV` directly on every
+    call so runtime `ENV` mutations take effect immediately. Hot knobs also auto-refresh on
+    runtime `ENV` changes at coarse algorithm, environment, and Krylov solve entries
+    (`find_groundstate`, `leading_boundary`, `timestep`/`timestep!`, `excitations`, `approximate`,
+    `environments`, `recalculate!`, `fixedpoint`/`integrate`); call `MPSKit.reload_config!()` if
+    querying a hot low-level accessor directly after mutating `ENV`.
+  - **Complete `with_config` override coverage**: all runtime knobs in `Defaults.KNOBS` now honor
+    `MPSKit.with_config(...)` overrides; compile-time preference knobs (`:buffering`,
+    `:precompile_workload`) now throw `ArgumentError` if passed to `with_config`.
+  - **Task inheritance for `with_config`**: `with_config` overrides now propagate into spawned
+    worker tasks (`Base.ScopedValues` on Julia 1.11+ plus config-inheriting `tforeach`/`tmap`/
+    `tmap!` and `_spawn_with_config` wrappers across Julia 1.10–1.13), eliminating 1-thread vs.
+    N-thread divergence.
+  - **`Defaults._RELOAD_HOOKS` & test-hook gating**: `reload_config!()` now invokes callbacks
+    registered via `Defaults._register_reload_hook!`, resetting cached cgroup/SLURM host memory
+    limits (allocator and `HostEnvStorage` pinned-cap caches). Internal `_PREPARE_OOM_HOOK` in
+    `mpo_derivatives.jl` is now gated behind `Defaults._test_hooks_enabled()`.
+- **`FiniteEnvironments` constructor strictness**: the `FiniteEnvironments{A, B, C, D, H, S}`
+  inner constructor (and 8-/9-argument outer constructors) now require matching container element
+  types (`ldependencies::Vector{C}, rdependencies::Vector{C}` and `GLs::Vector{D}, GRs::Vector{D}`)
+  to keep environment return types concrete during type inference.
 - **Active-by-default GPU memory improvements**:
   - 4-argument `changebonds(ψ, H, alg, envs)` now defaults `envs_policy` to `:reuse_inplace` on
     device-backed states (recycling and mutating the passed `envs` for `ψ′` to keep only one

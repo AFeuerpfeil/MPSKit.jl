@@ -210,6 +210,7 @@ end
 
 function __init__()
     MPSKit._register_device_backend!(CUDABackend())
+    MPSKit.Defaults._register_reload_hook!(_reset_host_env_pinned_cap_cache!)
     @static if isdefined(@__MODULE__, :_MEMLOG_RECLAIM_HOOK)
         CUDA.CUDACore.register_reclaimable!(_MEMLOG_RECLAIM_HOOK)
     end

@@ -246,12 +246,14 @@ Basis precedence (highest to lowest):
 function resolve_environment_solver(
         alg, below, operator, above; storage::EnvironmentStorage = MemoryStorage()
     )
+    Defaults._refresh_config_if_env_changed!()
     return _attach_storage_basis(alg, storage, below, operator, above)
 end
 function resolve_environment_solver(
         alg::DefaultAlgorithm, below, operator, above;
         storage::EnvironmentStorage = MemoryStorage()
     )
+    Defaults._refresh_config_if_env_changed!()
     explicit_basis = haskey(alg.kwargs, :basis)
     resolved = environment_alg(below, operator, above; alg.kwargs...)
     return _attach_storage_basis(

@@ -44,6 +44,7 @@ optimization algorithm will be attempted based on the supplied keywords.
 
 # implementation always in terms of Multiline objects
 function leading_boundary(state::InfiniteMPS, operator::InfiniteMPO, alg)
+    Defaults._refresh_config_if_env_changed!()
     state_multi = convert(MultilineMPS, state)
     operator_multi = convert(MultilineMPO, operator)
     state_multi′, envs_multi′, info = leading_boundary(
@@ -53,6 +54,7 @@ function leading_boundary(state::InfiniteMPS, operator::InfiniteMPO, alg)
     return state′, only(envs_multi′), _singleline_info(info)
 end
 function leading_boundary(state::InfiniteMPS, operator::InfiniteMPO, alg, envs)
+    Defaults._refresh_config_if_env_changed!()
     state_multi = convert(MultilineMPS, state)
     operator_multi = convert(MultilineMPO, operator)
     envs_multi = Multiline([envs])

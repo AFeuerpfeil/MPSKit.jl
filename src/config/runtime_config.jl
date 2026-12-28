@@ -25,52 +25,150 @@ function _with_test_hooks(f::F) where {F}
     end
 end
 
-# Task-local overrides via `with_config(f; kwargs...)`.
-# Guarded by an atomic counter so inactive hot paths execute a single atomic load (zero alloc, ~1 ns)
-# without touching `current_task().storage`, and compatible with Julia 1.10–1.13.
+# Task-local / task-inherited overrides via `with_config(f; kwargs...)`.
+# On Julia 1.11+, backed by `Base.ScopedValues.ScopedValue` so overrides are automatically
+# inherited by spawned tasks (`Threads.@spawn`, `OhMyThreads.tforeach`/`tmap`). On Julia 1.10,
+# backed by `task_local_storage` and propagated across all MPSKit spawn sites via
+# `_capture_config` / `_with_inherited_config` / `_spawn_with_config` and the MPSKit
+# `tforeach`/`tmap`/`tmap!` wrappers.
+# When no `with_config` block is active, runtime accessors execute with zero allocations (~1 ns).
 const _ACTIVE_CONFIG_OVERRIDES = Threads.Atomic{Int}(0)
 const _CONFIG_OVERRIDES_KEY = :mpskit_config_overrides
 
+@static if isdefined(Base, :ScopedValues)
+    const _CONFIG_OVERRIDES_SCOPED = Base.ScopedValues.ScopedValue{Union{Nothing, Dict{Symbol, Any}}}(nothing)
+
+    @inline function _current_config_dict()::Union{Nothing, Dict{Symbol, Any}}
+        return _CONFIG_OVERRIDES_SCOPED[]
+    end
+
+    @inline function _install_config_scope(f::F, cfg::Dict{Symbol, Any}) where {F}
+        return Base.ScopedValues.with(f, _CONFIG_OVERRIDES_SCOPED => cfg)
+    end
+else
+    @inline function _current_config_dict()::Union{Nothing, Dict{Symbol, Any}}
+        _ACTIVE_CONFIG_OVERRIDES[] == 0 && return nothing
+        tls = current_task().storage
+        tls === nothing && return nothing
+        ov = get(tls, _CONFIG_OVERRIDES_KEY, nothing)
+        ov === nothing && return nothing
+        return ov::Dict{Symbol, Any}
+    end
+
+    @inline function _install_config_scope(f::F, cfg::Dict{Symbol, Any}) where {F}
+        return task_local_storage(f, _CONFIG_OVERRIDES_KEY, cfg)
+    end
+end
+
 @inline function _current_config_override(name::Symbol)
-    _ACTIVE_CONFIG_OVERRIDES[] == 0 && return nothing
-    tls = current_task().storage
-    tls === nothing && return nothing
-    ov = get(tls, _CONFIG_OVERRIDES_KEY, nothing)
+    ov = _current_config_dict()
     ov === nothing && return nothing
-    return get(ov::Dict{Symbol, Any}, name, nothing)
+    return get(ov, name, nothing)
 end
 
 @inline function _has_config_override(name::Symbol)::Bool
-    _ACTIVE_CONFIG_OVERRIDES[] == 0 && return false
-    tls = current_task().storage
-    tls === nothing && return false
-    ov = get(tls, _CONFIG_OVERRIDES_KEY, nothing)
+    ov = _current_config_dict()
     ov === nothing && return false
-    return haskey(ov::Dict{Symbol, Any}, name)
+    return haskey(ov, name)
+end
+
+"""
+    _capture_config() -> Union{Nothing, Dict{Symbol, Any}}
+
+Capture the active `with_config` override dictionary (if any) from the current task so it can
+be re-installed in worker tasks via [`_with_inherited_config`](@ref). Returns `nothing` when no
+`with_config` scope is active.
+"""
+@inline _capture_config()::Union{Nothing, Dict{Symbol, Any}} = _current_config_dict()
+
+@inline _with_inherited_config(f::F, ::Nothing) where {F} = f()
+function _with_inherited_config(f::F, cfg::Dict{Symbol, Any}) where {F}
+    _current_config_dict() === cfg && return f()
+    Threads.atomic_add!(_ACTIVE_CONFIG_OVERRIDES, 1)
+    try
+        return _install_config_scope(f, cfg)
+    finally
+        Threads.atomic_sub!(_ACTIVE_CONFIG_OVERRIDES, 1)
+    end
+end
+
+struct _InheritedConfigFunc{F}
+    f::F
+    cfg::Dict{Symbol, Any}
+end
+
+@inline function (g::_InheritedConfigFunc)()
+    _current_config_dict() === g.cfg && return g.f()
+    return _with_inherited_config(g.f, g.cfg)
+end
+@inline function (g::_InheritedConfigFunc)(x)
+    _current_config_dict() === g.cfg && return g.f(x)
+    return _with_inherited_config(() -> g.f(x), g.cfg)
+end
+@inline function (g::_InheritedConfigFunc)(args...)
+    _current_config_dict() === g.cfg && return g.f(args...)
+    return _with_inherited_config(() -> g.f(args...), g.cfg)
+end
+
+"""
+    _with_inherited_config(f)
+    _with_inherited_config(f, cfg)
+
+Capture the current task's `with_config` overrides (1-arg form, returning a wrapped callable)
+or execute `f()` with a previously captured override dict `cfg` installed (2-arg form).
+"""
+@inline function _with_inherited_config(f::F) where {F}
+    cfg = _capture_config()
+    return cfg === nothing ? f : _InheritedConfigFunc{F}(f, cfg)
+end
+
+@noinline function _spawn_with_config_slow(f::F, cfg::Dict{Symbol, Any}) where {F}
+    g = _InheritedConfigFunc{F}(f, cfg)
+    return Threads.@spawn g()
+end
+
+"""
+    _spawn_with_config(f) -> Task
+
+Spawn `f()` on a worker task (`Threads.@spawn`), preserving any active `with_config` overrides
+across Julia 1.10–1.13. Zero extra overhead when no `with_config` block is active.
+"""
+@inline function _spawn_with_config(f::F) where {F}
+    cfg = _capture_config()
+    cfg === nothing && return Threads.@spawn f()
+    return _spawn_with_config_slow(f, cfg)
 end
 
 """
     with_config(f; kwargs...)
 
-Execute `f()` with task-local overrides for one or more runtime configuration knobs defined in
+Execute `f()` with scoped overrides for one or more runtime configuration knobs defined in
 [`KNOBS`](@ref) (for example `prepare = :never`, `memlog = true`,
 `transfer_blockwise = :off`, `derivative_blockwise = :on`, `krylov_scratch = :off`,
 `cpu_buffer_trim = :off`, `cpu_temp_allocator = :manual`, `tk_cache_trim = :off`,
 `vumps_tol_schedule = :legacy`, `cuda_graph = true`, `exact_svd_tol = 0.0`,
 `krylov_basis_storage = :off`, `env_storage = :memory`, `verbosity = 2`).
 
-Overrides are scoped to the current task and safely restored on return or exception.
-When no `with_config` block is active anywhere in the process, runtime accessors pay only a
-single atomic load with zero allocations.
+Overrides are inherited by child tasks spawned by MPSKit (including `OhMyThreads`
+`tforeach`/`tmap`/`tmap!` workers on all Julia 1.10+ versions, and all `Threads.@spawn` tasks
+on Julia 1.11+ via `Base.ScopedValues`), and are safely restored on return or exception.
+Compile-time preference knobs (`:buffering`, `:precompile_workload`) cannot be overridden at
+runtime and throw an `ArgumentError`.
+
+When no `with_config` block is active, runtime accessors pay zero allocations (~1 ns).
 """
 function with_config(f::F; kwargs...) where {F}
     isempty(kwargs) && return f()
-    tls = current_task().storage
-    prev = tls === nothing ? nothing : get(tls, _CONFIG_OVERRIDES_KEY, nothing)
-    merged = prev === nothing ? Dict{Symbol, Any}() : copy(prev::Dict{Symbol, Any})
+    prev = _current_config_dict()
+    merged = prev === nothing ? Dict{Symbol, Any}() : copy(prev)
     for (k, v) in kwargs
         spec = knob_spec(k)
         spec === nothing && throw(ArgumentError("unknown MPSKit config knob $(repr(k))"))
+        spec.overridable || throw(
+            ArgumentError(
+                "MPSKit config knob $(repr(k)) is a compile-time preference and cannot be overridden via `with_config`"
+            )
+        )
         if spec.parser === :mode && !isempty(spec.modes)
             merged[k] = _parse_mode_setting(spec, v, "with_config($k)")
         elseif spec.parser === :bool
@@ -83,7 +181,7 @@ function with_config(f::F; kwargs...) where {F}
     end
     Threads.atomic_add!(_ACTIVE_CONFIG_OVERRIDES, 1)
     try
-        return task_local_storage(f, _CONFIG_OVERRIDES_KEY, merged)
+        return _install_config_scope(f, merged)
     finally
         Threads.atomic_sub!(_ACTIVE_CONFIG_OVERRIDES, 1)
     end
@@ -245,6 +343,45 @@ function _parse_chunk_cols_setting(raw, source::AbstractString)::Int
     return val
 end
 
+function _parse_int_override(raw::Integer, source::AbstractString)::Int
+    raw isa Bool && throw(ArgumentError("invalid $source value $(repr(raw)), expected an integer"))
+    return Int(raw)
+end
+function _parse_int_override(raw::AbstractString, source::AbstractString)::Int
+    val = tryparse(Int, strip(raw))
+    val === nothing && throw(ArgumentError("invalid $source value $(repr(raw)), expected an integer"))
+    return val
+end
+function _parse_int_override(raw, source::AbstractString)::Int
+    throw(ArgumentError("invalid $source value $(repr(raw)), expected an integer"))
+end
+
+function _parse_int64_override(raw::Integer, source::AbstractString)::Int64
+    raw isa Bool && throw(ArgumentError("invalid $source value $(repr(raw)), expected an integer"))
+    return Int64(raw)
+end
+function _parse_int64_override(raw::AbstractString, source::AbstractString)::Int64
+    val = tryparse(Int64, strip(raw))
+    val === nothing && throw(ArgumentError("invalid $source value $(repr(raw)), expected an integer"))
+    return val
+end
+function _parse_int64_override(raw, source::AbstractString)::Int64
+    throw(ArgumentError("invalid $source value $(repr(raw)), expected an integer"))
+end
+
+function _parse_float_override(raw::Real, source::AbstractString)::Float64
+    raw isa Bool && throw(ArgumentError("invalid $source value $(repr(raw)), expected a Float64"))
+    return Float64(raw)
+end
+function _parse_float_override(raw::AbstractString, source::AbstractString)::Float64
+    val = tryparse(Float64, strip(raw))
+    val === nothing && throw(ArgumentError("invalid $source value $(repr(raw)), expected a Float64"))
+    return val
+end
+function _parse_float_override(raw, source::AbstractString)::Float64
+    throw(ArgumentError("invalid $source value $(repr(raw)), expected a Float64"))
+end
+
 function _read_nonneg_int_env(env_key::AbstractString, default_val::Int)::Int
     raw = strip(get(ENV, env_key, ""))
     val = isempty(raw) ? default_val : tryparse(Int, raw)
@@ -298,32 +435,17 @@ _parse_tk_cache_trim_mode(raw, source::AbstractString)::Symbol =
 _parse_vumps_tol_schedule(raw, source::AbstractString)::Symbol =
     _parse_mode_setting(_SPEC_VUMPS_TOL_SCHEDULE, raw, source)
 
-# Generation-cached ENV slots.
-const _CACHE_ENV_DIR = _CachedConfig{String}("")
-const _CACHE_ENV_STORAGE = _CachedConfig{Symbol}(:__unset__)
+# Generation-cached ENV slots — strictly for `hot = true` knobs in `KNOBS`.
+# Cold knobs (`hot = false`) read `ENV` directly on every call so runtime `ENV` mutations take
+# effect immediately without calling `reload_config!()`.
 const _CACHE_KRYLOV_BASIS_STORAGE = _CachedConfig{Symbol}(:__unset__)
-const _CACHE_VERBOSITY = _CachedConfig{Int}(1)
-const _CACHE_KRYLOV_BASIS_RAM_FRAC = _CachedConfig{Float64}(-1.0)
-const _CACHE_KRYLOV_BASIS_HOST_FRAC = _CachedConfig{Float64}(-1.0)
-const _CACHE_KRYLOV_BASIS_POOL_SLOTS = _CachedConfig{Int}(-1)
-const _CACHE_DEVICE_KRYLOV_BASIS = _CachedConfig{Symbol}(:__unset__)
-const _CACHE_STRIDED_BASIS_CHUNK_COLS = _CachedConfig{Int}(-1)
-const _CACHE_CUDA_GRAPH = _CachedConfig{Int8}(Int8(-1))
 const _CACHE_PREPARE = _CachedConfig{Symbol}(:__unset__)
 const _CACHE_KRYLOV_SCRATCH = _CachedConfig{Symbol}(:__unset__)
 const _CACHE_TRANSFER_BLOCKWISE = _CachedConfig{Symbol}(:__unset__)
-const _CACHE_TRANSFER_CHUNKS = _CachedConfig{Int}(-1)
-const _CACHE_TRANSFER_MIN_BYTES = _CachedConfig{Int}(-1)
-const _CACHE_TRANSFER_VRAM_FRAC = _CachedConfig{Float64}(-1.0)
 const _CACHE_DERIVATIVE_BLOCKWISE = _CachedConfig{Symbol}(:__unset__)
-const _CACHE_DERIVATIVE_CHUNKS = _CachedConfig{Int}(-1)
-const _CACHE_DERIVATIVE_MIN_BYTES = _CachedConfig{Int}(-1)
-const _CACHE_DERIVATIVE_VRAM_FRAC = _CachedConfig{Float64}(-1.0)
 const _CACHE_CPU_BUFFER_TRIM = _CachedConfig{Symbol}(:__unset__)
 const _CACHE_CPU_TEMP_ALLOCATOR = _CachedConfig{Symbol}(:__unset__)
 const _CACHE_TK_CACHE_TRIM = _CachedConfig{Symbol}(:__unset__)
-const _CACHE_TK_CACHE_TRIM_BYTES = _CachedConfig{Int}(-1)
-const _CACHE_TK_DEVICE_CACHE_TRIM_BYTES = _CachedConfig{Int}(-1)
 const _CACHE_VUMPS_TOL_SCHEDULE = _CachedConfig{Symbol}(:__unset__)
 const _CACHE_EXACT_SVD_TOL = _CachedConfig{Float64}(-1.0)
 const _CACHE_MEMLOG_ENABLED = _CachedConfig{Int8}(Int8(-1))
@@ -378,14 +500,15 @@ Precedence:
     a node-local one on clusters. In particular, `/tmp` is a memory-backed `tmpfs` on some systems,
     in which case the scratch files take up just as much memory as regular environments would.
 """
-@inline _cached_env_dir()::String = _get_cached_config(_CACHE_ENV_DIR) do
-    String(get(ENV, "MPSKIT_ENV_DIR", ""))
-end
+@inline _raw_env_dir()::String = String(get(ENV, "MPSKIT_ENV_DIR", ""))
 
 function envdir()
     ov = _current_config_override(:env_dir)
-    ov !== nothing && return String(ov)
-    dir = _cached_env_dir()
+    if ov !== nothing
+        d = String(ov)
+        return isempty(d) ? tempdir() : d
+    end
+    dir = _raw_env_dir()
     isempty(dir) || return dir
     dir = cached_preference(ENVDIR_PREFERENCE, "envdir", "")
     return isempty(dir) ? tempdir() : dir
@@ -401,7 +524,7 @@ environment variable or the `"envdir"` LocalPreference (see [`set_envdir!`](@ref
 function envdir_configured()::Bool
     ov = _current_config_override(:env_dir)
     ov !== nothing && return !isempty(String(ov))
-    isempty(_cached_env_dir()) || return true
+    isempty(_raw_env_dir()) || return true
     dir = cached_preference(ENVDIR_PREFERENCE, "envdir", "")
     return !isempty(dir)
 end
@@ -439,15 +562,13 @@ is set. Note that `:disk` only has an effect where memory-mapped storage is supp
 function environment_storage_kind()
     ov = _current_config_override(:env_storage)
     ov !== nothing && return ov::Symbol
-    env = _get_cached_config(_CACHE_ENV_STORAGE) do
-        raw = get(ENV, "MPSKIT_ENV_STORAGE", "")
-        isempty(raw) && return :__unset__
+    raw = get(ENV, "MPSKIT_ENV_STORAGE", "")
+    if !isempty(raw)
         k = lowercase(strip(raw))
         k in ("disk", "memory") ||
             throw(ArgumentError("invalid environment storage `$k`, expected `disk` or `memory`"))
         return Symbol(k)
     end
-    env === :__unset__ || return env
     kind = lowercase(strip(cached_preference(ENV_STORAGE_PREFERENCE, "env_storage", "disk")))
     kind in ("disk", "memory") ||
         throw(ArgumentError("invalid environment storage `$kind`, expected `disk` or `memory`"))
@@ -599,16 +720,12 @@ Controlled by `MPSKIT_KRYLOV_BASIS_RAM_FRACTION` (takes precedence) or the
 function krylov_basis_ram_fraction()::Float64
     ov = _current_config_override(:krylov_basis_ram_fraction)
     ov !== nothing && return _parse_host_fraction_setting(ov, "with_config(krylov_basis_ram_fraction)")
-    env = _get_cached_config(_CACHE_KRYLOV_BASIS_RAM_FRAC) do
-        raw = get(ENV, "MPSKIT_KRYLOV_BASIS_RAM_FRACTION", "")
-        isempty(raw) && return -1.0
-        return _parse_host_fraction_setting(raw, "`MPSKIT_KRYLOV_BASIS_RAM_FRACTION`")
-    end
-    env >= 0.0 && return env
+    raw = get(ENV, "MPSKIT_KRYLOV_BASIS_RAM_FRACTION", "")
+    isempty(raw) || return _parse_host_fraction_setting(raw, "`MPSKIT_KRYLOV_BASIS_RAM_FRACTION`")
     cached = KRYLOV_BASIS_RAM_FRACTION_PREFERENCE[]
     cached === nothing || return cached
-    raw = Preferences.load_preference(@__MODULE__, "krylov_basis_ram_fraction", _DEFAULT_KRYLOV_BASIS_RAM_FRACTION)
-    val = _parse_host_fraction_setting(raw, "preference `krylov_basis_ram_fraction`")
+    raw_pref = Preferences.load_preference(@__MODULE__, "krylov_basis_ram_fraction", _DEFAULT_KRYLOV_BASIS_RAM_FRACTION)
+    val = _parse_host_fraction_setting(raw_pref, "preference `krylov_basis_ram_fraction`")
     KRYLOV_BASIS_RAM_FRACTION_PREFERENCE[] = val
     return val
 end
@@ -642,16 +759,12 @@ or `Inf` to disable automatic host staging. Controlled by `MPSKIT_KRYLOV_BASIS_H
 function krylov_basis_host_fraction()::Float64
     ov = _current_config_override(:krylov_basis_host_fraction)
     ov !== nothing && return _parse_host_fraction_setting(ov, "with_config(krylov_basis_host_fraction)")
-    env = _get_cached_config(_CACHE_KRYLOV_BASIS_HOST_FRAC) do
-        raw = get(ENV, "MPSKIT_KRYLOV_BASIS_HOST_FRACTION", "")
-        isempty(raw) && return -1.0
-        return _parse_host_fraction_setting(raw, "`MPSKIT_KRYLOV_BASIS_HOST_FRACTION`")
-    end
-    env >= 0.0 && return env
+    raw = get(ENV, "MPSKIT_KRYLOV_BASIS_HOST_FRACTION", "")
+    isempty(raw) || return _parse_host_fraction_setting(raw, "`MPSKIT_KRYLOV_BASIS_HOST_FRACTION`")
     cached = KRYLOV_BASIS_HOST_FRACTION_PREFERENCE[]
     cached === nothing || return cached
-    raw = Preferences.load_preference(@__MODULE__, "krylov_basis_host_fraction", _DEFAULT_KRYLOV_BASIS_HOST_FRACTION)
-    val = _parse_host_fraction_setting(raw, "preference `krylov_basis_host_fraction`")
+    raw_pref = Preferences.load_preference(@__MODULE__, "krylov_basis_host_fraction", _DEFAULT_KRYLOV_BASIS_HOST_FRACTION)
+    val = _parse_host_fraction_setting(raw_pref, "preference `krylov_basis_host_fraction`")
     KRYLOV_BASIS_HOST_FRACTION_PREFERENCE[] = val
     return val
 end
@@ -684,16 +797,12 @@ be an integer `>= 2`) or the `"krylov_basis_pool_slots"` preference via
 function krylov_basis_pool_slots()::Int
     ov = _current_config_override(:krylov_basis_pool_slots)
     ov !== nothing && return _parse_pool_slots_setting(ov, "with_config(krylov_basis_pool_slots)")
-    env = _get_cached_config(_CACHE_KRYLOV_BASIS_POOL_SLOTS) do
-        raw = get(ENV, "MPSKIT_KRYLOV_BASIS_POOL_SLOTS", "")
-        isempty(raw) && return -1
-        return _parse_pool_slots_setting(raw, "`MPSKIT_KRYLOV_BASIS_POOL_SLOTS`")
-    end
-    env >= 0 && return env
+    raw = get(ENV, "MPSKIT_KRYLOV_BASIS_POOL_SLOTS", "")
+    isempty(raw) || return _parse_pool_slots_setting(raw, "`MPSKIT_KRYLOV_BASIS_POOL_SLOTS`")
     cached = KRYLOV_BASIS_POOL_SLOTS_PREFERENCE[]
     cached === nothing || return cached
-    raw = Preferences.load_preference(@__MODULE__, "krylov_basis_pool_slots", 2)
-    val = _parse_pool_slots_setting(raw, "preference `krylov_basis_pool_slots`")
+    raw_pref = Preferences.load_preference(@__MODULE__, "krylov_basis_pool_slots", 2)
+    val = _parse_pool_slots_setting(raw_pref, "preference `krylov_basis_pool_slots`")
     KRYLOV_BASIS_POOL_SLOTS_PREFERENCE[] = val
     return val
 end
@@ -729,15 +838,13 @@ the `"device_krylov_basis"` preference via [`set_device_krylov_basis!`](@ref).
 function device_krylov_basis_kind()::Symbol
     ov = _current_config_override(:device_krylov_basis)
     ov !== nothing && return ov::Symbol
-    env = _get_cached_config(_CACHE_DEVICE_KRYLOV_BASIS) do
-        raw = strip(get(ENV, "MPSKIT_DEVICE_KRYLOV_BASIS", ""))
-        isempty(raw) && return :__unset__
+    raw = strip(get(ENV, "MPSKIT_DEVICE_KRYLOV_BASIS", ""))
+    if !isempty(raw)
         k = lowercase(raw)
         k in ("strided", "orthonormal") ||
             throw(ArgumentError("invalid device Krylov basis `$k`, expected `strided` or `orthonormal`"))
         return Symbol(k)
     end
-    env === :__unset__ || return env
     kind = lowercase(strip(cached_preference(DEVICE_KRYLOV_BASIS_PREFERENCE, "device_krylov_basis", "orthonormal")))
     kind in ("strided", "orthonormal") ||
         throw(ArgumentError("invalid device Krylov basis `$kind`, expected `strided` or `orthonormal`"))
@@ -779,18 +886,14 @@ must be an integer `>= 0`) or the `"strided_basis_chunk_cols"` preference via
 function strided_basis_chunk_cols()::Int
     ov = _current_config_override(:strided_basis_chunk_cols)
     ov !== nothing && return _parse_chunk_cols_setting(ov, "with_config(strided_basis_chunk_cols)")
-    env = _get_cached_config(_CACHE_STRIDED_BASIS_CHUNK_COLS) do
-        raw = strip(get(ENV, "MPSKIT_STRIDED_BASIS_CHUNK_COLS", ""))
-        isempty(raw) && return -1
-        return _parse_chunk_cols_setting(raw, "`MPSKIT_STRIDED_BASIS_CHUNK_COLS`")
-    end
-    env >= 0 && return env
+    raw = strip(get(ENV, "MPSKIT_STRIDED_BASIS_CHUNK_COLS", ""))
+    isempty(raw) || return _parse_chunk_cols_setting(raw, "`MPSKIT_STRIDED_BASIS_CHUNK_COLS`")
     cached = STRIDED_BASIS_CHUNK_COLS_PREFERENCE[]
     cached === nothing || return cached
-    raw = Preferences.load_preference(
+    raw_pref = Preferences.load_preference(
         @__MODULE__, "strided_basis_chunk_cols", _DEFAULT_STRIDED_BASIS_CHUNK_COLS
     )
-    val = _parse_chunk_cols_setting(raw, "preference `strided_basis_chunk_cols`")
+    val = _parse_chunk_cols_setting(raw_pref, "preference `strided_basis_chunk_cols`")
     STRIDED_BASIS_CHUNK_COLS_PREFERENCE[] = val
     return val
 end
@@ -822,12 +925,9 @@ Controlled by the `MPSKIT_CUDA_GRAPH` environment variable (takes precedence) or
 @inline function graph_capture_enabled()::Bool
     ov = _current_config_override(:cuda_graph)
     ov !== nothing && return ov::Bool
-    env = _get_cached_config(_CACHE_CUDA_GRAPH) do
-        raw = get(ENV, "MPSKIT_CUDA_GRAPH", "")
-        isempty(raw) && return Int8(-1)
-        return _parse_bool_setting(raw, "`MPSKIT_CUDA_GRAPH`") ? Int8(1) : Int8(0)
-    end
-    return env >= Int8(0) ? (env != Int8(0)) : graph_capture[]
+    raw = get(ENV, "MPSKIT_CUDA_GRAPH", "")
+    isempty(raw) && return graph_capture[]
+    return _parse_bool_setting(raw, "`MPSKIT_CUDA_GRAPH`")
 end
 
 """
@@ -1013,13 +1113,11 @@ Reads `ENV["MPSKIT_TRANSFER_CHUNKS"]` if set and non-empty, otherwise
 function transfer_chunk_count()::Int
     ov = _current_config_override(:transfer_chunks)
     if ov !== nothing
-        k = Int(ov)
+        k = _parse_int_override(ov, "with_config(transfer_chunks)")
         k >= 1 || throw(ArgumentError("invalid transfer chunk count $k, expected >= 1"))
         return k
     end
-    env = _get_cached_config(_CACHE_TRANSFER_CHUNKS) do
-        _parse_int_env_warn("MPSKIT_TRANSFER_CHUNKS", 1)
-    end
+    env = _parse_int_env_warn("MPSKIT_TRANSFER_CHUNKS", 1)
     k = env >= 1 ? env : transfer_blockwise_chunks[]
     k >= 1 || throw(ArgumentError("invalid transfer chunk count $k, expected >= 1"))
     return k
@@ -1047,13 +1145,11 @@ otherwise `Defaults.transfer_blockwise_min_bytes[]` (default `1 MiB`).
 function transfer_min_bytes()::Int
     ov = _current_config_override(:transfer_min_bytes)
     if ov !== nothing
-        b = Int(ov)
+        b = _parse_int_override(ov, "with_config(transfer_min_bytes)")
         b >= 0 || throw(ArgumentError("invalid transfer min bytes $b, expected >= 0"))
         return b
     end
-    env = _get_cached_config(_CACHE_TRANSFER_MIN_BYTES) do
-        _parse_int_env_warn("MPSKIT_TRANSFER_MIN_BYTES", 0)
-    end
+    env = _parse_int_env_warn("MPSKIT_TRANSFER_MIN_BYTES", 0)
     b = env >= 0 ? env : transfer_blockwise_min_bytes[]
     b >= 0 || throw(ArgumentError("invalid transfer min bytes $b, expected >= 0"))
     return b
@@ -1082,16 +1178,15 @@ otherwise `Defaults.transfer_blockwise_vram_fraction[]` (default `0.5`).
 function transfer_blockwise_vram_frac()::Float64
     ov = _current_config_override(:transfer_blockwise_vram_fraction)
     ov !== nothing && return _parse_host_fraction_setting(ov, "with_config(transfer_blockwise_vram_fraction)")
-    env = _get_cached_config(_CACHE_TRANSFER_VRAM_FRAC) do
-        raw = strip(get(ENV, "MPSKIT_TRANSFER_BLOCKWISE_VRAM_FRACTION", ""))
-        isempty(raw) && return -1.0
+    raw = strip(get(ENV, "MPSKIT_TRANSFER_BLOCKWISE_VRAM_FRACTION", ""))
+    if !isempty(raw)
         val = tryparse(Float64, raw)
         if val === nothing || isnan(val) || val < 0.0
             throw(ArgumentError("invalid transfer_blockwise_vram_fraction=$(repr(raw)), expected non-negative Float64"))
         end
         return val
     end
-    return env >= 0.0 ? env : transfer_blockwise_vram_fraction[]
+    return transfer_blockwise_vram_fraction[]
 end
 
 """
@@ -1175,13 +1270,11 @@ Reads `ENV["MPSKIT_DERIVATIVE_CHUNKS"]` if set and non-empty, otherwise
 function derivative_chunk_count()::Int
     ov = _current_config_override(:derivative_chunks)
     if ov !== nothing
-        k = Int(ov)
+        k = _parse_int_override(ov, "with_config(derivative_chunks)")
         k >= 1 || throw(ArgumentError("invalid derivative chunk count $k, expected >= 1"))
         return k
     end
-    env = _get_cached_config(_CACHE_DERIVATIVE_CHUNKS) do
-        _parse_int_env_warn("MPSKIT_DERIVATIVE_CHUNKS", 1)
-    end
+    env = _parse_int_env_warn("MPSKIT_DERIVATIVE_CHUNKS", 1)
     k = env >= 1 ? env : derivative_blockwise_chunks[]
     k >= 1 || throw(ArgumentError("invalid derivative chunk count $k, expected >= 1"))
     return k
@@ -1209,13 +1302,11 @@ non-empty, otherwise `Defaults.derivative_blockwise_min_bytes[]` (default `1 MiB
 function derivative_min_bytes()::Int
     ov = _current_config_override(:derivative_min_bytes)
     if ov !== nothing
-        b = Int(ov)
+        b = _parse_int_override(ov, "with_config(derivative_min_bytes)")
         b >= 0 || throw(ArgumentError("invalid derivative min bytes $b, expected >= 0"))
         return b
     end
-    env = _get_cached_config(_CACHE_DERIVATIVE_MIN_BYTES) do
-        _parse_int_env_warn("MPSKIT_DERIVATIVE_MIN_BYTES", 0)
-    end
+    env = _parse_int_env_warn("MPSKIT_DERIVATIVE_MIN_BYTES", 0)
     b = env >= 0 ? env : derivative_blockwise_min_bytes[]
     b >= 0 || throw(ArgumentError("invalid derivative min bytes $b, expected >= 0"))
     return b
@@ -1245,17 +1336,16 @@ the unchunked derivative path and blockwise chunk counts `K ∈ {2, 4, 8, 16, 32
 function derivative_blockwise_vram_frac()::Float64
     ov = _current_config_override(:derivative_blockwise_vram_fraction)
     ov !== nothing && return _parse_host_fraction_setting(ov, "with_config(derivative_blockwise_vram_fraction)")
-    env = _get_cached_config(_CACHE_DERIVATIVE_VRAM_FRAC) do
-        raw = strip(get(ENV, "MPSKIT_DERIVATIVE_BLOCKWISE_VRAM_FRACTION", ""))
-        isempty(raw) && (raw = strip(get(ENV, "MPSKIT_DERIVATIVE_VRAM_FRACTION", "")))
-        isempty(raw) && return -1.0
+    raw = strip(get(ENV, "MPSKIT_DERIVATIVE_BLOCKWISE_VRAM_FRACTION", ""))
+    isempty(raw) && (raw = strip(get(ENV, "MPSKIT_DERIVATIVE_VRAM_FRACTION", "")))
+    if !isempty(raw)
         val = tryparse(Float64, raw)
         if val === nothing || isnan(val) || val < 0.0
             throw(ArgumentError("invalid derivative_blockwise_vram_fraction=$(repr(raw)), expected non-negative Float64"))
         end
         return val
     end
-    return env >= 0.0 ? env : derivative_blockwise_vram_fraction[]
+    return derivative_blockwise_vram_fraction[]
 end
 
 """
@@ -1429,16 +1519,13 @@ set `MPSKIT_TK_CACHE_TRIM=off`.
 function tk_cache_trim_threshold_bytes()::Int
     ov = _current_config_override(:tk_cache_trim_bytes)
     if ov !== nothing
-        b = Int(ov)
+        b = _parse_int_override(ov, "with_config(tk_cache_trim_bytes)")
         b >= 0 || throw(ArgumentError("invalid tk_cache_trim_bytes=$(repr(ov)), expected non-negative Int"))
         return b
     end
-    env = _get_cached_config(_CACHE_TK_CACHE_TRIM_BYTES) do
-        raw = strip(get(ENV, "MPSKIT_TK_CACHE_TRIM_BYTES", ""))
-        isempty(raw) && return -1
-        return _read_nonneg_int_env("MPSKIT_TK_CACHE_TRIM_BYTES", 0)
-    end
-    return env >= 0 ? env : tk_cache_trim_bytes[]
+    raw = strip(get(ENV, "MPSKIT_TK_CACHE_TRIM_BYTES", ""))
+    isempty(raw) && return tk_cache_trim_bytes[]
+    return _read_nonneg_int_env("MPSKIT_TK_CACHE_TRIM_BYTES", 0)
 end
 
 """
@@ -1465,16 +1552,13 @@ to disable trimming completely, set `MPSKIT_TK_CACHE_TRIM=off`.
 function tk_device_cache_trim_threshold_bytes()::Int
     ov = _current_config_override(:tk_device_cache_trim_bytes)
     if ov !== nothing
-        b = Int(ov)
+        b = _parse_int_override(ov, "with_config(tk_device_cache_trim_bytes)")
         b >= 0 || throw(ArgumentError("invalid tk_device_cache_trim_bytes=$(repr(ov)), expected non-negative Int"))
         return b
     end
-    env = _get_cached_config(_CACHE_TK_DEVICE_CACHE_TRIM_BYTES) do
-        raw = strip(get(ENV, "MPSKIT_TK_DEVICE_CACHE_TRIM_BYTES", ""))
-        isempty(raw) && return -1
-        return _read_nonneg_int_env("MPSKIT_TK_DEVICE_CACHE_TRIM_BYTES", 0)
-    end
-    return env >= 0 ? env : tk_device_cache_trim_bytes[]
+    raw = strip(get(ENV, "MPSKIT_TK_DEVICE_CACHE_TRIM_BYTES", ""))
+    isempty(raw) && return tk_device_cache_trim_bytes[]
+    return _read_nonneg_int_env("MPSKIT_TK_DEVICE_CACHE_TRIM_BYTES", 0)
 end
 
 """
@@ -1563,7 +1647,7 @@ blocks, cuSOLVER `QRIteration()` for large blocks).
 @inline function exact_svd_tol(::Type{T} = Float64)::Float64 where {T <: Number}
     ov = _current_config_override(:exact_svd_tol)
     if ov !== nothing
-        val = Float64(ov)
+        val = _parse_float_override(ov, "with_config(exact_svd_tol)")
         (isnan(val) || val < 0.0 || !isfinite(val)) &&
             throw(ArgumentError("invalid exact_svd_tol=$(repr(ov)), expected a non-negative finite Float64"))
         return val
@@ -1656,19 +1740,223 @@ function set_memlog!(val::Union{Bool, AbstractString})
     return memlog[]
 end
 
+# -----------------------------------------------------------------------------
+# Cold GPU / HostEnv Extension Config Accessors (also usable without CUDA)
+# -----------------------------------------------------------------------------
+
+function _host_env_max_pinned_bytes_setting()::Union{Nothing, Int}
+    ov = _current_config_override(:host_env_max_pinned_bytes)
+    if ov !== nothing
+        val = _parse_int_override(ov, "with_config(host_env_max_pinned_bytes)")
+        val >= 0 || throw(ArgumentError("invalid host_env_max_pinned_bytes=$(repr(ov)), expected non-negative Int"))
+        return val
+    end
+    raw = get(ENV, "MPSKIT_HOST_ENV_MAX_PINNED_BYTES", nothing)
+    isnothing(raw) && return nothing
+    s = strip(raw)
+    isempty(s) && return nothing
+    parsed = tryparse(Int, s)
+    return isnothing(parsed) ? nothing : max(parsed, 0)
+end
+
+function _host_env_register_mode()::Symbol
+    ov = _current_config_override(:host_env_register)
+    ov !== nothing && return ov::Symbol
+    raw = lowercase(strip(get(ENV, "MPSKIT_HOST_ENV_REGISTER", "")))
+    isempty(raw) && return :auto
+    raw == "auto" && return :auto
+    raw in ("1", "true", "yes", "on") && return :on
+    raw in ("0", "false", "no", "off") && return :off
+    throw(
+        ArgumentError(
+            "invalid `MPSKIT_HOST_ENV_REGISTER` value $(repr(raw)), expected \"auto\", \"on\"/\"1\", or \"off\"/\"0\""
+        )
+    )
+end
+
+function _host_env_max_registered_bytes_setting()::Union{Nothing, Int64}
+    ov = _current_config_override(:host_env_max_registered_bytes)
+    if ov !== nothing
+        val = _parse_int64_override(ov, "with_config(host_env_max_registered_bytes)")
+        val >= Int64(0) || throw(ArgumentError("invalid host_env_max_registered_bytes=$(repr(ov)), expected non-negative Int64"))
+        return val
+    end
+    raw = get(ENV, "MPSKIT_HOST_ENV_MAX_REGISTERED_BYTES", nothing)
+    isnothing(raw) && return nothing
+    s = strip(raw)
+    isempty(s) && return nothing
+    parsed = tryparse(Int64, s)
+    return isnothing(parsed) ? nothing : max(parsed, Int64(0))
+end
+
+function _host_env_staging_threads_setting()::Union{Nothing, Int}
+    ov = _current_config_override(:host_env_staging_threads)
+    if ov !== nothing
+        val = _parse_int_override(ov, "with_config(host_env_staging_threads)")
+        val >= 1 || throw(ArgumentError("invalid host_env_staging_threads=$(repr(ov)), expected integer >= 1"))
+        return val
+    end
+    raw = strip(get(ENV, "MPSKIT_HOST_ENV_STAGING_THREADS", ""))
+    isempty(raw) && return nothing
+    p = tryparse(Int, raw)
+    return (p !== nothing && p >= 1) ? p : nothing
+end
+
+function _gpu_fp64_mode()::Symbol
+    ov = _current_config_override(:gpu_fp64_mode)
+    ov !== nothing && return ov::Symbol
+    raw = get(ENV, "MPSKIT_GPU_FP64_MODE", "")
+    isempty(raw) && return :auto
+    mode = lowercase(strip(raw))
+    mode == "auto" && return :auto
+    mode == "always" && return :always
+    mode == "low_fp64" && return :low_fp64
+    @warn "Ignoring unrecognized MPSKIT_GPU_FP64_MODE (expected auto|always|low_fp64)" value = raw maxlog = 1
+    return :auto
+end
+
+function _cutensor_cache_bytes()::Int
+    ov = _current_config_override(:cutensor_cache_bytes)
+    if ov !== nothing
+        val = _parse_int_override(ov, "with_config(cutensor_cache_bytes)")
+        val >= 0 || throw(ArgumentError("invalid cutensor_cache_bytes=$(repr(ov)), expected non-negative Int"))
+        return val
+    end
+    raw = get(ENV, "MPSKIT_CUTENSOR_CACHE_BYTES", nothing)
+    if raw !== nothing && !isempty(strip(raw))
+        parsed = tryparse(Int, strip(raw))
+        if parsed !== nothing && parsed >= 0
+            return parsed
+        end
+        @warn "Ignoring invalid MPSKIT_CUTENSOR_CACHE_BYTES (expected non-negative integer bytes)" value = raw maxlog = 1
+    end
+    return _DEFAULT_CUTENSOR_CACHE_BYTES
+end
+
+# -----------------------------------------------------------------------------
+# Reload Hooks & Coarse Hot-ENV Change Detection
+# -----------------------------------------------------------------------------
+
+# Zero-argument callbacks invoked on `reload_config!()` (and when `_refresh_config_if_env_changed!()`
+# detects a runtime `ENV` change). Other modules/extensions register their cache resets here so
+# `reload_config!()` invalidates derived caches (such as cached cgroup/SLURM host memory limits).
+const _RELOAD_HOOKS = Function[]
+
+"""
+    _register_reload_hook!(f::Function) -> Function
+
+Register a zero-argument callback `f` to be invoked whenever [`reload_config!`](@ref) runs
+(or when a coarse algorithm entry detects a runtime `ENV` change for a hot knob). Deduplicates
+by object identity (`===`).
+"""
+function _register_reload_hook!(f::Function)
+    @lock _CONFIG_LOCK begin
+        any(h -> h === f, _RELOAD_HOOKS) || push!(_RELOAD_HOOKS, f)
+    end
+    return f
+end
+
+function _run_reload_hooks(hooks::Vector{Function})::Nothing
+    for hook in hooks
+        hook()
+    end
+    return nothing
+end
+
+# Static list of hot `MPSKIT_*` env keys (plus SLURM memory limit env vars) watched by
+# `_refresh_config_if_env_changed!()` at coarse algorithm/environment/solve entries.
+const _HOT_ENV_KEYS = let keys = String[]
+    for k in KNOBS
+        k.hot || continue
+        k.env !== nothing && push!(keys, k.env)
+        for a in k.env_aliases
+            push!(keys, a)
+        end
+    end
+    append!(keys, ("SLURM_MEM_PER_NODE", "SLURM_MEM_PER_CPU", "SLURM_CPUS_ON_NODE"))
+    keys
+end
+
+const _HOT_ENV_FINGERPRINT = Threads.Atomic{UInt64}(UInt64(0))
+const _HOT_ENV_FINGERPRINT_VALID = Threads.Atomic{Bool}(false)
+
+function _hot_env_fingerprint()::UInt64
+    h = UInt64(0x9e3779b97f4a7c15)
+    for k in _HOT_ENV_KEYS
+        v = get(ENV, k, nothing)
+        if v !== nothing
+            h = hash(k, h)
+            h = hash(v, h)
+            h = hash(UInt8(1), h)
+        else
+            h = hash(UInt8(0), h)
+        end
+    end
+    return h
+end
+
+function _reload_config_locked!()::Vector{Function}
+    _ENVDIR_FSTYPE_CACHE[] = ("", :uninit)
+    _ENVDIR_FSSUBTYPE_CACHE[] = ("", "")
+    Threads.atomic_add!(_CONFIG_GENERATION, UInt64(1))
+    return copy(_RELOAD_HOOKS)
+end
+
+"""
+    _refresh_config_if_env_changed!() -> Bool
+
+Cheap coarse-boundary check (~1–2 μs) that hashes all hot `MPSKIT_*` (and SLURM memory limit)
+environment variables and invalidates `_CachedConfig` slots + registered `_RELOAD_HOOKS` if
+any value changed since the last check or [`reload_config!`](@ref). Returns `true` if a reload
+was triggered.
+"""
+function _refresh_config_if_env_changed!()::Bool
+    fp = _hot_env_fingerprint()
+    if _HOT_ENV_FINGERPRINT_VALID[] && _HOT_ENV_FINGERPRINT[] === fp
+        return false
+    end
+    hooks = @lock _CONFIG_LOCK begin
+        if _HOT_ENV_FINGERPRINT_VALID[] && _HOT_ENV_FINGERPRINT[] === fp
+            return false
+        end
+        _HOT_ENV_FINGERPRINT[] = fp
+        _HOT_ENV_FINGERPRINT_VALID[] = true
+        _reload_config_locked!()
+    end
+    _run_reload_hooks(hooks)
+    return true
+end
+
 """
     reload_config!()
 
-Invalidate all cached `MPSKIT_*` runtime configuration values so subsequent calls to
-configuration accessors lazily re-read `ENV` (and clear [`envdir_fstype`](@ref) caches).
-Thread-safe. Call this after mutating `ENV["MPSKIT_*"]` at runtime (for example, inside
-`withenv` blocks in tests).
+Invalidate all cached hot `MPSKIT_*` runtime configuration values, clear [`envdir_fstype`](@ref)
+caches, and invoke all callbacks registered in `_RELOAD_HOOKS` (including cached cgroup/SLURM
+host memory limits). Thread-safe.
+
+## Runtime `ENV["MPSKIT_*"]` Semantics
+
+- **Cold knobs** (`hot = false` in [`KNOBS`](@ref), e.g. `MPSKIT_ENV_DIR`, `MPSKIT_ENV_STORAGE`,
+  `MPSKIT_CUDA_GRAPH`, `MPSKIT_VERBOSITY`, `MPSKIT_VUMPS_STAGNATION`, `MPSKIT_GPU_FP64_MODE`,
+  `MPSKIT_CUTENSOR_CACHE_BYTES`, chunk/threshold knobs) read `ENV` directly on every call, so
+  runtime `ENV` mutations take effect **immediately** without calling `reload_config!()`.
+- **Hot knobs** (`hot = true` in [`KNOBS`](@ref), e.g. `MPSKIT_PREPARE`, `MPSKIT_MEMLOG`,
+  `MPSKIT_TRANSFER_BLOCKWISE`, `MPSKIT_DERIVATIVE_BLOCKWISE`, `MPSKIT_KRYLOV_SCRATCH`,
+  `MPSKIT_CPU_BUFFER_TRIM`, `MPSKIT_HOST_ENV_DROP_PAGES`, `MPSKIT_ENV_EAGER_FREE`) are cached in
+  lock-free `_CachedConfig` slots (zero allocations on warm reads). Runtime `ENV` changes to hot
+  knobs are detected and refreshed **automatically** at coarse algorithm, environment, and Krylov
+  solve entries (`find_groundstate`, `leading_boundary`, `timestep`/`timestep!`, `excitations`,
+  `approximate`, `environments`, `recalculate!`, `fixedpoint`/`integrate`). Call `reload_config!()`
+  explicitly if you mutate a hot `ENV["MPSKIT_*"]` variable and query its low-level accessor
+  directly before entering an algorithm (or prefer [`with_config`](@ref) for scoped overrides).
 """
 function reload_config!()::Nothing
-    @lock _CONFIG_LOCK begin
-        _ENVDIR_FSTYPE_CACHE[] = ("", :uninit)
-        _ENVDIR_FSSUBTYPE_CACHE[] = ("", "")
-        Threads.atomic_add!(_CONFIG_GENERATION, UInt64(1))
+    fp = _hot_env_fingerprint()
+    hooks = @lock _CONFIG_LOCK begin
+        _HOT_ENV_FINGERPRINT[] = fp
+        _HOT_ENV_FINGERPRINT_VALID[] = true
+        _reload_config_locked!()
     end
+    _run_reload_hooks(hooks)
     return nothing
 end

@@ -93,6 +93,7 @@ environment_halves(::HostEnvStorage, operator, ::Type{G}, N) where {G} = nothing
 function _build_finite_environments(
         below::AbstractFiniteMPS, operator::B, above::A, leftstart, rightstart, storage::S
     ) where {A, B, S <: EnvironmentStorage}
+    Defaults._refresh_config_if_env_changed!()
     N = length(below)
     _log_env_storage(:finite, storage)
     leftstart = instorage(storage, leftstart)

@@ -12,16 +12,13 @@ const _GPU_FP64_PROBE_LOCK = ReentrantLock()
 const _GPU_FP64_RATIO_CACHE = Dict{Int, Float64}()
 const _GPU_FP64_RATIO_OVERRIDE = Ref{Union{Nothing, Float64}}(nothing)
 
-# Parse optional `MPSKIT_GPU_FP64_MODE` env override ("auto" | "always" | "low_fp64").
-# Returns `nothing` for "auto" / unset, `1.0` for "always" (force F64), or `64.0` for "low_fp64".
+# Parse optional `MPSKIT_GPU_FP64_MODE` / `with_config(; gpu_fp64_mode = ...)` override
+# ("auto" | "always" | "low_fp64").
+# Returns `nothing` for `:auto`, `1.0` for `:always` (force F64), or `64.0` for `:low_fp64`.
 function _env_gpu_fp64_ratio_override()::Union{Nothing, Float64}
-    raw = get(ENV, "MPSKIT_GPU_FP64_MODE", "")
-    isempty(raw) && return nothing
-    mode = lowercase(strip(raw))
-    mode == "auto" && return nothing
-    mode == "always" && return 1.0
-    mode == "low_fp64" && return 64.0
-    @warn "Ignoring unrecognized MPSKIT_GPU_FP64_MODE (expected auto|always|low_fp64)" value = raw maxlog = 1
+    mode = MPSKit.Defaults._gpu_fp64_mode()
+    mode === :always && return 1.0
+    mode === :low_fp64 && return 64.0
     return nothing
 end
 

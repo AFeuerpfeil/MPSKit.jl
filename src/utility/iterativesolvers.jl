@@ -4,7 +4,12 @@
 mutable struct IterativeSolver{A, B}
     alg::A
     state::B
+    function IterativeSolver{A, B}(alg::A, state::B) where {A, B}
+        Defaults._refresh_config_if_env_changed!()
+        return new{A, B}(alg, state)
+    end
 end
+IterativeSolver(alg::A, state::B) where {A, B} = IterativeSolver{A, B}(alg, state)
 
 function Base.getproperty(it::IterativeSolver{A, B}, name::Symbol) where {A, B}
     (name === :alg || name === :state) && return getfield(it, name)

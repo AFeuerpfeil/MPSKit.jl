@@ -57,6 +57,7 @@ function excitations(
         H, alg::QuasiparticleAnsatz, ϕ₀::InfiniteQP, lenvs, renvs;
         num::Int = 1, storage::EnvironmentStorage = environment_storage((lenvs, renvs))
     )
+    Defaults._refresh_config_if_env_changed!()
     E = effective_excitation_renormalization_energy(H, ϕ₀, lenvs, renvs)
     H_eff = EffectiveExcitationHamiltonian(H, lenvs, renvs, E; storage)
     op_k, ϕ₀_k = _wrap_krylov_problem(ϕ -> H_eff(ϕ, alg.alg_environments; alg.backend), ϕ₀)
@@ -193,6 +194,7 @@ function excitations(
         renvs = !istopological(ϕ₀) ? lenvs : environments(ϕ₀.right_gs, H, ϕ₀.right_gs; storage = MemoryStorage());
         num = 1, storage::EnvironmentStorage = environment_storage((lenvs, renvs))
     )
+    Defaults._refresh_config_if_env_changed!()
     E = effective_excitation_renormalization_energy(H, ϕ₀, lenvs, renvs)
     H_eff = EffectiveExcitationHamiltonian(H, lenvs, renvs, E; storage)
     op_k, ϕ₀_k = _wrap_krylov_problem(ϕ -> H_eff(ϕ, alg.alg_environments; alg.backend), ϕ₀)
@@ -447,7 +449,7 @@ function _run_qp_halves(f_left::FL, f_right::FR, scheduler) where {FL, FR}
     # Run the left sweep on a spawned task and the right environments inline on the calling
     # task: avoids `Vector{Any}` and avoids `Base.promote_op` runtime inference overhead.
     # Wait on `left_task` on error so the caller never resets `halves_alloc[1]` while live.
-    left_task = Threads.@spawn f_left()
+    left_task = Defaults._spawn_with_config(f_left)
     right_res = try
         f_right()
     catch err

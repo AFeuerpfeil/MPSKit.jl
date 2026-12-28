@@ -102,7 +102,7 @@ using LinearAlgebra: LinearAlgebra
 using Random
 using Base: @kwdef, @propagate_inbounds
 using LoggingExtras
-using OhMyThreads
+using OhMyThreads: OhMyThreads, Scheduler, SerialScheduler, DynamicScheduler, StaticScheduler, GreedyScheduler
 using PrecompileTools: @setup_workload, @compile_workload
 using TimerOutputs: TimerOutput, NoTimerOutput, @timeit, timeit, print_timer
 
@@ -139,6 +139,34 @@ using .DynamicTols
 
 include("config/defaults.jl")
 using .Defaults: VERBOSE_NONE, VERBOSE_WARN, VERBOSE_CONV, VERBOSE_ITER, VERBOSE_ALL, reload_config!, with_config
+
+# Config-inheriting wrappers around `OhMyThreads.tforeach` / `tmap` / `tmap!` so task-local
+# `with_config` overrides propagate identically to 1-thread and N-thread worker tasks across
+# Julia 1.10–1.13 (zero overhead when no `with_config` block is active).
+@noinline function _tforeach_inherited(f::F, A, cfg::Dict{Symbol, Any}; kwargs...) where {F}
+    return OhMyThreads.tforeach(Defaults._InheritedConfigFunc{F}(f, cfg), A; kwargs...)
+end
+@inline function tforeach(f::F, A; kwargs...) where {F}
+    cfg = Defaults._capture_config()
+    cfg === nothing && return OhMyThreads.tforeach(f, A; kwargs...)
+    return _tforeach_inherited(f, A, cfg; kwargs...)
+end
+@noinline function _tmap_inherited(f::F, cfg::Dict{Symbol, Any}, args...; kwargs...) where {F}
+    return OhMyThreads.tmap(Defaults._InheritedConfigFunc{F}(f, cfg), args...; kwargs...)
+end
+@inline function tmap(f::F, args...; kwargs...) where {F}
+    cfg = Defaults._capture_config()
+    cfg === nothing && return OhMyThreads.tmap(f, args...; kwargs...)
+    return _tmap_inherited(f, cfg, args...; kwargs...)
+end
+@noinline function _tmap!_inherited(f::F, dest, cfg::Dict{Symbol, Any}, args...; kwargs...) where {F}
+    return OhMyThreads.tmap!(Defaults._InheritedConfigFunc{F}(f, cfg), dest, args...; kwargs...)
+end
+@inline function tmap!(f::F, dest, args...; kwargs...) where {F}
+    cfg = Defaults._capture_config()
+    cfg === nothing && return OhMyThreads.tmap!(f, dest, args...; kwargs...)
+    return _tmap!_inherited(f, dest, cfg, args...; kwargs...)
+end
 include("device_interface.jl")
 include("utility/gpu_linalg.jl")
 include("utility/allocator.jl")

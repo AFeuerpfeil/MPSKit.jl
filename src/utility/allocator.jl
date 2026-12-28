@@ -149,6 +149,8 @@ end
 
 @inline function _host_malloc_trim_enabled()::Bool
     @static if Sys.islinux()
+        ov = Defaults._current_config_override(:host_malloc_trim)
+        ov !== nothing && return (ov::Symbol) !== :off
         return Defaults._get_cached_config(_read_host_malloc_trim_env, _CACHE_HOST_MALLOC_TRIM)
     else
         return false
@@ -209,6 +211,7 @@ function _reset_host_trim_caches!()::Nothing
     _TK_WEIGHTS_TRIM_CHECK_GEN[] = UInt64(0)
     return nothing
 end
+Defaults._register_reload_hook!(_reset_host_trim_caches!)
 
 @noinline function _refresh_host_memory_limit_bytes!(gen::UInt64)::Int64
     lim = Defaults._host_memory_limit_bytes()
@@ -318,7 +321,7 @@ end
 end
 
 @noinline function _parse_cpu_buffer_trim_bytes_override(ov)::Int
-    val = Int(ov)
+    val = Defaults._parse_int_override(ov, "with_config(cpu_buffer_trim_bytes)")
     val >= 0 || throw(ArgumentError("invalid `cpu_buffer_trim_bytes` value $(repr(ov)), expected non-negative Int"))
     return val
 end
@@ -347,8 +350,8 @@ end
 end
 
 @noinline function _parse_cpu_buffer_trim_global_bytes_override(ov)::Int64
-    val = Int64(ov)
-    val >= 0 || throw(ArgumentError("invalid `cpu_buffer_trim_global_bytes` value $(repr(ov)), expected non-negative Int64"))
+    val = Defaults._parse_int64_override(ov, "with_config(cpu_buffer_trim_global_bytes)")
+    val >= Int64(0) || throw(ArgumentError("invalid `cpu_buffer_trim_global_bytes` value $(repr(ov)), expected non-negative Int64"))
     return val
 end
 
@@ -387,12 +390,20 @@ end
     return parsed
 end
 
+@noinline function _parse_host_malloc_trim_growth_bytes_override(ov)::Int64
+    val = Defaults._parse_int64_override(ov, "with_config(host_malloc_trim_growth_bytes)")
+    val >= Int64(0) || throw(ArgumentError("invalid `host_malloc_trim_growth_bytes` value $(repr(ov)), expected non-negative Int64"))
+    return val
+end
+
 @inline function _host_malloc_trim_growth_bytes(
         limit::Int64 = _cached_host_memory_limit_bytes(),
     )::Int64
-    base = Defaults._get_cached_config(
-        _read_host_malloc_trim_growth_bytes_env, _CACHE_HOST_MALLOC_TRIM_GROWTH_BYTES
-    )
+    ov = Defaults._current_config_override(:host_malloc_trim_growth_bytes)
+    base = ov !== nothing ? _parse_host_malloc_trim_growth_bytes_override(ov) :
+        Defaults._get_cached_config(
+            _read_host_malloc_trim_growth_bytes_env, _CACHE_HOST_MALLOC_TRIM_GROWTH_BYTES
+        )
     if limit > 0
         cap = limit ÷ _HOST_TRIM_RAM_FRACTION_DIVISOR
         return min(base, cap)

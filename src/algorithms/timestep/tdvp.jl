@@ -139,6 +139,7 @@ function timestep!(
         envs::AbstractMPSEnvironments = environments(ψ, H, ψ; storage = MemoryStorage());
         leftorthflag = true, imaginary_evolution::Bool = false, normalize::Bool = false
     )
+    Defaults._refresh_config_if_env_changed!()
     # `normalize` is accepted for signature uniformity with the finite integrators, but an
     # `InfiniteMPS` is always normalized to norm-1-per-site by the gauge/reconstruction below
     # (a structural gauge requirement, not information erasure), so the flag has no effect here.
@@ -199,8 +200,8 @@ function localupdate_step!(alg::TDVP, state::TimeStepState)
     else
         # the AC and C sweeps are independent, so run them concurrently with each other too
         @sync begin
-            Threads.@spawn ac_sweep!()
-            Threads.@spawn c_sweep!()
+            Defaults._spawn_with_config(ac_sweep!)
+            Defaults._spawn_with_config(c_sweep!)
         end
     end
     return temp_ACs, temp_Cs
