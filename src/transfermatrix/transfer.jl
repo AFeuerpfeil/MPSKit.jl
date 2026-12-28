@@ -200,7 +200,7 @@ function _select_blockwise_chunks_with_out(
     free_b = _device_free_vram_bytes(M)
     free_i64 = isnothing(free_b) ? nothing : Int64(free_b)
     frac = Defaults.transfer_blockwise_vram_frac()
-    d_in = dim(space(A, 2))
+    d_in = ceil(Int, Float64(dim(space(A, 2))))
     k_out = _choose_auto_blockwise_chunks(y_bytes, free_i64, frac, d_in; min_bytes)
     if k_out > 0
         _log_tier_decision(
@@ -212,6 +212,11 @@ function _select_blockwise_chunks_with_out(
         )
     end
     return k_out
+end
+
+@inline function _transfer_space_bytes(V_out, ::Type{T})::Int64 where {T}
+    bytes = Float64(TensorKit.dim(V_out)) * Float64(sizeof(T))
+    return ceil(Int64, min(bytes, Float64(typemax(Int64) ÷ 8)))
 end
 
 function _select_blockwise_chunks_oop_with_out(
@@ -227,14 +232,14 @@ function _select_blockwise_chunks_oop_with_out(
         _transfer_right_space(space(x), O, A, Ab)
     isnothing(V_out) && return 0
     x_bytes = Int64(length(x.data)) * Int64(sizeof(scalartype(x)))
-    y_bytes = Int64(TensorKit.dim(V_out)) * Int64(sizeof(_transfer_scalartype(x, O, A, Ab)))
+    y_bytes = _transfer_space_bytes(V_out, _transfer_scalartype(x, O, A, Ab))
     y_bytes > x_bytes || return 0
     min_bytes = Int64(Defaults.transfer_min_bytes())
     y_bytes < min_bytes && return 0
     free_b = _device_free_vram_bytes(M)
     free_i64 = isnothing(free_b) ? nothing : Int64(free_b)
     frac = Defaults.transfer_blockwise_vram_frac()
-    d_in = dim(space(A, 2))
+    d_in = ceil(Int, Float64(dim(space(A, 2))))
     k_out = _choose_auto_blockwise_chunks(y_bytes, free_i64, frac, d_in; min_bytes)
     if k_out > 0
         _log_tier_decision(

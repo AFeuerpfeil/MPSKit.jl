@@ -557,6 +557,20 @@ end # if MPSKit.REFCOUNTED_MMAP
     actual = T(vf)
     @test scalartype(actual) === ComplexF64
     @test actual ≈ expected
+
+    # non-integer quantum dimension (FibonacciAnyon) in transfer-matrix byte sizing must not throw InexactError
+    Pfib = Vect[FibonacciAnyon](:I => 1, :τ => 1)
+    Vfib = Vect[FibonacciAnyon](:I => 1, :τ => 2)
+    Wfib = Vect[FibonacciAnyon](:I => 1, :τ => 1)
+    v_fib = randn(ComplexF64, Vfib ⊗ Wfib' ← Vfib)
+    O_fib = randn(ComplexF64, Wfib ⊗ Pfib ← Pfib ⊗ Wfib)
+    A_fib = randn(ComplexF64, Vfib ⊗ Pfib ← Vfib)
+    @test !isinteger(TensorKit.dim(Pfib))
+    @test MPSKit._transfer_space_bytes(Pfib, ComplexF64) ==
+        ceil(Int64, Float64(TensorKit.dim(Pfib)) * sizeof(ComplexF64))
+    @test MPSKit._transfer_space_bytes(space(v_fib), ComplexF64) == length(v_fib.data) * sizeof(ComplexF64)
+    @test MPSKit._select_blockwise_chunks_oop_with_out(Val(:left), v_fib, O_fib, A_fib, A_fib) == 0
+    @test isfinite(norm(MPSKit.transfer_left(v_fib, O_fib, A_fib, A_fib)))
 end
 
 @testset "detach_scratch on AbstractVector and BlockTensorMap" begin
