@@ -49,40 +49,27 @@ Used as the `algorithm` argument of [`changebonds`](@ref) and [`changebonds!`](@
 end
 
 function _optimal_expand_bond(ψ, H, envs, bond_idx, AL_i, AR_ip1, alg::OptimalExpand, allocator)
-    AC2 = nothing
-    VL = nothing
-    AR_tail = nothing
-    VR = nothing
-    tmp = nothing
-    intermediate = nothing
-    U = nothing
-    S = nothing
-    Vᴴ = nothing
-    al_new = nothing
-    ar_new = nothing
-    try
+    return with_temp_scope(_is_device_storage(TensorKit.storagetype(ψ))) do ts
+        _keep!(ts, AL_i)
+        _keep!(ts, AR_ip1)
         # determine optimal expansion spaces around bond_idx
-        AC2 = AC2_projection(bond_idx, ψ, H, ψ, envs; kind = :ACAR, alg.backend, allocator)
+        AC2 = _track!(ts, AC2_projection(bond_idx, ψ, H, ψ, envs; kind = :ACAR, alg.backend, allocator))
 
         # Use the nullspaces and SVD decomposition to determine the optimal expansion space
-        VL = left_null(AL_i)
-        AR_tail = _transpose_tail(AR_ip1; copy = true)
-        VR = right_null!(AR_tail)
-        tmp = adjoint(VL) * AC2
-        intermediate = tmp * adjoint(VR)
+        VL = _track!(ts, left_null(AL_i))
+        AR_tail = _track!(ts, _transpose_tail(AR_ip1; copy = true))
+        VR = _track!(ts, right_null!(AR_tail))
+        tmp = _track!(ts, adjoint(VL) * AC2)
+        intermediate = _track!(ts, tmp * adjoint(VR))
         nrm = norm(intermediate)
         # skip empty-content bonds; normalizing zero would NaN the SVD
         nrm > eps(real(scalartype(intermediate)))^(3 / 4) && scale!(intermediate, inv(nrm))
         U, S, Vᴴ = svd_trunc!(intermediate; trunc = alg.trunc, alg = alg.alg_svd)
+        _track!(ts, U); _track!(ts, S); _track!(ts, Vᴴ)
 
-        al_new = VL * U
-        ar_new = Vᴴ * VR
+        al_new = _keep!(ts, VL * U)
+        ar_new = _keep!(ts, Vᴴ * VR)
         return al_new, ar_new
-    finally
-        _free_temps_gpu!(
-            (Vᴴ, U, S, intermediate, tmp, VR, AR_tail, VL, AC2),
-            (AL_i, AR_ip1, al_new, ar_new)
-        )
     end
 end
 
@@ -91,8 +78,7 @@ function _optimal_expand_infinite!(
         envs_policy::Symbol; invalidate_on_none::Bool
     )
     _validate_envs_policy(envs_policy)
-    is_dev = _is_device_storage(TensorKit.storagetype(ψ))
-    return _with_memlog(:expand_optimal; is_dev, v_bytes = Defaults.memlog_enabled() ? _memlog_v_bytes(envs, ψ) : Int64(0)) do
+    return @phase :expand_optimal state=ψ envs=envs begin
         allocator = default_allocator(ψ, SerialScheduler())
         T = eltype(ψ.AL)
         AL′ = similar(ψ.AL)
@@ -108,7 +94,7 @@ function _optimal_expand_infinite!(
             _free_expand_buffers!(AL′, AR′, ψ)
         end
         envs′ = _finish_changebonds_envs(ψ, H, envs, envs_policy; alg.backend, invalidate_on_none)
-        return ψ, envs′
+        (ψ, envs′)
     end
 end
 
@@ -144,11 +130,8 @@ function changebonds(
     _validate_envs_policy(envs_policy)
     tmp_envs = environments(ψ, operator, ψ; storage = MemoryStorage(), alg.backend)
     inner_policy = envs_policy === :build ? :reuse_inplace : envs_policy
-    return try
-        changebonds!(copy(ψ), operator, alg, tmp_envs; envs_policy = inner_policy)
-    catch
-        _release_changebonds_envs!(tmp_envs)
-        rethrow()
+    return _with_owned_envs(tmp_envs) do e
+        changebonds!(copy(ψ), operator, alg, e; envs_policy = inner_policy)
     end
 end
 function changebonds(
@@ -167,11 +150,8 @@ function changebonds!(
     )
     _validate_envs_policy(envs_policy)
     tmp_envs = environments(ψ, operator, ψ; storage = MemoryStorage(), alg.backend)
-    return try
-        changebonds!(ψ, operator, alg, tmp_envs; envs_policy)
-    catch
-        _release_changebonds_envs!(tmp_envs)
-        rethrow()
+    return _with_owned_envs(tmp_envs) do e
+        changebonds!(ψ, operator, alg, e; envs_policy)
     end
 end
 function changebonds!(
@@ -192,11 +172,8 @@ function changebonds(
     _validate_envs_policy(envs_policy)
     tmp_envs = environments(ψ, H, ψ; storage = MemoryStorage(), alg.backend)
     inner_policy = envs_policy === :build ? :reuse_inplace : envs_policy
-    return try
-        _optimal_expand_infinite!(copy(ψ), H, alg, tmp_envs, inner_policy; invalidate_on_none = true)
-    catch
-        _release_changebonds_envs!(tmp_envs)
-        rethrow()
+    return _with_owned_envs(tmp_envs) do e
+        _optimal_expand_infinite!(copy(ψ), H, alg, e, inner_policy; invalidate_on_none = true)
     end
 end
 function changebonds(
@@ -214,11 +191,8 @@ function changebonds!(
     )
     _validate_envs_policy(envs_policy)
     tmp_envs = environments(ψ, H, ψ; storage = MemoryStorage(), alg.backend)
-    return try
-        _optimal_expand_infinite!(ψ, H, alg, tmp_envs, envs_policy; invalidate_on_none = true)
-    catch
-        _release_changebonds_envs!(tmp_envs)
-        rethrow()
+    return _with_owned_envs(tmp_envs) do e
+        _optimal_expand_infinite!(ψ, H, alg, e, envs_policy; invalidate_on_none = true)
     end
 end
 function changebonds!(
@@ -237,11 +211,8 @@ function changebonds(
     _validate_envs_policy(envs_policy)
     tmp_envs = environments(ψ, H, ψ; storage = MemoryStorage(), alg.backend)
     inner_policy = envs_policy === :build ? :reuse_inplace : envs_policy
-    return try
-        _optimal_expand_infinite!(copy(ψ), H, alg, tmp_envs, inner_policy; invalidate_on_none = true)
-    catch
-        _release_changebonds_envs!(tmp_envs)
-        rethrow()
+    return _with_owned_envs(tmp_envs) do e
+        _optimal_expand_infinite!(copy(ψ), H, alg, e, inner_policy; invalidate_on_none = true)
     end
 end
 function changebonds(
@@ -259,11 +230,8 @@ function changebonds!(
     )
     _validate_envs_policy(envs_policy)
     tmp_envs = environments(ψ, H, ψ; storage = MemoryStorage(), alg.backend)
-    return try
-        _optimal_expand_infinite!(ψ, H, alg, tmp_envs, envs_policy; invalidate_on_none = true)
-    catch
-        _release_changebonds_envs!(tmp_envs)
-        rethrow()
+    return _with_owned_envs(tmp_envs) do e
+        _optimal_expand_infinite!(ψ, H, alg, e, envs_policy; invalidate_on_none = true)
     end
 end
 function changebonds!(
@@ -285,10 +253,8 @@ function changebond!(
     )
     # two-site update from the projected effective Hamiltonian
     AC2 = AC2_projection(site, ψ, H, ψ, envs; alg.backend, allocator)
-    return try
+    return with_temp_tensors(AC2) do
         expand_from_projection!(site, Val(:right), ψ, AC2, alg; normalize)
-    finally
-        _free_non_aliasing_gpu_tensor!(AC2)
     end
 end
 function changebond!(
@@ -299,10 +265,8 @@ function changebond!(
     )
     # two-site update from the projected effective Hamiltonian
     AC2 = AC2_projection(site - 1, ψ, H, ψ, envs; alg.backend, allocator)
-    return try
+    return with_temp_tensors(AC2) do
         expand_from_projection!(site, Val(:left), ψ, AC2, alg; normalize)
-    finally
-        _free_non_aliasing_gpu_tensor!(AC2)
     end
 end
 
@@ -317,54 +281,37 @@ function expand_from_projection!(
     )
     left = ψ.AC[site]
     right = ψ.AR[site + 1]
-    NL = nothing
-    right_tail = nothing
-    NR = nothing
-    tmp = nothing
-    g2 = nothing
-    U = nothing
-    S = nothing
-    Vᴴ = nothing
-    ar_re = nothing
-    nal_pad = nothing
-    right_tail_view = nothing
-    nar_cat = nothing
-    nal = nothing
-    nc = nothing
-    nar = nothing
-    try
-        NL = left_null(left)
-        right_tail = _transpose_tail(right; copy = true)
-        NR = right_null!(right_tail)
+    return with_temp_scope(_is_device_storage(TensorKit.storagetype(ψ))) do ts
+        _keep!(ts, left); _keep!(ts, right); _keep!(ts, AC2)
+        NL = _track!(ts, left_null(left))
+        right_tail = _track!(ts, _transpose_tail(right; copy = true))
+        NR = _track!(ts, right_null!(right_tail))
 
         # select the dominant directions in the complement of the current state
-        tmp = adjoint(NL) * AC2
-        g2 = tmp * adjoint(NR)
+        tmp = _track!(ts, adjoint(NL) * AC2)
+        g2 = _track!(ts, tmp * adjoint(NR))
         nrm = norm(g2)
         # nothing to expand here; normalizing a zero g2 would NaN the SVD
         nrm ≤ eps(real(scalartype(g2)))^(3 / 4) && return ψ
         U, S, Vᴴ = svd_trunc!(scale!(g2, inv(nrm)); trunc = alg.trunc, alg = alg.alg_svd)
+        _track!(ts, U); _track!(ts, S); _track!(ts, Vᴴ)
 
         # optimal vectors at site+1
-        ar_re = Vᴴ * NR
+        ar_re = _track!(ts, Vᴴ * NR)
         # embed `left` into the enlarged domain (zero weight in the new directions), leaving the state
         # unchanged
         nal_space = codomain(left) ← (only(domain(left)) ⊕ space(Vᴴ, 1))
-        nal_pad = absorb!(zerovector!(similar(left, nal_space)), left)
+        nal_pad = _track!(ts, absorb!(zerovector!(similar(left, nal_space)), left))
         nal, nc, _ = left_gauge(nal_pad)
-        right_tail_view = _transpose_tail(right)
-        nar_cat = catcodomain(right_tail_view, ar_re)
-        nar = _transpose_front(nar_cat)
+        _keep!(ts, nal); _keep!(ts, nc)
+        right_tail_view = _track!(ts, _transpose_tail(right))
+        nar_cat = _track!(ts, catcodomain(right_tail_view, ar_re))
+        nar = _keep!(ts, _transpose_front(nar_cat))
 
         normalize && normalize!(nc)
         ψ.AC[site] = (nal, nc)
         ψ.AC[site + 1] = (nc, nar)
         return ψ
-    finally
-        _free_temps_gpu!(
-            (nar_cat, right_tail_view, nal_pad, ar_re, Vᴴ, S, U, g2, tmp, NR, right_tail, NL),
-            (left, right, AC2, nal, nc, nar)
-        )
     end
 end
 function expand_from_projection!(
@@ -372,53 +319,36 @@ function expand_from_projection!(
     )
     left = ψ.AL[site - 1]
     right = ψ.AC[site]
-    NL = nothing
-    right_tail_cp = nothing
-    NR = nothing
-    tmp = nothing
-    g2 = nothing
-    U = nothing
-    S = nothing
-    Vᴴ = nothing
-    Q = nothing
-    right_tail = nothing
-    nc_pad = nothing
-    nc = nothing
-    Qr = nothing
-    Qr_front = nothing
-    AL_exp = nothing
-    try
-        NL = left_null(left)
-        right_tail_cp = _transpose_tail(right; copy = true)
-        NR = right_null!(right_tail_cp)
+    return with_temp_scope(_is_device_storage(TensorKit.storagetype(ψ))) do ts
+        _keep!(ts, left); _keep!(ts, right); _keep!(ts, AC2)
+        NL = _track!(ts, left_null(left))
+        right_tail_cp = _track!(ts, _transpose_tail(right; copy = true))
+        NR = _track!(ts, right_null!(right_tail_cp))
 
         # select the dominant directions in the complement of the current state
-        tmp = adjoint(NL) * AC2
-        g2 = tmp * adjoint(NR)
+        tmp = _track!(ts, adjoint(NL) * AC2)
+        g2 = _track!(ts, tmp * adjoint(NR))
         nrm = norm(g2)
         nrm ≤ eps(real(scalartype(g2)))^(3 / 4) && return ψ
         U, S, Vᴴ = svd_trunc!(scale!(g2, inv(nrm)); trunc = alg.trunc, alg = alg.alg_svd)
+        _track!(ts, U); _track!(ts, S); _track!(ts, Vᴴ)
 
         # optimal vectors at site-1
-        Q = NL * U
-        right_tail = _transpose_tail(right)
+        Q = _track!(ts, NL * U)
+        right_tail = _track!(ts, _transpose_tail(right))
         # embed `_transpose_tail(right)` into the enlarged codomain (zero weight in the new
         # directions), leaving the state unchanged
         nc_space = (codomain(right_tail)[1] ⊕ _lastspace(Q)') ← domain(right_tail)
-        nc_pad = absorb!(zerovector!(similar(right_tail, nc_space)), right_tail)
+        nc_pad = _track!(ts, absorb!(zerovector!(similar(right_tail, nc_space)), right_tail))
         nc, Qr = lq_compact!(nc_pad)
-        Qr_front = _transpose_front(Qr)
-        AL_exp = catdomain(left, Q)
+        _keep!(ts, nc); _track!(ts, Qr)
+        Qr_front = _keep!(ts, _transpose_front(Qr))
+        AL_exp = _keep!(ts, catdomain(left, Q))
 
         normalize && normalize!(nc)
         ψ.AC[site] = (nc, Qr_front)
         ψ.AC[site - 1] = (AL_exp, nc)
         return ψ
-    finally
-        _free_temps_gpu!(
-            (Qr, nc_pad, right_tail, Q, Vᴴ, S, U, g2, tmp, NR, right_tail_cp, NL),
-            (left, right, AC2, nc, Qr_front, AL_exp)
-        )
     end
 end
 

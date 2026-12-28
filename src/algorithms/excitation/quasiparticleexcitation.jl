@@ -61,10 +61,7 @@ function excitations(
     H_eff = EffectiveExcitationHamiltonian(H, lenvs, renvs, E; storage)
     op_k, ϕ₀_k = _wrap_krylov_problem(ϕ -> H_eff(ϕ, alg.alg_environments; alg.backend), ϕ₀)
     Es, ϕs_k, convhist = try
-        _with_memlog(
-            :qp_eigsolve; is_dev = _is_device_storage(TensorKit.storagetype(ϕ₀.left_gs)),
-            v_bytes = Defaults.memlog_enabled() ? _memlog_v_bytes(lenvs, ϕ₀.left_gs) : Int64(0),
-        ) do
+        @phase :qp_eigsolve state=ϕ₀.left_gs envs=lenvs begin
             eigsolve(op_k, ϕ₀_k, num, :SR, alg.alg)
         end
     finally
@@ -200,10 +197,7 @@ function excitations(
     H_eff = EffectiveExcitationHamiltonian(H, lenvs, renvs, E; storage)
     op_k, ϕ₀_k = _wrap_krylov_problem(ϕ -> H_eff(ϕ, alg.alg_environments; alg.backend), ϕ₀)
     Es, ϕs_k, convhist = try
-        _with_memlog(
-            :qp_eigsolve; is_dev = _is_device_storage(TensorKit.storagetype(ϕ₀.left_gs)),
-            v_bytes = Defaults.memlog_enabled() ? _memlog_v_bytes(lenvs, ϕ₀.left_gs) : Int64(0),
-        ) do
+        @phase :qp_eigsolve state=ϕ₀.left_gs envs=lenvs begin
             eigsolve(op_k, ϕ₀_k, num, :SR, alg.alg)
         end
     finally

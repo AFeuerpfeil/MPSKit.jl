@@ -146,10 +146,8 @@ function _two_pass_expand!(
         try
             for i in 1:L
                 Q = propose_left(i, envs, work)
-                try
+                with_temp_tensors(Q) do
                     _expand_left!(ψ, i, Q, work, noisefactor)
-                finally
-                    _free_non_aliasing_gpu_tensor!(Q, ψ.AL[i])
                 end
                 if i < L || (wrap && L > 1)
                     envs_mutated = true
@@ -160,10 +158,8 @@ function _two_pass_expand!(
                 for i in 1:(L - 1)
                     if !isfullrank(ψ.AL[i]; side = :left)
                         Q = propose_left(i, envs, work)
-                        try
+                        with_temp_tensors(Q) do
                             _expand_left!(ψ, i, Q, work, noisefactor)
-                        finally
-                            _free_non_aliasing_gpu_tensor!(Q, ψ.AL[i])
                         end
                     end
                     envs_mutated = true
@@ -183,10 +179,8 @@ function _two_pass_expand!(
         try
             for i in reverse(1:L)
                 Q = propose_right(i, envs, work)
-                try
+                with_temp_tensors(Q) do
                     _expand_right!(ψ, i, Q, work, noisefactor)
-                finally
-                    _free_non_aliasing_gpu_tensor!(Q, ψ.AR[i])
                 end
                 if i > 1 || (wrap && L > 1)
                     envs_mutated = true
@@ -197,10 +191,8 @@ function _two_pass_expand!(
                 for i in reverse(2:L)
                     if !isfullrank(ψ.AR[i]; side = :right)
                         Q = propose_right(i, envs, work)
-                        try
+                        with_temp_tensors(Q) do
                             _expand_right!(ψ, i, Q, work, noisefactor)
-                        finally
-                            _free_non_aliasing_gpu_tensor!(Q, ψ.AR[i])
                         end
                     end
                     envs_mutated = true

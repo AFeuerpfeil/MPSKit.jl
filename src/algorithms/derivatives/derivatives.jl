@@ -207,18 +207,7 @@ function AC2_projection(
     )
     H = AC2_hamiltonian(site, below, operator, above, envs; prepare = false, backend, allocator)
     ac2 = AC2(above, site; kwargs...)
-    if !_is_device_tensor(ac2)
-        return H * ac2
-    end
-    res = nothing
-    try
-        res = H * ac2
-        return res
-    finally
-        # `ac2` is a freshly contracted two-site tensor exclusively owned by this call;
-        # never free it if `H * ac2` somehow returned or aliased it.
-        _may_alias_conservative(res, ac2) || _free_non_aliasing_gpu_tensor!(ac2, res)
-    end
+    return with_temp_tensors(() -> H * ac2, ac2)
 end
 
 # Multiline
@@ -277,4 +266,15 @@ end
         _cleanup_prepared!(H[row], envs[row], x₀, x, is_dev)
     end
     return nothing
+end
+
+@inline function with_prepared(f::F, H, envs, x₀, is_dev::Bool) where {F}
+    is_dev || return f(H)
+    local out = nothing
+    try
+        out = f(H)
+        return out
+    finally
+        _cleanup_prepared!(H, envs, x₀, out, true)
+    end
 end

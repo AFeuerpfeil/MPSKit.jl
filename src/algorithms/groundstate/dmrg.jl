@@ -153,8 +153,7 @@ function local_update!(
     )
     # 1. expand
     is_dev = _is_device_storage(TensorKit.storagetype(ψ))
-    v_b = Defaults.memlog_enabled() ? _memlog_v_bytes(envs, ψ) : Int64(0)
-    ϵ_local = @timeit timeroutput "expand" _with_memlog(:dmrg_expand; iter, site, is_dev, v_bytes = v_b) do
+    ϵ_local = @timeit timeroutput "expand" @phase :dmrg_expand iter=iter site=site state=ψ envs=envs begin
         galerkin_expand!(
             site, direction, ψ, O, alg.alg_expand, envs; alg.backend, allocator, alg.prepare
         )
@@ -167,15 +166,10 @@ function local_update!(
         eps_trunc = ϵ_trunc, tol_floor
     )
     ac_old = ψ.AC[site]
-    λ, AC′, info = @timeit timeroutput "AC_eigsolve" _with_memlog(:dmrg_ac; iter, site, is_dev, v_bytes = v_b) do
+    λ, AC′, info = @timeit timeroutput "AC_eigsolve" @phase :dmrg_ac iter=iter site=site state=ψ envs=envs begin
         H_effective = AC_hamiltonian(site, ψ, O, ψ, envs; alg.prepare, alg.backend, allocator)
-        local ac_res = nothing
-        try
-            res = fixedpoint(H_effective, ac_old, :SR, alg_eigsolve, allocator)
-            ac_res = res[2]
-            return res
-        finally
-            _cleanup_prepared!(H_effective, envs, ac_old, ac_res, is_dev)
+        with_prepared(H_effective, envs, ac_old, is_dev) do H_eff
+            fixedpoint(H_eff, ac_old, :SR, alg_eigsolve, allocator)
         end
     end
 
@@ -219,25 +213,20 @@ function galerkin_expand!(
         backend, allocator, prepare::Union{Bool, Symbol} = Defaults.prepare_mode()
     )
     bond = direction === Val(:right) ? site : site - 1
-    AC2 = nothing
-    AC´ = nothing
-    AC´_raw = nothing
-    try
-        AC2 = AC2_projection(bond, ψ, O, ψ, envs; alg_expand.backend, allocator)
-        if direction === Val(:right)
-            AC´ = AC2 * adjoint(_transpose_tail(ψ.AR[site + 1]))
+    return with_temp_scope(_is_device_storage(TensorKit.storagetype(ψ))) do ts
+        AC2 = _track!(ts, AC2_projection(bond, ψ, O, ψ, envs; alg_expand.backend, allocator))
+        AC´_raw = nothing
+        AC´ = if direction === Val(:right)
+            _track!(ts, AC2 * adjoint(_transpose_tail(ψ.AR[site + 1])))
         else
-            AC´_raw = adjoint(ψ.AL[site - 1]) * AC2
-            AC´ = _transpose_front(AC´_raw)
+            AC´_raw = _track!(ts, adjoint(ψ.AL[site - 1]) * AC2)
+            _track!(ts, _transpose_front(AC´_raw))
         end
         ϵ = _galerkin_complement_norm(AC´, ψ.AL[site]; backend, allocator)
-        _free_temps_gpu!((AC´, AC´_raw), (AC2,))
-        AC´ = nothing
-        AC´_raw = nothing
+        _free_now!(ts, AC´)
+        _free_now!(ts, AC´_raw)
         expand_from_projection!(site, direction, ψ, AC2, alg_expand)
         return ϵ
-    finally
-        _free_temps_gpu!((AC´, AC´_raw, AC2), ())
     end
 end
 
@@ -323,13 +312,10 @@ function local_update!(
     )
 
     kind = direction === Val(:right) ? :ACAR : :ALAC
-    ac2 = nothing
-    newA2center = nothing
-    local info, ϵ_local, alg_eigsolve
-    try
-        ac2 = AC2(ψ, pos; kind)
-        Heff_cached = _with_cached_cutensor(Heff, ac2)
-        ϵ_local = with_scratch(allocator) do
+    ac2 = AC2(ψ, pos; kind)
+    newA2center, info, ϵ_local, krylovdim_dbg, maxiter_dbg, tol_dbg = with_prepared(Heff, envs, ac2, is_dev) do H_eff
+        Heff_cached = _with_cached_cutensor(H_eff, ac2)
+        ϵ_loc = with_scratch(allocator) do
             AC2′ = allocator isa BufferAllocator ?
                 apply_into_scratch(Heff_cached, ac2, allocator) : Heff_cached * ac2
             return _galerkin_complement_norm(AC2′, ψ.AL[pos]; alg.backend, allocator)
@@ -337,20 +323,15 @@ function local_update!(
 
         # 1. local two-site update
         tol_floor = real(scalartype(ψ)) === Float64 ? Float64(10 * eps(Float64)) : Float64(100 * eps(real(scalartype(ψ))))
-        alg_eigsolve = adapt_solver(
-            alg.alg_eigsolve; decay_rate, g_local = ϵ_local, g_global = ϵ_global,
+        alg_es = adapt_solver(
+            alg.alg_eigsolve; decay_rate, g_local = ϵ_loc, g_global = ϵ_global,
             eps_trunc = ϵ_trunc, tol_floor
         )
-        newA2center, info = @timeit timeroutput "AC2_eigsolve" _with_memlog(
-            :dmrg2_ac2; iter, site = pos,
-            is_dev,
-            v_bytes = Defaults.memlog_enabled() ? _memlog_v_bytes(envs, ψ) : Int64(0),
-        ) do
-            _, ac2_sol, sol_info = fixedpoint(Heff, ac2, :SR, alg_eigsolve, allocator)
-            (ac2_sol, sol_info)
+        ac2_res, sol_info = @timeit timeroutput "AC2_eigsolve" @phase :dmrg2_ac2 iter=iter site=pos state=ψ envs=envs begin
+            _, ac2_sol, sol_info_inner = fixedpoint(H_eff, ac2, :SR, alg_es, allocator)
+            (ac2_sol, sol_info_inner)
         end
-    finally
-        _cleanup_prepared!(Heff, envs, ac2, newA2center, is_dev)
+        return ac2_res, sol_info, ϵ_loc, alg_es.krylovdim, alg_es.maxiter, alg_es.tol
     end
 
     alg_gauge = _update_alg_gauge(alg.alg_gauge, iter, ϵ_global)
@@ -362,7 +343,7 @@ function local_update!(
     # 3. bookkeeping: measured contraction factor per matvec, kept a strict contraction in (0, 1)
     decay_rate = _update_decay_rate(first(info.normres), ϵ_local, info.numops)
 
-    @debug "DMRG2 local update" pos direction numops = info.numops normres = first(info.normres) krylovdim = alg_eigsolve.krylovdim maxiter = alg_eigsolve.maxiter tol = alg_eigsolve.tol decay_rate ϵ_local ϵ_trunc
+    @debug "DMRG2 local update" pos direction numops = info.numops normres = first(info.normres) krylovdim = krylovdim_dbg maxiter = maxiter_dbg tol = tol_dbg decay_rate ϵ_local ϵ_trunc
 
     return ψ, ϵ_local, ϵ_trunc, decay_rate
 end

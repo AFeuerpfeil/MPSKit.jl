@@ -148,15 +148,8 @@ end
 # conservatively by `_may_alias_conservative`). On CPU this returns `f(copy(t))` directly.
 with_scratch_copy(f, t, allocator) = f(copy(t))
 function with_scratch_copy(f, t::Union{TensorMap, AbstractBlockTensorMap}, allocator)
-    _is_device_storage(storagetype(t)) || return f(copy(t))
     t′ = copy(t)
-    res = nothing
-    try
-        res = f(t′)
-        return res
-    finally
-        _may_alias_conservative(res, t′) || _free_non_aliasing_gpu_tensor!(t′, t, res)
-    end
+    return with_temp_tensors(() -> f(t′), t′; protect = (t,))
 end
 function with_scratch_copy(f, t::TensorMap, allocator::BufferAllocator)
     cp = allocator_checkpoint!(allocator)

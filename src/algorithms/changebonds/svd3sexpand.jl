@@ -147,85 +147,60 @@ function _svd3s_left(i::Int, ψ::InfiniteMPS, H::InfiniteMPOHamiltonian, alg::SV
     dim(compL) == 0 && return nothing
     T = promote_type(scalartype(ψ), scalartype(H[i]))
     S = TensorKit.similarstoragetype(storagetype(AL), T)
-    combiner_raw = _get_combiner(S, right_virtualspace(AL), right_virtualspace(H[i]))
-    combiner = combiner_raw'
-    Vpert = only(only(domain(combiner)))
-    Vavail = infimum(compL, Vpert)
-    dim(Vavail) == 0 && return nothing
-    Y0 = nothing
-    Y = nothing
-    Ω = nothing
-    AL_iso = nothing
-    C_iso = nothing
-    Q = nothing
-    try
+    return with_temp_scope(_is_device_storage(TensorKit.storagetype(ψ))) do ts
+        _keep!(ts, AC); _keep!(ts, AL)
+        combiner_raw = _track!(ts, _get_combiner(S, right_virtualspace(AL), right_virtualspace(H[i])))
+        combiner = combiner_raw'
+        Vpert = only(only(domain(combiner)))
+        Vavail = infimum(compL, Vpert)
+        dim(Vavail) == 0 && return nothing
         mpo_ac = MPO_AC_Hamiltonian(leftenv(envs, i, ψ), H[i], combiner, alg.backend, allocator)
-        Y0 = mpo_ac * AC
-        Ω = range_sketch(S, Vpert, Vavail, alg)
-        if isnothing(Ω)
-            Y = Y0
+        Y0 = _track!(ts, mpo_ac * AC)
+        Ω = _track!(ts, range_sketch(S, Vpert, Vavail, alg))
+        Y = if isnothing(Ω)
+            Y0
         else
-            Y = Y0 * Ω
-            _free_non_aliasing_gpu_tensor!(Y0, Y, AC, AL)
-            Y0 = nothing
+            y = _track!(ts, Y0 * Ω)
+            _free_now!(ts, Y0)
+            y
         end
         # the neighbouring tensors are padded with noise, so `AL` is only approximately isometric
         AL_iso, C_iso, _ = left_gauge(AL)
-        Q = _select_directions(project_complement!(Y, AL_iso), alg, :left)
-        return Q
-    finally
-        _free_temps_gpu!((C_iso, AL_iso, Y, Y0, Ω, combiner_raw), (Q, AC, AL))
+        _track!(ts, AL_iso); _track!(ts, C_iso)
+        return _keep!(ts, _select_directions(project_complement!(Y, AL_iso), alg, :left))
     end
 end
 
 function _svd3s_right(i::Int, ψ::InfiniteMPS, H::InfiniteMPOHamiltonian, alg::SVD3SExpand, envs, AC, allocator)
     AR = ψ.AR[i]
-    ARtt = _transpose_tail(AR)
-    compR = fuse(domain(ARtt)) ⊖ only(codomain(ARtt))
-    if dim(compR) == 0
-        _free_non_aliasing_gpu_tensor!(ARtt, AR)
-        return nothing
-    end
-    T = promote_type(scalartype(ψ), scalartype(H[i]))
-    S = TensorKit.similarstoragetype(storagetype(AR), T)
-    combiner = _get_combiner(S, left_virtualspace(AR), left_virtualspace(H[i]))
-    Vpert = only(only(codomain(combiner)))
-    Vavail = infimum(compR, Vpert)
-    if dim(Vavail) == 0
-        _free_non_aliasing_gpu_tensor!(ARtt, AR)
-        return nothing
-    end
-    combiner_t = nothing
-    Y_raw = nothing
-    Y0 = nothing
-    Y = nothing
-    Ω = nothing
-    L_iso = nothing
-    AR_iso = nothing
-    Q = nothing
-    try
-        combiner_t = _transpose_front(combiner)
+    return with_temp_scope(_is_device_storage(TensorKit.storagetype(ψ))) do ts
+        _keep!(ts, AC); _keep!(ts, AR)
+        ARtt = _track!(ts, _transpose_tail(AR))
+        compR = fuse(domain(ARtt)) ⊖ only(codomain(ARtt))
+        dim(compR) == 0 && return nothing
+        T = promote_type(scalartype(ψ), scalartype(H[i]))
+        S = TensorKit.similarstoragetype(storagetype(AR), T)
+        combiner = _track!(ts, _get_combiner(S, left_virtualspace(AR), left_virtualspace(H[i])))
+        Vpert = only(only(codomain(combiner)))
+        Vavail = infimum(compR, Vpert)
+        dim(Vavail) == 0 && return nothing
+        combiner_t = _track!(ts, _transpose_front(combiner))
         mpo_ac = MPO_AC_Hamiltonian(combiner_t, H[i], rightenv(envs, i, ψ), alg.backend, allocator)
-        Y_raw = mpo_ac * AC
-        Y0 = _transpose_tail(Y_raw)
+        Y_raw = _track!(ts, mpo_ac * AC)
+        Y0 = _track!(ts, _transpose_tail(Y_raw))
         # the same sketch as on the left, applied from the other side
-        Ω = range_sketch(S, Vpert, Vavail, alg)
-        if isnothing(Ω)
-            Y = Y0
+        Ω = _track!(ts, range_sketch(S, Vpert, Vavail, alg))
+        Y = if isnothing(Ω)
+            Y0
         else
-            Y = adjoint(Ω) * Y0
-            _free_temps_gpu!((Y0, Y_raw), (Y, AC, AR))
-            Y0 = nothing
-            Y_raw = nothing
+            y = _track!(ts, adjoint(Ω) * Y0)
+            _free_now!(ts, Y0)
+            _free_now!(ts, Y_raw)
+            y
         end
         L_iso, AR_iso = right_orth(ARtt; alg = _resolve_orth_alg(Defaults.alg_orth(), ARtt))
-        Q = _select_directions(project_complement_right!(Y, AR_iso), alg, :right)
-        return Q
-    finally
-        _free_temps_gpu!(
-            (AR_iso, L_iso, Y, Y0, Y_raw, Ω, combiner_t, combiner, ARtt),
-            (Q, AC, AR)
-        )
+        _track!(ts, L_iso); _track!(ts, AR_iso)
+        return _keep!(ts, _select_directions(project_complement_right!(Y, AR_iso), alg, :right))
     end
 end
 
@@ -251,14 +226,11 @@ function changebonds(
     _validate_envs_policy(envs_policy)
     tmp_envs = environments(ψ, H, ψ; storage = MemoryStorage(), alg.backend)
     inner_policy = envs_policy === :build ? :reuse_inplace : envs_policy
-    return try
+    return _with_owned_envs(tmp_envs) do e
         _svd3s_expand!(
-            copy(ψ), H, alg, tmp_envs;
+            copy(ψ), H, alg, e;
             envs_policy = inner_policy, invalidate_on_none = true
         )
-    catch
-        _release_changebonds_envs!(tmp_envs)
-        rethrow()
     end
 end
 
@@ -277,14 +249,11 @@ function changebonds(
     # caller's environment tensors. Prefer `changebonds!` on GPU to avoid this copy.
     work_envs = _clone_envs_for_sweep(envs)
     inner_policy = envs_policy === :none ? :none : :reuse_inplace
-    return try
+    return _with_owned_envs(work_envs) do e
         _svd3s_expand!(
-            copy(ψ), H, alg, work_envs;
+            copy(ψ), H, alg, e;
             envs_policy = inner_policy, invalidate_on_none = true
         )
-    catch
-        _release_changebonds_envs!(work_envs)
-        rethrow()
     end
 end
 
@@ -294,11 +263,8 @@ function changebonds!(
     )
     _validate_envs_policy(envs_policy)
     tmp_envs = environments(ψ, H, ψ; storage = MemoryStorage(), alg.backend)
-    return try
-        _svd3s_expand!(ψ, H, alg, tmp_envs; envs_policy, invalidate_on_none = true)
-    catch
-        _release_changebonds_envs!(tmp_envs)
-        rethrow()
+    return _with_owned_envs(tmp_envs) do e
+        _svd3s_expand!(ψ, H, alg, e; envs_policy, invalidate_on_none = true)
     end
 end
 
@@ -309,11 +275,8 @@ function changebonds!(
     _validate_envs_policy(envs_policy)
     if envs_policy === :build
         work_envs = _clone_envs_for_sweep(envs)
-        return try
-            _svd3s_expand!(ψ, H, alg, work_envs; envs_policy = :reuse_inplace, invalidate_on_none = true)
-        catch
-            _release_changebonds_envs!(work_envs)
-            rethrow()
+        return _with_owned_envs(work_envs) do e
+            _svd3s_expand!(ψ, H, alg, e; envs_policy = :reuse_inplace, invalidate_on_none = true)
         end
     end
     return _svd3s_expand!(ψ, H, alg, envs; envs_policy, invalidate_on_none = true)

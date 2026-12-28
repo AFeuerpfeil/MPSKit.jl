@@ -422,29 +422,104 @@ function _emit_memlog_event(
     return nothing
 end
 
-function _with_memlog_active(
-        f::F, phase::Symbol, iter::Int, v_bytes::Int64, is_dev::Bool, site::Int,
-    ) where {F}
+struct _PhaseState
+    phase::Symbol
+    iter::Int
+    site::Int
+    v_bytes::Int64
+    is_dev::Bool
+    gpu_on::Bool
+    prev_had_depth::Bool
+    prev_depth::Int
+    has_stage::Bool
+    h2d_bytes::Int64
+    h2d_ns::Int64
+    h2d_direct_bytes::Int64
+    d2h_bytes::Int64
+    d2h_ns::Int64
+    d2h_direct_bytes::Int64
+end
+
+@inline function _phase_restore_depth(st::_PhaseState)::Nothing
     tls = current_task().storage
-    depth = tls === nothing ? 0 : get(tls, :mpskit_memlog_depth, 0)::Int
+    if tls !== nothing
+        if st.prev_had_depth
+            tls[:mpskit_memlog_depth] = st.prev_depth
+        else
+            delete!(tls, :mpskit_memlog_depth)
+        end
+    end
+    return nothing
+end
+
+@inline function _phase_stage_start(st::_PhaseState)
+    st.has_stage || return nothing
+    return (;
+        h2d_bytes = st.h2d_bytes, h2d_ns = st.h2d_ns, h2d_direct_bytes = st.h2d_direct_bytes,
+        d2h_bytes = st.d2h_bytes, d2h_ns = st.d2h_ns, d2h_direct_bytes = st.d2h_direct_bytes,
+    )
+end
+
+@noinline function _phase_enter(
+        phase::Symbol, iter::Int, site::Int, is_dev::Bool, v_bytes::Int64,
+    )::_PhaseState
+    tls = current_task().storage
+    prev_had = tls !== nothing && haskey(tls, :mpskit_memlog_depth)
+    prev_depth = prev_had ? (tls[:mpskit_memlog_depth]::Int) : 0
     gpu_on = is_dev && _gpu_memlog_available()
     stage_start = gpu_on ? _gpu_memlog_stage_stats() : nothing
     if gpu_on
         _gpu_memlog_reset_hwm!()
-        depth == 0 && _gpu_memlog_clear_oom_snapshot!()
+        prev_depth == 0 && _gpu_memlog_clear_oom_snapshot!()
     end
-    res = task_local_storage(:mpskit_memlog_depth, depth + 1) do
-        try
-            f()
-        catch err
-            if _is_oom_error(err)
-                _emit_memlog_event(:oom, phase, iter, site, v_bytes, is_dev, err, catch_backtrace(), stage_start)
-            end
-            rethrow()
-        end
+    task_local_storage(:mpskit_memlog_depth, prev_depth + 1)
+    if stage_start === nothing
+        return _PhaseState(
+            phase, iter, site, v_bytes, is_dev, gpu_on, prev_had, prev_depth,
+            false, Int64(0), Int64(0), Int64(0), Int64(0), Int64(0), Int64(0),
+        )
     end
-    gpu_on && depth == 0 && _gpu_memlog_clear_oom_snapshot!()
-    _emit_memlog_event(:phase_end, phase, iter, site, v_bytes, is_dev, nothing, nothing, stage_start)
+    return _PhaseState(
+        phase, iter, site, v_bytes, is_dev, gpu_on, prev_had, prev_depth,
+        true,
+        Int64(stage_start.h2d_bytes), Int64(stage_start.h2d_ns), Int64(stage_start.h2d_direct_bytes),
+        Int64(stage_start.d2h_bytes), Int64(stage_start.d2h_ns), Int64(stage_start.d2h_direct_bytes),
+    )
+end
+
+@noinline function _phase_catch(st::_PhaseState, err, bt)::Nothing
+    _phase_restore_depth(st)
+    if _is_oom_error(err)
+        _emit_memlog_event(
+            :oom, st.phase, st.iter, st.site, st.v_bytes, st.is_dev,
+            err, bt, _phase_stage_start(st),
+        )
+    end
+    return nothing
+end
+
+@noinline function _phase_exit(st::_PhaseState)::Nothing
+    _phase_restore_depth(st)
+    st.gpu_on && st.prev_depth == 0 && _gpu_memlog_clear_oom_snapshot!()
+    _emit_memlog_event(
+        :phase_end, st.phase, st.iter, st.site, st.v_bytes, st.is_dev,
+        nothing, nothing, _phase_stage_start(st),
+    )
+    return nothing
+end
+
+function _with_memlog_active(
+        f::F, phase::Symbol, iter::Int, v_bytes::Int64, is_dev::Bool, site::Int,
+    ) where {F}
+    st = _phase_enter(phase, iter, site, is_dev, v_bytes)
+    local res
+    try
+        res = f()
+    catch err
+        _phase_catch(st, err, catch_backtrace())
+        rethrow()
+    end
+    _phase_exit(st)
     return res
 end
 
@@ -463,6 +538,96 @@ RSS / live heap at phase end (and appends JSON lines if `MPSKIT_MEMLOG=<path>`),
     ) where {F}
     Defaults.memlog_enabled() || return f()
     return _with_memlog_active(f, phase, iter, v_bytes, is_dev, site)
+end
+
+"""
+    with_phase(f, phase::Symbol; iter = -1, site = -1, state = nothing, envs = nothing, is_dev = nothing, v_bytes = nothing)
+
+Observer hook wrapping a solver/algorithm phase `phase`. Zero-cost pass-through to `f()` when
+`Defaults.memlog_enabled()` is `false` (neither `is_dev` nor `v_bytes` is evaluated).
+"""
+@inline function with_phase(
+        f::F, phase::Symbol;
+        iter::Int = -1, site::Int = -1, state = nothing, envs = nothing,
+        is_dev::Union{Nothing, Bool} = nothing, v_bytes::Union{Nothing, Integer} = nothing,
+    ) where {F}
+    Defaults.memlog_enabled() || return f()
+    dev = is_dev === nothing ? (state === nothing ? false : MPSKit._is_device_storage(MPSKit.TensorKit.storagetype(state))) : is_dev
+    vb = v_bytes === nothing ? (state === nothing ? Int64(0) : _memlog_v_bytes(envs, state)) : Int64(v_bytes)
+    return _with_memlog_active(f, phase, iter, vb, dev, site)
+end
+
+"""
+    @phase phase [iter=...] [site=...] [state=...] [envs=...] [is_dev=...] [v_bytes=...] expr
+
+Zero-closure observer hook for solver phases. When `Defaults.memlog_enabled()` is `false`,
+executes `expr` inline with zero allocations, no `try/catch`, no closure capture, and without
+evaluating metadata arguments (`state`, `envs`, `is_dev`, `v_bytes`).
+"""
+macro phase(phase, args...)
+    isempty(args) && throw(ArgumentError("@phase expects a phase symbol and a body expression"))
+    body = args[end]
+    iter_expr = :(-1)
+    site_expr = :(-1)
+    state_expr = nothing
+    envs_expr = nothing
+    is_dev_expr = nothing
+    v_bytes_expr = nothing
+    for ex in args[1:(end - 1)]
+        (ex isa Expr && ex.head === :(=) && length(ex.args) == 2 && ex.args[1] isa Symbol) ||
+            throw(ArgumentError("@phase keyword arguments must have `key = val` form, got $(repr(ex))"))
+        k = ex.args[1]::Symbol
+        v = ex.args[2]
+        if k === :iter
+            iter_expr = v
+        elseif k === :site
+            site_expr = v
+        elseif k === :state
+            state_expr = v
+        elseif k === :envs
+            envs_expr = v
+        elseif k === :is_dev
+            is_dev_expr = v
+        elseif k === :v_bytes
+            v_bytes_expr = v
+        else
+            throw(ArgumentError("unknown @phase keyword $(repr(k))"))
+        end
+    end
+    dev_calc = if is_dev_expr !== nothing
+        :(Bool($(esc(is_dev_expr))))
+    elseif state_expr !== nothing
+        :($(GlobalRef(MPSKit, :_is_device_storage))($(GlobalRef(MPSKit.TensorKit, :storagetype))($(esc(state_expr)))))
+    else
+        false
+    end
+    vb_calc = if v_bytes_expr !== nothing
+        :(Int64($(esc(v_bytes_expr))))
+    elseif state_expr !== nothing
+        :($(GlobalRef(@__MODULE__, :_memlog_v_bytes))($(envs_expr === nothing ? :nothing : esc(envs_expr)), $(esc(state_expr))))
+    else
+        :(Int64(0))
+    end
+    @gensym st res err
+    return quote
+        if !$(GlobalRef(Defaults, :memlog_enabled))()
+            $(esc(body))
+        else
+            $st = $(GlobalRef(@__MODULE__, :_phase_enter))(
+                $(esc(phase)), Int($(esc(iter_expr))), Int($(esc(site_expr))),
+                $dev_calc, $vb_calc,
+            )
+            local $res
+            try
+                $res = $(esc(body))
+            catch $err
+                $(GlobalRef(@__MODULE__, :_phase_catch))($st, $err, catch_backtrace())
+                rethrow()
+            end
+            $(GlobalRef(@__MODULE__, :_phase_exit))($st)
+            $res
+        end
+    end
 end
 
 @noinline function _emit_tier_decision(category::Symbol, key, msg::AbstractString, fields::NamedTuple)

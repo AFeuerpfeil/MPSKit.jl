@@ -147,3 +147,140 @@ function _free_gpu_if_unaliased!(x, protected...)
     end
     return _free_non_aliasing_gpu_tensor!(x, protected...)
 end
+
+# Allocator-aware temporary release helper: when `allocator` is `DefaultAllocator`, frees
+# device-backed tensors via `_free_temp_gpu_tensor!` (no-op on CPU); otherwise delegates to
+# `TensorOperations.tensorfree!(t, allocator)`.
+@inline function _free_temp_or_alloc!(t, allocator)
+    isnothing(t) && return nothing
+    if allocator isa DefaultAllocator
+        _has_device_storage(t) && _free_temp_gpu_tensor!(t)
+    else
+        TensorOperations.tensorfree!(t, allocator)
+    end
+    return nothing
+end
+
+function _free_temp_tensors!(temps::Tuple, protected::Tuple, allocator)
+    is_manual = allocator isa ManualAllocator
+    (_has_device_storage(temps) || is_manual) || return nothing
+    seen = IdDict{Any, Nothing}()
+    for t in temps
+        isnothing(t) && continue
+        any(p -> _may_alias_conservative(p, t), protected) && continue
+        if is_manual && !_has_device_storage(t)
+            _free_non_aliasing_tensor_dedup!(t, allocator, protected, seen)
+        else
+            _free_non_aliasing_gpu_tensor_dedup!(t, protected, seen)
+        end
+    end
+    return nothing
+end
+
+"""
+    with_temp_tensors(f, temps; protect = (), allocator = DefaultAllocator())
+
+Run `f()` and eagerly release temporary device-backed (or `ManualAllocator`-backed) tensors
+in `temps` on return or exception, skipping any tensor that may alias `protect` or the
+return value of `f()`. On CPU with `DefaultAllocator`/`BufferAllocator`, compiles away with
+zero `try/finally` overhead.
+"""
+@inline function with_temp_tensors(
+        f::F, temps::Tuple;
+        protect::Tuple = (), allocator = DefaultAllocator(),
+    ) where {F}
+    if !(_has_device_storage(temps) || allocator isa ManualAllocator)
+        return f()
+    end
+    local res = nothing
+    try
+        res = f()
+        return res
+    finally
+        _free_temp_tensors!(temps, (protect..., res), allocator)
+    end
+end
+@inline with_temp_tensors(f::F, t; protect::Tuple = (), allocator = DefaultAllocator()) where {F} =
+    with_temp_tensors(f, (t,); protect, allocator)
+
+"""
+    with_tensoralloc(f, TT, V, init, allocator)
+
+Allocate a temporary tensor of type `TT` and space `V` via `TensorOperations.tensoralloc`,
+pass it to `f(t)`, and release it via `TensorOperations.tensorfree!(t, allocator)` in
+`finally`.
+"""
+@inline function with_tensoralloc(f::F, ::Type{TT}, V, init, allocator) where {F, TT}
+    t = TensorOperations.tensoralloc(TT, V, init, allocator)
+    try
+        return f(t)
+    finally
+        TensorOperations.tensorfree!(t, allocator)
+    end
+end
+
+# Dynamic temporary tensor scope for multi-step algorithms (`changebonds`, etc.).
+# On CPU with non-manual allocators (`is_dev == false`), `with_temp_scope` passes `nothing`
+# so `_track!`, `_keep!`, and `_free_now!` compile away with zero allocations and zero
+# `try/finally` blocks.
+struct _TempScope{A}
+    allocator::A
+    temps::Vector{Any}
+    protected::Vector{Any}
+    freed::IdDict{Any, Nothing}
+end
+_TempScope(allocator) = _TempScope(allocator, Any[], Any[], IdDict{Any, Nothing}())
+
+@inline _track!(::Nothing, x) = x
+@inline _track!(s::_TempScope, x) = (isnothing(x) || push!(s.temps, x); x)
+
+@inline _keep!(::Nothing, x) = x
+@inline _keep!(s::_TempScope, x) = (isnothing(x) || push!(s.protected, x); x)
+
+@inline _free_now!(::Nothing, x) = nothing
+function _free_now!(s::_TempScope, x)
+    isnothing(x) && return nothing
+    haskey(s.freed, x) && return nothing
+    _may_alias_conservative(s.protected, x) && return nothing
+    prot = (s.protected,)
+    if s.allocator isa ManualAllocator && !_has_device_storage(x)
+        _free_non_aliasing_tensor_dedup!(x, s.allocator, prot, s.freed)
+    else
+        _free_non_aliasing_gpu_tensor_dedup!(x, prot, s.freed)
+    end
+    s.freed[x] = nothing
+    return nothing
+end
+
+function _release_temp_scope!(s::_TempScope)
+    isempty(s.temps) && return nothing
+    is_manual = s.allocator isa ManualAllocator
+    prot = (s.protected,)
+    for i in length(s.temps):-1:1
+        t = s.temps[i]
+        isnothing(t) && continue
+        haskey(s.freed, t) && continue
+        _may_alias_conservative(s.protected, t) && continue
+        if is_manual && !_has_device_storage(t)
+            _free_non_aliasing_tensor_dedup!(t, s.allocator, prot, s.freed)
+        else
+            _free_non_aliasing_gpu_tensor_dedup!(t, prot, s.freed)
+        end
+        s.freed[t] = nothing
+    end
+    return nothing
+end
+
+@inline function with_temp_scope(
+        f::F, is_dev::Bool; allocator = DefaultAllocator(),
+    ) where {F}
+    if !(is_dev || allocator isa ManualAllocator)
+        return f(nothing)
+    end
+    scope = _TempScope(allocator)
+    try
+        return f(scope)
+    finally
+        _release_temp_scope!(scope)
+    end
+end

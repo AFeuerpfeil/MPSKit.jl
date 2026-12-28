@@ -324,3 +324,43 @@ end
     cs = MPSKit._memlog_innermost_callsite(bt)
     @test cs isa String
 end
+
+@testset "C6 with_phase / @phase zero-cost fast path & logging" begin
+    old_val = Defaults.memlog[]
+    try
+        Defaults.set_memlog!(false)
+        withenv_config("MPSKIT_MEMLOG" => nothing) do
+            # Zero-alloc when disabled and metadata expressions are not evaluated
+            side_effect = Ref(0)
+            f_macro(x) = MPSKit.@phase :c6_test iter=1 site=2 v_bytes=(side_effect[] += 1; 0) (x + 1)
+            f_func(x) = MPSKit.with_phase(() -> x + 1, :c6_test; iter = 1, site = 2)
+            @test f_macro(41) == 42
+            @test side_effect[] == 0
+            @test (@allocated f_macro(41)) == 0
+            @test f_func(41) == 42
+            @test (@allocated f_func(41)) == 0
+        end
+
+        tmp = tempname() * ".jsonl"
+        try
+            withenv_config("MPSKIT_MEMLOG" => tmp) do
+                r1 = MPSKit.@phase :c6_macro_phase iter=4 site=3 (10 + 5)
+                @test r1 == 15
+                r2 = MPSKit.with_phase(() -> 20 + 7, :c6_func_phase; iter = 5, site = 1)
+                @test r2 == 27
+            end
+            lines = _parse_mini_jsonl(tmp)
+            @test length(lines) == 2
+            @test occursin("\"phase\":\"c6_macro_phase\"", lines[1])
+            @test occursin("\"iter\":4", lines[1])
+            @test occursin("\"site\":3", lines[1])
+            @test occursin("\"phase\":\"c6_func_phase\"", lines[2])
+            @test occursin("\"iter\":5", lines[2])
+            @test occursin("\"site\":1", lines[2])
+        finally
+            isfile(tmp) && rm(tmp; force = true)
+        end
+    finally
+        Defaults.set_memlog!(old_val)
+    end
+end
