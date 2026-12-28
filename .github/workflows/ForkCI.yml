@@ -1,0 +1,67 @@
+name: Fork CI
+
+on:
+  push:
+    branches:
+      - 'main'
+    paths-ignore:
+      - 'docs/**'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pins-and-syntax:
+    name: "Pins & Syntax Compat"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: julia-actions/setup-julia@v2
+        with:
+          version: '1.12'
+          arch: x64
+      - name: Check fork [sources] pins match pins.toml
+        run: julia --startup-file=no scripts/sync_pins.jl --check
+      - name: Check Julia 1.12+ underscore-argument syntax compatibility
+        run: julia --startup-file=no test/internals/syntax_compat.jl
+
+  cpu-tests:
+    name: "CPU Tests (Julia ${{ matrix.version }}, fast)"
+    needs: pins-and-syntax
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ['1.10', '1.12', '1.13']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: julia-actions/setup-julia@v2
+        with:
+          version: ${{ matrix.version }}
+          arch: x64
+      - uses: julia-actions/cache@v2
+      - name: Run CPU test suite (fast mode)
+        env:
+          JULIA_NUM_THREADS: 2
+        run: |
+          julia --project=test -e '
+            using Pkg
+            Pkg.develop(PackageSpec(path = pwd()))
+            Pkg.instantiate()
+          '
+          julia --project=test test/runtests.jl --fast
+
+  # GPU tests require NVIDIA CUDA hardware and are NOT run on GitHub-hosted runners.
+  # Run manually on swift-dws / gpu-cloudtop via the fleet harness:
+  #
+  #   ~/bin/mk-fleet-test --root ~/wt/MPSKit.jl --gpu-only --target swift-dws --wait
+  #
+  # Or for specific GPU test files:
+  #
+  #   ~/bin/mk-fleet-test --root ~/wt/MPSKit.jl --target swift-dws --wait \
+  #     gpu/cuda/host_env_storage_core.jl gpu/cuda/host_env_storage_algorithms.jl \
+  #     gpu/cuda/host_env_storage_vram_infinite.jl gpu/cuda/host_env_storage_concurrency.jl \
+  #     gpu/cuda/host_env_storage_reclaim_prefetch.jl

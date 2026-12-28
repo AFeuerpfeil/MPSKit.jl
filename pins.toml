@@ -1,0 +1,14 @@
+# Single source of truth for fork [sources] pins across MPSKit and companion repos.
+# Managed by `scripts/sync_pins.jl --check|--apply|--strip`.
+
+[pins.BlockTensorKit]
+url = "https://github.com/AFeuerpfeil/BlockTensorKit.jl"
+rev = "a181db8920dea31c08a0f946b62f338c426b8e65"
+
+[pins.KrylovKit]
+url = "https://github.com/AFeuerpfeil/KrylovKit.jl"
+rev = "01baa5f49c84407651c68fa0a289d033d2f09565"
+
+[pins.TensorKit]
+url = "https://github.com/AFeuerpfeil/TensorKit.jl"
+rev = "e0f0196e55e16b2e46e6fd341949e138d14368d9"
