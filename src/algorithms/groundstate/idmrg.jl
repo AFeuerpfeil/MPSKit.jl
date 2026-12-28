@@ -275,8 +275,15 @@ function _localupdate_sweep_idmrg!(
     # left to right sweep
     for pos in 1:length(ψ)
         @timeit timeroutput "AC_eigsolve" _with_memlog(:idmrg_ac; site = pos, is_dev, v_bytes = v_b) do
+            ac_in = ψ.AC[pos]
             h = AC_hamiltonian(pos, ψ, H, ψ, envs; prepare, backend, allocator)
-            _, ψ.AC[pos] = fixedpoint(h, ψ.AC[pos], :SR, alg_eigsolve, allocator)
+            local ac_res = nothing
+            try
+                _, ac_res = fixedpoint(h, ac_in, :SR, alg_eigsolve, allocator)
+                ψ.AC[pos] = ac_res
+            finally
+                _cleanup_prepared!(h, envs, ac_in, ac_res, is_dev)
+            end
         end
         @timeit timeroutput "ortho_step" begin
             alg_orth = _resolve_orth_alg(Defaults.alg_orth(), ψ.AC[pos])
@@ -295,10 +302,16 @@ function _localupdate_sweep_idmrg!(
     # right to left sweep
     for pos in length(ψ):-1:1
         E = @timeit timeroutput "AC_eigsolve" _with_memlog(:idmrg_ac; site = pos, is_dev, v_bytes = v_b) do
+            ac_in = ψ.AC[pos]
             h = AC_hamiltonian(pos, ψ, H, ψ, envs; prepare, backend, allocator)
-            E_res, ac_res = fixedpoint(h, ψ.AC[pos], :SR, alg_eigsolve, allocator)
-            ψ.AC[pos] = ac_res
-            return E_res
+            local ac_res = nothing
+            try
+                E_res, ac_res = fixedpoint(h, ac_in, :SR, alg_eigsolve, allocator)
+                ψ.AC[pos] = ac_res
+                return E_res
+            finally
+                _cleanup_prepared!(h, envs, ac_in, ac_res, is_dev)
+            end
         end
         @timeit timeroutput "ortho_step" begin
             AC_tail = _transpose_tail(ψ.AC[pos]; copy = (pos == 1))
@@ -327,8 +340,13 @@ function _localupdate_sweep_idmrg2!(
         ac2′ = @timeit timeroutput "AC2_eigsolve" _with_memlog(:idmrg2_ac2; site = pos, is_dev, v_bytes = v_b) do
             ac2 = AC2(ψ, pos; kind = :ACAR)
             h_ac2 = AC2_hamiltonian(pos, ψ, H, ψ, envs; prepare, backend, allocator)
-            _, res = fixedpoint(h_ac2, ac2, :SR, alg_eigsolve, allocator)
-            return res
+            local res = nothing
+            try
+                _, res = fixedpoint(h_ac2, ac2, :SR, alg_eigsolve, allocator)
+                return res
+            finally
+                _cleanup_prepared!(h_ac2, envs, ac2, res, is_dev)
+            end
         end
         @timeit timeroutput "svd_trunc" begin
             al, c, ar, ϵ_truncs[pos] = svd_trunc!(ac2′; trunc = alg_trunc, alg = _resolve_svd_alg(alg_svd, ac2′, alg_trunc))
@@ -351,8 +369,13 @@ function _localupdate_sweep_idmrg2!(
     ac2′ = @timeit timeroutput "AC2_eigsolve" _with_memlog(:idmrg2_ac2; site = 0, is_dev, v_bytes = v_b) do
         ac2 = AC2(ψ, 0; kind = :ALAC)
         h_ac2 = AC2_hamiltonian(0, ψ, H, ψ, envs; prepare, backend, allocator)
-        _, res = fixedpoint(h_ac2, ac2, :SR, alg_eigsolve, allocator)
-        return res
+        local res = nothing
+        try
+            _, res = fixedpoint(h_ac2, ac2, :SR, alg_eigsolve, allocator)
+            return res
+        finally
+            _cleanup_prepared!(h_ac2, envs, ac2, res, is_dev)
+        end
     end
     @timeit timeroutput "svd_trunc" begin
         al, c, ar, ϵ_truncs[end] = svd_trunc!(ac2′; trunc = alg_trunc, alg = _resolve_svd_alg(alg_svd, ac2′, alg_trunc))
@@ -380,8 +403,13 @@ function _localupdate_sweep_idmrg2!(
         ac2′ = @timeit timeroutput "AC2_eigsolve" _with_memlog(:idmrg2_ac2; site = pos, is_dev, v_bytes = v_b) do
             ac2 = AC2(ψ, pos; kind = :ALAC)
             h_ac2 = AC2_hamiltonian(pos, ψ, H, ψ, envs; prepare, backend, allocator)
-            _, res = fixedpoint(h_ac2, ac2, :SR, alg_eigsolve, allocator)
-            return res
+            local res = nothing
+            try
+                _, res = fixedpoint(h_ac2, ac2, :SR, alg_eigsolve, allocator)
+                return res
+            finally
+                _cleanup_prepared!(h_ac2, envs, ac2, res, is_dev)
+            end
         end
         @timeit timeroutput "svd_trunc" begin
             al, c, ar, ϵ_truncs[pos] = svd_trunc!(ac2′; trunc = alg_trunc, alg = _resolve_svd_alg(alg_svd, ac2′, alg_trunc))
@@ -405,8 +433,13 @@ function _localupdate_sweep_idmrg2!(
     E, ac2′ = @timeit timeroutput "AC2_eigsolve" _with_memlog(:idmrg2_ac2; site = 0, is_dev, v_bytes = v_b) do
         ac2 = AC2(ψ, 0; kind = :ACAR)
         h_ac2 = AC2_hamiltonian(0, ψ, H, ψ, envs; prepare, backend, allocator)
-        E_res, res = fixedpoint(h_ac2, ac2, :SR, alg_eigsolve, allocator)
-        return E_res, res
+        local res = nothing
+        try
+            E_res, res = fixedpoint(h_ac2, ac2, :SR, alg_eigsolve, allocator)
+            return E_res, res
+        finally
+            _cleanup_prepared!(h_ac2, envs, ac2, res, is_dev)
+        end
     end
     @timeit timeroutput "svd_trunc" begin
         al, c, ar, ϵ_truncs[end] = svd_trunc!(ac2′; trunc = alg_trunc, alg = _resolve_svd_alg(alg_svd, ac2′, alg_trunc))

@@ -250,3 +250,21 @@ The backend and allocator to use are taken from `O` itself, which is where the r
 operator's own contractions will read them from as well.
 """
 prepare_operator!!(O) = O
+
+# Release exclusively owned device buffers inside a one-shot prepared derivative operator
+# after a local solve (`DMRG`, `DMRG2`, `IDMRG`, `IDMRG2`, `TDVP`, `TDVP2`, `VUMPS`).
+# No-op on CPU, when `envs` caches `PreparedHalves` (shared across sweeps), or for
+# unrecognized environment types. Only enables `free_lr` on `MemoryStorage` where
+# `envs.GLs`/`envs.GRs` are directly visible to `_may_alias_conservative`.
+@inline function _cleanup_prepared!(H, envs, x₀, x, is_dev::Bool)
+    is_dev || return nothing
+    has_halves(envs) && return nothing
+    envs isa Union{FiniteEnvironments, InfiniteEnvironments} || return nothing
+    try
+        free_lr = envs.storage isa MemoryStorage
+        _free_prepared!(H, free_lr, envs.GLs, envs.GRs, x₀, x)
+    catch err
+        @warn "Failed to eagerly free prepared derivative operator" exception = (err, catch_backtrace()) _group = :mpskit_warning
+    end
+    return nothing
+end

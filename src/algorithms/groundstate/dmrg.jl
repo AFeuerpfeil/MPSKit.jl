@@ -169,7 +169,14 @@ function local_update!(
     ac_old = ψ.AC[site]
     λ, AC′, info = @timeit timeroutput "AC_eigsolve" _with_memlog(:dmrg_ac; iter, site, is_dev, v_bytes = v_b) do
         H_effective = AC_hamiltonian(site, ψ, O, ψ, envs; alg.prepare, alg.backend, allocator)
-        fixedpoint(H_effective, ac_old, :SR, alg_eigsolve, allocator)
+        local ac_res = nothing
+        try
+            res = fixedpoint(H_effective, ac_old, :SR, alg_eigsolve, allocator)
+            ac_res = res[2]
+            return res
+        finally
+            _cleanup_prepared!(H_effective, envs, ac_old, ac_res, is_dev)
+        end
     end
 
     alg_gauge = _update_alg_gauge(alg.alg_gauge, iter, ϵ_global)
@@ -310,32 +317,40 @@ function local_update!(
         ϵ_global, ϵ_trunc, decay_rate,
         iter, timeroutput, allocator
     )
+    is_dev = _is_device_storage(TensorKit.storagetype(ψ))
     Heff = @timeit timeroutput "AC2_hamiltonian" AC2_hamiltonian(
         pos, ψ, O, ψ, envs; alg.prepare, alg.backend, allocator
     )
 
     kind = direction === Val(:right) ? :ACAR : :ALAC
-    ac2 = AC2(ψ, pos; kind)
-    Heff_cached = _with_cached_cutensor(Heff, ac2)
-    ϵ_local = with_scratch(allocator) do
-        AC2′ = allocator isa BufferAllocator ?
-            apply_into_scratch(Heff_cached, ac2, allocator) : Heff_cached * ac2
-        return _galerkin_complement_norm(AC2′, ψ.AL[pos]; alg.backend, allocator)
-    end
+    ac2 = nothing
+    newA2center = nothing
+    local info, ϵ_local, alg_eigsolve
+    try
+        ac2 = AC2(ψ, pos; kind)
+        Heff_cached = _with_cached_cutensor(Heff, ac2)
+        ϵ_local = with_scratch(allocator) do
+            AC2′ = allocator isa BufferAllocator ?
+                apply_into_scratch(Heff_cached, ac2, allocator) : Heff_cached * ac2
+            return _galerkin_complement_norm(AC2′, ψ.AL[pos]; alg.backend, allocator)
+        end
 
-    # 1. local two-site update
-    tol_floor = real(scalartype(ψ)) === Float64 ? Float64(10 * eps(Float64)) : Float64(100 * eps(real(scalartype(ψ))))
-    alg_eigsolve = adapt_solver(
-        alg.alg_eigsolve; decay_rate, g_local = ϵ_local, g_global = ϵ_global,
-        eps_trunc = ϵ_trunc, tol_floor
-    )
-    newA2center, info = @timeit timeroutput "AC2_eigsolve" _with_memlog(
-        :dmrg2_ac2; iter, site = pos,
-        is_dev = _is_device_storage(TensorKit.storagetype(ψ)),
-        v_bytes = Defaults.memlog_enabled() ? _memlog_v_bytes(envs, ψ) : Int64(0),
-    ) do
-        _, newA2center, info = fixedpoint(Heff, ac2, :SR, alg_eigsolve, allocator)
-        (newA2center, info)
+        # 1. local two-site update
+        tol_floor = real(scalartype(ψ)) === Float64 ? Float64(10 * eps(Float64)) : Float64(100 * eps(real(scalartype(ψ))))
+        alg_eigsolve = adapt_solver(
+            alg.alg_eigsolve; decay_rate, g_local = ϵ_local, g_global = ϵ_global,
+            eps_trunc = ϵ_trunc, tol_floor
+        )
+        newA2center, info = @timeit timeroutput "AC2_eigsolve" _with_memlog(
+            :dmrg2_ac2; iter, site = pos,
+            is_dev,
+            v_bytes = Defaults.memlog_enabled() ? _memlog_v_bytes(envs, ψ) : Int64(0),
+        ) do
+            _, ac2_sol, sol_info = fixedpoint(Heff, ac2, :SR, alg_eigsolve, allocator)
+            (ac2_sol, sol_info)
+        end
+    finally
+        _cleanup_prepared!(Heff, envs, ac2, newA2center, is_dev)
     end
 
     alg_gauge = _update_alg_gauge(alg.alg_gauge, iter, ϵ_global)
