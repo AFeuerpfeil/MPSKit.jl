@@ -378,8 +378,9 @@ function rightenv(
 
     if !isnothing(a)
         owns_alloc = isnothing(allocator)
-        release_scratch = owns_alloc && needs_eager_release(ca.storage, state)
-        allocator_eff = owns_alloc ? half_allocators!(ca.scratch, state)[2] : allocator
+        release_scratch = owns_alloc &&
+            (needs_eager_release(ca.storage, state) || Defaults.cpu_buffer_trim_mode() === :auto)
+        allocator_eff = owns_alloc ? half_allocators!(ca.scratch, state, ca.storage)[2] : allocator
         try
             #we need to recalculate
             for j in a:-1:(ind + 1)
@@ -424,8 +425,9 @@ function leftenv(
 
     if !isnothing(a)
         owns_alloc = isnothing(allocator)
-        release_scratch = owns_alloc && needs_eager_release(ca.storage, state)
-        allocator_eff = owns_alloc ? half_allocators!(ca.scratch, state)[1] : allocator
+        release_scratch = owns_alloc &&
+            (needs_eager_release(ca.storage, state) || Defaults.cpu_buffer_trim_mode() === :auto)
+        allocator_eff = owns_alloc ? half_allocators!(ca.scratch, state, ca.storage)[1] : allocator
         try
             #we need to recalculate
             for j in a:(ind - 1)

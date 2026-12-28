@@ -39,6 +39,9 @@ const _E1_TRIM_HOST_ENV_CACHE = Ref{Bool}(true)
 @inline _is_disk_backed(s::HostEnvStorage)::Bool = _is_disk_backed(s.backing)
 @inline _is_host_mem_copy(::EnvironmentStorage)::Bool = false
 @inline _is_host_mem_copy(::DiskStorage)::Bool = true
+@inline _allows_scratch_retention(::EnvironmentStorage)::Bool = true
+@inline _allows_scratch_retention(::DiskStorage)::Bool = false
+@inline _allows_scratch_retention(::HostEnvStorage)::Bool = false
 
 """
     needs_eager_release(storage::EnvironmentStorage, below, above) -> Bool
@@ -303,7 +306,7 @@ function release_storage!(storage::EnvironmentStorage, scratch::EnvironmentScrat
     _free_env_slot_data!(containers...)
     _reset_disk_storage!(storage)
     if !isnothing(scratch.halves)
-        foreach(_release_allocator!, scratch.halves)
+        foreach(_release_allocator_force!, scratch.halves)
         scratch.halves = nothing
     end
     _maybe_host_gc_trim!()

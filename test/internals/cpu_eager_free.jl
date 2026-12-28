@@ -146,6 +146,212 @@ end
     end
 end
 
+@testset "Process-wide retained CPU scratch budget, Disk/HostEnv zero retention & reload reset" begin
+    old_trim = Defaults.cpu_buffer_trim[]
+    try
+        Defaults.set_cpu_buffer_trim!(:auto)
+        gib = Int64(1024)^3
+        mib = Int64(1024)^2
+
+        # Global budget formula: min(env_or_default, limit ÷ 20), default 1 GiB
+        _withenv_config("MPSKIT_CPU_BUFFER_TRIM_GLOBAL_BYTES" => nothing) do
+            @test MPSKit._cpu_buffer_global_trim_budget_bytes(4 * gib) == (4 * gib) ÷ 20
+            @test MPSKit._cpu_buffer_global_trim_budget_bytes(64 * gib) == gib
+        end
+        _withenv_config("MPSKIT_CPU_BUFFER_TRIM_GLOBAL_BYTES" => string(10 * gib)) do
+            @test MPSKit._cpu_buffer_global_trim_budget_bytes(4 * gib) == (4 * gib) ÷ 20
+        end
+        _withenv_config("MPSKIT_CPU_BUFFER_TRIM_GLOBAL_BYTES" => "bogus") do
+            @test_throws ArgumentError MPSKit._cpu_buffer_global_trim_budget_bytes(64 * gib)
+        end
+        @test Defaults.with_config(; cpu_buffer_trim_global_bytes = Int64(16 * mib)) do
+            MPSKit._cpu_buffer_global_trim_budget_bytes(64 * gib)
+        end == Int64(16 * mib)
+
+        # #8: _HOST_TRIM_MEM_LIMIT_CACHE resets on reload_config!() and _reset_host_trim_caches!()
+        total = Int64(Sys.total_memory())
+        if total >= gib
+            _withenv_config(
+                "SLURM_MEM_PER_NODE" => "1024",
+                "SLURM_MEM_PER_CPU" => nothing,
+                "SLURM_CPUS_ON_NODE" => nothing,
+            ) do
+                lim1 = MPSKit._cached_host_memory_limit_bytes()
+                @test lim1 <= gib
+                withenv("SLURM_MEM_PER_NODE" => "512") do
+                    # Cached before reload_config!()
+                    @test MPSKit._cached_host_memory_limit_bytes() == lim1
+                    MPSKit.reload_config!()
+                    @test MPSKit._cached_host_memory_limit_bytes() <= 512 * mib
+                end
+            end
+            MPSKit._reset_host_trim_caches!()
+            @test MPSKit._HOST_TRIM_MEM_LIMIT_CACHE[] == Int64(0)
+            @test MPSKit._cached_host_memory_limit_bytes() > 0
+        end
+
+        # #5: N=40 large BufferAllocators stay strictly within process-wide retained-bytes budget
+        GC.gc(true)
+        _withenv_config(
+            "MPSKIT_CPU_BUFFER_TRIM_BYTES" => string(64 * mib),
+        ) do
+            base_retained = MPSKit._retained_host_buffer_bytes()
+            alloc_budget = Int64(8 * mib)
+            eff_alloc_budget = alloc_budget + base_retained
+            _withenv_config("MPSKIT_CPU_BUFFER_TRIM_GLOBAL_BYTES" => string(eff_alloc_budget)) do
+                allocs = [BufferAllocator(; sizehint = Int(mib)) for _ in 1:40]
+                try
+                    for a in allocs
+                        resize!(a, Int(mib))
+                        a.max_offset = Int(mib)
+                        _release_allocator!(a)
+                    end
+                    total_bytes = sum(a -> Int64(length(a)), allocs)
+                    retained_cnt = count(a -> length(a) >= Int(mib), allocs)
+                    trimmed_cnt = count(a -> length(a) == 0, allocs)
+                    @test total_bytes <= alloc_budget
+                    @test MPSKit._retained_host_buffer_bytes() <= eff_alloc_budget
+                    @test retained_cnt == 8
+                    @test trimmed_cnt == 32
+                finally
+                    foreach(a -> _release_allocator!(a; force = true), allocs)
+                end
+                @test MPSKit._retained_host_buffer_bytes() <= base_retained
+            end
+        end
+
+        # #5: N=40 MemoryStorage envs stay within process-wide retained-bytes budget
+        GC.gc(true)
+        budget = Int64(64 * 1024) # 64 KiB tight global cap (< 40 * 2 * ~12 KiB)
+        L = 4
+        H_fin = transverse_field_ising(; g = 1.5, L)
+        ψ_fin = FiniteMPS(randn, ComplexF64, L, ℂ^2, ℂ^12)
+        _withenv_config(
+            "MPSKIT_CPU_BUFFER_TRIM_BYTES" => string(64 * mib),
+            "MPSKIT_CPU_BUFFER_TRIM_GLOBAL_BYTES" => string(budget),
+        ) do
+            base_retained = MPSKit._retained_host_buffer_bytes()
+            eff_budget = budget + base_retained
+            _withenv_config("MPSKIT_CPU_BUFFER_TRIM_GLOBAL_BYTES" => string(eff_budget)) do
+                envs_list = [
+                    environments(ψ_fin, H_fin, ψ_fin; storage = MemoryStorage()) for _ in 1:40
+                ]
+                try
+                    for e in envs_list
+                        # Force recalculation of both halves
+                        MPSKit.poison!(e, 2)
+                        MPSKit.leftenv(e, L, ψ_fin)
+                        MPSKit.rightenv(e, 1, ψ_fin)
+                    end
+                    total_shell_bytes = sum(envs_list) do e
+                        isnothing(e.scratch.halves) ? Int64(0) :
+                            sum(a -> a isa BufferAllocator ? Int64(length(a)) : Int64(0), e.scratch.halves)
+                    end
+                    @test total_shell_bytes <= eff_budget
+                    @test MPSKit._retained_host_buffer_bytes() <= eff_budget
+                    # Ensure at least some shells were retained and some were trimmed by the cap
+                    retained_count = count(envs_list) do e
+                        !isnothing(e.scratch.halves) &&
+                            any(a -> a isa BufferAllocator && length(a) > 0, e.scratch.halves)
+                    end
+                    trimmed_count = count(envs_list) do e
+                        !isnothing(e.scratch.halves) &&
+                            any(a -> a isa BufferAllocator && length(a) == 0, e.scratch.halves)
+                    end
+                    @test retained_count > 0
+                    @test trimmed_count > 0
+                finally
+                    foreach(MPSKit.release_environments!, envs_list)
+                end
+                @test MPSKit._retained_host_buffer_bytes() <= base_retained
+            end
+        end
+
+        # #5: DiskStorage and HostEnvStorage NEVER retain idle CPU scratch (always 0 bytes)
+        _withenv_config(
+            "MPSKIT_CPU_BUFFER_TRIM_BYTES" => string(64 * mib),
+            "MPSKIT_CPU_BUFFER_TRIM_GLOBAL_BYTES" => string(512 * mib),
+        ) do
+            if MPSKit.REFCOUNTED_MMAP
+                mktempdir() do dir
+                    ds = MPSKit.DiskStorage(; dir, threshold = 0, fallback = false)
+                    e_disk = environments(ψ_fin, H_fin, ψ_fin; storage = ds)
+                    MPSKit.leftenv(e_disk, L, ψ_fin)
+                    MPSKit.rightenv(e_disk, 1, ψ_fin)
+                    @test !isnothing(e_disk.scratch.halves)
+                    @test all(
+                        a -> !(a isa BufferAllocator) || (length(a) == 0 && a.max_offset == 0),
+                        e_disk.scratch.halves,
+                    )
+                    MPSKit.release_environments!(e_disk)
+                end
+            end
+            for disk_flag in (false, MPSKit.REFCOUNTED_MMAP)
+                mktempdir() do dir
+                    hs = MPSKit.HostEnvStorage(; disk = disk_flag, dir, threshold = 0, fallback = false)
+                    e_host = environments(ψ_fin, H_fin, ψ_fin; storage = hs)
+                    MPSKit.leftenv(e_host, L, ψ_fin)
+                    MPSKit.rightenv(e_host, 1, ψ_fin)
+                    @test !isnothing(e_host.scratch.halves)
+                    @test all(
+                        a -> !(a isa BufferAllocator) || (length(a) == 0 && a.max_offset == 0),
+                        e_host.scratch.halves,
+                    )
+                    MPSKit.release_environments!(e_host)
+                end
+            end
+        end
+
+        # #7: Rate-limited zero-allocation RSS reader & 0 B/call fast path
+        if Sys.islinux()
+            rss_ref = Defaults._self_rss_bytes()
+            rss_fast = MPSKit._read_self_rss_bytes_fast()
+            @test rss_ref > 0
+            @test rss_fast > 0
+            @test abs(rss_fast - rss_ref) <= max(Int64(64 * mib), rss_ref ÷ 4)
+
+            _alloc_rss_fast() = (MPSKit._read_self_rss_bytes_fast(); @allocated MPSKit._read_self_rss_bytes_fast())
+            @test _alloc_rss_fast() == 0
+
+            MPSKit._reset_host_trim_caches!()
+            r1 = MPSKit._cached_self_rss_bytes()
+            ts1 = MPSKit._HOST_TRIM_RSS_CACHE_NS[]
+            @test r1 > 0 && ts1 > 0
+            r2 = MPSKit._cached_self_rss_bytes()
+            ts2 = MPSKit._HOST_TRIM_RSS_CACHE_NS[]
+            @test r2 == r1
+            @test ts2 == ts1 # rate-limited: did not re-probe within 250 ms
+
+            _alloc_cached_rss() = (MPSKit._cached_self_rss_bytes(); @allocated MPSKit._cached_self_rss_bytes())
+            @test _alloc_cached_rss() == 0
+
+            _withenv_config("MPSKIT_HOST_MALLOC_TRIM_GROWTH_BYTES" => string(Int64(1024)^4)) do
+                MPSKit._HOST_TRIM_LAST_RSS[] = Int64(0)
+                MPSKit._maybe_host_gc_trim!() # seed baseline
+                _alloc_gc_trim() = (MPSKit._maybe_host_gc_trim!(); @allocated MPSKit._maybe_host_gc_trim!())
+                @test _alloc_gc_trim() == 0
+            end
+
+            buf = BufferAllocator(; sizehint = 2 * Int(mib))
+            resize!(buf, 2 * Int(mib))
+            buf.max_offset = 2 * Int(mib)
+            _withenv_config(
+                "MPSKIT_CPU_BUFFER_TRIM_BYTES" => string(64 * mib),
+                "MPSKIT_CPU_BUFFER_TRIM_GLOBAL_BYTES" => string(512 * mib),
+            ) do
+                _release_allocator!(buf) # first call registers and retains
+                @test length(buf) >= 2 * Int(mib)
+                _alloc_rel(b) = (_release_allocator!(b); @allocated _release_allocator!(b))
+                @test _alloc_rel(buf) == 0
+                _release_allocator!(buf; force = true)
+            end
+        end
+    finally
+        Defaults.cpu_buffer_trim[] = old_trim
+        MPSKit._reset_host_trim_caches!()
+    end
+end
+
 @testset "Allocator-aware eager free helpers on CPU" begin
     t = TensorMap(randn(ComplexF64, 4, 4), ℂ^4 ← ℂ^4)
     # Safe no-ops for GC-managed CPU tensors across all allocators
