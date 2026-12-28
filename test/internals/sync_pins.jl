@@ -6,12 +6,14 @@ println("
 
 using Test
 using TOML
+using MPSKit
 
+const _REPO_ROOT = something(pkgdir(MPSKit), normpath(joinpath(@__DIR__, "..", "..")))
 const _SYNC_PINS_MOD = Module(:SyncPinsTestMod)
-Base.include(_SYNC_PINS_MOD, normpath(joinpath(@__DIR__, "..", "..", "scripts", "sync_pins.jl")))
+Base.include(_SYNC_PINS_MOD, joinpath(_REPO_ROOT, "scripts", "sync_pins.jl"))
 
 @testset "pins.toml & scripts/sync_pins.jl" begin
-    repo_root = normpath(joinpath(@__DIR__, "..", ".."))
+    repo_root = _REPO_ROOT
     pins_path = joinpath(repo_root, "pins.toml")
     @test isfile(pins_path)
 
