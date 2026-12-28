@@ -471,14 +471,14 @@ end
     O = only(H.operators)
     O isa AbstractTensorMap || return 0
     d_phys = dim(space(O, 2))
-    return _tensor_storage_bytes(H.leftenv) * d_phys * d_phys
+    return ceil(Int, _tensor_storage_bytes(H.leftenv) * d_phys * d_phys)
 end
 @inline function _estimated_prepared_env_bytes(H::MPO_AC2_Hamiltonian)::Int
     O1, O2 = H.operators
     (O1 isa AbstractTensorMap && O2 isa AbstractTensorMap) || return 0
     d1 = dim(space(O1, 2))
     d2 = dim(space(O2, 2))
-    return _tensor_storage_bytes(H.leftenv) * d1 * d1 + _tensor_storage_bytes(H.rightenv) * d2 * d2
+    return ceil(Int, _tensor_storage_bytes(H.leftenv) * d1 * d1 + _tensor_storage_bytes(H.rightenv) * d2 * d2)
 end
 @inline _estimated_prepared_env_bytes(::MPO_C_Hamiltonian)::Int = 0
 
