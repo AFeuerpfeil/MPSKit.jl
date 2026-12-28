@@ -18,6 +18,7 @@ const _CATEGORY_TITLES = [
     :solver => "Solver Policies",
     :gpu => "GPU Runtime & Linear Algebra",
     :logging => "Logging & Telemetry",
+    :precompile => "Precompilation",
     :internal => "Internal / Test-Only Hooks",
 ]
 

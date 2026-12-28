@@ -96,6 +96,12 @@ are declared in a single table (`MPSKit.Defaults.KNOBS` in `src/config/knobs.jl`
 | `MPSKIT_MEMLOG` | — | `false` | — | yes | Opt-in per-phase memory high-water logging and forced tier-decision logging (`false`, `true`, or path to a JSON-lines output file). |
 | `MPSKIT_MEMLOG_HOST_BREAKDOWN` | — | `:auto` | `:auto` \| `:all` \| `:off` (aliases: `:1` → `:all`, `:true` → `:all`, `:yes` → `:all`, `:on` → `:all`, `:0` → `:off`, `:false` → `:off`, `:no` → `:off`) | yes | Controls emitting detailed `host_breakdown` records when `MPSKIT_MEMLOG` is active: `:auto` (major phases and OOM), `:all` (every phase), or `:off`. |
 
+## Precompilation
+
+| Environment Variable | Preference | Default | Valid Modes | Hot | Description |
+| :--- | :--- | :--- | :--- | :---: | :--- |
+| *(preference only)* | `"precompile_workload"` | `:full` | `:full` \| `:lean` \| `:off` (aliases: `:true` → `:full`, `:false` → `:off`) | no | Compile-time preference controlling the `PrecompileTools` workload (`"full"` default, `"lean"` finite Hamiltonian/MPS/environments + expectation/SVD for faster dev precompilation, or `"off"`/`false`). Unknown values warn once and fall back to `"lean"`. Restart Julia after changing via `Preferences.set_preferences!(MPSKit, "precompile_workload" => ...)`. |
+
 ## Internal / Test-Only Hooks
 
 | Environment Variable | Preference | Default | Valid Modes | Hot | Description |

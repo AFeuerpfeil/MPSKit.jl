@@ -341,3 +341,26 @@ end
         end
     end
 end
+
+@testset "PrecompileTools precompile_workload preference parsing" begin
+    @test MPSKit._parse_precompile_workload_mode("full"; warn_once = false) === :full
+    @test MPSKit._parse_precompile_workload_mode("FULL"; warn_once = false) === :full
+    @test MPSKit._parse_precompile_workload_mode(true; warn_once = false) === :full
+    @test MPSKit._parse_precompile_workload_mode("1"; warn_once = false) === :full
+    @test MPSKit._parse_precompile_workload_mode("lean"; warn_once = false) === :lean
+    @test MPSKit._parse_precompile_workload_mode(:lean; warn_once = false) === :lean
+    @test MPSKit._parse_precompile_workload_mode("off"; warn_once = false) === :off
+    @test MPSKit._parse_precompile_workload_mode(false; warn_once = false) === :off
+    @test MPSKit._parse_precompile_workload_mode("false"; warn_once = false) === :off
+    @test MPSKit._parse_precompile_workload_mode("0"; warn_once = false) === :off
+
+    old_warned = MPSKit._PRECOMPILE_WORKLOAD_WARNED[]
+    MPSKit._PRECOMPILE_WORKLOAD_WARNED[] = false
+    try
+        @test (@test_logs (:warn, r"precompile_workload") MPSKit._parse_precompile_workload_mode("bogus")) === :lean
+        @test (@test_logs MPSKit._parse_precompile_workload_mode("still_bogus")) === :lean
+        @test (@test_logs MPSKit._parse_precompile_workload_mode(123)) === :lean
+    finally
+        MPSKit._PRECOMPILE_WORKLOAD_WARNED[] = old_warned
+    end
+end

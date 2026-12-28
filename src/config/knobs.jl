@@ -610,6 +610,20 @@ const KNOBS = KnobSpec[
         doc = "Controls emitting detailed `host_breakdown` records when `MPSKIT_MEMLOG` is active: `:auto` (major phases and OOM), `:all` (every phase), or `:off`.",
     ),
 
+    # -- Precompilation -------------------------------------------------------
+    KnobSpec(;
+        name = :precompile_workload,
+        pref = "precompile_workload",
+        type = Union{Bool, String},
+        default = :full,
+        parser = :mode,
+        modes = (:full, :lean, :off),
+        mode_aliases = (Symbol("true") => :full, Symbol("false") => :off),
+        hot = false,
+        category = :precompile,
+        doc = "Compile-time preference controlling the `PrecompileTools` workload (`\"full\"` default, `\"lean\"` finite Hamiltonian/MPS/environments + expectation/SVD for faster dev precompilation, or `\"off\"`/`false`). Unknown values warn once and fall back to `\"lean\"`. Restart Julia after changing via `Preferences.set_preferences!(MPSKit, \"precompile_workload\" => ...)`.",
+    ),
+
     # -- Internal / Test-Only Hooks -------------------------------------------
     KnobSpec(;
         name = :transfer_blockwise_vram_budget_bytes,
