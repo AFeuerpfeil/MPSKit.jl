@@ -1016,6 +1016,18 @@ end
     return nothing
 end
 
+# Merge dims `d` and `d + 1` (`d ∈ (1, 3)`) of a 4-D `StridedView` into a 3-D view (zero-copy),
+# or return `nothing` when the strides are not mergeable. Keeps chunk scatters on the 3-D
+# `_strided_subblock_copy!` path (direct CUDA kernel for `CuVector`-backed views).
+@inline function _merge_strided_dims(v::TensorKit.StridedView{T, 4}, ::Val{d}) where {T, d}
+    sz, st = size(v), strides(v)
+    (sz[d] == 1 || sz[d + 1] == 1 || st[d + 1] == st[d] * sz[d]) || return nothing
+    s = sz[d] == 1 ? st[d + 1] : st[d]
+    nsz = d == 1 ? (sz[1] * sz[2], sz[3], sz[4]) : (sz[1], sz[2], sz[3] * sz[4])
+    nst = d == 1 ? (s, st[3], st[4]) : (st[1], st[2], s)
+    return TensorKit.StridedView(v.parent, nsz, nst, v.offset, v.op)
+end
+
 # Copy chunk `env_k` (block `k` along leg `ax` of the 4-leg result) into `dst` at its
 # `SumSpace` offsets `offs` (`BlockTensorKit._sumspace_offsets` convention).
 function _scatter_prepare_chunk!(dst::TensorMap, env_k::TensorMap, offs, k::Int, ::Val{ax}) where {ax}
@@ -1024,7 +1036,15 @@ function _scatter_prepare_chunk!(dst::TensorMap, env_k::TensorMap, offs, k::Int,
         r = (offs[s][k] + 1):offs[s][k + 1]
         dview = TensorKit.subblock(dst, (f1, f2))
         dsub = ax == 2 ? view(dview, :, r, :, :) : view(dview, :, :, :, r)
-        _subblock_copy!(dsub, TensorKit.subblock(env_k, (f1, f2)))
+        sview = TensorKit.subblock(env_k, (f1, f2))
+        md = ax == 2 ? Val(3) : Val(1)
+        d3 = _merge_strided_dims(dsub, md)
+        s3 = _merge_strided_dims(sview, md)
+        if isnothing(d3) || isnothing(s3)
+            _subblock_copy!(dsub, sview)
+        else
+            _subblock_copy!(d3, s3)
+        end
     end
     return dst
 end
