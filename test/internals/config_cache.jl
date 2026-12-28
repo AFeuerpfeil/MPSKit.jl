@@ -668,6 +668,10 @@ end
     @test MPSKit._parse_precompile_workload_mode("FULL"; warn_once = false) === :full
     @test MPSKit._parse_precompile_workload_mode(true; warn_once = false) === :full
     @test MPSKit._parse_precompile_workload_mode("1"; warn_once = false) === :full
+    @test MPSKit._parse_precompile_workload_mode("full_trivial"; warn_once = false) === :full_trivial
+    @test MPSKit._parse_precompile_workload_mode("FULL_TRIVIAL"; warn_once = false) === :full_trivial
+    @test MPSKit._parse_precompile_workload_mode("full-trivial"; warn_once = false) === :full_trivial
+    @test MPSKit._parse_precompile_workload_mode(:full_trivial; warn_once = false) === :full_trivial
     @test MPSKit._parse_precompile_workload_mode("lean"; warn_once = false) === :lean
     @test MPSKit._parse_precompile_workload_mode(:lean; warn_once = false) === :lean
     @test MPSKit._parse_precompile_workload_mode("off"; warn_once = false) === :off

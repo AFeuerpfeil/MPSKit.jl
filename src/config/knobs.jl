@@ -632,12 +632,12 @@ const KNOBS = KnobSpec[
         type = Union{Bool, String},
         default = :full,
         parser = :mode,
-        modes = (:full, :lean, :off),
+        modes = (:full, :full_trivial, :lean, :off),
         mode_aliases = (Symbol("true") => :full, Symbol("false") => :off),
         hot = false,
         overridable = false,
         category = :precompile,
-        doc = "Compile-time preference controlling the `PrecompileTools` workload (`\"full\"` default, `\"lean\"` finite Hamiltonian/MPS/environments + expectation/SVD for faster dev precompilation, or `\"off\"`/`false`). Unknown values warn once and fall back to `\"lean\"`. Restart Julia after changing via `Preferences.set_preferences!(MPSKit, \"precompile_workload\" => ...)`.",
+        doc = "Compile-time preference controlling the `PrecompileTools` workload (`\"full\"` default, `\"full_trivial\"` = `\"full\"` plus `ComplexSpace(2)` `ComplexF64` `DMRG2`/`DMRG`/`VUMPS` [tradeoff: load ~12→25 s, `.so` ~258→502 MiB, `ComplexSpace` `ComplexF64` first calls ~35–147 s → <1 s and `TDVP` ~50→9 s], `\"lean\"` finite Hamiltonian/MPS/environments + expectation/SVD for faster dev precompilation, or `\"off\"`/`false`). Unknown values warn once and fall back to `\"lean\"`. Restart Julia after changing via `Preferences.set_preferences!(MPSKit, \"precompile_workload\" => ...)`.",
     ),
 
     # -- Internal / Test-Only Hooks -------------------------------------------
