@@ -18,8 +18,8 @@ const DEFAULT = SUPPORTED ? DiskStorage : MemoryStorage
 @testset "the default storage" begin
     withenv_config("MPSKIT_ENV_STORAGE" => nothing) do
         @test MPSKit.Defaults.environment_storage() isa DEFAULT
-        # a new object every time
-        @test MPSKit.Defaults.environment_storage() !== MPSKit.Defaults.environment_storage()
+        # a new object every time (MemoryStorage is a singleton)
+        SUPPORTED && @test MPSKit.Defaults.environment_storage() !== MPSKit.Defaults.environment_storage()
     end
     # the off switch
     withenv_config("MPSKIT_ENV_STORAGE" => "memory") do
@@ -47,19 +47,19 @@ end
         e1 = environments(ψ, H, ψ)
         e2 = environments(ψ, H, ψ)
         @test environment_storage(e1) isa DEFAULT
-        @test environment_storage(e1) !== environment_storage(e2)
+        SUPPORTED && @test environment_storage(e1) !== environment_storage(e2)
         @test environment_storage(environments(ψ, ψ)) isa DEFAULT
 
         Hi = transverse_field_ising(; g = 4.0)
         ψi = InfiniteMPS(ℂ^2, ℂ^4)
         ei = environments(ψi, Hi, ψi)
         @test environment_storage(ei) isa DEFAULT
-        @test environment_storage(environments(ψi, Hi, ψi)) !== environment_storage(ei)
+        SUPPORTED && @test environment_storage(environments(ψi, Hi, ψi)) !== environment_storage(ei)
         @test environment_storage(environments(ψi, Hi, ψi; storage = MemoryStorage())) isa MemoryStorage
 
         sum_envs = environments(ψ, MPSKit.LazySum([H, H]), ψ)
         @test all(e -> environment_storage(e) isa DEFAULT, sum_envs.envs)
-        @test environment_storage(sum_envs.envs[1]) !== environment_storage(sum_envs.envs[2])
+        SUPPORTED && @test environment_storage(sum_envs.envs[1]) !== environment_storage(sum_envs.envs[2])
 
         ϕ = LeftGaugedQP(rand, ψi; momentum = 0.3)
         @test environment_storage(environments(ϕ, Hi)) isa DEFAULT

@@ -85,7 +85,18 @@ const V_F = Vect[FermionParity ⊠ U1Irrep ⊠ SU2Irrep](
 if !MPSKit.REFCOUNTED_MMAP
     @testset "unsupported platform" begin
         @test_throws ArgumentError DiskStorage()
+        @test_throws ArgumentError MmapStorage(undef, 16)
         @test allocate_tensor(MemoryStorage(), tensormaptype(ComplexSpace, 1, 1, Float64), ℂ^2 ← ℂ^2) isa TensorMap
+        dir = mktempdir()
+        ds = @test_logs (:warn, r"keeping them in memory") DiskStorage(; dir, fallback = true)
+        @test ds.failed
+        @test length(ds.buffer) == 0
+        @test_logs begin
+            t = allocate_tensor(ds, tensormaptype(ComplexSpace, 1, 1, Float64), ℂ^2 ← ℂ^2)
+            @test t isa TensorMap
+            @test !MPSKit.compact!(ds, MPSKit.tensor_slots([t]); force = true)
+            @test MPSKit.owned_storage(ds).failed
+        end
     end
 else
 

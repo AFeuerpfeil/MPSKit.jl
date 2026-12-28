@@ -185,11 +185,11 @@ function MmapStorage(
         ::UndefInitializer, n::Integer;
         dir::AbstractString = Defaults.envdir(), preallocate::Bool = false
     )
+    n ≥ 0 || throw(ArgumentError("invalid length $n"))
+    iszero(n) && return MmapStorage(UInt8[], String(dir), nothing)
     REFCOUNTED_MMAP || throw(
         ArgumentError("memory-mapped storage requires Julia 1.11 or later on a Unix system")
     )
-    n ≥ 0 || throw(ArgumentError("invalid length $n"))
-    iszero(n) && return MmapStorage(UInt8[], String(dir), nothing)
     @static if REFCOUNTED_MMAP
         isdir(dir) || mkpath(dir)
         path, io = mktemp(dir; cleanup = false) # removed right below

@@ -113,6 +113,15 @@ function DiskStorage(;
         dir::AbstractString = Defaults.envdir(), sizehint::Integer = 0,
         threshold::Integer = 0, fallback::Bool = false
     )
+    if !REFCOUNTED_MMAP
+        err = ArgumentError("memory-mapped storage requires Julia 1.11 or later on a Unix system")
+        fallback || throw(err)
+        warn_scratch_failure(dir, err)
+        return DiskStorage(
+            BufferAllocator{MmapStorage}(), String(dir), nothing, 0,
+            BufferAllocator{MmapStorage}[], ReentrantLock(), threshold, fallback, true
+        )
+    end
     failed = false
     buffer = try
         mmap_allocator(String(dir), sizehint)

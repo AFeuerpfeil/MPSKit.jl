@@ -239,15 +239,17 @@ const _fast_tests = @isdefined(fast_tests) ? fast_tests : false
         end
         @test_throws ArgumentError MPSKit.Defaults.set_krylov_basis_pool_slots!(1)
         @test_throws ArgumentError MPSKit.Defaults.set_krylov_basis_pool_slots!(0)
-        withenv_config("MPSKIT_KRYLOV_BASIS_STORAGE" => "1", "MPSKIT_KRYLOV_BASIS_POOL_SLOTS" => "4") do
-            mktempdir() do ps_dir
-                hs_cpu = HostEnvStorage(; disk = true, dir = ps_dir, threshold = 123, fallback = false)
-                s_hs_cpu = resolve_environment_solver(
-                    MPSKit.Defaults.alg_environments(), ψ_inf, H_ham, ψ_inf; storage = hs_cpu
-                )
-                @test s_hs_cpu.basis isa MmapBasisSpec
-                @test s_hs_cpu.basis.threshold == 123
-                @test s_hs_cpu.basis.fallback == false
+        if REFCOUNTED_MMAP
+            withenv_config("MPSKIT_KRYLOV_BASIS_STORAGE" => "1", "MPSKIT_KRYLOV_BASIS_POOL_SLOTS" => "4") do
+                mktempdir() do ps_dir
+                    hs_cpu = HostEnvStorage(; disk = true, dir = ps_dir, threshold = 123, fallback = false)
+                    s_hs_cpu = resolve_environment_solver(
+                        MPSKit.Defaults.alg_environments(), ψ_inf, H_ham, ψ_inf; storage = hs_cpu
+                    )
+                    @test s_hs_cpu.basis isa MmapBasisSpec
+                    @test s_hs_cpu.basis.threshold == 123
+                    @test s_hs_cpu.basis.fallback == false
+                end
             end
         end
         withenv_config("MPSKIT_DEVICE_KRYLOV_BASIS" => "invalid") do
@@ -281,39 +283,41 @@ const _fast_tests = @isdefined(fast_tests) ? fast_tests : false
         # #4 regression: environments(...; basis = OrthonormalBasisSpec()) and
         # recalculate!(...; basis = OrthonormalBasisSpec()) must NOT be clobbered by
         # MPSKIT_KRYLOV_BASIS_STORAGE=1 (double resolve_environment_solver bug).
-        withenv_config("MPSKIT_KRYLOV_BASIS_STORAGE" => "1") do
-            tmp_dir = mktempdir()
-            try
-                ds = DiskStorage(; dir = tmp_dir, threshold = 0)
-                s_disk_exp = resolve_environment_solver(
-                    MPSKit.Defaults.alg_environments(; basis = KrylovKit.OrthonormalBasisSpec()),
-                    ψ_inf, H_ham, ψ_inf; storage = ds,
-                )
-                @test s_disk_exp.basis isa KrylovKit.OrthonormalBasisSpec
-                s_disk_def = resolve_environment_solver(
-                    MPSKit.Defaults.alg_environments(),
-                    ψ_inf, H_ham, ψ_inf; storage = ds,
-                )
-                @test s_disk_def.basis isa MmapBasisSpec
-                # Also exercise environments(...) and recalculate!(...) end-to-end with explicit basis
-                envs_d = environments(
-                    ψ_inf, H_ham, ψ_inf; storage = ds, basis = KrylovKit.OrthonormalBasisSpec()
-                )
-                @test MPSKit.issamespace(envs_d, ψ_inf, H_ham, ψ_inf)
-                MPSKit.recalculate!(
-                    envs_d, ψ_inf, H_ham, ψ_inf; basis = KrylovKit.OrthonormalBasisSpec()
-                )
-                @test MPSKit.issamespace(envs_d, ψ_inf, H_ham, ψ_inf)
-                # Direct single-resolve check using the exact DefaultAlgorithm path used by
-                # environments(...) / recalculate!(...) kwargs overloads
-                da_exp = MPSKit.DefaultAlgorithm(; basis = KrylovKit.OrthonormalBasisSpec())
-                r_exp = resolve_environment_solver(da_exp, ψ_inf, H_ham, ψ_inf; storage = ds)
-                @test r_exp.basis isa KrylovKit.OrthonormalBasisSpec
-                # Contrast: feeding an already-resolved OrthonormalBasis GMRES into a second resolve clobbers it
-                r_double = resolve_environment_solver(r_exp, ψ_inf, H_ham, ψ_inf; storage = ds)
-                @test r_double.basis isa MmapBasisSpec
-            finally
-                rm(tmp_dir; recursive = true, force = true)
+        if REFCOUNTED_MMAP
+            withenv_config("MPSKIT_KRYLOV_BASIS_STORAGE" => "1") do
+                tmp_dir = mktempdir()
+                try
+                    ds = DiskStorage(; dir = tmp_dir, threshold = 0)
+                    s_disk_exp = resolve_environment_solver(
+                        MPSKit.Defaults.alg_environments(; basis = KrylovKit.OrthonormalBasisSpec()),
+                        ψ_inf, H_ham, ψ_inf; storage = ds,
+                    )
+                    @test s_disk_exp.basis isa KrylovKit.OrthonormalBasisSpec
+                    s_disk_def = resolve_environment_solver(
+                        MPSKit.Defaults.alg_environments(),
+                        ψ_inf, H_ham, ψ_inf; storage = ds,
+                    )
+                    @test s_disk_def.basis isa MmapBasisSpec
+                    # Also exercise environments(...) and recalculate!(...) end-to-end with explicit basis
+                    envs_d = environments(
+                        ψ_inf, H_ham, ψ_inf; storage = ds, basis = KrylovKit.OrthonormalBasisSpec()
+                    )
+                    @test MPSKit.issamespace(envs_d, ψ_inf, H_ham, ψ_inf)
+                    MPSKit.recalculate!(
+                        envs_d, ψ_inf, H_ham, ψ_inf; basis = KrylovKit.OrthonormalBasisSpec()
+                    )
+                    @test MPSKit.issamespace(envs_d, ψ_inf, H_ham, ψ_inf)
+                    # Direct single-resolve check using the exact DefaultAlgorithm path used by
+                    # environments(...) / recalculate!(...) kwargs overloads
+                    da_exp = MPSKit.DefaultAlgorithm(; basis = KrylovKit.OrthonormalBasisSpec())
+                    r_exp = resolve_environment_solver(da_exp, ψ_inf, H_ham, ψ_inf; storage = ds)
+                    @test r_exp.basis isa KrylovKit.OrthonormalBasisSpec
+                    # Contrast: feeding an already-resolved OrthonormalBasis GMRES into a second resolve clobbers it
+                    r_double = resolve_environment_solver(r_exp, ψ_inf, H_ham, ψ_inf; storage = ds)
+                    @test r_double.basis isa MmapBasisSpec
+                finally
+                    rm(tmp_dir; recursive = true, force = true)
+                end
             end
         end
 
@@ -366,16 +370,18 @@ const _fast_tests = @isdefined(fast_tests) ? fast_tests : false
         @test MPSKit.issamespace(envs_rel, ψ_inf, H_ham, ψ_inf)
         @test leftenv(envs_rel, 1, ψ_inf) isa MPSKit.GenericMPSTensor
         @test MPSKit.issamespace(nothing, ψ_inf, H_ham, ψ_inf) === true
-        empty_mpo_envs = MPSKit.InfiniteEnvironments(
-            PeriodicVector(eltype(envs_rel.GLs)[]),
-            PeriodicVector(eltype(envs_rel.GRs)[]),
-            DiskStorage(),
-            MPSKit.EnvironmentScratch(),
-        )
-        mem_empty = MPSKit.memory_environments(empty_mpo_envs)
-        @test eltype(mem_empty.GLs) === eltype(envs_rel.GLs)
-        @test eltype(mem_empty.GRs) === eltype(envs_rel.GRs)
-        @test isempty(parent(mem_empty.GLs)) && isempty(parent(mem_empty.GRs))
+        if REFCOUNTED_MMAP
+            empty_mpo_envs = MPSKit.InfiniteEnvironments(
+                PeriodicVector(eltype(envs_rel.GLs)[]),
+                PeriodicVector(eltype(envs_rel.GRs)[]),
+                DiskStorage(),
+                MPSKit.EnvironmentScratch(),
+            )
+            mem_empty = MPSKit.memory_environments(empty_mpo_envs)
+            @test eltype(mem_empty.GLs) === eltype(envs_rel.GLs)
+            @test eltype(mem_empty.GRs) === eltype(envs_rel.GRs)
+            @test isempty(parent(mem_empty.GLs)) && isempty(parent(mem_empty.GRs))
+        end
 
         # `_precision_integrator` clamps default tol even when a custom basis spec is attached
         t32 = randn(ComplexF32, ℂ^2 ← ℂ^2)
