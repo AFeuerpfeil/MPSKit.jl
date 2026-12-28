@@ -430,4 +430,3 @@ if MPSKit.REFCOUNTED_MMAP
         @test mapped(qpf_disk, qpf_disk.leftBenvs)
     end
 end
-end
