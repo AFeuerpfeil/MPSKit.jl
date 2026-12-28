@@ -49,15 +49,16 @@ end
         @test MPSKit._vumps_envs_tol_floor(1.0e-1, ComplexF64) == 0.0
 
         MPSKit.Defaults.set_vumps_tol_schedule!(:auto)
-        # Coarse transient avoids extreme over-solving
+        # Coarse transient (g >= 1e-2) avoids extreme over-solving
         @test MPSKit._vumps_gauge_tol_floor(1.0e-1, ComplexF64) == 1.0e-6
         @test MPSKit._vumps_gauge_tol_floor(1.0e-2, ComplexF64) == 1.0e-6
-        @test MPSKit._vumps_gauge_tol_floor(1.0e-4, ComplexF64) == 1.0e-8
-        @test MPSKit._vumps_gauge_tol_floor(1.0e-12, ComplexF64) == 1.0e-14
         @test MPSKit._vumps_eigs_tol_floor(1.0e-1, ComplexF64) == 1.0e-4
         @test MPSKit._vumps_eigs_tol_floor(1.0e-2, ComplexF64) == 1.0e-4
         @test MPSKit._vumps_envs_tol_floor(1.0e-1, ComplexF64) == 1.0e-4
-        # Tail (g < 1e-2) returns exact legacy behavior (floor == 0.0) for eigs/envs
+        # Tail (g < 1e-2) returns exact legacy behavior (floor == 0.0) for gauge/eigs/envs
+        @test MPSKit._vumps_gauge_tol_floor(9.9e-3, ComplexF64) == 0.0
+        @test MPSKit._vumps_gauge_tol_floor(1.0e-4, ComplexF64) == 0.0
+        @test MPSKit._vumps_gauge_tol_floor(1.0e-12, ComplexF64) == 0.0
         @test MPSKit._vumps_eigs_tol_floor(9.9e-3, ComplexF64) == 0.0
         @test MPSKit._vumps_envs_tol_floor(9.9e-3, ComplexF64) == 0.0
         @test MPSKit._vumps_eigs_tol_floor(1.0e-6, ComplexF64) == 0.0
@@ -69,6 +70,7 @@ end
         # Float32 respects default_tol_min(Float32)
         f32_min = MPSKit.Defaults.default_tol_min(ComplexF32)
         @test MPSKit._vumps_gauge_tol_floor(1.0f-4, ComplexF32) ≈ f32_min
+        @test MPSKit._vumps_gauge_tol_floor(1.0f-1, ComplexF32) ≈ max(f32_min, 1.0e-6)
 
         # ToleranceSchedule resolved at construction time (no global Defaults reads in step functions)
         MPSKit.Defaults.set_vumps_tol_schedule!(:auto)
@@ -242,24 +244,48 @@ _fast_tests || @testset "VUMPS :auto vs :legacy bitwise identity on converged st
             @test all(i -> ψa.C[i] == ψl.C[i], eachindex(ψl))
         end
 
-        # 2. Tail state (g < 1e-2) with static gauge and passed envs: also strictly bit-identical,
-        #    isolating `_vumps_gauge_tol_floor` as the sole tolerance difference for g < 1e-2.
-        (ψl, El, il), (ψa, Ea, ia) = run_pair(ψ_mid; pass_envs = true, static_gauge = true)
-        @test il.numiter == ia.numiter
-        @test Ea == El
-        @test all(i -> ψa.AC[i] == ψl.AC[i], eachindex(ψl))
-        @test all(i -> ψa.C[i] == ψl.C[i], eachindex(ψl))
+        # 2. Tail state (g < 1e-2) with passed envs (both static and default dynamic gauge):
+        #    all :auto floors (gauge/eigs/envs) are 0 once g < 1e-2 -> strictly bit-identical.
+        for static_gauge in (true, false)
+            (ψl, El, il), (ψa, Ea, ia) = run_pair(ψ_mid; pass_envs = true, static_gauge)
+            @test il.numiter == ia.numiter
+            @test Ea == El
+            @test all(i -> ψa.AC[i] == ψl.AC[i], eachindex(ψl))
+            @test all(i -> ψa.C[i] == ψl.C[i], eachindex(ψl))
+        end
 
-        # 3. Default dynamic gauge in tail (1e-10 < g < 1e-2) and fresh envs (envs_fresh skip)
-        #    agree to near machine precision (~1e-15..1e-12), documenting the known deviations.
-        (ψl, El, _), (ψa, Ea, _) = run_pair(ψ_mid; pass_envs = true, static_gauge = false)
-        @test isapprox(sum(Ea), sum(El); atol = 1.0e-12)
-        @test maximum(i -> norm(ψa.AC[i] - ψl.AC[i]), eachindex(ψl)) ≤ 1.0e-9
-        @test maximum(i -> norm(ψa.C[i] - ψl.C[i]), eachindex(ψl)) ≤ 1.0e-9
-
+        # 3. Fresh envs (`envs_fresh = true` skips redundant initial `recalculate!` in `:auto`):
+        #    agrees to near machine precision (~1e-12..1e-15).
         (ψl, El, _), (ψa, Ea, _) = run_pair(ψ_conv; miniter = 1, pass_envs = false)
         @test isapprox(sum(Ea), sum(El); atol = 1.0e-12)
         @test maximum(i -> norm(ψa.AC[i] - ψl.AC[i]), eachindex(ψl)) ≤ 1.0e-11
         @test maximum(i -> norm(ψa.C[i] - ψl.C[i]), eachindex(ψl)) ≤ 1.0e-11
+    end
+end
+
+_fast_tests || @testset "VUMPS U(1) XXZ :auto vs :legacy identity from converged state" begin
+    with_scheduler(MPSKit.SerialScheduler()) do
+        H = heisenberg_XXZ(U1Irrep; Δ = 1.0)
+        H2 = repeat(H, 2)
+        pspace = U1Space(-1 // 2 => 1, 1 // 2 => 1)
+        vs = [U1Space(-1 => 2, 0 => 4, 1 => 2), U1Space(-1 // 2 => 4, 1 // 2 => 4)]
+        Random.seed!(2028)
+        ψ0 = InfiniteMPS(randn, ComplexF64, fill(pspace, 2), vs)
+        ψ_conv, _, info_conv = find_groundstate(
+            copy(ψ0), H2, VUMPS(; tol = 1.0e-10, maxiter = 60, verbosity = 0, tol_schedule = :legacy)
+        )
+        @test info_conv.galerkin < 1.0e-9
+
+        alg_leg = VUMPS(; tol = 1.0e-10, maxiter = 20, miniter = 2, verbosity = 0, tol_schedule = :legacy)
+        alg_auto = VUMPS(; tol = 1.0e-10, maxiter = 20, miniter = 2, verbosity = 0, tol_schedule = :auto)
+        envs_l0 = environments(ψ_conv, H2, ψ_conv; storage = MPSKit.MemoryStorage())
+        envs_a0 = deepcopy(envs_l0)
+        ψ_l, envs_l, info_l = find_groundstate(copy(ψ_conv), H2, alg_leg, envs_l0)
+        ψ_a, envs_a, info_a = find_groundstate(copy(ψ_conv), H2, alg_auto, envs_a0)
+        E_l = real(sum(expectation_value(ψ_l, H2, envs_l))) / length(ψ_l)
+        E_a = real(sum(expectation_value(ψ_a, H2, envs_a))) / length(ψ_a)
+
+        @test info_a.numiter == info_l.numiter
+        @test isapprox(E_a, E_l; rtol = 10 * eps(Float64), atol = 10 * eps(Float64))
     end
 end

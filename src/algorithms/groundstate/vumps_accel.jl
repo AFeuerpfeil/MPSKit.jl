@@ -35,6 +35,8 @@ $(TYPEDFIELDS)
     enabled::Bool = true
     "skip the redundant initial `recalculate!` when `VUMPS` constructs fresh environments internally"
     skip_initial_recalculate::Bool = true
+    "global error threshold above which gauge tolerance floor applies"
+    gauge_cutoff::Float64 = 1.0e-2
     "factor on `g_global` for gauge tolerance floor"
     gauge_factor::Float64 = 1.0e-4
     "upper cap on gauge tolerance floor"
@@ -54,11 +56,11 @@ $(TYPEDFIELDS)
 
     function ToleranceSchedule(
             enabled::Bool, skip_initial_recalculate::Bool,
-            gauge_factor::Float64, gauge_cap::Float64,
+            gauge_cutoff::Float64, gauge_factor::Float64, gauge_cap::Float64,
             eigs_cutoff::Float64, eigs_factor::Float64, eigs_cap::Float64,
             envs_cutoff::Float64, envs_factor::Float64, envs_cap::Float64,
         )
-        (gauge_factor >= 0 && gauge_cap >= 0) ||
+        (gauge_cutoff >= 0 && gauge_factor >= 0 && gauge_cap >= 0) ||
             throw(ArgumentError("gauge schedule parameters must be non-negative"))
         (eigs_cutoff >= 0 && eigs_factor >= 0 && eigs_cap >= 0) ||
             throw(ArgumentError("eigs schedule parameters must be non-negative"))
@@ -66,7 +68,7 @@ $(TYPEDFIELDS)
             throw(ArgumentError("envs schedule parameters must be non-negative"))
         return new(
             enabled, skip_initial_recalculate,
-            gauge_factor, gauge_cap,
+            gauge_cutoff, gauge_factor, gauge_cap,
             eigs_cutoff, eigs_factor, eigs_cap,
             envs_cutoff, envs_factor, envs_cap,
         )
@@ -106,6 +108,9 @@ end
     sched.enabled || return prec_floor
     g = Float64(g_global)
     (isfinite(g) && g > 0) || return prec_floor
+    # Keep exact legacy behavior once `g < gauge_cutoff` (tail), matching `eigs` and `envs`:
+    # only avoid over-solving in the coarse transient (`g >= gauge_cutoff`).
+    g >= sched.gauge_cutoff || return prec_floor
     tol_min = Defaults.default_tol_min(T)
     return max(prec_floor, clamp(sched.gauge_factor * g, tol_min, max(tol_min, sched.gauge_cap)))
 end
