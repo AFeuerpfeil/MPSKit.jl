@@ -364,3 +364,108 @@ end
         MPSKit._PRECOMPILE_WORKLOAD_WARNED[] = old_warned
     end
 end
+
+@testset "Concurrent config reads value consistency and generation visibility" begin
+    withenv_config(
+        "MPSKIT_MEMLOG" => "0",
+        "MPSKIT_TRANSFER_BLOCKWISE" => "auto",
+        "MPSKIT_PREPARE" => "auto",
+    ) do
+        old_memlog = Defaults.memlog[]
+        old_tb = Defaults.transfer_blockwise[]
+        old_p = Defaults.prepare[]
+        Defaults.set_memlog!(false)
+        Defaults.set_transfer_blockwise!(:auto)
+        Defaults.set_prepare!(:auto)
+        try
+            nworkers = max(4, Threads.nthreads())
+            @test all(
+                fetch,
+                [
+                    Threads.@spawn (
+                        Defaults.memlog_enabled() === false &&
+                        Defaults.transfer_blockwise_mode() === :auto &&
+                        Defaults.prepare_mode() === :auto
+                    ) for _ in 1:nworkers
+                ],
+            )
+
+            # Warmed worker tasks observe old values before reload_config!() and
+            # immediately observe the bumped generation's new values afterward.
+            phase = Threads.Atomic{Int}(0)
+            ready_count = Threads.Atomic{Int}(0)
+            workers = [
+                Threads.@spawn begin
+                        seen0 = (
+                            Defaults.memlog_enabled() === false &&
+                            Defaults.transfer_blockwise_mode() === :auto &&
+                            Defaults.prepare_mode() === :auto
+                        )
+                        Threads.atomic_add!(ready_count, 1)
+                        while phase[] == 0
+                            yield()
+                        end
+                        seen1 = (
+                            Defaults.memlog_enabled() === true &&
+                            Defaults.transfer_blockwise_mode() === :always &&
+                            Defaults.prepare_mode() === :never
+                        )
+                        return seen0 && seen1
+                    end for _ in 1:nworkers
+            ]
+            while ready_count[] < nworkers
+                yield()
+            end
+
+            withenv(
+                "MPSKIT_MEMLOG" => "1",
+                "MPSKIT_TRANSFER_BLOCKWISE" => "always",
+                "MPSKIT_PREPARE" => "never",
+            ) do
+                MPSKit.reload_config!()
+                phase[] = 1
+                @test all(fetch, workers)
+            end
+
+            # Concurrent reads across repeated reload_config!() calls preserve exact value consistency.
+            MPSKit.reload_config!()
+            n_reloads = _fast_tests ? 20 : 200
+            stop = Threads.Atomic{Bool}(false)
+            consistent = Threads.Atomic{Bool}(true)
+            reloader = Threads.@spawn begin
+                for _ in 1:n_reloads
+                    MPSKit.reload_config!()
+                    yield()
+                end
+                stop[] = true
+            end
+            readers = [
+                Threads.@spawn begin
+                        try
+                            iters = 0
+                            while !stop[]
+                                ok = (
+                                    Defaults.memlog_enabled() === false &&
+                                    Defaults.transfer_blockwise_mode() === :auto &&
+                                    Defaults.prepare_mode() === :auto
+                                )
+                                ok || (consistent[] = false)
+                                iters += 1
+                                (iters & 0xff == 0) && yield()
+                            end
+                        catch
+                            consistent[] = false
+                        end
+                    end for _ in 1:nworkers
+            ]
+            wait(reloader)
+            foreach(wait, readers)
+            @test consistent[]
+        finally
+            Defaults.memlog[] = old_memlog
+            Defaults.transfer_blockwise[] = old_tb
+            Defaults.prepare[] = old_p
+            MPSKit.reload_config!()
+        end
+    end
+end
