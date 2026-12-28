@@ -437,6 +437,97 @@ function MatrixAlgebraKit.lq_compact!(t::TensorKit.AdjointTensorMap, out, alg::T
     return R', Q'
 end
 
+const _RECLAIM_PIN_LOCK = ReentrantLock()
+const _RECLAIM_PINNED_BUFFERS = Dict{UInt, Int}()
+
+@inline function _record_reclaim_pin_id!(id::UInt, delta::Int)::Nothing
+    @lock _RECLAIM_PIN_LOCK begin
+        cur = get(_RECLAIM_PINNED_BUFFERS, id, 0) + delta
+        if cur <= 0
+            delete!(_RECLAIM_PINNED_BUFFERS, id)
+        else
+            _RECLAIM_PINNED_BUFFERS[id] = cur
+        end
+    end
+    return nothing
+end
+
+@inline function _record_reclaim_pins!(x, delta::Int)::Nothing
+    isnothing(x) && return nothing
+    if x isa TensorMap
+        for id in _buffer_dataids(x.data)
+            _record_reclaim_pin_id!(id, delta)
+        end
+    elseif x isa AbstractBlockTensorMap
+        for b in BlockTensorKit.nonzero_values(x)
+            _record_reclaim_pins!(b, delta)
+        end
+    elseif x isa AbstractArray{<:Number}
+        for id in _buffer_dataids(x)
+            _record_reclaim_pin_id!(id, delta)
+        end
+    elseif x isa Tuple
+        for el in x
+            _record_reclaim_pins!(el, delta)
+        end
+    elseif x isa AbstractVector
+        for el in x
+            _record_reclaim_pins!(el, delta)
+        end
+    elseif x isa TensorKit.AdjointTensorMap
+        _record_reclaim_pins!(parent(x), delta)
+    elseif hasproperty(x, :leftenv) && hasproperty(x, :rightenv)
+        _record_reclaim_pins!(getproperty(x, :leftenv), delta)
+        _record_reclaim_pins!(getproperty(x, :rightenv), delta)
+        hasproperty(x, :operators) && _record_reclaim_pins!(getproperty(x, :operators), delta)
+    elseif hasproperty(x, :left) && hasproperty(x, :right)
+        _record_reclaim_pins!(getproperty(x, :left), delta)
+        _record_reclaim_pins!(getproperty(x, :right), delta)
+    end
+    return nothing
+end
+
+@inline function _is_tensor_reclaim_pinned(x)::Bool
+    isnothing(x) && return false
+    isempty(_RECLAIM_PINNED_BUFFERS) && return false
+    return _is_tensor_reclaim_pinned_slow(x)
+end
+
+@noinline function _is_tensor_reclaim_pinned_slow(x)::Bool
+    if x isa TensorMap
+        ids = _buffer_dataids(x.data)
+        isempty(ids) && return false
+        return @lock _RECLAIM_PIN_LOCK any(id -> haskey(_RECLAIM_PINNED_BUFFERS, id), ids)
+    elseif x isa AbstractBlockTensorMap
+        for b in BlockTensorKit.nonzero_values(x)
+            _is_tensor_reclaim_pinned_slow(b) && return true
+        end
+        return false
+    elseif x isa AbstractArray{<:Number}
+        ids = _buffer_dataids(x)
+        isempty(ids) && return false
+        return @lock _RECLAIM_PIN_LOCK any(id -> haskey(_RECLAIM_PINNED_BUFFERS, id), ids)
+    elseif x isa TensorKit.AdjointTensorMap
+        return _is_tensor_reclaim_pinned_slow(parent(x))
+    end
+    return false
+end
+
+@noinline function _reclaim_device_memory_with_pins!(
+        pins::Tuple;
+        include_pinned::Bool = false,
+        gc::Bool = false,
+        clear_host_caches::Bool = false,
+    )::Nothing
+    _record_reclaim_pins!(pins, 1)
+    try
+        reclaim_device_memory!(; include_pinned, gc, clear_host_caches)
+    finally
+        _record_reclaim_pins!(pins, -1)
+    end
+    return nothing
+end
+
 """
     reclaim_gpu_caches!(; include_pinned::Bool = false)::Nothing
 

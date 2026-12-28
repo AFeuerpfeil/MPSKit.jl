@@ -561,7 +561,7 @@ function transfer_left!(
         try
             return _jordan_transfer_bosonic!(Val(:left), y, x, O, A, Ab, α, β, backend_eff, allocator)
         catch err
-            if _is_oom_error(err) && _iszero_scalar(β) && _transfer_oom_reclaim!()
+            if _is_oom_error(err) && _iszero_scalar(β) && _transfer_oom_reclaim!((y, x, O, A, Ab))
                 return _jordan_transfer_general!(Val(:left), y, x, O, A, Ab, α, β, backend_eff, allocator)
             end
             rethrow()
@@ -589,7 +589,7 @@ function transfer_right!(
         try
             return _jordan_transfer_bosonic!(Val(:right), y, x, O, A, Ab, α, β, backend_eff, allocator)
         catch err
-            if _is_oom_error(err) && _iszero_scalar(β) && _transfer_oom_reclaim!()
+            if _is_oom_error(err) && _iszero_scalar(β) && _transfer_oom_reclaim!((y, x, O, A, Ab))
                 return _jordan_transfer_general!(Val(:right), y, x, O, A, Ab, α, β, backend_eff, allocator)
             end
             rethrow()

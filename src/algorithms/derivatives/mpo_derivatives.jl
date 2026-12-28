@@ -559,19 +559,23 @@ const _PREPARE_OOM_HOOK = Ref{Any}(nothing)
     return nothing
 end
 
-@noinline function _prepare_oom_reclaim!()::Bool
+@noinline function _prepare_oom_reclaim!(pins::Tuple = ())::Bool
     is_capturing(active_device_backend()) && return false
-    reclaim_device_memory!(; gc = true)
+    if isempty(pins)
+        reclaim_device_memory!(; gc = true)
+    else
+        _reclaim_device_memory_with_pins!(pins; gc = true)
+    end
     return true
 end
 
-function _try_prepare_operator(op_tag::Symbol, f_prepare::F1, f_fallback::F2, is_dev::Bool) where {F1, F2}
+function _try_prepare_operator(op_tag::Symbol, f_prepare::F1, f_fallback::F2, is_dev::Bool, pins::Tuple = ()) where {F1, F2}
     hook = _prepare_oom_hook()
     try
         isnothing(hook) || hook(op_tag)
         return f_prepare()
     catch err
-        if _is_prepare_oom_error(err) && _prepare_oom_reclaim!()
+        if _is_prepare_oom_error(err) && _prepare_oom_reclaim!(pins)
             _log_prepare_oom_once(op_tag, is_dev, err)
             return f_fallback()
         end
@@ -585,7 +589,7 @@ function _try_prepare_op(op_tag::Symbol, H, is_dev::Bool)
         isnothing(hook) || hook(op_tag)
         return prepare_operator!!(H)
     catch err
-        if _is_prepare_oom_error(err) && _prepare_oom_reclaim!()
+        if _is_prepare_oom_error(err) && _prepare_oom_reclaim!((H,))
             _log_prepare_oom_once(op_tag, is_dev, err)
             return H
         end
@@ -601,7 +605,7 @@ function _try_hamiltonian_from_halves(
         isnothing(hook) || hook(op_tag)
         return hamiltonian_from_halves(n, site, below, envs, backend, allocator)
     catch err
-        if _is_prepare_oom_error(err) && _prepare_oom_reclaim!()
+        if _is_prepare_oom_error(err) && _prepare_oom_reclaim!((below, envs))
             _log_prepare_oom_once(op_tag, is_dev, err)
             return nothing
         end

@@ -253,10 +253,14 @@ function _select_blockwise_chunks_oop_with_out(
     return k_out
 end
 
-@noinline function _transfer_oom_reclaim!()::Bool
+@noinline function _transfer_oom_reclaim!(pins::Tuple = ())::Bool
     b = active_device_backend()
     (!is_device(b) || is_capturing(b)) && return false
-    reclaim_device_memory!(; gc = false)
+    if isempty(pins)
+        reclaim_device_memory!(; gc = false)
+    else
+        _reclaim_device_memory_with_pins!(pins; gc = false)
+    end
     return true
 end
 
@@ -284,7 +288,7 @@ function transfer_left(x::MPSTensor, O::MPOTensor, A::MPSTensor, Ab::MPSTensor; 
         return @plansor backend = backend allocator = allocator y[-1 -2; -3] := x[1 2; 4] * A[4 5; -3] * O[2 3; 5 -2] * conj(Ab[1 3; -1])
     catch err
         if _is_oom_error(err) && is_bos && _blockwise_eligible_common(x, O, A, Ab) &&
-                _transfer_oom_reclaim!()
+                _transfer_oom_reclaim!((x, O, A, Ab))
             k_retry = _transfer_retry_chunks()
             _log_tier_decision(
                 :blockwise_transfer, (:oom_retry, :oop, :left, k_retry),
@@ -323,7 +327,7 @@ function transfer_right(v::MPSTensor, O::MPOTensor, A::MPSTensor, Ab::MPSTensor;
         return @plansor backend = backend allocator = allocator v[-1 -2; -3] := A[-1 2; 1] * O[-2 4; 2 3] * conj(Ab[-3 4; 5]) * v[1 3; 5]
     catch err
         if _is_oom_error(err) && is_bos && _blockwise_eligible_common(v, O, A, Ab) &&
-                _transfer_oom_reclaim!()
+                _transfer_oom_reclaim!((v, O, A, Ab))
             k_retry = _transfer_retry_chunks()
             _log_tier_decision(
                 :blockwise_transfer, (:oom_retry, :oop, :right, k_retry),
@@ -631,7 +635,7 @@ function transfer_left!(
         return @_plansor_inplace backend allocator α β_eff y[-1 -2; -3] := x[1 2; 4] * A[4 5; -3] * O[2 3; 5 -2] * conj(Ab[1 3; -1])
     catch err
         if _is_oom_error(err) && is_bos && _blockwise_eligible_inplace(y, x, O, A, Ab) &&
-                _transfer_oom_reclaim!()
+                _transfer_oom_reclaim!((y, x, O, A, Ab))
             k_retry = _transfer_retry_chunks()
             _log_tier_decision(
                 :blockwise_transfer, (:oom_retry, :inplace, :left, k_retry),
@@ -673,7 +677,7 @@ function transfer_right!(
         return @_plansor_inplace backend allocator α β_eff y[-1 -2; -3] := A[-1 2; 1] * O[-2 4; 2 3] * conj(Ab[-3 4; 5]) * v[1 3; 5]
     catch err
         if _is_oom_error(err) && is_bos && _blockwise_eligible_inplace(y, v, O, A, Ab) &&
-                _transfer_oom_reclaim!()
+                _transfer_oom_reclaim!((y, v, O, A, Ab))
             k_retry = _transfer_retry_chunks()
             _log_tier_decision(
                 :blockwise_transfer, (:oom_retry, :inplace, :right, k_retry),

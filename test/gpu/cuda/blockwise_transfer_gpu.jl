@@ -703,4 +703,103 @@ end
         @test ext_cuda._BW_OOM_RETRY_COUNT[] == c3
         @test isapprox(Array(yL_auto.data), Array(yL_ref.data); rtol = 1.0e-12, atol = 1.0e-12)
     end
+
+    @testset "E20 OOM retry preserves HostEnvStorage-cached operands (no UAF)" begin
+        ext_cuda = Base.get_extension(MPSKit, :MPSKitCUDAExt)
+        rng = MersenneTwister(2030)
+        V = U1Space(-1 => 4, 0 => 8, 1 => 4)
+        W = U1Space(-1 => 2, 0 => 4, 1 => 2)
+        P = U1Space(0 => 1, 1 => 1)
+        L = 3
+        Vs = fill(V, L)
+        ψ_cpu = InfiniteMPS(fill(P, L), Vs)
+        O_cpu = PeriodicArray([randn(rng, ComplexF64, W ⊗ P ← P ⊗ W) for _ in 1:L])
+        OR_cpu = PeriodicArray([randn(rng, ComplexF64, W' ⊗ P ← P ⊗ W') for _ in 1:L])
+        # Build HostEnvStorage-backed slot containers holding TensorMaps with identical spaces
+        # to the transfer operands so `v` and `y` live directly in `_HOST_ENV_DEV_CACHES`.
+        h_slots = [randn(rng, ComplexF64, V ⊗ W' ← V) for _ in 1:L]
+        y_slots = [randn(rng, ComplexF64, V ⊗ W' ← V) for _ in 1:L]
+        storage = MPSKit.HostEnvStorage(; disk = false)
+        DT = typeof(adapt(CuArray{ComplexF64}, h_slots[1]))
+        v_cached = MPSKit._get_dev_slot(storage, h_slots, 1, DT)
+        other_cached = MPSKit._get_dev_slot(storage, h_slots, 2, DT)
+        y_cached = MPSKit._get_dev_slot(storage, y_slots, 1, DT)
+        # Also populate a second independent HostEnvStorage container that is NOT pinned
+        # and should still be evicted on reclaim.
+        cold_slots = [randn(rng, ComplexF64, V ⊗ W' ← V) for _ in 1:2]
+        cold_cached = MPSKit._get_dev_slot(storage, cold_slots, 1, DT)
+
+        A = adapt(CuArray{ComplexF64}, ψ_cpu.AL[1])
+        Ab = adapt(CuArray{ComplexF64}, ψ_cpu.AL[1])
+        OL = adapt(CuArray{ComplexF64}, O_cpu[1])
+        OR = adapt(CuArray{ComplexF64}, OR_cpu[1])
+        alloc = MPSKit.default_allocator(v_cached, MPSKit.SerialScheduler())
+        bk = MPSKit.cached_cutensor_backend()
+
+        # Reference computed with unchunked dense path
+        yL_ref = adapt(CuArray{ComplexF64}, similar(h_slots[1]))
+        yR_ref = adapt(CuArray{ComplexF64}, similar(h_slots[1]))
+        _with_bw(:off) do
+            transfer_left!(yL_ref, v_cached, OL, A, Ab, One(), Zero(); backend = bk, allocator = alloc)
+            transfer_right!(yR_ref, v_cached, OR, A, Ab, One(), Zero(); backend = bk, allocator = alloc)
+        end
+        hL_ref = Array(yL_ref.data)
+        hR_ref = Array(yR_ref.data)
+
+        # (1) Direct `_transfer_oom_reclaim!` with pinned cached operands keeps them live,
+        # frees unpinned slot in the same cache, and evicts unpinned containers.
+        @test !MPSKit._is_freed(v_cached.data)
+        @test !MPSKit._is_freed(other_cached.data)
+        @test !MPSKit._is_freed(cold_cached.data)
+        @test MPSKit._transfer_oom_reclaim!((y_cached, v_cached, OL, A, Ab))
+        @test !MPSKit._is_freed(v_cached.data)
+        @test !MPSKit._is_freed(y_cached.data)
+        @test MPSKit._is_freed(other_cached.data)
+        @test MPSKit._is_freed(cold_cached.data)
+        @test isempty(MPSKit._RECLAIM_PINNED_BUFFERS)
+
+        # (2) Re-stage cached operands and force OOM inside the blockwise retry path
+        # via `_BW_TEST_FAIL_ALLOCS` while `v` and `y` live in `_HOST_ENV_DEV_CACHES`.
+        v_retry = MPSKit._get_dev_slot(storage, h_slots, 1, DT)
+        y_retry = MPSKit._get_dev_slot(storage, y_slots, 1, DT)
+        c0 = ext_cuda._BW_OOM_RETRY_COUNT[]
+        ext_cuda._BW_TEST_FAIL_ALLOCS[] = 1
+        try
+            _with_bw(:always; chunks = 2) do
+                transfer_right!(y_retry, v_retry, OR, A, Ab, One(), Zero(); backend = bk, allocator = alloc)
+            end
+        finally
+            ext_cuda._BW_TEST_FAIL_ALLOCS[] = 0
+        end
+        @test ext_cuda._BW_OOM_RETRY_COUNT[] - c0 == 1
+        @test !MPSKit._is_freed(v_retry.data)
+        @test !MPSKit._is_freed(y_retry.data)
+        @test isapprox(Array(y_retry.data), hR_ref; rtol = 1.0e-12, atol = 1.0e-12)
+
+        # (3) Simulate the exact E20 dense->blockwise OOM retry branch:
+        # dense transfer throws OutOfGPUMemoryError -> `_transfer_oom_reclaim!` -> `_blockwise_transfer_right!`
+        # on the SAME cache-owned `y_retry`, `v_retry`, `OR`, `A`, `Ab`.
+        v_retry2 = MPSKit._get_dev_slot(storage, h_slots, 1, DT)
+        y_retry2 = MPSKit._get_dev_slot(storage, y_slots, 1, DT)
+        @test MPSKit._transfer_oom_reclaim!((y_retry2, v_retry2, OR, A, Ab))
+        _with_bw(:always; chunks = 4) do
+            transfer_right!(y_retry2, v_retry2, OR, A, Ab, One(), Zero(); backend = bk, allocator = alloc)
+            transfer_left!(y_retry2, v_retry2, OL, A, Ab, One(), Zero(); backend = bk, allocator = alloc)
+        end
+        @test !MPSKit._is_freed(v_retry2.data)
+        @test !MPSKit._is_freed(y_retry2.data)
+        @test isapprox(Array(y_retry2.data), hL_ref; rtol = 1.0e-12, atol = 1.0e-12)
+
+        # (4) Prepare OOM reclaim also preserves pinned cached operands.
+        v_prep = MPSKit._get_dev_slot(storage, h_slots, 1, DT)
+        y_prep = MPSKit._get_dev_slot(storage, y_slots, 1, DT)
+        @test MPSKit._prepare_oom_reclaim!((y_prep, v_prep))
+        @test !MPSKit._is_freed(v_prep.data)
+        @test !MPSKit._is_freed(y_prep.data)
+        @test isempty(MPSKit._RECLAIM_PINNED_BUFFERS)
+
+        MPSKit.reclaim_gpu_caches!()
+        @test isempty(ext_cuda._HOST_ENV_DEV_CACHES)
+        @test isempty(MPSKit._RECLAIM_PINNED_BUFFERS)
+    end
 end

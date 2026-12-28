@@ -215,7 +215,7 @@ function _prepare_jordan_ac(H::JordanMPO_AC_Hamiltonian{O1, O2, O3}, force_prepa
             est_bytes = est, fraction = frac, is_device = is_dev,
         )
     end
-    return _try_prepare_operator(:jordan_ac, () -> prepare_operator!!(H), () -> H, is_dev)
+    return _try_prepare_operator(:jordan_ac, () -> prepare_operator!!(H), () -> H, is_dev, (H,))
 end
 
 """
@@ -527,7 +527,7 @@ function _prepare_jordan_ac2(H::JordanMPO_AC2_Hamiltonian{O1, O2, O3, O4}, force
             est_bytes = est, fraction = frac, is_device = is_dev,
         )
     end
-    return _try_prepare_operator(:jordan_ac2, () -> prepare_operator!!(H), () -> H, is_dev)
+    return _try_prepare_operator(:jordan_ac2, () -> prepare_operator!!(H), () -> H, is_dev, (H,))
 end
 
 for f in (:C_hamiltonian, :AC_hamiltonian, :AC2_hamiltonian)
