@@ -80,22 +80,26 @@ end
     end
 
     @testset "M1: release device buffer allocators on InfiniteEnvironments & FiniteEnvironments" begin
-        # InfiniteEnvironments: recalculate! releases explicit CUDABufferAllocators and clears halves
+        _is_empty_shell(a) = !(a isa BufferAllocator) || (isempty(a.buffer) && a.max_offset == 0)
+
+        # InfiniteEnvironments: recalculate! releases explicit CUDABufferAllocators and retains empty shells (B4)
         ψ_inf = adapt(_CuVecCF32_AR, InfiniteMPS(randn, ComplexF32, [ℂ^2], [ℂ^4]))
         H_inf = adapt(_CuVecCF32_AR, heisenberg_XXX(ComplexF32, Trivial; spin = 1 // 2))
         envs_inf = environments(ψ_inf, H_inf, ψ_inf; storage = MemoryStorage())
-        @test isnothing(envs_inf.scratch.halves)
+        @test !isnothing(envs_inf.scratch.halves)
+        @test all(_is_empty_shell, envs_inf.scratch.halves)
 
         bufL = TensorOperations.CUDABufferAllocator(; memory = CUDA.DeviceMemory)
         bufR = TensorOperations.CUDABufferAllocator(; memory = CUDA.DeviceMemory)
         envs_inf.scratch.halves = (bufL, bufR)
         alg_env = MPSKit.Defaults.alg_environments(ComplexF32; tol = 1.0f-5, krylovdim = 8)
         MPSKit.recalculate!(envs_inf, ψ_inf, H_inf, ψ_inf, alg_env)
-        @test isnothing(envs_inf.scratch.halves)
+        @test !isnothing(envs_inf.scratch.halves)
+        @test all(_is_empty_shell, envs_inf.scratch.halves)
         @test isempty(bufL.buffer) && bufL.max_offset == 0
         @test isempty(bufR.buffer) && bufR.max_offset == 0
 
-        # FiniteEnvironments: internal halves released, user-supplied allocator never released
+        # FiniteEnvironments: internal halves retain empty shells (B4), backing buffers released; user-supplied allocator never released
         ψ_fin = adapt(_CuVecCF32_AR, FiniteMPS(randn, ComplexF32, 4, ℂ^2, ℂ^4))
         H_fin = adapt(_CuVecCF32_AR, heisenberg_XXX(ComplexF32, Trivial; spin = 1 // 2, L = 4))
         envs_fin = environments(ψ_fin, H_fin, ψ_fin; storage = MemoryStorage())
@@ -103,11 +107,13 @@ end
         fbufR = TensorOperations.CUDABufferAllocator(; memory = CUDA.DeviceMemory)
         envs_fin.scratch.halves = (fbufL, fbufR)
         MPSKit.leftenv(envs_fin, 3, ψ_fin)
-        @test isnothing(envs_fin.scratch.halves)
+        @test !isnothing(envs_fin.scratch.halves)
+        @test all(_is_empty_shell, envs_fin.scratch.halves)
         @test isempty(fbufL.buffer) && fbufL.max_offset == 0
         envs_fin.scratch.halves = (fbufL, fbufR)
         MPSKit.rightenv(envs_fin, 2, ψ_fin)
-        @test isnothing(envs_fin.scratch.halves)
+        @test !isnothing(envs_fin.scratch.halves)
+        @test all(_is_empty_shell, envs_fin.scratch.halves)
         @test isempty(fbufR.buffer) && fbufR.max_offset == 0
 
         # User-supplied allocator is NOT released
