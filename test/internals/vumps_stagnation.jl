@@ -64,6 +64,9 @@ const _fast_tests = @isdefined(fast_tests) ? fast_tests : false
         :alg_eigsolve, :alg_environments, :finalize, :backend,
     )
     @test VUMPS() isa AcceleratedVUMPS
+    @test VUMPS(; tol = 1.0f-6).tol === Float64(1.0f-6)
+    @test AcceleratedVUMPS(; tol = 1.0f-6).tol === Float64(1.0f-6)
+    @test VUMPS(; preset = :upstream, tol = 1.0f-6).tol === Float64(1.0f-6)
     alg_up = VUMPS(; preset = :upstream, tol = 1.0e-6, maxiter = 15, verbosity = 0)
     @test alg_up isa VUMPS
     alg_pos = VUMPS(

@@ -472,12 +472,13 @@ struct AcceleratedVUMPS{A <: VUMPS, S, T} <: AbstractVUMPS
             stagnation = :auto,
             tol_schedule = :auto,
             vumps_tol_schedule = nothing,
-            parallel::Bool = true,
-            sequential::Bool = false,
-            disk_environments::Bool = false,
-            prepare::Symbol = Defaults.prepare_mode(),
+            parallel = true,
+            sequential = false,
+            disk_environments = false,
+            prepare = Defaults.prepare_mode(),
         ) where {A <: VUMPS}
-        Defaults._parse_prepare_mode(prepare, "prepare")
+        prepare_sym = Symbol(prepare)
+        Defaults._parse_prepare_mode(prepare_sym, "prepare")
         stag = resolve_vumps_stagnation(stagnation)
         sched_arg = if vumps_tol_schedule === nothing
             tol_schedule
@@ -490,16 +491,16 @@ struct AcceleratedVUMPS{A <: VUMPS, S, T} <: AbstractVUMPS
         end
         sched = resolve_tolerance_schedule(sched_arg)
         return new{A, typeof(stag), typeof(sched)}(
-            alg, stag, sched, parallel, sequential, disk_environments, prepare
+            alg, stag, sched, parallel, sequential, disk_environments, prepare_sym
         )
     end
 end
 
 function AcceleratedVUMPS(;
-        tol::Float64 = Defaults.tol,
-        maxiter::Int = Defaults.maxiter,
-        miniter::Int = 1,
-        verbosity::Int = Defaults.verbosity,
+        tol = Defaults.tol,
+        maxiter = Defaults.maxiter,
+        miniter = 1,
+        verbosity = Defaults.verbosity,
         alg_gauge = Defaults.alg_gauge(),
         alg_eigsolve = Defaults.alg_eigsolve(),
         alg_environments = Defaults.alg_environments(),
@@ -508,10 +509,10 @@ function AcceleratedVUMPS(;
         stagnation = :auto,
         tol_schedule = :auto,
         vumps_tol_schedule = nothing,
-        parallel::Bool = true,
-        sequential::Bool = false,
-        disk_environments::Bool = false,
-        prepare::Symbol = Defaults.prepare_mode(),
+        parallel = true,
+        sequential = false,
+        disk_environments = false,
+        prepare = Defaults.prepare_mode(),
     )
     base = VUMPS(
         tol, maxiter, miniter, verbosity,
@@ -525,19 +526,19 @@ function AcceleratedVUMPS(;
 end
 
 function VUMPS(;
-        tol::Float64 = Defaults.tol,
-        maxiter::Int = Defaults.maxiter,
-        miniter::Int = 1,
-        verbosity::Int = Defaults.verbosity,
+        tol = Defaults.tol,
+        maxiter = Defaults.maxiter,
+        miniter = 1,
+        verbosity = Defaults.verbosity,
         alg_gauge = Defaults.alg_gauge(),
         alg_eigsolve = Defaults.alg_eigsolve(),
         alg_environments = Defaults.alg_environments(),
         finalize = Defaults._finalize,
         backend = Defaults.backend(),
         preset::Symbol = :fork,
-        parallel::Bool = true,
-        sequential::Bool = false,
-        disk_environments::Bool = false,
+        parallel = true,
+        sequential = false,
+        disk_environments = false,
         prepare::Union{Nothing, Symbol} = nothing,
         stagnation = :auto,
         tol_schedule = :auto,
