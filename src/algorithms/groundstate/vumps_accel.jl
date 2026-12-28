@@ -245,17 +245,12 @@ function _vumps_lbfgs_handoff(
     )
 end
 
-# Check whether an environment / operator / state pair supports the Stage 2 `GradientGrassmann` hand-off.
-# Device-backed states use MPSKit's scalar-indexing-free Grassmann retraction (`GrassmannMPS._grassmann_retract_device`).
-@inline _supports_device_grassmann()::Bool = true
-
+# Device-backed states use MPSKit's scalar-indexing-free Grassmann retraction
+# (`GrassmannMPS._grassmann_retract_device`), so Stage 2 L-BFGS hand-off is supported on both host and device.
 @inline function _supports_lbfgs_handoff(mps, operator, which::Symbol)::Bool
     which === :SR || return false
     mps isa InfiniteMPS || return false
     operator isa Union{InfiniteMPOHamiltonian, LazySum{<:InfiniteMPOHamiltonian}} || return false
-    if _is_device_storage(TensorKit.storagetype(mps)) && !_supports_device_grassmann()
-        return false
-    end
     return true
 end
 

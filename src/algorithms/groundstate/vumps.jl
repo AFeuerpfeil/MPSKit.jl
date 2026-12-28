@@ -317,9 +317,6 @@ function _dominant_eigsolve_impl(operator, mps, alg::VUMPS, envs; which, envs_fr
                     return _vumps_lbfgs_handoff(
                         mps, operator, envs, alg, stag_cfg, it.iter, Float64(ϵ), scratch, tracker.stage
                     )
-                elseif stag_cfg.enable_lbfgs && _is_device_storage(TensorKit.storagetype(mps)) &&
-                        !_supports_device_grassmann()
-                    @warn "VUMPS stagnation detected on device-backed state at iter $(it.iter) (galerkin = $(round(ϵ; sigdigits = 3))), but GPU Grassmann L-BFGS hand-off is unavailable; continuing plain VUMPS (pass `VUMPSStagnation(; enable_sequential = true)` to opt in to sequential fallback)." maxlog = 1 _group = :mpskit_convergence
                 end
             end
             @log_iteration logiter!(log, it.iter, ϵ, vumps_objective(mps, operator, envs))
@@ -440,10 +437,9 @@ function localupdate_step!(
 
     tree_point = timer_treepoint(state.timeroutput)
     pairs = state.scratch.pairs
-    sites = collect(sites)
+    sites_arr = sites isa AbstractArray ? sites : collect(sites)
     sched_eff = _env_scheduler(state.envs, mps, scheduler)
-    tforeach(eachindex(sites); scheduler = sched_eff) do k
-        site = sites[k]
+    tforeach(sites_arr; scheduler = sched_eff) do site
         sub_timeroutput = subtimer(state.timeroutput)
         pair = take!(pairs) # waits if all pairs are in use, see `vumps_scratch`
         try
@@ -527,19 +523,24 @@ function _localupdate_vumps_step!(
         # the two solves run concurrently, so they cannot share a (non-thread-safe) buffer
         tree_point = timer_treepoint(timeroutput)
         sub_timeroutputs = (subtimer(timeroutput), subtimer(timeroutput))
-        results = Vector{Any}(undef, 2)
+        ac_ref = Ref{typeof(AC₀)}()
+        c_ref = Ref{typeof(C₀)}()
         # a shared allocator is only safe if it is stateless
         c_alloc = c_allocator === allocator ? default_allocator(mps, scheduler) : c_allocator
         try
             tforeach(1:2; scheduler) do i
-                results[i] = i == 1 ? AC_step(sub_timeroutputs[1], allocator) :
-                    C_step(sub_timeroutputs[2], c_alloc)
+                if i == 1
+                    ac_ref[] = AC_step(sub_timeroutputs[1], allocator)
+                else
+                    c_ref[] = C_step(sub_timeroutputs[2], c_alloc)
+                end
+                return nothing
             end
         finally
             is_dev && _clear_env_dev_caches!(envs)
         end
         foreach(sub -> merge_subtimer!(timeroutput, sub; tree_point), sub_timeroutputs)
-        AC, C = results
+        AC, C = ac_ref[], c_ref[]
     else
         AC = AC_step(timeroutput, allocator)
         C = C_step(timeroutput, c_allocator)

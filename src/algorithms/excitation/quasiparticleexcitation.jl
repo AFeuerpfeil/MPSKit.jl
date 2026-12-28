@@ -448,6 +448,38 @@ release!(H::EffectiveExcitationHamiltonian) = (release!(H.scratch); H)
 
 
 
+function _run_qp_halves(f_left::FL, f_right::FR, scheduler) where {FL, FR}
+    scheduler isa SerialScheduler && return (f_left(), f_right())
+    # Run the left sweep on a spawned task and the right environments inline on the calling
+    # task: avoids `Vector{Any}` and avoids `Base.promote_op` runtime inference overhead.
+    # Wait on `left_task` on error so the caller never resets `halves_alloc[1]` while live.
+    left_task = Threads.@spawn f_left()
+    right_res = try
+        f_right()
+    catch err
+        try
+            wait(left_task)
+        catch
+        end
+        rethrow(err)
+    end
+    return (fetch(left_task), right_res)
+end
+
+function _sweep_batch_size(scheduler, L::Int)::Int
+    nt = if hasfield(typeof(scheduler), :ntasks)
+        raw = getfield(scheduler, :ntasks)
+        raw isa Integer && raw > 0 ? Int(raw) : Threads.nthreads()
+    elseif hasfield(typeof(scheduler), :chunking_args)
+        ca = getfield(scheduler, :chunking_args)
+        raw = hasfield(typeof(ca), :n) ? getfield(ca, :n) : nothing
+        raw isa Integer && raw > 0 ? Int(raw) : Threads.nthreads()
+    else
+        Threads.nthreads()
+    end
+    return clamp(nt, 1, max(1, L))
+end
+
 function (H::EffectiveExcitationHamiltonian)(
         ϕ::QP, alg_environments = DefaultAlgorithm();
         backend::AbstractBackend = DefaultBackend(), scheduler = Defaults.scheduler[]
@@ -470,34 +502,28 @@ function (H::EffectiveExcitationHamiltonian)(
         # right, so the left ones can be generated on the way.
         # With `DiskStorage` the left environments are kept in a storage of their own, such that the
         # two halves never compact the same buffer, and the sweep refreshes them in place.
-        halves = Vector{Any}(undef, 2)
         cached = cached_excitation_envs(scratch, ϕ)
         left = H.storage isa DiskStorage ?
             left_qp_slots(ϕ, H.operator, H.storage, cached_left_envs(scratch, ϕ)) : nothing
         cp_left = allocator_checkpoint!(halves_alloc[1])
         cp_right = allocator_checkpoint!(halves_alloc[2])
         try
-            tforeach(1:2; scheduler = ϕ isa FiniteQP ? SerialScheduler() : sched_eff) do half
-                halves[half] = if isone(half)
-                    left_qp_sweep(
-                        ϕ, H.operator, alg_environments; lenvs = H.lenvs, backend = backend_eff,
-                        allocator = halves_alloc[1], left
-                    )
-                else
-                    try
-                        right_qp_environments(
-                            ϕ, H.operator, alg_environments; lenvs = H.lenvs, renvs = H.renvs,
-                            backend = backend_eff, allocator = halves_alloc[2], envs = cached,
-                            storage = H.storage
-                        )
-                    finally
-                        allocator_reset!(halves_alloc[2], cp_right)
-                    end
-                end
-                return nothing
+            halves_sched = ϕ isa FiniteQP ? SerialScheduler() : sched_eff
+            f_left = () -> left_qp_sweep(
+                ϕ, H.operator, alg_environments; lenvs = H.lenvs, backend = backend_eff,
+                allocator = halves_alloc[1], left
+            )
+            f_right = () -> try
+                right_qp_environments(
+                    ϕ, H.operator, alg_environments; lenvs = H.lenvs, renvs = H.renvs,
+                    backend = backend_eff, allocator = halves_alloc[2], envs = cached,
+                    storage = H.storage
+                )
+            finally
+                allocator_reset!(halves_alloc[2], cp_right)
             end
-            GBL, step = halves[1]
-            qp_envs = halves[2]
+            left_res, qp_envs = _run_qp_halves(f_left, f_right, halves_sched)
+            GBL, step = left_res
             cache_excitation_envs!(scratch, ϕ, qp_envs, left)
 
             ϕ′ = _excitation_sweep(
@@ -558,19 +584,26 @@ function _excitation_sweep(
             free_gbl && _free_non_aliasing_gpu_tensor!(GBL)
         end
     else
-        # no more sites than there are threads are in flight, which also bounds how many
-        # environments are held on to
-        inflight = Base.Semaphore(Threads.nthreads())
-        @sync for site in 1:length(ϕ)
-            Base.acquire(inflight)
-            let GBL = GBL
-                Threads.@spawn try
-                    apply(site, GBL)
-                finally
-                    Base.release(inflight)
+        # Process sites in bounded batches via the configured OhMyThreads scheduler so at most
+        # `n_inflight` left environments are held live at once while honoring `scheduler`.
+        L = length(ϕ)
+        n_inflight = _sweep_batch_size(scheduler, L)
+        batch_gbls = Vector{typeof(GBL)}(undef, n_inflight)
+        batch_start = 1
+        while batch_start <= L
+            batch_end = min(L, batch_start + n_inflight - 1)
+            nbatch = batch_end - batch_start + 1
+            for j in 1:nbatch
+                @inbounds batch_gbls[j] = GBL
+                site = batch_start + j - 1
+                site < L && (GBL = step(GBL, site))
+            end
+            let bs = batch_start
+                tforeach(1:nbatch; scheduler) do j
+                    apply(bs + j - 1, @inbounds batch_gbls[j])
                 end
             end
-            site < length(ϕ) && (GBL = step(GBL, site))
+            batch_start = batch_end + 1
         end
     end
     return ϕ′
