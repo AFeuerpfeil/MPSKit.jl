@@ -880,10 +880,10 @@ function _run_tier2_gram_f64!(
             end
             if sc !== nothing
                 hp = _ensure_svd_f64_pack!(sc, pack_bytes)
-                base_off = sc.temp_alloc.buffer.offset
-                combined_ok = W_all.data.rc === sc.temp_alloc.buffer.data.rc &&
-                    info_all.data.rc === sc.temp_alloc.buffer.data.rc &&
-                    W_all.offset == base_off && info_all.offset == base_off + info_off
+                base_off = _cu_offset(sc.temp_alloc.buffer)
+                combined_ok = _cu_same_storage(W_all, sc.temp_alloc.buffer) &&
+                    _cu_same_storage(info_all, sc.temp_alloc.buffer) &&
+                    _cu_offset(W_all) == base_off && _cu_offset(info_all) == base_off + info_off
                 if combined_ok
                     copyto!(hp.data, 1, sc.temp_alloc.buffer, 1, pack_bytes)
                 end

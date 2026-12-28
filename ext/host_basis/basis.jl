@@ -200,7 +200,7 @@ end
     ref = b.scratch_valid_src
     ref === nothing && return false
     ref === src_dev || return false
-    src_dev.data.freed && return false
+    _cu_is_freed(src_dev) && return false
     return UInt(pointer(src_dev)) == b.scratch_valid_ptr
 end
 
@@ -243,7 +243,7 @@ function _sync_hs_d2h!(b::HostStagedBasis)
     b.d2h_pending || return nothing
     ev = b.d2h_event
     if _cuda_ctx_isvalid(b.ctx) && _cuda_ctx_isvalid(ev.ctx)
-        CUDA.CUDACore.isdone(ev) || CUDA.synchronize(ev)
+        CUDA.isdone(ev) || CUDA.synchronize(ev)
     end
     empty!(b.pending_d2h_refs)
     b.d2h_pending = false
@@ -275,7 +275,7 @@ function _hs_d2h_async!(
         end
         return nothing
     end
-    if b.d2h_pending && CUDA.CUDACore.isdone(b.d2h_event)
+    if b.d2h_pending && CUDA.isdone(b.d2h_event)
         empty!(b.pending_d2h_refs)
         b.d2h_pending = false
     end
@@ -326,7 +326,7 @@ end
 @inline function _sync_hs_scratch!(b::HostStagedBasis)
     ev = b.scratch_event
     if _cuda_ctx_isvalid(b.ctx) && _cuda_ctx_isvalid(ev.ctx)
-        CUDA.CUDACore.isdone(ev) || CUDA.synchronize(ev)
+        CUDA.isdone(ev) || CUDA.synchronize(ev)
     end
     return nothing
 end
@@ -338,7 +338,7 @@ function _hs_d2h_sync!(
         dst_buf::_PinnedHostBuf{S}, dst_off::Int, src_dev::CuVector{S}, n::Int, ev::CUDA.CuEvent
     ) where {S}
     n == 0 && return nothing
-    CUDA.CUDACore.isdone(ev) || CUDA.synchronize(ev)
+    CUDA.isdone(ev) || CUDA.synchronize(ev)
     st = CUDA.stream()
     pdata = dst_buf.data
     GC.@preserve dst_buf pdata src_dev begin
@@ -405,7 +405,7 @@ function _hs_commit_from_scratch!(
             slot = mod1(b.stage_cursor + 1, nslots)
             b.stage_cursor = slot
             ev = b.stage_events[slot]
-            CUDA.CUDACore.isdone(ev) || CUDA.synchronize(ev)
+            CUDA.isdone(ev) || CUDA.synchronize(ev)
             dst_data = _hs_data(b.stage_ring[slot])
             # Device-side copy/scale on `CUDA.stream()` (strictly ordered after the async H2D
             # into `src_dev` and strictly before the next operator matvec on `CUDA.stream()`).
@@ -516,14 +516,14 @@ function _release_hoststaged!(b::HostStagedBasis)
     if _cuda_ctx_isvalid(b.ctx) && !_is_gemm_capturing()
         _with_valid_ctx(b.ctx) do
             if b.d2h_pending && _cuda_ctx_isvalid(b.d2h_event.ctx)
-                CUDA.CUDACore.isdone(b.d2h_event) || CUDA.synchronize(b.d2h_event)
+                CUDA.isdone(b.d2h_event) || CUDA.synchronize(b.d2h_event)
             end
             if _cuda_ctx_isvalid(b.scratch_event.ctx)
-                CUDA.CUDACore.isdone(b.scratch_event) || CUDA.synchronize(b.scratch_event)
+                CUDA.isdone(b.scratch_event) || CUDA.synchronize(b.scratch_event)
             end
             for ev in b.stage_events
                 if _cuda_ctx_isvalid(ev.ctx)
-                    CUDA.CUDACore.isdone(ev) || CUDA.synchronize(ev)
+                    CUDA.isdone(ev) || CUDA.synchronize(ev)
                 end
             end
             for v in b.stage_ring
@@ -620,7 +620,7 @@ end
 # Wait on any pending H2D transfers that read from `b.host_buf` before mutating `b.host_mat`.
 @inline function _sync_hs_reads!(b::HostStagedBasis)
     for ev in b.stage_events
-        CUDA.CUDACore.isdone(ev) || CUDA.synchronize(ev)
+        CUDA.isdone(ev) || CUDA.synchronize(ev)
     end
     return nothing
 end

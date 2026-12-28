@@ -41,16 +41,16 @@ function MPSKit._qp_wrap_contiguous_flat(
         first_vec::CuVector{T, M}, total::Int, Xs
     ) where {T, M}
     total == 0 && return CuVector{T, M}(undef, 0)
-    needed = first_vec.offset + total * sizeof(T)
-    if needed <= first_vec.maxsize
+    needed = _cu_offset(first_vec) + total * sizeof(T)
+    if needed <= _cu_maxsize(first_vec)
         # Verify all non-empty Xs share the exact same underlying CUDA Managed buffer.
-        st = first_vec.data[]
+        st = _cu_storage(first_vec)[]
         @inbounds for x in Xs
             d = x.data
             isempty(d) && continue
-            d.data[] === st || return nothing
+            _cu_storage(d)[] === st || return nothing
         end
-        return CuArray{T, 1}(copy(first_vec.data), (total,); first_vec.maxsize, first_vec.offset)
+        return _cu_derive_vec(first_vec, total)
     end
     return nothing
 end
@@ -89,8 +89,8 @@ function _unregister_qp_pack_ownership!(v)
     @inbounds for x in qp.Xs
         x isa TensorMap || continue
         d = x.data
-        if d isa CuVector && !isempty(d) && !d.data.freed
-            _unregister_owned_qp_rc!(d.data.rc)
+        if d isa CuVector && !isempty(d) && !_cu_is_freed(d)
+            _unregister_owned_qp_rc!(_cu_refcell(d))
         end
     end
     return nothing
@@ -99,16 +99,15 @@ end
 # GPU-safe zero-copy contiguous slicing of a `CuVector`: `CuArray{T, 1}(copy(buf.data), ...)`
 # increments the `DataRef` refcount and computes byte offset `buf.offset + (off - 1) * sizeof(T)`.
 function MPSKit._qp_slice_buf_owned(buf::CuVector{T, M}, ::Nothing, off::Int, n::Int) where {T, M}
-    n == 0 && return CuVector{T, M}(undef, 0)
-    return CuArray{T, 1}(copy(buf.data), (n,); buf.maxsize, offset = buf.offset + (off - 1) * sizeof(T))
+    return _cu_derive_vec(buf, n; offset = _cu_offset(buf) + (off - 1) * sizeof(T))
 end
 
 function MPSKit._qp_register_owned_pack!(buf::CuVector)
     # Never register `GPUArrays.AllocCache`-backed (`@cached`) buffers: `AllocCache` recycles
     # the same `DataRef.rc` across subsequent allocations, so a cached pack's `rc` remaining in
     # `_OWNED_QP_PACKS` could later match a recycled `StridedBasis(maxdim=1)` / `wrapflat` view.
-    if !isempty(buf) && !buf.data.freed && !buf.data.cached
-        _register_owned_qp_rc!(buf.data.rc)
+    if !isempty(buf) && !_cu_is_freed(buf) && !_cu_is_cached_ref(buf)
+        _register_owned_qp_rc!(_cu_refcell(buf))
     end
     return nothing
 end
@@ -200,7 +199,7 @@ function MPSKit._free_temp_qp_xs!(qp::MPSKit.QP)
         end
         n = length(d)
         n == 0 && continue
-        if d.data.freed
+        if _cu_is_freed(d)
             has_freed = true
             is_contiguous_pack = false
             break
@@ -208,22 +207,22 @@ function MPSKit._free_temp_qp_xs!(qp::MPSKit.QP)
         nbytes = n * esz
         if !has_nonempty
             has_nonempty = true
-            first_rc = d.data.rc
-            first_st = d.data[]
-            first_maxsize = d.maxsize
-            if d.offset != 0 || d.maxsize <= 0
+            first_rc = _cu_refcell(d)
+            first_st = _cu_storage(d)[]
+            first_maxsize = _cu_maxsize(d)
+            if _cu_offset(d) != 0 || first_maxsize <= 0
                 is_contiguous_pack = false
             end
             expected_off = nbytes
             total_bytes = nbytes
         else
-            if d.data.rc !== first_rc
+            if _cu_refcell(d) !== first_rc
                 all_same_rc = false
                 is_contiguous_pack = false
                 break
             end
             if is_contiguous_pack
-                if d.data[] !== first_st || d.maxsize != first_maxsize || d.offset != expected_off
+                if _cu_storage(d)[] !== first_st || _cu_maxsize(d) != first_maxsize || _cu_offset(d) != expected_off
                     is_contiguous_pack = false
                 else
                     expected_off += nbytes
@@ -238,7 +237,7 @@ function MPSKit._free_temp_qp_xs!(qp::MPSKit.QP)
         if is_contiguous_pack && total_bytes == first_maxsize && _unregister_owned_qp_rc!(first_rc)
             @inbounds for x in Xs
                 d = x.data
-                (isempty(d) || d.data.freed) && continue
+                (isempty(d) || _cu_is_freed(d)) && continue
                 _safe_unsafe_free!(d)
             end
         end
@@ -249,14 +248,13 @@ function MPSKit._free_temp_qp_xs!(qp::MPSKit.QP)
     # Fallback for unpacked/mixed QPs with independent per-site buffers (skips derived views).
     @inbounds for x in Xs
         d = x.data
-        (isempty(d) || (d isa CuVector && d.data.freed)) && continue
+        (isempty(d) || (d isa CuVector && _cu_is_freed(d))) && continue
         MPSKit._free_temp_gpu_tensor!(x)
     end
     return nothing
 end
 function MPSKit._qp_wrap_col_slice(col::CuVector{T, M}, ::Nothing, off::Int, n::Int) where {T, M}
-    n == 0 && return CuVector{T, M}(undef, 0)
-    return CuArray{T, 1}(copy(col.data), (n,); col.maxsize, offset = col.offset + (off - 1) * sizeof(T))
+    return _cu_derive_vec(col, n; offset = _cu_offset(col) + (off - 1) * sizeof(T))
 end
 
 @inline KrylovKit.flatstorage(v::GPUKrylovQPVec) = KrylovKit.flatstorage(v.qp)

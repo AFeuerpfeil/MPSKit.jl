@@ -399,8 +399,7 @@ MPSKit.release!(op::GPUKrylovOperator) = (MPSKit.release!(op.op); op)
     # starts at offset 0, spans its full backing allocation, and has sole ownership (`rc == 1`).
     # Never frees derived/offset views (e.g. `StridedBasis` columns, `BufferAllocator` slices)
     # or shared tensors referenced by callers or other wrappers.
-    if !d.data.freed && sizeof(d) > 0 && d.offset == 0 &&
-            sizeof(d) == d.maxsize && d.data.rc.count[] == 1
+    if _cu_is_owned_fullspan(d)
         _safe_unsafe_free!(d)
     end
     return nothing
@@ -409,8 +408,7 @@ end
 @inline function _release_derived_cu_vec!(d::CuVector)
     # Release only derived views (e.g. `StridedBasis` column views sharing a backing `CuMatrix`
     # `DataRef`); never free an independently owned full-span vector (`rc == 1`).
-    if !d.data.freed && sizeof(d) > 0 &&
-            (d.offset != 0 || sizeof(d) < d.maxsize || d.data.rc.count[] > 1)
+    if _cu_is_derived_view(d)
         _safe_unsafe_free!(d)
     end
     return nothing
@@ -847,8 +845,8 @@ function VectorInterface.add!(ϕ₁::_CuKrylovQP, ϕ₂::_CuKrylovQP, α::Number
 end
 
 @inline function _load_global_elem(::Type{T}, addr::UInt64, loc::Int)::T where {T}
-    ptr = reinterpret(Core.LLVMPtr{T, CUDA.CUDACore.AS.Global}, addr)
-    arr = CUDA.CuDeviceArray{T, 1, CUDA.CUDACore.AS.Global}(ptr, (loc,), loc * sizeof(T))
+    ptr = reinterpret(Core.LLVMPtr{T, CUDA.AS.Global}, addr)
+    arr = CUDA.CuDeviceArray{T, 1, CUDA.AS.Global}(ptr, (loc,), loc * sizeof(T))
     return @inbounds arr[loc]
 end
 
@@ -1231,8 +1229,8 @@ function KrylovKit._release_colview!(v::GPUKrylovQPVec)
     # `wrapflat`); never touch an independently owned pack registered in `_OWNED_QP_PACKS`.
     @inbounds for x in v.qp.Xs
         d = x.data
-        (d.data.freed || sizeof(d) == 0) && continue
-        is_owned_pack = @lock _OWNED_QP_PACKS_LOCK haskey(_OWNED_QP_PACKS, d.data.rc)
+        (_cu_is_freed(d) || sizeof(d) == 0) && continue
+        is_owned_pack = @lock _OWNED_QP_PACKS_LOCK haskey(_OWNED_QP_PACKS, _cu_refcell(d))
         is_owned_pack || _release_derived_cu_vec!(d)
     end
     return nothing

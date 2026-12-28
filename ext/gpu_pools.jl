@@ -95,7 +95,7 @@ function _pool_checkin!(
                 _sync_context!(ctx) && push!(synced, ctx)
             end
             for ev in evicted
-                if !CUDA.CUDACore.isvalid(ev.ctx) || any(c -> c == ev.ctx, synced)
+                if !_cu_ctx_isvalid(ev.ctx) || any(c -> c == ev.ctx, synced)
                     free_fn(ev; sync = false)
                 end
             end
@@ -121,14 +121,14 @@ function _pool_reclaim!(pool::StreamScratchPool{K, V}, free_fn::F)::Nothing wher
     ctxs = CUDA.CuContext[]
     for (_, item) in entries
         ctx = item.ctx
-        CUDA.CUDACore.isvalid(ctx) && !any(c -> c == ctx, ctxs) && push!(ctxs, ctx)
+        _cu_ctx_isvalid(ctx) && !any(c -> c == ctx, ctxs) && push!(ctxs, ctx)
     end
     synced = CUDA.CuContext[]
     for ctx in ctxs
         _sync_context!(ctx) && push!(synced, ctx)
     end
     for (k, item) in entries
-        if !CUDA.CUDACore.isvalid(item.ctx) || any(c -> c == item.ctx, synced)
+        if !_cu_ctx_isvalid(item.ctx) || any(c -> c == item.ctx, synced)
             free_fn(item; sync = false)
         else
             @lock pool.lock push!(get!(pool.pools, k, V[]), item)

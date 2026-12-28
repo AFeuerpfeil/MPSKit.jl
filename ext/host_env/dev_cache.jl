@@ -71,7 +71,7 @@ function _sync_pf_events_locked!(
         if !isnothing(ev)
             if _cuda_ctx_isvalid(ev.ctx) && _cuda_ctx_isvalid(cache.ctx) && !_is_host_env_capturing()
                 res = _with_valid_ctx(cache.ctx) do
-                    CUDA.CUDACore.isdone(ev) || CUDA.synchronize(ev)
+                    CUDA.isdone(ev) || CUDA.synchronize(ev)
                     return true
                 end
                 res === true || (ok = false)
@@ -89,7 +89,7 @@ function _sync_pf_events_locked!(
         if !isnothing(uev)
             if _cuda_ctx_isvalid(uev.ctx) && _cuda_ctx_isvalid(cache.ctx) && !_is_host_env_capturing()
                 res = _with_valid_ctx(cache.ctx) do
-                    CUDA.CUDACore.isdone(uev) || CUDA.synchronize(uev)
+                    CUDA.isdone(uev) || CUDA.synchronize(uev)
                     return true
                 end
                 res === true || (ok = false)

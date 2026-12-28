@@ -39,6 +39,7 @@ end
     return getproperty(getfield(p, :plan), name)
 end
 
+@inline _in_flight_count(p::_FrontGemmPlan)::Int = _in_flight_count(getfield(p, :plan))
 @inline _release_gemm_plan!(p::_FrontGemmPlan) = _release_gemm_plan!(getfield(p, :plan))
 @inline _free_gemm_plan!(p::_FrontGemmPlan) = _free_gemm_plan!(getfield(p, :plan))
 @inline _execute_gemm_plan!(p::_FrontGemmPlan, dataC, dataA, dataB, α, β, transA::Bool, transB::Bool) =

@@ -94,9 +94,9 @@ end
 
 @inline function _is_host_env_capturing()::Bool
     st = CUDA.stream()
-    CUDA.CUDACore.is_capturing(st) && return true
+    CUDA.is_capturing(st) && return true
     ds = CUDA.default_stream()
-    return st != ds && CUDA.CUDACore.is_capturing(ds)
+    return st != ds && CUDA.is_capturing(ds)
 end
 
 @inline _is_host_env_alloc_err(err)::Bool =
@@ -110,7 +110,7 @@ const _HOST_ENV_COPY_STREAMS = Dict{UInt, Tuple{CUDA.CuContext, CUDA.CuStream}}(
 function _peek_host_env_copy_stream(ctx_id::UInt)::Union{Nothing, CUDA.CuStream}
     return @lock _HOST_ENV_COPY_STREAM_LOCK begin
         entry = get(_HOST_ENV_COPY_STREAMS, ctx_id, nothing)
-        if !isnothing(entry) && _cuda_ctx_isvalid(entry[1]) && CUDA.CUDACore.isvalid(entry[2])
+        if !isnothing(entry) && _cuda_ctx_isvalid(entry[1]) && _cu_stream_isvalid(entry[2])
             entry[2]
         else
             nothing
@@ -122,16 +122,16 @@ function _get_host_env_copy_stream(ctx::CUDA.CuContext, ctx_id::UInt)::CUDA.CuSt
     return @lock _HOST_ENV_COPY_STREAM_LOCK begin
         entry = get(_HOST_ENV_COPY_STREAMS, ctx_id, nothing)
         if !isnothing(entry) && entry[1] == ctx &&
-                _cuda_ctx_isvalid(entry[1]) && CUDA.CUDACore.isvalid(entry[2])
+                _cuda_ctx_isvalid(entry[1]) && _cu_stream_isvalid(entry[2])
             return entry[2]
         end
         filter!(
-            p -> _cuda_ctx_isvalid(p.second[1]) && CUDA.CUDACore.isvalid(p.second[2]),
+            p -> _cuda_ctx_isvalid(p.second[1]) && _cu_stream_isvalid(p.second[2]),
             _HOST_ENV_COPY_STREAMS,
         )
         s = _cuda_ctx() == ctx ?
             CUDA.CuStream(; flags = CUDA.STREAM_NON_BLOCKING) :
-            CUDA.CUDACore.context!(() -> CUDA.CuStream(; flags = CUDA.STREAM_NON_BLOCKING), ctx)
+            CUDA.context!(() -> CUDA.CuStream(; flags = CUDA.STREAM_NON_BLOCKING), ctx)
         _HOST_ENV_COPY_STREAMS[ctx_id] = (ctx, s)
         return s
     end
@@ -142,8 +142,8 @@ function _sync_host_env_copy_stream!(ctx::CUDA.CuContext)::Bool
     cs = _peek_host_env_copy_stream(_gemm_ctx_id(ctx))
     isnothing(cs) && return true
     res = _with_valid_ctx(ctx) do
-        CUDA.CUDACore.is_capturing() && return false
-        CUDA.CUDACore.isvalid(cs) || return true
+        CUDA.is_capturing() && return false
+        _cu_stream_isvalid(cs) || return true
         CUDA.synchronize(cs)
         return true
     end
@@ -163,7 +163,7 @@ end
 @inline function _tensor_stage_nbytes(t::TensorMap)::Int
     d = t.data
     T = eltype(d)
-    (d isa Vector{T} && isbitstype(T) && CUDA.CUDACore.aligned_sizeof(T) == sizeof(T)) || return -1
+    (d isa Vector{T} && isbitstype(T) && _cu_aligned_sizeof(T) == sizeof(T)) || return -1
     return length(d) * sizeof(T)
 end
 @inline function _tensor_stage_nbytes(t::BlockTensorMap)::Int
@@ -180,7 +180,7 @@ end
 @inline function _can_stage_pair(dst::TensorMap{T}, src::TensorMap{T}) where {T}
     return dst.data isa CuVector{T} && src.data isa Vector{T} &&
         length(dst.data) == length(src.data) &&
-        isbitstype(T) && CUDA.CUDACore.aligned_sizeof(T) == sizeof(T)
+        isbitstype(T) && _cu_aligned_sizeof(T) == sizeof(T)
 end
 @inline function _can_stage_pair(
         dst::BlockTensorMap{<:TensorMap{T}, T}, src::BlockTensorMap{<:TensorMap{T}, T}

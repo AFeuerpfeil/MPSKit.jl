@@ -14,6 +14,8 @@ using VectorInterface
 
 const _MAK = MPSKit.MatrixAlgebraKit
 
+include("cuda_compat.jl")
+
 struct CUDABackend <: MPSKit.AbstractDeviceBackend end
 
 @inline MPSKit.device_backend(::Type{<:CuArray}) = CUDABackend()
@@ -47,15 +49,13 @@ function MPSKit._release_allocator!(alloc::TensorOperations.BufferAllocator{<:Cu
     return nothing
 end
 
-@inline function _is_derived_cu_vec(v::CuVector)::Bool
-    return v.offset != 0 || v.maxsize > length(v) * sizeof(eltype(v))
-end
+@inline _is_derived_cu_vec(v::CuVector)::Bool = _cu_is_derived_geometry(v)
 
-@inline MPSKit._is_freed(x::CuArray)::Bool = x.data.freed
+@inline MPSKit._is_freed(x::CuArray)::Bool = _cu_is_freed(x)
 # Use `GPUArrays.DataRef` (`data.rc`) identity instead of `CUDACore.dataids(::CuArray)`
 # (which dereferences `A.data[].mem` and throws on freed refs). Catches offset/derived views
 # sharing the same `Managed` allocation without throwing.
-@inline MPSKit._buffer_dataids(x::CuArray) = Base.dataids(x.data)
+@inline MPSKit._buffer_dataids(x::CuArray) = Base.dataids(_cu_storage(x))
 
 # Fallback for non-owned/view/host objects passed to `CUDABackend` (e.g. `SubArray` views
 # or `nothing`): `CUDABackend` explicitly implements `device_free!` for owned CUDA buffers
@@ -128,7 +128,7 @@ const _GemmPlan = TensorKit.AbstractGemmPlan
 @inline _gemm_ctx_id(ctx) = TensorKit.gemm_ctx_id(ctx)
 @inline _cuda_ctx_id() = TensorKit.gemm_ctx_id(CUDA.context())
 @inline _cuda_ctx_isvalid(ctx) = TensorKit.cuda_ctx_isvalid(ctx)
-@inline _is_gemm_capturing() = CUDA.CUDACore.is_capturing(CUDA.stream())
+@inline _is_gemm_capturing() = CUDA.is_capturing(CUDA.stream())
 @inline _is_gemm_capturing(st) = TensorKit.is_gemm_capturing(st)
 @inline _gemm_stream_id() = TensorKit.gemm_stream_id(CUDA.stream())
 @inline _gemm_stream_id(st) = TensorKit.gemm_stream_id(st)
@@ -148,6 +148,7 @@ const _GemmPlan = TensorKit.AbstractGemmPlan
     TensorKit.lookup_gemm_plan(key, st, capturing, sid; lease)
 @inline _cache_gemm_plan!(key, plan; lease::Bool = false) = TensorKit.cache_gemm_plan!(key, plan; lease)
 @inline _release_gemm_plan!(plan) = TensorKit.release_gemm_plan!(plan)
+@inline _in_flight_count(plan) = TensorKit.gemm_in_flight_count(plan)
 @inline _build_gemm_plan(descs, ctx) = TensorKit.build_gemm_plan(descs, ctx)
 @inline _execute_gemm_plan!(plan, dataC, dataA, dataB, α, β, transA::Bool, transB::Bool) =
     TensorKit.execute_gemm_plan!(plan, dataC, dataA, dataB, α, β, transA, transB)
@@ -166,12 +167,12 @@ include("mpskit_gpu_gemm.jl")
 include("mpskit_gpu_contract.jl")
 include("mpskit_blockwise_transfer.jl")
 
-# Reusable page-locked host scratch buffers backed by CUDA.CUDACore.HostMemory
+# Reusable page-locked host scratch buffers backed by CUDA.HostMemory
 const _PINNED_ALLOC_BYTES = Threads.Atomic{Int64}(Int64(0))
 
 mutable struct _PinnedHostBuf{T}
     data::Vector{T}
-    mem::CUDA.CUDACore.HostMemory
+    mem::CUDA.HostMemory
     ctx::CUDA.CuContext
     nbytes::Int64
     freed::Bool
@@ -188,7 +189,7 @@ function _free_pinned_buf!(buf::_PinnedHostBuf)
     mem = buf.mem
     if pointer(mem) != C_NULL && _cuda_ctx_isvalid(buf.ctx)
         try
-            CUDA.context!(() -> CUDA.CUDACore.free(mem), buf.ctx)
+            CUDA.context!(() -> CUDA.free(mem), buf.ctx)
         catch e
             e isa CUDA.CuError || rethrow()
         end
@@ -199,7 +200,7 @@ end
 function _alloc_pinned_buf(::Type{T}, n::Int)::_PinnedHostBuf{T} where {T}
     need = max(n, 1); ctx = _cuda_ctx()
     nbytes = Int64(need) * Int64(sizeof(T))
-    mem = CUDA.CUDACore.alloc(CUDA.CUDACore.HostMemory, Int(nbytes))
+    mem = CUDA.alloc(CUDA.HostMemory, Int(nbytes))
     data = unsafe_wrap(Array, convert(Ptr{T}, pointer(mem)), (need,); own = false)
     Threads.atomic_add!(_PINNED_ALLOC_BYTES, nbytes)
     buf = _PinnedHostBuf{T}(data, mem, ctx, nbytes, false)
@@ -254,9 +255,9 @@ end
 @inline function _is_cuda_stream_capturing()::Bool
     CUDA.functional() || return false
     st = CUDA.stream()
-    CUDA.CUDACore.is_capturing(st) && return true
+    CUDA.is_capturing(st) && return true
     ds = CUDA.default_stream()
-    return st != ds && CUDA.CUDACore.is_capturing(ds)
+    return st != ds && CUDA.is_capturing(ds)
 end
 
 function _cuda_reclaim_pool!()::Nothing

@@ -967,14 +967,14 @@ end
             @test !ext._get_mul_front_plan(space(dAt'), space(dB), space(hC), true, T, ctx).supported
             dCt = _gg_to_gpu(hC)
             ext._gpu_mul_front!(dCt, adjoint(dAt), dB, α, β)
-            @test plan_t.in_flight == 0
+            @test ext._in_flight_count(plan_t) == 0
             reft = MPSKit.mul_front!(copy(_gg_f64_tm(hC)), adjoint(_gg_f64_tm(hAt)), _gg_f64_tm(hB), α, β)
             @test norm(_gg_to_host(dCt) - reft) <= tol * max(norm(reft), 1.0)
             # Verify unsupported-plan lease acquires and releases cleanly (in_flight returns to 0)
             p_unsup_leased = ext._get_mul_front_plan(space(dAt'), space(dB), space(hC), true, T, ctx; lease = true)
-            @test !p_unsup_leased.supported && p_unsup_leased.in_flight == 1
+            @test !p_unsup_leased.supported && ext._in_flight_count(p_unsup_leased) == 1
             ext._release_gemm_plan!(p_unsup_leased)
-            @test p_unsup_leased.in_flight == 0
+            @test ext._in_flight_count(p_unsup_leased) == 0
         end
 
         # Unmatched sector triggering _push_zero_front! with d3 == 1 && d2 > 1

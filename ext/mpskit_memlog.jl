@@ -40,7 +40,7 @@ function _gpu_memlog_reset_hwm!()::Nothing
         attr = _MEMLOG_ATTR_HIGH
         if !isnothing(attr)
             pool = CUDA.memory_pool(CUDA.device())
-            CUDA.CUDACore.attribute!(pool, attr, UInt64(0))
+            CUDA.attribute!(pool, attr, UInt64(0))
         end
     catch err
         @debug "MPSKit memlog: failed to reset GPU pool high-water mark" exception = (err, catch_backtrace())
@@ -64,13 +64,13 @@ function _gpu_memlog_snapshot(; sync::Bool = true)
     try
         pool = CUDA.memory_pool(CUDA.device())
         if !isnothing(_MEMLOG_ATTR_HIGH)
-            peak = Int64(CUDA.CUDACore.attribute(UInt64, pool, _MEMLOG_ATTR_HIGH))
+            peak = Int64(CUDA.attribute(UInt64, pool, _MEMLOG_ATTR_HIGH))
         end
         if !isnothing(_MEMLOG_ATTR_CURR)
-            current = Int64(CUDA.CUDACore.attribute(UInt64, pool, _MEMLOG_ATTR_CURR))
+            current = Int64(CUDA.attribute(UInt64, pool, _MEMLOG_ATTR_CURR))
         end
         if !isnothing(_MEMLOG_ATTR_RESERVED)
-            pool_reserved = Int64(CUDA.CUDACore.attribute(UInt64, pool, _MEMLOG_ATTR_RESERVED))
+            pool_reserved = Int64(CUDA.attribute(UInt64, pool, _MEMLOG_ATTR_RESERVED))
         end
     catch err
         @debug "MPSKit memlog: failed to query GPU pool attributes" exception = (err, catch_backtrace())

@@ -65,10 +65,10 @@ const _CuStageAllocator = Union{
 @inline function _raw_device_flat_as(::Type{T}, a::CuArray{S}) where {T, S}
     ptr = convert(CuPtr{T}, _raw_cu_ptr(a))
     len = T === S ? length(a) : (length(a) * sizeof(S)) ÷ sizeof(T)
-    return CUDA.CuDeviceArray{T, 1, CUDA.CUDACore.AS.Global}(
-        reinterpret(Core.LLVMPtr{T, CUDA.CUDACore.AS.Global}, ptr),
+    return CUDA.CuDeviceArray{T, 1, CUDA.AS.Global}(
+        reinterpret(Core.LLVMPtr{T, CUDA.AS.Global}, ptr),
         (len,),
-        a.maxsize - a.offset,
+        _cu_remaining_bytes(a),
     )
 end
 

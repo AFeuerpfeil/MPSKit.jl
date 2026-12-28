@@ -113,7 +113,7 @@ mutable struct _RegisteredHostRange
     const ctx_id::UInt
     const ptr::UInt
     const nbytes::Int
-    const mem::CUDA.CUDACore.HostMemory
+    const mem::CUDA.HostMemory
     const data_ref::WeakRef
     const owner_id::UInt
     unregistered::Bool
@@ -153,7 +153,7 @@ function _unregister_host_range!(reg::_RegisteredHostRange)::Nothing
     reg.unregistered = true
     if CUDA.functional() && _cuda_ctx_isvalid(reg.ctx) && !_is_host_env_capturing()
         try
-            _with_valid_ctx(() -> CUDA.CUDACore.unregister(reg.mem), reg.ctx)
+            _with_valid_ctx(() -> CUDA.unregister(reg.mem), reg.ctx)
         catch err
             err isa InterruptException && rethrow()
             err isa CUDA.CuError || rethrow()
@@ -365,9 +365,9 @@ function _try_register_host_vector!(
     mem = GC.@preserve d begin
         try
             _with_valid_ctx(ctx) do
-                CUDA.CUDACore.register(
-                    CUDA.CUDACore.HostMemory, Ptr{Cvoid}(ptr), nb,
-                    CUDA.CUDACore.MEMHOSTREGISTER_PORTABLE,
+                CUDA.register(
+                    CUDA.HostMemory, Ptr{Cvoid}(ptr), nb,
+                    CUDA.MEMHOSTREGISTER_PORTABLE,
                 )
             end
         catch err
@@ -377,9 +377,9 @@ function _try_register_host_vector!(
                 if _drain_retired_host_registrations!() > 0
                     try
                         _with_valid_ctx(ctx) do
-                            CUDA.CUDACore.register(
-                                CUDA.CUDACore.HostMemory, Ptr{Cvoid}(ptr), nb,
-                                CUDA.CUDACore.MEMHOSTREGISTER_PORTABLE,
+                            CUDA.register(
+                                CUDA.HostMemory, Ptr{Cvoid}(ptr), nb,
+                                CUDA.MEMHOSTREGISTER_PORTABLE,
                             )
                         end
                     catch err2
@@ -394,7 +394,7 @@ function _try_register_host_vector!(
             end
         end
     end
-    mem isa CUDA.CUDACore.HostMemory || return false
+    mem isa CUDA.HostMemory || return false
 
     dup = false
     reg = @lock _HOST_ENV_REG_LOCK begin
@@ -423,7 +423,7 @@ function _try_register_host_vector!(
     if dup
         # Unregister the duplicate handle we just created (unlikely under per-cache lock).
         try
-            _with_valid_ctx(() -> CUDA.CUDACore.unregister(mem), ctx)
+            _with_valid_ctx(() -> CUDA.unregister(mem), ctx)
         catch err
             err isa CUDA.CuError || rethrow()
         end

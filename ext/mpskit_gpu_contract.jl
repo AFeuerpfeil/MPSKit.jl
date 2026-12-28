@@ -68,7 +68,7 @@ function _zero_cu_matrix!(C::AbstractMatrix{T}) where {T}
     if stride(C, 1) == 1 && stride(C, 2) == size(C, 1) && isdefined(CUDA, :cuMemsetD8Async)
         CUDA.cuMemsetD8Async(pointer(C), UInt8(0), sizeof(T) * length(C), CUDA.stream())
     elseif stride(C, 1) == 1 && stride(C, 2) == size(C, 1) && isdefined(CUDA.CUDACore, :cuMemsetD8Async)
-        CUDA.CUDACore.cuMemsetD8Async(pointer(C), UInt8(0), sizeof(T) * length(C), CUDA.stream())
+        _cu_memset_d8_async!(pointer(C), UInt8(0), sizeof(T) * length(C), CUDA.stream())
     else
         fill!(C, zero(T))
     end

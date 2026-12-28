@@ -30,7 +30,7 @@ function Base.getindex(b::HostStagedBasis{T, S}, i::Integer) where {T, S}
         _invalidate_hs_col_cache!(b)
     end
     ev = b.stage_events[slot]
-    CUDA.CUDACore.isdone(ev) || CUDA.synchronize(ev)
+    CUDA.isdone(ev) || CUDA.synchronize(ev)
     dst = b.stage_ring[slot]
     # `_hs_d2h_async!` fences `d2h_event -> compute_st`, so H2D on `compute_st` is already
     # stream-ordered after any in-flight D2H write to `b.host_buf`.

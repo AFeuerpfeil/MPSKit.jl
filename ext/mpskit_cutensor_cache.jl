@@ -95,7 +95,7 @@ end
 @inline _cut_stream(ct)::CUDA.CuStream = ct.stream()
 
 @inline _cut_stream_id(ct = nothing)::UInt64 = _gemm_stream_id(_cut_stream(ct))
-@inline _is_cut_capturing(ct = nothing)::Bool = CUDA.CUDACore.is_capturing(_cut_stream(ct))
+@inline _is_cut_capturing(ct = nothing)::Bool = CUDA.is_capturing(_cut_stream(ct))
 @inline _cut_ctx_stream(ct) = (_gemm_ctx_id(_cuda_ctx()), _gemm_stream_id(_cut_stream(ct)))
 
 @inline _cutensor_alignment(a)::UInt32 = UInt32(gcd(_CUTENSOR_MAX_ALIGNMENT, convert(UInt, pointer(a))))
@@ -169,7 +169,7 @@ function _destroy_shared_cutensor_plan!(p::_SharedCuTensorPlan)::Nothing
     h = p.handle
     h == C_NULL && return nothing
     p.handle = C_NULL
-    if CUDA.CUDACore.isvalid(p.ctx)
+    if _cu_ctx_isvalid(p.ctx)
         try
             CUDA.context!(p.ctx) do
                 p.destroy_fn(h)
@@ -299,7 +299,7 @@ end
 function _prune_dead_cutensor_locked!(c::CuTensorPlanCache)::Nothing
     for k in collect(keys(c.plans))
         e = c.plans[k]
-        if !CUDA.CUDACore.isvalid(e.ctx)
+        if !_cu_ctx_isvalid(e.ctx)
             delete!(c.plans, k)
             c.workspace_bytes = max(0, c.workspace_bytes - e.workspace_bytes)
         end
@@ -376,7 +376,7 @@ function _free_cutensor_entries!(
     cur_stream_id = _gemm_stream_id(cur_st)
     all_cur_stream, has_valid = !allow_pinned, false
     for e in entries
-        CUDA.CUDACore.isvalid(e.ctx) || continue
+        _cu_ctx_isvalid(e.ctx) || continue
         has_valid = true
         if all_cur_stream && (e.ctx != cur_ctx || e.stream_id != cur_stream_id)
             all_cur_stream = false
@@ -398,7 +398,7 @@ function _free_cutensor_entries!(
     end
     unfreed = _CuTensorPlanEntry[]
     for e in entries
-        CUDA.CUDACore.isvalid(e.ctx) || continue
+        _cu_ctx_isvalid(e.ctx) || continue
         (!allow_pinned && _is_entry_pinned(e)) && continue
         if any(c -> c == e.ctx, synced)
             _destroy_cutensor_plan!(e)
@@ -525,11 +525,11 @@ function _acquire_cutensor_plan_entry!(creator::F, c::CuTensorPlanCache, key, ct
     ctx = _cuda_ctx()
     st = _cut_stream(ct)
     stream_id = _gemm_stream_id(st)
-    capturing = CUDA.CUDACore.is_capturing(st)
+    capturing = CUDA.is_capturing(st)
     hit_res = lock(c.lock) do
         hit = get(c.plans, key, nothing)
         if hit !== nothing
-            if CUDA.CUDACore.isvalid(hit.ctx) && hit.plan.handle != C_NULL
+            if _cu_ctx_isvalid(hit.ctx) && hit.plan.handle != C_NULL
                 hit.last_used = (c.tick += UInt64(1))
                 hit.in_use += 1
                 if capturing
@@ -559,7 +559,7 @@ function _acquire_cutensor_plan_entry!(creator::F, c::CuTensorPlanCache, key, ct
     new_req_bytes = _cutensor_plan_required_bytes(new_plan)
     entry, plan, victims, is_dup = lock(c.lock) do
         existing = get(c.plans, key, nothing)
-        if existing !== nothing && CUDA.CUDACore.isvalid(existing.ctx) && existing.plan.handle != C_NULL
+        if existing !== nothing && _cu_ctx_isvalid(existing.ctx) && existing.plan.handle != C_NULL
             existing.last_used = (c.tick += UInt64(1))
             existing.in_use += 1
             c.hits += 1
@@ -628,7 +628,7 @@ function _acquire_shared_workspace!(
     req == 0 && return (nothing, nothing, false)
     ctx = _cuda_ctx()
     st = _cut_stream(ct)
-    capturing = CUDA.CUDACore.is_capturing(st)
+    capturing = CUDA.is_capturing(st)
     if entry.evicted
         capturing && throw(ErrorException(_CUTENSOR_CAP_MISS_MSG))
         ws = CuVector{UInt8, CUDA.DeviceMemory}(undef, req)
@@ -637,7 +637,7 @@ function _acquire_shared_workspace!(
     wkey = (_gemm_ctx_id(ctx), _gemm_stream_id(st))
     fast = lock(c.lock) do
         w = get(c.shared_workspaces, wkey, nothing)
-        if w !== nothing && CUDA.CUDACore.isvalid(w.ctx) && !w.buf.data.freed && sizeof(w.buf) >= req
+        if w !== nothing && _cu_ctx_isvalid(w.ctx) && !_cu_is_freed(w.buf) && sizeof(w.buf) >= req
             w.in_use += 1
             if capturing
                 w.pinned_for_graph = true
@@ -655,10 +655,10 @@ function _acquire_shared_workspace!(
     new_buf = _alloc_on_helper_stream(() -> CuVector{UInt8, CUDA.DeviceMemory}(undef, req), ctx)
     ws_buf, ws_entry, to_free, need_sync = lock(c.lock) do
         w = get(c.shared_workspaces, wkey, nothing)
-        if w !== nothing && CUDA.CUDACore.isvalid(w.ctx) && !w.buf.data.freed && sizeof(w.buf) >= req
+        if w !== nothing && _cu_ctx_isvalid(w.ctx) && !_cu_is_freed(w.buf) && sizeof(w.buf) >= req
             w.in_use += 1
             return (w.buf, w, new_buf, false)
-        elseif w === nothing || !CUDA.CUDACore.isvalid(w.ctx) || w.buf.data.freed
+        elseif w === nothing || !_cu_ctx_isvalid(w.ctx) || _cu_is_freed(w.buf)
             w_new = _SharedCuTensorWorkspace(
                 ctx, wkey[2], new_buf, 1, false, nothing, CuVector{UInt8, CUDA.DeviceMemory}[],
             )
@@ -723,7 +723,7 @@ function _reclaim_shared_workspaces!(
     to_free = Tuple{CUDA.CuContext, UInt64, CuVector{UInt8, CUDA.DeviceMemory}}[]
     lock(c.lock) do
         for (k, w) in collect(c.shared_workspaces)
-            if !CUDA.CUDACore.isvalid(w.ctx)
+            if !_cu_ctx_isvalid(w.ctx)
                 delete!(c.shared_workspaces, k)
                 continue
             end
@@ -754,14 +754,14 @@ function _reclaim_shared_workspaces!(
     else
         ctxs = CUDA.CuContext[]
         for (ctx, _, _) in to_free
-            CUDA.CUDACore.isvalid(ctx) && !any(x -> x == ctx, ctxs) && push!(ctxs, ctx)
+            _cu_ctx_isvalid(ctx) && !any(x -> x == ctx, ctxs) && push!(ctxs, ctx)
         end
         for ctx in ctxs
             _sync_context!(ctx) && push!(synced, ctx)
         end
     end
     for (ctx, _, buf) in to_free
-        if CUDA.CUDACore.isvalid(ctx) && any(x -> x == ctx, synced)
+        if _cu_ctx_isvalid(ctx) && any(x -> x == ctx, synced)
             _with_valid_ctx(ctx) do
                 _safe_unsafe_free!(buf)
             end
@@ -881,9 +881,9 @@ function cache_stats(backend::CachedCuTENSORBackend)
     return @lock c.lock begin
         shared_ws = 0
         for w in values(c.shared_workspaces)
-            w.buf.data.freed || (shared_ws += Int(sizeof(w.buf)))
+            _cu_is_freed(w.buf) || (shared_ws += Int(sizeof(w.buf)))
             for rb in w.retired_bufs
-                rb.data.freed || (shared_ws += Int(sizeof(rb)))
+                _cu_is_freed(rb) || (shared_ws += Int(sizeof(rb)))
             end
         end
         (;

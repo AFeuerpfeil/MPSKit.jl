@@ -47,6 +47,51 @@ end
     CUDA.allowscalar(false)
     rng = MersenneTwister(1234)
 
+    @testset "MPSKitCUDAExt compat shim layout validation" begin
+        ext = Base.get_extension(MPSKit, :MPSKitCUDAExt)
+        @test ext !== nothing
+        a = CUDA.zeros(Float32, 8)
+        v = view(a, 1:4)
+        v_off = view(a, 3:6)
+        @test hasfield(typeof(a), :data)
+        @test hasfield(typeof(a), :offset)
+        @test hasfield(typeof(a), :maxsize)
+        d = getfield(a, :data)
+        @test hasfield(typeof(d), :freed)
+        @test hasfield(typeof(d), :cached)
+        @test hasfield(typeof(d), :rc)
+        rc = getfield(d, :rc)
+        @test hasfield(typeof(rc), :count)
+        @test ext._cu_offset(a) == 0
+        @test ext._cu_offset(v_off) == 2 * sizeof(Float32)
+        @test ext._cu_maxsize(a) == sizeof(a)
+        @test ext._cu_remaining_bytes(v_off) == 6 * sizeof(Float32)
+        @test !ext._cu_is_freed(a)
+        @test !ext._cu_is_cached_ref(a)
+        @test ext._cu_refcount(a) == 3
+        @test ext._cu_same_storage(a, v)
+        @test ext._cu_same_storage(a, v_off)
+        @test !ext._cu_is_owned_fullspan(a)
+        @test ext._cu_is_derived_view(v)
+        @test ext._cu_is_derived_view(v_off)
+        @test ext._cu_is_derived_geometry(v)
+        @test ext._cu_is_derived_geometry(v_off)
+        @test !ext._cu_is_derived_geometry(a)
+        s = ext._cu_derive_vec(a, 4; offset = 2 * sizeof(Float32))
+        @test ext._cu_refcount(a) == 4
+        @test ext._cu_same_storage(a, s)
+        @test ext._cu_offset(s) == 2 * sizeof(Float32)
+        CUDA.unsafe_free!(s)
+        CUDA.unsafe_free!(v)
+        CUDA.unsafe_free!(v_off)
+        @test ext._cu_refcount(a) == 1
+        @test ext._cu_is_owned_fullspan(a)
+        @test ext._cu_ctx_isvalid(CUDA.context())
+        @test ext._cu_stream_isvalid(CUDA.stream())
+        CUDA.unsafe_free!(a)
+        @test ext._cu_is_freed(a)
+    end
+
     @testset "_tensor_norm2_f64 leaves DataRef rc == 1 and frees without GC" begin
         # Non-UniqueFusion (SU2) hits the `_foreachblock` loop in `_tensor_norm2_f64`.
         V_l = SU2Space(0 => 4, 1 // 2 => 4, 1 => 2)
