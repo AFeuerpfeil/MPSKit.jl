@@ -113,6 +113,7 @@ const _GemmPlan = TensorKit.AbstractGemmPlan
 @inline _cuda_ctx_isvalid(ctx) = TensorKit.cuda_ctx_isvalid(ctx)
 @inline _is_gemm_capturing() = CUDA.CUDACore.is_capturing(CUDA.stream())
 @inline _is_gemm_capturing(st) = TensorKit.is_gemm_capturing(st)
+@inline _gemm_stream_id() = TensorKit.gemm_stream_id(CUDA.stream())
 @inline _gemm_stream_id(st) = TensorKit.gemm_stream_id(st)
 @inline _cuda_stream_id() = TensorKit.gemm_stream_id(CUDA.stream())
 @inline _gemm_device_id(data) = TensorKit.gemm_device_id(data)
