@@ -215,3 +215,127 @@ end
         @test Defaults._memory_log_verbosity() == 3
     end
 end
+
+@testset "C9: with_config overrides, mode aliases, test hooks & MemLog submodule" begin
+    @static if VERSION >= v"1.11"
+        @test Base.ispublic(MPSKit, :with_config)
+        @test Base.ispublic(MPSKit, :MemLog)
+    end
+    @test MPSKit.with_config === Defaults.with_config
+    @test MPSKit._with_memlog === MPSKit.MemLog._with_memlog
+    @test MPSKit._effective_verbosity === MPSKit.MemLog._effective_verbosity
+    @test MPSKit._read_proc_status_bytes === MPSKit.MemLog._read_proc_status_bytes
+
+    # with_config task-local overrides, nesting, exception restore & task isolation
+    withenv_config(
+        "MPSKIT_PREPARE" => nothing,
+        "MPSKIT_MEMLOG" => nothing,
+        "MPSKIT_VERBOSITY" => nothing,
+    ) do
+        old_p = Defaults.prepare[]
+        old_m = Defaults.memlog[]
+        Defaults.set_prepare!(:auto)
+        Defaults.set_memlog!(false)
+        try
+            @test Defaults.prepare_mode() === :auto
+            @test Defaults.memlog_enabled() === false
+            Defaults.with_config(; prepare = :never, memlog = true, verbosity = 2) do
+                @test Defaults.prepare_mode() === :never
+                @test Defaults.memlog_enabled() === true
+                @test Defaults._memory_log_verbosity() == 2
+                @test MPSKit._effective_verbosity() == 2
+                # Nested override restores outer scope
+                Defaults.with_config(; prepare = :always) do
+                    @test Defaults.prepare_mode() === :always
+                    @test Defaults.memlog_enabled() === true
+                end
+                @test Defaults.prepare_mode() === :never
+                # Spawned task does not inherit parent override
+                other = fetch(Threads.@spawn Defaults.prepare_mode())
+                @test other === :auto
+            end
+            @test Defaults.prepare_mode() === :auto
+            @test Defaults.memlog_enabled() === false
+            @test Defaults._ACTIVE_CONFIG_OVERRIDES[] == 0
+
+            # Exception restores counter and scope
+            @test_throws ErrorException Defaults.with_config(; prepare = :never) do
+                @test Defaults.prepare_mode() === :never
+                error("boom")
+            end
+            @test Defaults.prepare_mode() === :auto
+            @test Defaults._ACTIVE_CONFIG_OVERRIDES[] == 0
+
+            # Unknown knob rejected
+            @test_throws ArgumentError Defaults.with_config(() -> nothing; nonexistent_knob = 1)
+        finally
+            Defaults.prepare[] = old_p
+            Defaults.memlog[] = old_m
+            MPSKit.reload_config!()
+        end
+    end
+
+    # Mode-alias canonicalization emits deprecation warning at most once per (knob, alias)
+    @lock Defaults._DEPRECATED_MODE_LOCK empty!(Defaults._DEPRECATED_MODE_WARNED)
+    withenv_config("MPSKIT_PREPARE" => "off") do
+        @test (@test_logs (:warn, r"Deprecated value :off") Defaults.prepare_mode()) === :never
+        MPSKit.reload_config!()
+        @test (@test_logs Defaults.prepare_mode()) === :never
+    end
+    withenv_config("MPSKIT_PREPARE" => "on") do
+        @test (@test_logs (:warn, r"Deprecated value :on") Defaults.prepare_mode()) === :always
+    end
+    withenv_config("MPSKIT_TRANSFER_BLOCKWISE" => "on") do
+        @test (@test_logs (:warn, r"Deprecated value :on") Defaults.transfer_blockwise_mode()) === :always
+    end
+    withenv_config("MPSKIT_DERIVATIVE_BLOCKWISE" => "always") do
+        @test (@test_logs (:warn, r"Deprecated value :always") Defaults.derivative_blockwise_mode()) === :on
+    end
+
+    # Test-only knob is ignored unless inside _with_test_hooks
+    withenv_config("MPSKIT_TRANSFER_BLOCKWISE_VRAM_BUDGET_BYTES" => "1024") do
+        @test MPSKit._transfer_vram_budget_override_bytes() === nothing
+        @test Defaults._with_test_hooks() do
+            MPSKit._transfer_vram_budget_override_bytes()
+        end == Int64(1024)
+        @test MPSKit._transfer_vram_budget_override_bytes() === nothing
+    end
+end
+
+@testset "E2: Every MPSKIT_* literal in src/ and ext/ is documented in KnobSpec" begin
+    repo_root = normpath(joinpath(@__DIR__, "..", ".."))
+    documented = Defaults.all_knob_env_vars()
+    missing_knobs = String[]
+    re = r"\"(MPSKIT_[A-Z0-9_]+)\""
+    for sub in ("src", "ext")
+        dir = joinpath(repo_root, sub)
+        isdir(dir) || continue
+        for (root, _, files) in walkdir(dir)
+            for f in files
+                endswith(f, ".jl") || continue
+                path = joinpath(root, f)
+                rel = relpath(path, repo_root)
+                text = read(path, String)
+                for m in eachmatch(re, text)
+                    name = m.captures[1]
+                    if !(name in documented)
+                        push!(missing_knobs, "$rel: $name")
+                    end
+                end
+            end
+        end
+    end
+    @test isempty(missing_knobs)
+    isempty(missing_knobs) || @error "Undocumented MPSKIT_* env vars found" missing_knobs
+
+    doc_path = joinpath(repo_root, "docs", "src", "man", "configuration.md")
+    @test isfile(doc_path)
+    doc_text = read(doc_path, String)
+    for k in Defaults.KNOBS
+        if k.env !== nothing
+            @test occursin(k.env, doc_text)
+        elseif k.pref !== nothing
+            @test occursin(k.pref, doc_text)
+        end
+    end
+end

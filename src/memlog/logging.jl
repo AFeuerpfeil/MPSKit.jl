@@ -1,7 +1,4 @@
-# Opt-in per-phase memory high-water logging (E11) and once-per-solve tier logging (E3).
-# Zero-allocation fast path when `Defaults.memlog_enabled()` is false.
-
-using Base.Libc: Libdl
+# Per-phase memory high-water logging (E11), host breakdown (E2), and tier decision logging (E3).
 
 const _MEMLOG_LOCK = ReentrantLock()
 const _DECISION_LOG_LOCK = ReentrantLock()
@@ -20,33 +17,33 @@ const _LAST_MEMLOG_INFO = Ref{NamedTuple}(
 
 # GPU hooks (delegated to `MPSKitCUDAExt` via `Base.get_extension` to avoid zero-arg method overwrites)
 @inline function _gpu_memlog_available()::Bool
-    ext = Base.get_extension(@__MODULE__, :MPSKitCUDAExt)
+    ext = Base.get_extension(MPSKit, :MPSKitCUDAExt)
     return !isnothing(ext) && ext._gpu_memlog_available()
 end
 @inline function _gpu_memlog_reset_hwm!()::Nothing
-    ext = Base.get_extension(@__MODULE__, :MPSKitCUDAExt)
+    ext = Base.get_extension(MPSKit, :MPSKitCUDAExt)
     isnothing(ext) || ext._gpu_memlog_reset_hwm!()
     return nothing
 end
 @inline function _gpu_memlog_snapshot()
-    ext = Base.get_extension(@__MODULE__, :MPSKitCUDAExt)
+    ext = Base.get_extension(MPSKit, :MPSKitCUDAExt)
     return isnothing(ext) ? nothing : ext._gpu_memlog_snapshot()
 end
 @inline function _gpu_memlog_clear_oom_snapshot!()::Nothing
-    ext = Base.get_extension(@__MODULE__, :MPSKitCUDAExt)
+    ext = Base.get_extension(MPSKit, :MPSKitCUDAExt)
     isnothing(ext) || ext._gpu_memlog_clear_oom_snapshot!()
     return nothing
 end
 @inline function _gpu_memlog_take_oom_snapshot!(err)
-    ext = Base.get_extension(@__MODULE__, :MPSKitCUDAExt)
+    ext = Base.get_extension(MPSKit, :MPSKitCUDAExt)
     return isnothing(ext) ? nothing : ext._gpu_memlog_take_oom_snapshot!(err)
 end
 @inline function _gpu_memlog_stage_stats()
-    ext = Base.get_extension(@__MODULE__, :MPSKitCUDAExt)
+    ext = Base.get_extension(MPSKit, :MPSKitCUDAExt)
     return isnothing(ext) ? nothing : ext._gpu_memlog_stage_stats()
 end
 @inline function _gpu_memlog_host_breakdown()
-    ext = Base.get_extension(@__MODULE__, :MPSKitCUDAExt)
+    ext = Base.get_extension(MPSKit, :MPSKitCUDAExt)
     return isnothing(ext) ? nothing : ext._gpu_memlog_host_breakdown()
 end
 @inline _is_oom_error(err)::Bool = false
@@ -58,8 +55,12 @@ function _memlog_innermost_callsite(bt)::String
     try
         for ip in bt
             for sf in Base.StackTraces.lookup(ip)
-                file = String(sf.file)
-                (endswith(file, "memlog.jl") || endswith(file, "mpskit_memlog.jl")) && continue
+                file = replace(String(sf.file), '\\' => '/')
+                (
+                    endswith(file, "memlog.jl") ||
+                        endswith(file, "mpskit_memlog.jl") ||
+                        occursin("/src/memlog/", file)
+                ) && continue
                 linfo = sf.linfo
                 modname = if linfo isa Core.MethodInstance && linfo.def isa Method
                     String(nameof(linfo.def.module))
@@ -68,7 +69,7 @@ function _memlog_innermost_callsite(bt)::String
                 else
                     ""
                 end
-                if modname == "MPSKit" || modname == "MPSKitCUDAExt" || occursin("MPSKit", file)
+                if modname == "MPSKit" || modname == "MemLog" || modname == "MPSKitCUDAExt" || occursin("MPSKit", file)
                     return "$(sf.func) at $(basename(file)):$(sf.line)"
                 end
             end
@@ -79,9 +80,7 @@ function _memlog_innermost_callsite(bt)::String
 end
 
 @inline function _effective_verbosity()::Int
-    tls = current_task().storage
-    tls === nothing && return Defaults.verbosity
-    return get(tls, :mpskit_verbosity, Defaults.verbosity)::Int
+    return Defaults._memory_log_verbosity()
 end
 
 @inline function _with_verbosity_hint(f::F, verbosity::Integer) where {F}
@@ -127,115 +126,6 @@ function _should_log_decision(category::Symbol, key)::Bool
     end
 end
 
-# Read Linux VmRSS / VmHWM from /proc/self/status (bytes); falls back to Sys.maxrss().
-function _read_proc_status_bytes()::Tuple{Int64, Int64}
-    rss, hwm = if isfile("/proc/self/status")
-        try
-            open("/proc/self/status", "r") do io
-                r = Int64(0)
-                h = Int64(0)
-                for line in eachline(io)
-                    if startswith(line, "VmRSS:")
-                        parts = split(line)
-                        if length(parts) >= 2
-                            v = tryparse(Int64, parts[2])
-                            v !== nothing && (r = v * Int64(1024))
-                        end
-                    elseif startswith(line, "VmHWM:")
-                        parts = split(line)
-                        if length(parts) >= 2
-                            v = tryparse(Int64, parts[2])
-                            v !== nothing && (h = v * Int64(1024))
-                        end
-                    end
-                    (r > 0 && h > 0) && break
-                end
-                return (r, h)
-            end
-        catch
-            (Int64(0), Int64(0))
-        end
-    else
-        (Int64(0), Int64(0))
-    end
-    if hwm == 0
-        hwm = try
-            Int64(Sys.maxrss())
-        catch
-            Int64(0)
-        end
-    end
-    return rss, hwm
-end
-
-# Best-effort Linux anonymous vs file RSS from `/proc/self/smaps_rollup` and glibc `mallinfo2`
-# (never uses slow `Base.summarysize`; < 0.2 ms, only called when MEMLOG is enabled).
-const _MALLINFO2_SYM = Ref{Ptr{Cvoid}}(Ptr{Cvoid}(-1))
-
-function _read_glibc_mallinfo2()
-    @static if Sys.islinux()
-        ptr = _MALLINFO2_SYM[]
-        if ptr == Ptr{Cvoid}(-1)
-            ptr = try
-                h = Libdl.dlopen_e("libc.so.6")
-                h == C_NULL ? C_NULL : Libdl.dlsym_e(h, :mallinfo2)
-            catch
-                C_NULL
-            end
-            _MALLINFO2_SYM[] = ptr
-        end
-        ptr == C_NULL && return (; allocated_bytes = Int64(0), free_arena_bytes = Int64(0), mmap_bytes = Int64(0))
-        return try
-            # glibc struct mallinfo2 has 10 Csize_t fields:
-            # (arena, ordblks, smblks, hblks, hblkhd, usmblks, fsmblks, uordblks, fordblks, keepcost)
-            mi = ccall(ptr, NTuple{10, Csize_t}, ())
-            (; allocated_bytes = Int64(mi[8]), free_arena_bytes = Int64(mi[9]), mmap_bytes = Int64(mi[5]))
-        catch
-            (; allocated_bytes = Int64(0), free_arena_bytes = Int64(0), mmap_bytes = Int64(0))
-        end
-    else
-        return (; allocated_bytes = Int64(0), free_arena_bytes = Int64(0), mmap_bytes = Int64(0))
-    end
-end
-
-function _read_proc_smaps_anon_bytes()::Int64
-    @static if Sys.islinux()
-        isfile("/proc/self/smaps_rollup") || return Int64(0)
-        return try
-            open("/proc/self/smaps_rollup", "r") do io
-                for line in eachline(io)
-                    if startswith(line, "Anonymous:")
-                        parts = split(line)
-                        if length(parts) >= 2
-                            v = tryparse(Int64, parts[2])
-                            v !== nothing && return v * Int64(1024)
-                        end
-                    end
-                end
-                return Int64(0)
-            end
-        catch
-            Int64(0)
-        end
-    else
-        return Int64(0)
-    end
-end
-
-function _mmap_registry_total_bytes()::Int64
-    _MMAP_REGISTRY_COUNT[] > 0 || return Int64(0)
-    total = Int64(0)
-    lock(_MMAP_REGISTRY_LOCK)
-    try
-        for e in _MMAP_REGISTRY_SORTED
-            total += Int64(e.len)
-        end
-    finally
-        unlock(_MMAP_REGISTRY_LOCK)
-    end
-    return total
-end
-
 function _collect_host_breakdown(is_dev::Bool, rss::Int64, hwm::Int64, live_heap::Int64, host_env_lru)
     gpu_hb = (is_dev || _gpu_memlog_available()) ? _gpu_memlog_host_breakdown() : nothing
     pinned_pool_bytes = gpu_hb === nothing ? Int64(0) : gpu_hb.pinned_pool_bytes
@@ -249,8 +139,8 @@ function _collect_host_breakdown(is_dev::Bool, rss::Int64, hwm::Int64, live_heap
     krylov_basis_host_bytes = krylov_basis_pinned_bytes + krylov_basis_mmap_bytes
     mmap_total_bytes = _mmap_registry_total_bytes()
     host_slot_disk_resident_bytes = host_env_lru.resident_bytes
-    prepared_op_host_bytes = _tracked_prepared_host_op_bytes()
-    buffer_allocator_bytes = _tracked_host_buffer_allocator_bytes()
+    prepared_op_host_bytes = MPSKit._tracked_prepared_host_op_bytes()
+    buffer_allocator_bytes = MPSKit._tracked_host_buffer_allocator_bytes()
     mi = _read_glibc_mallinfo2()
     anon_bytes = _read_proc_smaps_anon_bytes()
     file_rss_bytes = anon_bytes > 0 ? max(Int64(0), rss - anon_bytes) : Int64(0)
@@ -346,78 +236,6 @@ function _emit_host_breakdown_event(
     return hb
 end
 
-function _json_escape(io::IO, s::AbstractString)
-    print(io, '"')
-    for c in s
-        if c == '"'
-            print(io, "\\\"")
-        elseif c == '\\'
-            print(io, "\\\\")
-        elseif c == '\n'
-            print(io, "\\n")
-        elseif c == '\r'
-            print(io, "\\r")
-        elseif c == '\t'
-            print(io, "\\t")
-        elseif UInt32(c) < 0x20
-            print(io, "\\u", lpad(string(UInt32(c); base = 16), 4, '0'))
-        else
-            print(io, c)
-        end
-    end
-    print(io, '"')
-    return nothing
-end
-
-function _json_write_val(io::IO, v)
-    if v === nothing || v === missing
-        print(io, "null")
-    elseif v isa Bool
-        print(io, v ? "true" : "false")
-    elseif v isa Integer
-        print(io, v)
-    elseif v isa AbstractFloat
-        if isfinite(v)
-            print(io, v)
-        else
-            print(io, "null")
-        end
-    elseif v isa Symbol
-        _json_escape(io, String(v))
-    elseif v isa AbstractString
-        _json_escape(io, v)
-    else
-        _json_escape(io, string(v))
-    end
-    return nothing
-end
-
-function _append_memlog_json(path::AbstractString, pairs)
-    buf = IOBuffer()
-    print(buf, '{')
-    first_item = true
-    for (k, v) in pairs
-        first_item || print(buf, ',')
-        first_item = false
-        _json_escape(buf, String(k))
-        print(buf, ':')
-        _json_write_val(buf, v)
-    end
-    print(buf, "}\n")
-    line = String(take!(buf))
-    @lock _MEMLOG_LOCK begin
-        dir = dirname(path)
-        if !isempty(dir) && !isdir(dir)
-            mkpath(dir)
-        end
-        open(path, "a") do io
-            write(io, line)
-            flush(io)
-        end
-    end
-    return nothing
-end
-
 # Best-effort tensor/env byte estimate for peak/v reporting (only called when MEMLOG is on).
 _memlog_tensor_bytes(t::TensorMap)::Int64 = Int64(length(t.data)) * Int64(sizeof(eltype(t.data)))
 function _memlog_tensor_bytes(t::AbstractBlockTensorMap)::Int64
@@ -489,7 +307,7 @@ function _emit_memlog_event(
     stage_end = (is_dev && _gpu_memlog_available()) ? _gpu_memlog_stage_stats() : nothing
     sd = _compute_stage_delta(stage_start, stage_end)
     ts = Base.time()
-    host_env_lru = _host_env_lru_stats(; reset_phase = true)
+    host_env_lru = MPSKit._host_env_lru_stats(; reset_phase = true)
     envdir_fs = Defaults.envdir_fstype()
     envdir_sub = Defaults.envdir_fs_subtype()
     phase_drop_time_s = host_env_lru.phase_drop_time_ns * 1.0e-9

@@ -32,6 +32,7 @@ const _BLOCKWISE_MAX_CHUNKS = 64
 const _CACHE_TRANSFER_VRAM_BUDGET = Defaults._CachedConfig{Int64}(Int64(-1))
 
 @inline function _transfer_vram_budget_override_bytes()::Union{Nothing, Int64}
+    Defaults._test_hooks_enabled() || return nothing
     val = Defaults._get_cached_config(_CACHE_TRANSFER_VRAM_BUDGET) do
         raw = strip(get(ENV, "MPSKIT_TRANSFER_BLOCKWISE_VRAM_BUDGET_BYTES", ""))
         isempty(raw) && return Int64(-1)

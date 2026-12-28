@@ -82,6 +82,7 @@ makedocs(;
             "man/algorithms.md",
             # "man/environments.md",
             "man/parallelism.md",
+            "man/configuration.md",
             "man/lattices.md",
         ],
         "Examples" => [

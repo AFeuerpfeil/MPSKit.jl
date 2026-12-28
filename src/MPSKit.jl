@@ -68,7 +68,7 @@ using Compat: @compat
 @compat public default_tmpdir_path, set_default_tmpdir_path!
 @compat public MmapBasisSpec, HostStagedBasisSpec
 @compat public TieredGPUSVD, TieredGPUQR, reclaim_gpu_caches!, reclaim_device_memory!, gpu_fp32_to_fp64_ratio
-@compat public reload_config!
+@compat public reload_config!, with_config, MemLog
 
 # Imports
 # -------
@@ -134,14 +134,30 @@ abstract type AbstractTransferMatrix <: AbstractMPSOperator end
 include("utility/dynamictols.jl")
 using .DynamicTols
 
-include("utility/defaults.jl")
-using .Defaults: VERBOSE_NONE, VERBOSE_WARN, VERBOSE_CONV, VERBOSE_ITER, VERBOSE_ALL, reload_config!
+include("config/defaults.jl")
+using .Defaults: VERBOSE_NONE, VERBOSE_WARN, VERBOSE_CONV, VERBOSE_ITER, VERBOSE_ALL, reload_config!, with_config
 include("utility/gpu_linalg.jl")
 include("utility/allocator.jl")
 include("utility/eager_free.jl")
 include("utility/logging.jl")
 using .IterativeLoggers
-include("utility/memlog.jl")
+include("memlog/MemLog.jl")
+using .MemLog: _MEMLOG_LOCK, _DECISION_LOG_LOCK, _DECISION_LOG_GLOBAL,
+    _DECISION_LOG_GLOBAL_CAP, _LAST_MEMLOG_INFO, _MALLINFO2_SYM,
+    _gpu_memlog_available, _gpu_memlog_reset_hwm!, _gpu_memlog_snapshot,
+    _gpu_memlog_clear_oom_snapshot!, _gpu_memlog_take_oom_snapshot!,
+    _gpu_memlog_stage_stats, _gpu_memlog_host_breakdown,
+    _is_oom_error, _oom_requested_bytes, _memlog_innermost_callsite,
+    _effective_verbosity, _with_verbosity_hint, _tier_log_enabled,
+    _with_decision_log_scope, _reset_decision_log!, _should_log_decision,
+    _read_proc_status_bytes, _read_glibc_mallinfo2, _read_proc_smaps_anon_bytes,
+    _mmap_registry_total_bytes, _collect_host_breakdown,
+    _HOST_BREAKDOWN_MAJOR_PHASES, _CACHE_HOST_BREAKDOWN, _host_breakdown_mode,
+    _should_emit_host_breakdown, _emit_host_breakdown_event,
+    _json_escape, _json_write_val, _append_memlog_json,
+    _memlog_tensor_bytes, _memlog_v_bytes, _compute_stage_delta,
+    _emit_memlog_event, _with_memlog_active, _with_memlog,
+    _emit_tier_decision, _log_tier_decision
 include("utility/iterativesolvers.jl")
 include("utility/algorithminfo.jl")
 

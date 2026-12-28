@@ -137,11 +137,6 @@ const _GEMM_SUPPORTED_T = _TK_CUDA._GEMM_SUPPORTED_T
 const GemmBlockDesc = _TK_CUDA.GemmBlockDesc
 const _GemmPlan = _TK_CUDA._GemmPlan
 
-const _MPSKIT_GEMM_LOCK = _TK_CUDA._TK_GEMM_LOCK
-const _MPSKIT_GEMM_CACHE = _TK_CUDA._TK_GEMM_CACHE
-const _MPSKIT_GEMM_CACHE_CAP = _TK_CUDA._TK_GEMM_CACHE_CAP
-const _MPSKIT_GEMM_PTR_SCRATCH = _TK_CUDA._TK_GEMM_PTR_SCRATCH
-const _MPSKIT_GEMM_SCALAR_REFS = _TK_CUDA._TK_GEMM_SCALAR_REFS
 const _GRAPH_PINNED_REFS = _TK_CUDA._GRAPH_PINNED_REFS
 const _next_gemm_tick_locked! = _TK_CUDA._next_gemm_tick_locked!
 const _find_unpinned_key = _TK_CUDA._find_unpinned_key
