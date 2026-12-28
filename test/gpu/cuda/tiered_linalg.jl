@@ -1026,7 +1026,7 @@ if CUDA.functional()
             @test norm(_to_host_tm(Vhe) * _to_host_tm(Vhe)' - id(codomain(Vhe))) <= 1.0e-5
             # Verify via source-level check that the second-pass call passes `block_strict` (not 5-arg default)
             # and that `_CAPTURE_STREAM_POOL` is bounded & drained by `reclaim_gpu_caches!` (A8).
-            svd_src = read(joinpath(@__DIR__, "..", "..", "..", "ext", "mpskit_gpu_svd.jl"), String)
+            svd_src = read(joinpath(pkgdir(MPSKit), "ext", "mpskit_gpu_svd.jl"), String)
             @test !occursin("_exact_fallback_block!(A_c, d, cpu_fb_thresh, salg.promote_f64, f64_sc)", svd_src)
 
             # Regression test (A8): `_CAPTURE_STREAM_POOL` is bounded and drained by `reclaim_gpu_caches!`
