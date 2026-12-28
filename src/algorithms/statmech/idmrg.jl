@@ -55,9 +55,17 @@ end
 function sweep!(it::IterativeSolver{<:IDMRG}, state::IDMRGState{<:MultilineMPS}, ::Val{:right}, iter)
     alg, ψ, operator, envs, allocator = it.alg, state.mps, state.operator, state.envs, state.allocator
     alg_eigsolve = adapt_solver(alg.alg_eigsolve; iter, g_global = state.ϵ)
+    is_dev = _is_device_storage(TensorKit.storagetype(ψ))
     for col in 1:width(ψ)
+        ac_in = ψ.AC[:, col]
         Hac = AC_hamiltonian(col, ψ, operator, ψ, envs; alg.prepare, alg.backend, allocator)
-        _, ψ.AC[:, col] = fixedpoint(Hac, ψ.AC[:, col], :LM, alg_eigsolve, allocator)
+        local ac_res = nothing
+        try
+            _, ac_res = fixedpoint(Hac, ac_in, :LM, alg_eigsolve, allocator)
+            ψ.AC[:, col] = ac_res
+        finally
+            _cleanup_prepared!(Hac, envs, ac_in, ac_res, is_dev)
+        end
 
         for row in 1:size(ψ, 1)
             ac = ψ.AC[row, col]
@@ -73,9 +81,17 @@ end
 function sweep!(it::IterativeSolver{<:IDMRG}, state::IDMRGState{<:MultilineMPS}, ::Val{:left}, iter)
     alg, ψ, operator, envs, allocator = it.alg, state.mps, state.operator, state.envs, state.allocator
     alg_eigsolve = adapt_solver(alg.alg_eigsolve; iter, g_global = state.ϵ)
+    is_dev = _is_device_storage(TensorKit.storagetype(ψ))
     for col in width(ψ):-1:1
+        ac_in = ψ.AC[:, col]
         Hac = AC_hamiltonian(col, ψ, operator, ψ, envs; alg.prepare, alg.backend, allocator)
-        _, ψ.AC[:, col] = fixedpoint(Hac, ψ.AC[:, col], :LM, alg_eigsolve, allocator)
+        local ac_res = nothing
+        try
+            _, ac_res = fixedpoint(Hac, ac_in, :LM, alg_eigsolve, allocator)
+            ψ.AC[:, col] = ac_res
+        finally
+            _cleanup_prepared!(Hac, envs, ac_in, ac_res, is_dev)
+        end
 
         for row in 1:size(ψ, 1)
             ψ.C[row, col - 1], temp = right_orth!(_transpose_tail(ψ.AC[row, col]; copy = true))
@@ -92,10 +108,16 @@ function sweep!(it::IterativeSolver{<:IDMRG2}, state::IDMRGState{<:MultilineMPS}
     alg, ψ, operator, envs, allocator = it.alg, state.mps, state.operator, state.envs, state.allocator
     alg_eigsolve = adapt_solver(alg.alg_eigsolve; iter, g_global = state.ϵ)
     ϵ_truncs = state.truncation_errors
+    is_dev = _is_device_storage(TensorKit.storagetype(ψ))
     for site in 1:(width(ψ) - 1)
         ac2 = AC2(ψ, site; kind = :ACAR)
         h = AC2_hamiltonian(site, ψ, operator, ψ, envs; alg.prepare, alg.backend, allocator)
-        _, ac2′ = fixedpoint(h, ac2, :LM, alg_eigsolve, allocator)
+        local ac2′ = nothing
+        try
+            _, ac2′ = fixedpoint(h, ac2, :LM, alg_eigsolve, allocator)
+        finally
+            _cleanup_prepared!(h, envs, ac2, ac2′, is_dev)
+        end
 
         for row in 1:size(ψ, 1)
             al, c, ar, ϵ_truncs[row + 1, site] = svd_trunc!(ac2′[row]; trunc = alg.trunc, alg = alg.alg_svd)
@@ -119,7 +141,12 @@ function sweep!(it::IterativeSolver{<:IDMRG2}, state::IDMRGState{<:MultilineMPS}
     ψ.AC[:, 1] .= _mul_tail.(ψ.AL[:, 1], ψ.C[:, 1])
     ac2 = AC2(ψ, site; kind = :ALAC)
     h = AC2_hamiltonian(site, ψ, operator, ψ, envs; alg.prepare, alg.backend, allocator)
-    _, ac2′ = fixedpoint(h, ac2, :LM, alg_eigsolve, allocator)
+    local ac2′ = nothing
+    try
+        _, ac2′ = fixedpoint(h, ac2, :LM, alg_eigsolve, allocator)
+    finally
+        _cleanup_prepared!(h, envs, ac2, ac2′, is_dev)
+    end
 
     for row in 1:size(ψ, 1)
         al, c, ar, ϵ_truncs[row + 1, site] = svd_trunc!(ac2′[row]; trunc = alg.trunc, alg = alg.alg_svd)
@@ -143,10 +170,16 @@ function sweep!(it::IterativeSolver{<:IDMRG2}, state::IDMRGState{<:MultilineMPS}
     alg, ψ, operator, envs, allocator = it.alg, state.mps, state.operator, state.envs, state.allocator
     alg_eigsolve = adapt_solver(alg.alg_eigsolve; iter, g_global = state.ϵ)
     ϵ_truncs = state.truncation_errors
+    is_dev = _is_device_storage(TensorKit.storagetype(ψ))
     for site in reverse(1:(width(ψ) - 1))
         ac2 = AC2(ψ, site; kind = :ALAC)
         h = AC2_hamiltonian(site, ψ, operator, ψ, envs; alg.prepare, alg.backend, allocator)
-        _, ac2′ = fixedpoint(h, ac2, :LM, alg_eigsolve, allocator)
+        local ac2′ = nothing
+        try
+            _, ac2′ = fixedpoint(h, ac2, :LM, alg_eigsolve, allocator)
+        finally
+            _cleanup_prepared!(h, envs, ac2, ac2′, is_dev)
+        end
 
         for row in 1:size(ψ, 1)
             al, c, ar, ϵ_truncs[row + 1, site] = svd_trunc!(ac2′[row]; trunc = alg.trunc, alg = alg.alg_svd)
@@ -169,7 +202,12 @@ function sweep!(it::IterativeSolver{<:IDMRG2}, state::IDMRGState{<:MultilineMPS}
     ψ.AR[:, 1] .= _transpose_front.(ψ.C[:, end] .\ _transpose_tail.(ψ.AC[:, 1]))
     ac2 = AC2(ψ, 0; kind = :ACAR)
     h = AC2_hamiltonian(0, ψ, operator, ψ, envs; alg.prepare, alg.backend, allocator)
-    _, ac2′ = fixedpoint(h, ac2, :LM, alg_eigsolve, allocator)
+    local ac2′ = nothing
+    try
+        _, ac2′ = fixedpoint(h, ac2, :LM, alg_eigsolve, allocator)
+    finally
+        _cleanup_prepared!(h, envs, ac2, ac2′, is_dev)
+    end
 
     for row in 1:size(ψ, 1)
         al, c, ar, ϵ_truncs[row + 1, end] = svd_trunc!(ac2′[row]; trunc = alg.trunc, alg = alg.alg_svd)

@@ -26,6 +26,7 @@ end
         ef_syms = Set([
             :_may_alias_conservative, :_free_prepared!, :_free_prepared_precomputed!,
             :_free_gpu_if_unaliased!, :_is_device_tensor, :_clear_env_dev_caches!,
+            :_cleanup_prepared!,
         ])
         ef_ambs = filter(ambs) do (m1, m2)
             m1.name in ef_syms || m2.name in ef_syms
@@ -73,6 +74,26 @@ end
         ψ_out, envs, _ = leading_boundary(ψ, MultilineMPO([O]), VUMPS(; maxiter = 3, tol = 1e-4, verbosity = 0))
         @test envs isa MPSKit.MultilineEnvironments
         @test isfinite(abs(leading_eigenvalue(ψ_out, MultilineMPO([O]), envs)))
+    end
+
+    @testset "Multiline IDMRG/IDMRG2 _cleanup_prepared! & leading_boundary" begin
+        O1 = classical_ising(; β = 0.5)
+        O2 = MultilineMPO([repeat(O1, 2), repeat(O1, 2)])
+        ψ2 = MultilineMPS(fill(ℂ^2, 2, 2), fill(ℂ^4, 2, 2))
+        envs2 = environments(ψ2, O2, ψ2; storage = MemoryStorage())
+        Hac = MPSKit.AC_hamiltonian(1, ψ2, O2, ψ2, envs2; prepare = :always)
+        Hac2 = MPSKit.AC2_hamiltonian(1, ψ2, O2, ψ2, envs2; prepare = :always)
+        @test MPSKit._cleanup_prepared!(Hac, envs2, ψ2.AC[:, 1], nothing, false) === nothing
+        @test MPSKit._cleanup_prepared!(Hac, envs2, ψ2.AC[:, 1], ψ2.AC[:, 1], true) === nothing
+        ac2 = MPSKit.AC2(ψ2, 1)
+        @test MPSKit._cleanup_prepared!(Hac2, envs2, ac2, ac2, true) === nothing
+
+        ψ_1, e_1, _ = leading_boundary(ψ2, O2, IDMRG(; maxiter = 2, tol = 1e-4, verbosity = 0, prepare = :auto))
+        @test isfinite(abs(leading_eigenvalue(ψ_1, O2, e_1)))
+        ψ_2, e_2, _ = leading_boundary(
+            ψ2, O2, IDMRG2(; maxiter = 2, tol = 1e-4, verbosity = 0, trunc = truncrank(6), prepare = :auto)
+        )
+        @test isfinite(abs(leading_eigenvalue(ψ_2, O2, e_2)))
     end
 
     @testset "VUMPS on MultipleEnvironments (LazySum) and LinearCombination" begin

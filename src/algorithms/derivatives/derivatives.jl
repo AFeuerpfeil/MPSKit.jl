@@ -268,3 +268,13 @@ prepare_operator!!(O) = O
     end
     return nothing
 end
+@inline function _cleanup_prepared!(
+        H::Multiline, envs::MultilineEnvironments, x₀, x, is_dev::Bool
+    )
+    is_dev || return nothing
+    length(H) == length(envs) || return nothing
+    for row in eachindex(H)
+        _cleanup_prepared!(H[row], envs[row], x₀, x, is_dev)
+    end
+    return nothing
+end
