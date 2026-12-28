@@ -364,6 +364,7 @@ function _vumps_lbfgs_handoff(
         @info "VUMPS stagnation detected at iter $iter_used (galerkin = $(round(ϵ_vumps; sigdigits = 3))); handing off to GradientGrassmann(LBFGS($(cfg.lbfgs_m))) for $remaining iters (est. memory ≈ $(round(est_mib; digits = 1)) MiB)" _group = :mpskit_convergence
     end
 
+    _release_vumps_device_caches!(envs, scratch)
     mps_out, envs_out, gg_info = find_groundstate(mps, operator, gg_alg, envs)
 
     # Recompute exact Galerkin error at the final point so `info.galerkin` matches VUMPS's contract.

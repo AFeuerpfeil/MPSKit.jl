@@ -118,6 +118,12 @@ function _apply_buffered(
     T = TensorKit.promote_permute(T, sectortype(vec))
     M = TensorKit.similarstoragetype(storagetype(vec), T)
     TT(W) = _transfer_tensortype(W, M)
+    Vout, Tout = V, T # single-assignment captures (no `Core.Box`)
+    # Device allocations of `out` / intermediates get one MPSKit-cache reclaim + retry on OOM (E17).
+    alloc_out() = _with_transfer_alloc_retry(M, :apply_buffered_out, Vout, Tout) do
+        isnothing(outalloc) ? TT(Vout)(undef, Vout) :
+            TensorOperations.tensoralloc(TT(Vout), Vout, Val(true), outalloc)
+    end
 
     # When `outalloc isa BufferAllocator`, `out` is carved from the stack allocator and must
     # outlive `allocator_reset!(allocator, cp)`, so allocate it before taking the checkpoint.
@@ -125,11 +131,7 @@ function _apply_buffered(
     # coexists with both intermediate buffers `x` and `y` (−1v peak).
     lazy_mode = _E1_LAZY_TRANSFER_OUT[]
     lazy_out = lazy_mode && !(outalloc isa BufferAllocator)
-    out = lazy_out ? nothing :
-        (
-            isnothing(outalloc) ? TT(V)(undef, V) :
-                TensorOperations.tensoralloc(TT(V), V, Val(true), outalloc)
-        )
+    out = lazy_out ? nothing : alloc_out()
 
     cp = allocator_checkpoint!(allocator)
     x = vec
@@ -146,8 +148,7 @@ function _apply_buffered(
                     TensorOperations.tensorfree!(old_spare, allocator)
                 end
                 if isnothing(out)
-                    out = isnothing(outalloc) ? TT(V)(undef, V) :
-                        TensorOperations.tensoralloc(TT(V), V, Val(true), outalloc)
+                    out = alloc_out()
                 end
                 y = out
             else
@@ -162,7 +163,9 @@ function _apply_buffered(
                         spare = nothing
                         TensorOperations.tensorfree!(old_spare, allocator)
                     end
-                    y = TensorOperations.tensoralloc(WT, W, Val(true), allocator)
+                    y = _with_transfer_alloc_retry(M, :apply_buffered_tmp, W, T) do
+                        TensorOperations.tensoralloc(WT, W, Val(true), allocator)
+                    end
                 end
             end
             _apply_inplace!(y, tm, x)
@@ -351,7 +354,9 @@ function KrylovKit._apply_inplace!(
                         spare = nothing
                         _free_temp_tensor!(old_spare, allocator)
                     end
-                    y = TensorOperations.tensoralloc(WT, W, Val(true), allocator)
+                    y = _with_transfer_alloc_retry(M, :apply_inplace_tmp, W, T) do
+                        TensorOperations.tensoralloc(WT, W, Val(true), allocator)
+                    end
                 end
             end
             _apply_inplace!(y, tm, x)

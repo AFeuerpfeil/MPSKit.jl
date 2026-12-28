@@ -28,6 +28,7 @@ elseif !_has_cutensor
     const _cutensor_cuda_tests = Set((
         "gpu/cuda/allocator_gpu",
         "gpu/cuda/allocator_release",
+        "gpu/cuda/apply_buffered_oom_retry",
         "gpu/cuda/blockview_refcount",
         "gpu/cuda/blockwise_derivative_gpu",
         "gpu/cuda/blockwise_transfer_gpu",

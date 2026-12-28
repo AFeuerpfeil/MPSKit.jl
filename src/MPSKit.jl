@@ -191,6 +191,7 @@ using .MemLog: _MEMLOG_LOCK, _DECISION_LOG_LOCK, _DECISION_LOG_GLOBAL,
     _emit_memlog_event, _with_memlog_active, _with_memlog,
     with_phase, @phase,
     _emit_tier_decision, _log_tier_decision
+include("utility/oom_retry.jl")
 include("utility/iterativesolvers.jl")
 include("utility/algorithminfo.jl")
 
