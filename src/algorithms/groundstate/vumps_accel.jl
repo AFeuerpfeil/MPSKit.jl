@@ -696,16 +696,16 @@ function sequential_step!(it::IterativeSolver{<:AcceleratedVUMPS}, state)
     return mps, envs
 end
 
-# Isolate the cold-path L-BFGS stagnation escalation behind a non-specialized `invokelatest`
-# barrier so Julia's type inference does not eagerly pull `GradientGrassmann` + `OptimKit`
-# into every `AcceleratedVUMPS` / `leading_boundary` specialization (especially `MultilineMPS`,
-# where `_supports_lbfgs_handoff` is runtime `false`).
+# Isolate the cold-path L-BFGS stagnation escalation behind a non-specialized
+# `Base.inferencebarrier` so Julia's type inference does not eagerly pull
+# `GradientGrassmann` + `OptimKit` into every `AcceleratedVUMPS` / `leading_boundary`
+# specialization (especially `MultilineMPS`, where `_supports_lbfgs_handoff` is runtime `false`).
 @noinline function _vumps_lbfgs_handoff_barrier(
         @nospecialize(mps), @nospecialize(operator), @nospecialize(envs),
         @nospecialize(alg), stag_cfg, iter, ϵ, @nospecialize(scratch), stage
     )
-    return Base.invokelatest(
-        _vumps_lbfgs_handoff, mps, operator, envs, alg, stag_cfg, iter, ϵ, scratch, stage
+    return Base.inferencebarrier(_vumps_lbfgs_handoff)(
+        mps, operator, envs, alg, stag_cfg, iter, ϵ, scratch, stage
     )
 end
 
