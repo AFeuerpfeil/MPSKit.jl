@@ -149,6 +149,7 @@ end
 
 function Base.empty!(b::HostStagedBasis)
     b.released && throw(ArgumentError("HostStagedBasis has been released"))
+    empty!(b.pending_rot) # all columns dropped: queued rotations are moot
     _invalidate_hs_col_cache!(b)
     _invalidate_hs_scratch!(b)
     b.k = 0
@@ -158,6 +159,7 @@ end
 function Base.resize!(b::HostStagedBasis, k::Int)
     b.released && throw(ArgumentError("HostStagedBasis has been released"))
     0 <= k <= b.k || throw(ArgumentError("HostStagedBasis resize! is shrink-only: requested $k with length $(b.k)"))
+    isempty(b.pending_rot) || _flush_hs_givens!(b)
     if b.cached_col_idx > k
         _invalidate_hs_col_cache!(b)
     end
@@ -168,6 +170,7 @@ end
 function KrylovKit.truncate!(b::HostStagedBasis, k::Int)
     b.released && throw(ArgumentError("HostStagedBasis has been released"))
     0 <= k <= b.k || throw(ArgumentError("HostStagedBasis truncate! requires 0 <= $k <= $(b.k)"))
+    isempty(b.pending_rot) || _flush_hs_givens!(b)
     if b.cached_col_idx > k
         _invalidate_hs_col_cache!(b)
     end

@@ -117,6 +117,12 @@ const _HS_TRANSFORM_SCRATCH_BYTES = 64 * 1024 * 1024
 
 # Test-only / diagnostic PCIe byte counters for HostStagedBasis (zero overhead when unused).
 const _HS_TRACE_BYTES = Ref{Bool}(false)
+# E19 host-tier performance counters (always on; `time_ns()` cost is negligible next to
+# multi-GB host sweeps). Reset by `_reset_hs_counters!`, read by `_hs_perf_snapshot`.
+const _HS_GIVENS_NS = Ref{UInt64}(0)       # wall time in fused Givens flushes
+const _HS_GIVENS_ROTS = Ref{Int}(0)        # number of Givens rotations applied
+const _HS_GIVENS_FLUSHES = Ref{Int}(0)     # number of fused flushes (≈ GMRES restarts)
+const _HS_ORTH_NS = Ref{UInt64}(0)         # wall time in host CGS/MGS/project/unproject/transform
 const _HS_H2D_BYTES = Ref{Int}(0)
 const _HS_D2H_BYTES = Ref{Int}(0)
 const _HS_MGS2_FALLBACK_COUNT = Ref{Int}(0)
@@ -133,7 +139,26 @@ function _reset_hs_counters!()
     _HS_H2D_BYTES[] = 0
     _HS_D2H_BYTES[] = 0
     _HS_MGS2_FALLBACK_COUNT[] = 0
+    _HS_GIVENS_NS[] = 0
+    _HS_GIVENS_ROTS[] = 0
+    _HS_GIVENS_FLUSHES[] = 0
+    _HS_ORTH_NS[] = 0
     return nothing
+end
+
+"""
+    _hs_perf_snapshot() -> NamedTuple
+
+Host-tier timing split since the last `_reset_hs_counters!`: Givens (`givens_s`, `givens_rots`,
+`givens_flushes`) and orthogonalisation / basis transforms (`orth_s`), plus PCIe byte counters
+(`h2d_bytes`, `d2h_bytes`, only populated while `_HS_TRACE_BYTES[]`).
+"""
+function _hs_perf_snapshot()
+    return (;
+        givens_s = _HS_GIVENS_NS[] / 1.0e9, givens_rots = _HS_GIVENS_ROTS[],
+        givens_flushes = _HS_GIVENS_FLUSHES[], orth_s = _HS_ORTH_NS[] / 1.0e9,
+        h2d_bytes = _HS_H2D_BYTES[], d2h_bytes = _HS_D2H_BYTES[],
+    )
 end
 
 mutable struct HostStagedBasis{T <: _HostStagedVec, S <: _GPUKrylovScalar} <: KrylovKit.Basis{T}
@@ -174,6 +199,9 @@ mutable struct HostStagedBasis{T <: _HostStagedVec, S <: _GPUKrylovScalar} <: Kr
     released::Bool
     accounted_pinned_bytes::Int64
     accounted_mmap_bytes::Int64
+    # E19: queued Givens rotations `(i1, i2, c, s)` (`c` real, stored as `S`) applied lazily in
+    # one fused, row-blocked, multi-threaded sweep by `_flush_hs_givens!` before any other access.
+    const pending_rot::Vector{Tuple{Int, Int, S, S}}
 end
 
 @inline function _invalidate_hs_scratch!(b::HostStagedBasis)
@@ -204,11 +232,20 @@ end
     return UInt(pointer(src_dev)) == b.scratch_valid_ptr
 end
 
-function _check_hs_ctx!(b::HostStagedBasis)
+function _check_hs_ctx_noflush!(b::HostStagedBasis)
     b.released && throw(ArgumentError("HostStagedBasis has been released"))
     _cuda_ctx_isvalid(b.ctx) || throw(ErrorException("HostStagedBasis CUDA context is no longer valid"))
     _cuda_ctx_id() == b.ctx_id || throw(ErrorException("HostStagedBasis used on a different CUDA context than it was created on"))
     _is_gemm_capturing() && throw(ErrorException("HostStagedBasis cannot be used inside CUDA graph capture"))
+    return nothing
+end
+
+# Context check + flush of lazily queued Givens rotations: every public entry point except
+# `rmul!(b, ::Givens)` goes through this, so queued rotations are always applied before the
+# basis is read, written, resized or copied.
+function _check_hs_ctx!(b::HostStagedBasis)
+    _check_hs_ctx_noflush!(b)
+    isempty(b.pending_rot) || _flush_hs_givens!(b)
     return nothing
 end
 
@@ -479,7 +516,7 @@ function _construct_host_staged_basis(
         false, Any[], nothing, hbuf,
         use_disk, spec.dir, spec.orth, spec.chunk_bytes, nothing, 0,
         nothing, UInt(0), 0, 0, spec.fallback, false,
-        acc_pinned, acc_mmap,
+        acc_pinned, acc_mmap, Tuple{Int, Int, S, S}[],
     )
     finalizer(b) do basis
         ap = basis.accounted_pinned_bytes

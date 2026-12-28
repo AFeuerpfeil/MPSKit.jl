@@ -56,6 +56,138 @@ end
 end
 
 # -----------------------------------------------------------------------------
+# E19: multi-threaded row-split host kernels for large (multi-GB) basis sweeps
+# -----------------------------------------------------------------------------
+
+# Minimum rows per task; below this, threading overhead dominates.
+const _HS_THREAD_MIN_ROWS = 1 << 16
+# Row-block size for the fused Givens sweep: keeps the touched rows of every column in L2.
+const _HS_GIVENS_BLOCK_BYTES = 1 << 18
+# Queue cap before an eager flush (bounds latency; GMRES chains are `krylovdim` long).
+const _HS_MAX_PENDING_ROT = 64
+
+# Number of row tasks for an `n`-row sweep (1 = run inline).
+@inline _hs_row_tasks(n::Int)::Int = min(Threads.nthreads(), max(1, div(n, _HS_THREAD_MIN_ROWS)))
+
+# Threaded level-2 BLAS only when BLAS itself is single-threaded (e.g. `pin_blas_threads!`),
+# matching `mpskit_gpu_qr.jl`; otherwise let multi-threaded BLAS handle it (no oversubscription).
+@inline _hs_split_blas(n::Int)::Bool = _hs_row_tasks(n) > 1 && LinearAlgebra.BLAS.get_num_threads() == 1
+
+# Run `f(t, lo, hi)` over `nt` contiguous row ranges of `1:n` (task `t`) on the Julia thread pool.
+function _hs_foreach_rows(f::F, n::Int, nt::Int) where {F}
+    if nt <= 1
+        f(1, 1, n)
+        return nothing
+    end
+    tasks = Vector{Task}(undef, nt)
+    for t in 1:nt
+        lo = div((t - 1) * n, nt) + 1
+        hi = div(t * n, nt)
+        tasks[t] = Threads.@spawn f(t, lo, hi)
+    end
+    foreach(wait, tasks)
+    return nothing
+end
+
+# Apply all queued rotations to rows `lo:hi`, one cache-sized row block at a time, so each
+# block is read and written once per flush instead of once per rotation. Per element this
+# performs exactly the `BLAS.rot!` update (`q1' = c q1 - conj(s) q2`, `q2' = s q1 + c q2`).
+function _hs_apply_givens_rows!(
+        hmat::Matrix{S}, rots::Vector{Tuple{Int, Int, S, S}}, lo::Int, hi::Int, blk::Int
+    ) where {S}
+    r0 = lo
+    @inbounds while r0 <= hi
+        r1 = min(r0 + blk - 1, hi)
+        for (i1, i2, cS, s) in rots
+            c = real(cS)
+            cs = conj(s)
+            @simd for r in r0:r1
+                a = hmat[r, i1]
+                bv = hmat[r, i2]
+                hmat[r, i1] = c * a - cs * bv
+                hmat[r, i2] = s * a + c * bv
+            end
+        end
+        r0 = r1 + 1
+    end
+    return nothing
+end
+
+function _flush_hs_givens!(b::HostStagedBasis{T, S}) where {T, S}
+    rots = b.pending_rot
+    isempty(rots) && return nothing
+    if b.released
+        empty!(rots)
+        return nothing
+    end
+    t0 = time_ns()
+    _sync_hs_d2h!(b)
+    _sync_hs_reads!(b)
+    for (i1, i2, _, _) in rots
+        _invalidate_hs_col_cache!(b, i1)
+        _invalidate_hs_col_cache!(b, i2)
+    end
+    n = b.n
+    if n > 0
+        hmat = b.host_mat
+        ncols = 0
+        for (i1, i2, _, _) in rots
+            ncols = max(ncols, i1, i2)
+        end
+        blk = max(256, div(_HS_GIVENS_BLOCK_BYTES, max(ncols, 1) * sizeof(S)))
+        GC.@preserve b _hs_foreach_rows(
+            (_, lo, hi) -> _hs_apply_givens_rows!(hmat, rots, lo, hi, blk), n, _hs_row_tasks(n)
+        )
+    end
+    _HS_GIVENS_ROTS[] += length(rots)
+    _HS_GIVENS_FLUSHES[] += 1
+    empty!(rots)
+    _HS_GIVENS_NS[] += time_ns() - t0
+    return nothing
+end
+
+# `y = α V' x + β y` (`V` is `n × k`, `k` small): row-split partial products reduced in a fixed
+# order (deterministic) when `_hs_split_blas(n)`, plain BLAS gemv otherwise.
+function _hs_gemv_c!(
+        y::AbstractVector{S}, V::AbstractMatrix{S}, x::AbstractVector{S}, α::S, β::S
+    ) where {S}
+    n, k = size(V)
+    if !_hs_split_blas(n) || !(y isa StridedVector)
+        mul!(y, V', x, α, β)
+        return y
+    end
+    nt = _hs_row_tasks(n)
+    P = Matrix{S}(undef, k, nt)
+    _hs_foreach_rows(n, nt) do t, lo, hi
+        mul!(view(P, :, t), view(V, lo:hi, :)', view(x, lo:hi))
+    end
+    @inbounds for j in 1:k
+        acc = P[j, 1]
+        for t in 2:nt
+            acc += P[j, t]
+        end
+        y[j] = iszero(β) ? α * acc : α * acc + β * y[j]
+    end
+    return y
+end
+
+# `y = α V x + β y` row-split across threads (rows are independent; bitwise identical per row
+# to the serial gemv up to BLAS kernel blocking).
+function _hs_gemv_n!(
+        y::AbstractVector{S}, V::AbstractMatrix{S}, x::AbstractVector{S}, α::S, β::S
+    ) where {S}
+    n = size(V, 1)
+    if !_hs_split_blas(n)
+        mul!(y, V, x, α, β)
+        return y
+    end
+    _hs_foreach_rows(n, _hs_row_tasks(n)) do _, lo, hi
+        mul!(view(y, lo:hi), view(V, lo:hi, :), x, α, β)
+    end
+    return y
+end
+
+# -----------------------------------------------------------------------------
 # Overridable KrylovKit bulk kernels on HostStagedBasis
 # -----------------------------------------------------------------------------
 
@@ -77,7 +209,9 @@ function KrylovKit.project!!(
             if (S === Float64 || S === ComplexF64) && w === nothing &&
                     eltype(y) === S && !(S <: Real && (α isa Complex || β isa Complex))
                 Vr = view(b.host_mat, :, r)
-                mul!(y, Vr', xh, convert(S, α), iszero(β) ? false : convert(S, β))
+                t0 = time_ns()
+                _hs_gemv_c!(y, Vr, xh, convert(S, α), iszero(β) ? zero(S) : convert(S, β))
+                _HS_ORTH_NS[] += time_ns() - t0
             else
                 # Float64 accumulation for Float32/ComplexF32 (and weighted SU(2) metrics).
                 @inbounds for j in 1:nr
@@ -120,7 +254,9 @@ function KrylovKit.unproject!!(
         end
         GC.@preserve b begin
             Vr = view(b.host_mat, :, r)
-            mul!(yh, Vr, x, convert(S, α), iszero(β) ? false : convert(S, β))
+            t0 = time_ns()
+            _hs_gemv_n!(yh, Vr, x, convert(S, α), iszero(β) ? zero(S) : convert(S, β))
+            _HS_ORTH_NS[] += time_ns() - t0
         end
         _hs_h2d_async!(_hs_data(y), b.scratch_vec, 1, b.n, b.scratch_event)
         return y
@@ -154,7 +290,16 @@ function KrylovKit.rank1update!(
         yh = view(b.scratch_vec.data, 1:b.n)
         GC.@preserve b begin
             Vr = view(b.host_mat, :, r)
-            mul!(Vr, reshape(yh, :, 1), x', convert(S, α), iszero(β) ? false : convert(S, β))
+            αS = convert(S, α)
+            βS = iszero(β) ? zero(S) : convert(S, β)
+            xa = Matrix{S}(undef, 1, nr)
+            @inbounds for j in 1:nr
+                xa[1, j] = conj(x[j])
+            end
+            nrow = b.n
+            _hs_foreach_rows(nrow, _hs_split_blas(nrow) ? _hs_row_tasks(nrow) : 1) do _, lo, hi
+                mul!(view(Vr, lo:hi, :), reshape(view(yh, lo:hi), :, 1), xa, αS, βS)
+            end
         end
         return b
     end
@@ -186,50 +331,73 @@ function KrylovKit.basistransform!(b::HostStagedBasis{T, S}, U::AbstractMatrix) 
     tb = _ensure_hs_transform_buf!(b)
     U_S = (U isa Matrix{S} || (eltype(U) === S && U isa StridedMatrix)) ? U : Matrix{S}(U)
     nrows = b.n
-    chunk_rows = clamp(div(length(tb), n), 1, nrows)
     hmat = b.host_mat
+    t0 = time_ns()
+    # E19: split rows across threads (each task owns a disjoint slice of `tb`) when BLAS is
+    # single-threaded; each task needs room for at least one `1 × n` row block.
+    nt = _hs_split_blas(nrows) ? min(_hs_row_tasks(nrows), max(1, div(length(tb), n))) : 1
+    seg = div(length(tb), nt)
     GC.@preserve b tb begin
-        tptr = pointer(tb)
-        r0 = 1
-        while r0 <= nrows
-            r1 = min(r0 + chunk_rows - 1, nrows)
-            nr = r1 - r0 + 1
-            Vblk = view(hmat, r0:r1, 1:m)
-            Wblk = unsafe_wrap(Array, tptr, (nr, n); own = false)
-            mul!(Wblk, Vblk, U_S)
-            @inbounds for j in 1:n
-                copyto!(hmat, (j - 1) * nrows + r0, Wblk, (j - 1) * nr + 1, nr)
-            end
-            r0 = r1 + 1
+        tptr0 = pointer(tb)
+        _hs_foreach_rows(nrows, nt) do t, lo, hi
+            _hs_basistransform_rows!(hmat, nrows, m, n, U_S, tptr0 + (t - 1) * seg * sizeof(S), seg, lo, hi)
         end
     end
+    _HS_ORTH_NS[] += time_ns() - t0
     # Leave b.k == m unchanged (KrylovKit B-2 contract).
     return b
 end
 
+# Rows `lo:hi` of the in-place transform `V[:, 1:n] = V[:, 1:m] * U` through the scratch slice
+# `tptr[1:tlen]` (row-blocked; tasks own disjoint rows, so writes never overlap).
+function _hs_basistransform_rows!(
+        hmat::Matrix{S}, nrows::Int, m::Int, n::Int, U_S::AbstractMatrix{S},
+        tptr::Ptr{S}, tlen::Int, lo::Int, hi::Int
+    ) where {S}
+    chunk_rows = clamp(div(tlen, n), 1, hi - lo + 1)
+    r0 = lo
+    while r0 <= hi
+        r1 = min(r0 + chunk_rows - 1, hi)
+        nr = r1 - r0 + 1
+        Vblk = view(hmat, r0:r1, 1:m)
+        Wblk = unsafe_wrap(Array, tptr, (nr, n); own = false)
+        mul!(Wblk, Vblk, U_S)
+        @inbounds for j in 1:n
+            copyto!(hmat, (j - 1) * nrows + r0, Wblk, (j - 1) * nr + 1, nr)
+        end
+        r0 = r1 + 1
+    end
+    return nothing
+end
+
+# E19: Givens rotations are queued and applied lazily in one fused, cache-blocked,
+# multi-threaded sweep (`_flush_hs_givens!`) on the next access to the basis. GMRES applies
+# `krylovdim` rotations back to back on restart; fusing reads/writes each column once instead of
+# twice per rotation, and threading lifts the single-threaded `BLAS.rot!` bandwidth ceiling.
 function LinearAlgebra.rmul!(b::HostStagedBasis{T, S}, G::KrylovKit.Givens) where {T, S}
-    _check_hs_ctx!(b)
+    _check_hs_ctx_noflush!(b)
     @boundscheck (1 <= G.i1 <= b.k && 1 <= G.i2 <= b.k) || throw(BoundsError(b, (G.i1, G.i2)))
+    c = G.c
+    s = G.s
+    if S <: LinearAlgebra.BLAS.BlasFloat && G.i1 != G.i2 &&
+            (c isa Real || iszero(imag(c))) &&
+            (S <: Complex || (s isa Real || iszero(imag(s))))
+        # KrylovKit's Givens convention: q1' = c * q1 - conj(s) * q2,  q2' = s * q1 + c * q2.
+        _invalidate_hs_col_cache!(b, G.i1)
+        _invalidate_hs_col_cache!(b, G.i2)
+        push!(b.pending_rot, (G.i1, G.i2, convert(S, real(c)), convert(S, s)))
+        length(b.pending_rot) >= _HS_MAX_PENDING_ROT && _flush_hs_givens!(b)
+        return b
+    end
+    isempty(b.pending_rot) || _flush_hs_givens!(b)
     _sync_hs_d2h!(b)
     _sync_hs_reads!(b)
     _invalidate_hs_col_cache!(b, G.i1)
     _invalidate_hs_col_cache!(b, G.i2)
-    c = G.c
-    s = G.s
     GC.@preserve b begin
         q1 = view(b.host_mat, :, G.i1)
         q2 = view(b.host_mat, :, G.i2)
-        if S <: LinearAlgebra.BLAS.BlasFloat && G.i1 != G.i2 &&
-                (c isa Real || iszero(imag(c))) &&
-                (S <: Complex || (s isa Real || iszero(imag(s))))
-            # Match KrylovKit's Givens convention:
-            #   q1' = c * q1 - conj(s) * q2,  q2' = s * q1 + c * q2
-            # BLAS.rot! computes x' = c*x + s_arg*y, y' = -conj(s_arg)*x + c*y,
-            # so pass s_arg = -conj(s).
-            c_r = convert(real(S), real(c))
-            s_arg = convert(S, -conj(s))
-            LinearAlgebra.BLAS.rot!(b.n, q1, 1, q2, 1, c_r, s_arg)
-        else
+        begin
             cs = conj(s)
             @inbounds @simd for i in 1:b.n
                 a = q1[i]
@@ -377,19 +545,20 @@ function _hs_cgs_pass!(
     k = b.k
     k == 0 && return s
     w = b.weights
+    t0 = time_ns()
     GC.@preserve b begin
         Vr = view(b.host_mat, :, 1:k)
         if (S === Float64 || S === ComplexF64) && w === nothing &&
                 eltype(s) === S && s isa StridedVector{S}
-            mul!(s, Vr', vh)
-            mul!(vh, Vr, s, -one(S), one(S))
+            _hs_gemv_c!(s, Vr, vh, one(S), zero(S))
+            _hs_gemv_n!(vh, Vr, s, -one(S), one(S))
         else
             @inbounds for j in 1:k
                 qj = view(b.host_mat, :, j)
                 s[j] = convert(eltype(s), _hs_dot_f64(qj, vh, w))
             end
             if eltype(s) === S && s isa StridedVector{S} && S <: LinearAlgebra.BLAS.BlasFloat
-                mul!(vh, Vr, s, -one(S), one(S))
+                _hs_gemv_n!(vh, Vr, s, -one(S), one(S))
             else
                 @inbounds for j in 1:k
                     qj = view(b.host_mat, :, j)
@@ -401,6 +570,7 @@ function _hs_cgs_pass!(
             end
         end
     end
+    _HS_ORTH_NS[] += time_ns() - t0
     return s
 end
 
