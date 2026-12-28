@@ -121,7 +121,7 @@ end
     # Finite CPU PreparedHalves must also obey MPSKIT_PREPARE_RAM_FRACTION=0 budget gating
     envs_fin2 = environments(ψ_fin, H_fin, ψ_fin; storage = MPSKit.MemoryStorage())
     @test MPSKit.has_halves(envs_fin2)
-    withenv("MPSKIT_PREPARE_RAM_FRACTION" => "0") do
+    withenv_config("MPSKIT_PREPARE_RAM_FRACTION" => "0") do
         Hac_fin_skip = MPSKit.AC_hamiltonian(2, ψ_fin, H_fin, ψ_fin, envs_fin2; prepare = :auto)
         Hac2_fin_skip = MPSKit.AC2_hamiltonian(2, ψ_fin, H_fin, ψ_fin, envs_fin2; prepare = :auto)
         @test ismissing(Hac_fin_skip._C_perm)

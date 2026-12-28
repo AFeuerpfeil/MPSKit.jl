@@ -280,7 +280,7 @@ end
     @test MPSKit._should_prepare_with_free(0, 0.0, nothing) === false
 
     # 3. Budget skip also skips _C_perm / _CA_perm / _AB_perm
-    withenv("MPSKIT_PREPARE_RAM_FRACTION" => "0") do
+    withenv_config("MPSKIT_PREPARE_RAM_FRACTION" => "0") do
         Hac_s = AC_hamiltonian(1, ψ, H, ψ, envs; prepare = :auto)
         Hac2_s = AC2_hamiltonian(1, ψ, H, ψ, envs; prepare = :auto)
         @test !(Hac_s.A isa MPSKit.PrecomputedDerivative)

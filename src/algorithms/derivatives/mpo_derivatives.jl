@@ -798,23 +798,12 @@ end
 end
 @inline _halves_cached(::Val, ::Int, envs, GL, GR)::Bool = false
 
-# Cache the process's static host memory limit (cgroup/SLURM/total) per PID so host-side budget
-# checks on finite CPU sweeps do not re-open `/sys/fs/cgroup` on every site.
-const _PREPARE_HOST_LIMIT_BYTES = Ref{Int64}(-1)
-const _PREPARE_HOST_LIMIT_PID = Ref{UInt32}(0)
-@inline function _prepare_host_limit_bytes()::Int64
-    pid = UInt32(Libc.getpid())
-    lim = _PREPARE_HOST_LIMIT_BYTES[]
-    if lim >= 0 && _PREPARE_HOST_LIMIT_PID[] == pid
-        return lim
-    end
-    return _refresh_prepare_host_limit_bytes(pid)
-end
-@noinline function _refresh_prepare_host_limit_bytes(pid::UInt32)::Int64
-    lim = Defaults._host_memory_limit_bytes()
-    _PREPARE_HOST_LIMIT_BYTES[] = lim
-    _PREPARE_HOST_LIMIT_PID[] = pid
-    return lim
+# Cache the host memory limit (cgroup/SLURM/total) using `Defaults._CachedConfig` so host-side
+# budget checks on finite CPU sweeps do not re-open `/sys/fs/cgroup` on every site and remain
+# invalidated by `reload_config!()`.
+const _CACHE_PREPARE_HOST_LIMIT = Defaults._CachedConfig{Int64}(Int64(0))
+@inline _prepare_host_limit_bytes()::Int64 = Defaults._get_cached_config(_CACHE_PREPARE_HOST_LIMIT) do
+    Defaults._host_memory_limit_bytes()
 end
 @inline function _prepare_host_available_bytes()::Union{Nothing, Float64}
     try

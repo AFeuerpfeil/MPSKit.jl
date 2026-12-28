@@ -126,6 +126,9 @@ function _pp_run_case(tag::String; D::Int, chi::Int, n_mid_blocks::Int = 1)
     @test rel_cpu < 1e-11
     Ht = nothing; Hf = nothing; yt = nothing; yf = nothing
 
+    peak_ac_prep = Int64(0)
+    peak_ac_unprep = Int64(0)
+    est_ac_bytes = 0
     for prep in (true, false)
         GC.gc(true); MPSKit.reclaim_gpu_caches!(); CUDA.reclaim()
         CUDA.synchronize()
@@ -137,6 +140,12 @@ function _pp_run_case(tag::String; D::Int, chi::Int, n_mid_blocks::Int = 1)
         end
         hwm_p = _pp_get_pool_high()
         live_p = _pp_get_pool_curr()
+        if prep
+            peak_ac_prep = hwm_p - base_p
+        else
+            peak_ac_unprep = hwm_p - base_p
+            est_ac_bytes = MPSKit._estimated_prepared_env_bytes(Hac)
+        end
 
         t_mv = @elapsed begin
             y = Hac(ψ_gpu.AC[1])
@@ -168,7 +177,18 @@ function _pp_run_case(tag::String; D::Int, chi::Int, n_mid_blocks::Int = 1)
         @test rel_E < 1e-7
     end
 
-    # AC2_hamiltonian(prepare=true) HWM
+    # AC2_hamiltonian(prepare=true) HWM & estimator bound
+    GC.gc(true); MPSKit.reclaim_gpu_caches!(); CUDA.reclaim()
+    CUDA.synchronize()
+    base_2n = _pp_get_pool_curr()
+    _pp_reset_pool_high!()
+    Hac2_u = MPSKit.AC2_hamiltonian(1, ψ_gpu, H_gpu, ψ_gpu, envs_gpu; prepare = false, allocator = alloc)
+    CUDA.synchronize()
+    peak_ac2_unprep = _pp_get_pool_high() - base_2n
+    est_ac2_bytes = MPSKit._estimated_prepared_env_bytes(Hac2_u)
+    MPSKit._free_prepared!(Hac2_u, true, envs_gpu.GLs, envs_gpu.GRs)
+    Hac2_u = nothing
+
     GC.gc(true); MPSKit.reclaim_gpu_caches!(); CUDA.reclaim()
     CUDA.synchronize()
     base_2 = _pp_get_pool_curr()
@@ -179,8 +199,12 @@ function _pp_run_case(tag::String; D::Int, chi::Int, n_mid_blocks::Int = 1)
     end
     hwm_2 = _pp_get_pool_high()
     live_2 = _pp_get_pool_curr()
-    @printf("  AC2 prepare=true | prep: %7.2f ms, HWM=%6.2fv, live=%6.2fv\n",
-        t_ac2 * 1000, (hwm_2 - base_2) / v_bytes, (live_2 - base_2) / v_bytes); flush(stdout)
+    peak_ac2_prep = hwm_2 - base_2
+    @printf("  AC2 prepare=true | prep: %7.2f ms, HWM=%6.2fv, live=%6.2fv | est=%.2fv\n",
+        t_ac2 * 1000, peak_ac2_prep / v_bytes, (live_2 - base_2) / v_bytes, est_ac2_bytes / v_bytes); flush(stdout)
+    @test est_ac_bytes >= peak_ac_prep - peak_ac_unprep
+    @test est_ac2_bytes >= peak_ac2_prep - peak_ac2_unprep
+    MPSKit._free_prepared!(Hac2, true, envs_gpu.GLs, envs_gpu.GRs)
 end
 
 @testset "GPU prepare_operator peak, VRAM policy & reclaim" begin
@@ -224,7 +248,7 @@ end
         @test isfinite(norm(Adapt.adapt(Array, envs_g.GLs[1])))
 
         # Perms skipped on VRAM budget skip
-        withenv("MPSKIT_PREPARE_VRAM_FRACTION" => "0") do
+        withenv_config("MPSKIT_PREPARE_VRAM_FRACTION" => "0") do
             H_skip2 = MPSKit.AC2_hamiltonian(1, ψ_g, H_g, ψ_g, envs_g; prepare = :auto, allocator = alloc_g)
             @test !(H_skip2.AA isa MPSKit.PrecomputedDerivative)
             @test ismissing(H_skip2._CA_perm) && ismissing(H_skip2._AB_perm)
