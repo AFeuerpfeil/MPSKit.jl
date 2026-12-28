@@ -406,7 +406,34 @@ end
         end
         # Verify cache reclaim runs cleanly without errors
         ext_cuda.reclaim_gpu_caches!(; include_pinned = false)
-        @test true
+        @test isempty(ext_cuda._BW_PLAN_CACHE)
+
+        # Regression test (A7): cross-stream async transfer followed by immediate reclaim
+        # must synchronize before freeing cached plan descriptor buffers (no UAF/illegal addr).
+        xL = adapt(CuArray{ComplexF32}, randn(rng, ComplexF32, Va ⊗ Wu ← Vb))
+        AL = adapt(CuArray{ComplexF32}, randn(rng, ComplexF32, Vb ⊗ Pu ← Va))
+        OL = adapt(CuArray{ComplexF32}, randn(rng, ComplexF32, Wu' ⊗ Pu ← Pu ⊗ Wu'))
+        AbL = adapt(CuArray{ComplexF32}, randn(rng, ComplexF32, Va ⊗ Pu ← Va))
+        yL_ref = adapt(CuArray{ComplexF32}, zeros(ComplexF32, Va ⊗ Wu' ← Va))
+        yL_st = adapt(CuArray{ComplexF32}, zeros(ComplexF32, Va ⊗ Wu' ← Va))
+        bk_cs = MPSKit.cached_cutensor_backend()
+        _with_bw(:off) do
+            transfer_left!(yL_ref, xL, OL, AL, AbL, One(), Zero(); backend = bk_cs)
+        end
+        CUDA.synchronize()
+        s_worker = CUDA.CuStream(; flags = CUDA.STREAM_NON_BLOCKING)
+        for iter in 1:6
+            fill!(yL_st.data, ComplexF32(0))
+            CUDA.stream!(s_worker) do
+                _with_bw(:always; chunks = 4) do
+                    transfer_left!(yL_st, xL, OL, AL, AbL, One(), Zero(); backend = bk_cs)
+                end
+            end
+            # Reclaim on default stream while worker stream may still be executing
+            ext_cuda._reclaim_blockwise_plans!(; include_pinned = false)
+            @test isapprox(Array(yL_st.data), Array(yL_ref.data); rtol = 1.0f-4, atol = 1.0f-4)
+        end
+        CUDA.synchronize()
     end
 
     @testset "E14: right_cyclethrough! / recalculate! & asymmetric blockwise gating under tight VRAM" begin

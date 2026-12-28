@@ -858,6 +858,24 @@ function _unpin_blockwise_stream!(sid::UInt64, stream::Union{Nothing, CUDA.CuStr
     return nothing
 end
 
+function _sync_and_free_bw_plans!(victims::Vector{_BwTransferPlan})::Nothing
+    isempty(victims) && return nothing
+    ctxs = CUDA.CuContext[]
+    _collect_valid_ctxs!(ctxs, victims)
+    synced = CUDA.CuContext[]
+    for ctx in ctxs
+        _sync_context!(ctx) && push!(synced, ctx)
+    end
+    for p in victims
+        if _cuda_ctx_isvalid(p.ctx)
+            if any(c -> c == p.ctx, synced)
+                _with_valid_ctx(() -> _free_bw_plan!(p), p.ctx)
+            end
+        end
+    end
+    return nothing
+end
+
 function _reclaim_blockwise_plans!(; include_pinned::Bool = false)::Nothing
     victims = _BwTransferPlan[]
     lock(_BW_PLAN_LOCK) do
@@ -870,9 +888,7 @@ function _reclaim_blockwise_plans!(; include_pinned::Bool = false)::Nothing
             push!(victims, p)
         end
     end
-    for p in victims
-        _cuda_ctx_isvalid(p.ctx) && _with_valid_ctx(() -> _free_bw_plan!(p), p.ctx)
-    end
+    _sync_and_free_bw_plans!(victims)
     return nothing
 end
 
@@ -922,9 +938,7 @@ function _cache_bw_plan!(key, plan::_BwTransferPlan)::_BwTransferPlan
         _BW_PLAN_CACHE[key] = plan
         return plan
     end
-    for v in victims
-        _cuda_ctx_isvalid(v.ctx) && _with_valid_ctx(() -> _free_bw_plan!(v), v.ctx)
-    end
+    _sync_and_free_bw_plans!(victims)
     return ret
 end
 
