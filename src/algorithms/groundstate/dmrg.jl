@@ -399,7 +399,7 @@ Currently supported for the finite-system algorithms [`DMRG`](@ref) and [`DMRG2`
     (all zero for a gauge that does not truncate). See [`AlgorithmInfo`](@ref).
 """
 function find_groundstate!(
-        ψ::AbstractFiniteMPS, H, alg::Union{DMRG, DMRG2}, envs = environments(ψ, H, ψ)
+        ψ::AbstractFiniteMPS, H, alg::Union{DMRG, DMRG2}, envs = _default_dmrg_envs(ψ, H)
     )
     # the sweep is serial, so a single allocator serves all local updates
     allocator = default_allocator(ψ, SerialScheduler())
@@ -409,6 +409,11 @@ function find_groundstate!(
 
     return find_groundstate_sweep!(ψ, H, alg, envs, allocator, timeroutput)
 end
+# Pass `nothing` (matching `above === below` inside `initialize_environments`) for finite
+# MPO / MPOHamiltonian so `envs.above` has concrete type `Nothing` instead of a 2-way `Union`.
+_default_dmrg_envs(ψ::FiniteMPS, H::Union{FiniteMPO, FiniteMPOHamiltonian}) =
+    environments(ψ, H, nothing)
+_default_dmrg_envs(ψ, H) = environments(ψ, H, ψ)
 
 struct DMRGState{S, O, E, R, V, D, T, A}
     mps::S

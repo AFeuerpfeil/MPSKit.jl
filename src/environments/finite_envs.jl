@@ -24,11 +24,28 @@ struct FiniteEnvironments{A, B, C, D, H, S <: EnvironmentStorage} <: AbstractMPS
 
     storage::S # where `GLs` and `GRs` live
     scratch::EnvironmentScratch # reused between recalculations
+    function FiniteEnvironments{A, B, C, D, H, S}(
+            above::A, operator::B, ldependencies::Vector{C}, rdependencies::Vector{C},
+            GLs::Vector{D}, GRs::Vector{D}, halves::H, storage::S, scratch::EnvironmentScratch
+        ) where {A, B, C, D, H, S <: EnvironmentStorage}
+        return new{A, B, C, D, H, S}(
+            above, operator, ldependencies, rdependencies, GLs, GRs, halves, storage, scratch
+        )
+    end
 end
 function FiniteEnvironments(
-        above, operator, ldependencies, rdependencies, GLs, GRs, halves, storage::EnvironmentStorage
+        above::A, operator::B, ldependencies::Vector{C}, rdependencies::Vector{C},
+        GLs::Vector{D}, GRs::Vector{D}, halves::H, storage::S, scratch::EnvironmentScratch
+    ) where {A, B, C, D, H, S <: EnvironmentStorage}
+    return FiniteEnvironments{A, B, C, D, H, S}(
+        above, operator, ldependencies, rdependencies, GLs, GRs, halves, storage, scratch
     )
-    return FiniteEnvironments(
+end
+function FiniteEnvironments(
+        above::A, operator::B, ldependencies::Vector{C}, rdependencies::Vector{C},
+        GLs::Vector{D}, GRs::Vector{D}, halves::H, storage::S
+    ) where {A, B, C, D, H, S <: EnvironmentStorage}
+    return FiniteEnvironments{A, B, C, D, H, S}(
         above, operator, ldependencies, rdependencies, GLs, GRs, halves, storage, EnvironmentScratch()
     )
 end
@@ -73,13 +90,10 @@ environment_halves(::MemoryStorage, operator, ::Type{G}, N) where {G} =
 environment_halves(::DiskStorage, operator, ::Type{G}, N) where {G} = nothing
 environment_halves(::HostEnvStorage, operator, ::Type{G}, N) where {G} = nothing
 
-function initialize_environments(
-        below::AbstractFiniteMPS, operator, above, leftstart, rightstart;
-        storage::EnvironmentStorage = default_storage(below, operator, above)
-    )
-    above = above === below ? nothing : above
+function _build_finite_environments(
+        below::AbstractFiniteMPS, operator::B, above::A, leftstart, rightstart, storage::S
+    ) where {A, B, S <: EnvironmentStorage}
     N = length(below)
-    storage = owned_storage(storage)
     _log_env_storage(:finite, storage)
     leftstart = instorage(storage, leftstart)
     rightstart = instorage(storage, rightstart)
@@ -93,6 +107,45 @@ function initialize_environments(
     )
 end
 
+function initialize_environments(
+        below::AbstractFiniteMPS, operator, above, leftstart, rightstart;
+        storage::EnvironmentStorage = default_storage(below, operator, above)
+    )
+    resolved = owned_storage(storage)
+    return _initialize_finite_environments_barrier(
+        below, operator, above, leftstart, rightstart, resolved
+    )
+end
+function _initialize_finite_environments_barrier(
+        below::AbstractFiniteMPS, operator, above, leftstart, rightstart, storage::S
+    ) where {S <: EnvironmentStorage}
+    if above === below
+        return _build_finite_environments(below, operator, nothing, leftstart, rightstart, storage)
+    else
+        return _build_finite_environments(below, operator, above, leftstart, rightstart, storage)
+    end
+end
+function _initialize_finite_environments_barrier(
+        below::AbstractFiniteMPS, operator, ::Nothing, leftstart, rightstart, storage::S
+    ) where {S <: EnvironmentStorage}
+    return _build_finite_environments(below, operator, nothing, leftstart, rightstart, storage)
+end
+
+"""
+    environments(below::FiniteMPS, operator::Union{FiniteMPO, FiniteMPOHamiltonian}; ...)
+    environments(below::FiniteMPS, operator::Union{FiniteMPO, FiniteMPOHamiltonian}, above; ...)
+
+Construct [`FiniteEnvironments`](@ref) for `below` and `operator`. The 2-argument form is
+equivalent to passing `above = nothing` (i.e. `above === below`, the expectation-value case)
+with a concrete `Nothing` type parameter on `above`.
+"""
+function environments(
+        below::FiniteMPS, operator::Union{FiniteMPO, FiniteMPOHamiltonian};
+        leftstart = nothing, rightstart = nothing,
+        storage::EnvironmentStorage = default_storage(below, operator, nothing)
+    )
+    return environments(below, operator, nothing; leftstart, rightstart, storage)
+end
 function environments(
         below::FiniteMPS, operator::Union{FiniteMPO, FiniteMPOHamiltonian}, above;
         leftstart = nothing, rightstart = nothing,

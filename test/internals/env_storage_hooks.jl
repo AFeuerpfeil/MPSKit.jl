@@ -106,4 +106,66 @@ using MPSKit: MemoryStorage, DiskStorage, HostEnvStorage, EnvironmentStorage,
         @test release_slot!(hs, slots, 1) === nothing
         @test prefetch!(hs, slots, 1, t) === nothing
     end
+
+    @testset "FiniteEnvironments type stability & function barrier" begin
+        L = 6
+        X = TensorMap(ComplexF64[0 1; 1 0], ℂ^2 ← ℂ^2)
+        Z = TensorMap(ComplexF64[1 0; 0 -1], ℂ^2 ← ℂ^2)
+        H = open_boundary_conditions(InfiniteMPOHamiltonian(Z ⊗ Z) + 2.0 * InfiniteMPOHamiltonian(X), L)
+        ψ = FiniteMPS(rand, ComplexF64, L, ℂ^2, ℂ^8)
+
+        # Explicit storage with 2-arg form (above = nothing): fully concrete return type
+        e2_mem = @inferred environments(ψ, H; storage = MemoryStorage())
+        @test isconcretetype(typeof(e2_mem))
+        @test fieldtype(typeof(e2_mem), :above) === Nothing
+        @test fieldtype(typeof(e2_mem), :storage) === MemoryStorage
+        @test !(fieldtype(typeof(e2_mem), :halves) === Nothing)
+
+        # Explicit above = nothing: fully concrete return type
+        e_none_mem = @inferred environments(ψ, H, nothing; storage = MemoryStorage())
+        @test isconcretetype(typeof(e_none_mem))
+        @test typeof(e_none_mem) === typeof(e2_mem)
+
+        # Distinct bra/ket with explicit storage: fully concrete (no Union) when above != below
+        e_mem = environments(ψ, H, ψ; storage = MemoryStorage())
+        @test isconcretetype(typeof(e_mem))
+        @test fieldtype(typeof(e_mem), :above) === Nothing
+        @test fieldtype(typeof(e_mem), :storage) === MemoryStorage
+        @test isconcretetype(fieldtype(typeof(e_mem), :halves))
+
+        # 3-arg return type with concrete storage has concrete halves and storage params
+        rts_mem = Base.return_types(
+            Core.kwcall,
+            (NamedTuple{(:storage,), Tuple{MemoryStorage}}, typeof(environments), typeof(ψ), typeof(H), typeof(ψ)),
+        )
+        @test length(rts_mem) == 1
+        rt_mem = only(rts_mem)
+        @test rt_mem isa Union
+        for T in Base.uniontypes(rt_mem)
+            @test isconcretetype(T)
+            @test fieldtype(T, :storage) === MemoryStorage
+            @test isconcretetype(fieldtype(T, :halves))
+        end
+
+        if MPSKit.REFCOUNTED_MMAP
+            e2_disk = @inferred environments(ψ, H; storage = DiskStorage())
+            @test isconcretetype(typeof(e2_disk))
+            @test fieldtype(typeof(e2_disk), :above) === Nothing
+            @test fieldtype(typeof(e2_disk), :halves) === Nothing
+            @test fieldtype(typeof(e2_disk), :storage) === DiskStorage
+        end
+
+        # Default storage (runtime disk/memory choice): 2-arg form keeps concrete above=Nothing
+        e2_def = environments(ψ, H)
+        @test fieldtype(typeof(e2_def), :above) === Nothing
+        @test isconcretetype(fieldtype(typeof(e2_def), :halves))
+        @test isconcretetype(fieldtype(typeof(e2_def), :storage))
+        # Return type of default 2-arg environments is a clean 2-way Union of concrete types (never UnionAll)
+        rts_def2 = Base.return_types(environments, (typeof(ψ), typeof(H)))
+        @test length(rts_def2) == 1
+        for T in Base.uniontypes(only(rts_def2))
+            @test isconcretetype(T)
+            @test fieldtype(T, :above) === Nothing
+        end
+    end
 end
