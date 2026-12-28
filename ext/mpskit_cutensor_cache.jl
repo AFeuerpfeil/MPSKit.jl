@@ -34,8 +34,11 @@ end
 const _CUTENSOR_WORLD_CACHE = _CuTensorWorldCache(nothing)
 const _CUTENSOR_WORLD_LOCK = ReentrantLock()
 
-const _HAS_TLS_WORLD_AGE_CCALL = !isdefined(Base, :tls_world_age) &&
+const _HAS_TLS_WORLD_AGE_CCALL = @static if isdefined(Base, :tls_world_age)
+    false
+else
     (try; cglobal(:jl_get_tls_world_age, Cvoid) != C_NULL; catch; false; end)
+end
 
 @inline function _current_world_age()::UInt
     @static if isdefined(Base, :tls_world_age)

@@ -19,8 +19,9 @@ _reclaim_svd_params!()::Nothing = (lock(() -> empty!(_SVD_PARAMS), _SVD_PARAMS_L
 
 const _SVD_F64_POOL_MAX_PER_KEY = 2
 const _SVD_F64_POOL_MAX_TOTAL = 8
-const _SVD_F64_LOCK = ReentrantLock()
-const _SVD_F64_POOL = Dict{Tuple{UInt, UInt64, DataType}, Vector{Any}}()
+const _SVD_F64_POOL = StreamScratchPool{Tuple{UInt, UInt64, DataType}, Any}(;
+    max_per_key = _SVD_F64_POOL_MAX_PER_KEY, max_total = _SVD_F64_POOL_MAX_TOTAL,
+)
 
 const _SVD_F64_PACK_IDLE_CAP_BYTES = 8 * 1024 * 1024
 const _SVD_F64_PACK_SHRINK_MIN_BYTES = 1 * 1024 * 1024
@@ -139,27 +140,14 @@ function _checkout_svd_f64_scratch(::Type{M})::_SvdF64Scratch{M} where {M}
     ctx_id = _gemm_ctx_id(ctx)
     stream_id = _gemm_stream_id()
     key = (ctx_id, stream_id, M)
-    sc = @lock _SVD_F64_LOCK begin
-        stack = get(_SVD_F64_POOL, key, nothing)
-        picked = nothing
-        if !isnothing(stack)
-            while !isempty(stack)
-                cand = pop!(stack)::_SvdF64Scratch{M}
-                if _cuda_ctx_isvalid(cand.ctx)
-                    picked = cand
-                    break
-                end
-            end
-            isempty(stack) && delete!(_SVD_F64_POOL, key)
-        end
-        picked
-    end
+    sc = _pool_checkout(_SVD_F64_POOL, key, cand -> _cuda_ctx_isvalid((cand::_SvdF64Scratch).ctx))
     if sc !== nothing
-        sc.h_qr_info.freed && (sc.h_qr_info = _alloc_pinned_buf(Cint, 1))
-        if sc.h_pack !== nothing && sc.h_pack.freed
-            sc.h_pack = nothing
+        f64_sc = sc::_SvdF64Scratch{M}
+        f64_sc.h_qr_info.freed && (f64_sc.h_qr_info = _alloc_pinned_buf(Cint, 1))
+        if f64_sc.h_pack !== nothing && f64_sc.h_pack.freed
+            f64_sc.h_pack = nothing
         end
-        return sc
+        return f64_sc
     end
     return _SvdF64Scratch{M}(
         ctx, ctx_id, stream_id,
@@ -186,85 +174,11 @@ function _checkin_svd_f64_scratch!(sc::_SvdF64Scratch{M})::Nothing where {M}
         return nothing
     end
     capturing || _trim_svd_f64_host_idle!(sc)
-    key = (sc.ctx_id, sc.stream_id, M)
-    evicted = Any[]
-    stored = @lock _SVD_F64_LOCK begin
-        stack = get(_SVD_F64_POOL, key, nothing)
-        if !isnothing(stack) && length(stack) >= _SVD_F64_POOL_MAX_PER_KEY
-            false
-        else
-            total = sum(length, values(_SVD_F64_POOL); init = 0)
-            if !capturing
-                while total >= _SVD_F64_POOL_MAX_TOTAL
-                    victim_key = nothing
-                    for (k, st) in _SVD_F64_POOL
-                        isempty(st) && continue
-                        if k != key
-                            victim_key = k
-                            break
-                        elseif isnothing(victim_key)
-                            victim_key = k
-                        end
-                    end
-                    isnothing(victim_key) && break
-                    vst = _SVD_F64_POOL[victim_key]
-                    push!(evicted, popfirst!(vst))
-                    isempty(vst) && delete!(_SVD_F64_POOL, victim_key)
-                    total -= 1
-                end
-            end
-            dst = get!(_SVD_F64_POOL, key) do
-                Any[]
-            end
-            if length(dst) < _SVD_F64_POOL_MAX_PER_KEY && (capturing || total < _SVD_F64_POOL_MAX_TOTAL)
-                push!(dst, sc)
-                true
-            else
-                false
-            end
-        end
-    end
-    if !capturing
-        for ev in evicted
-            _free_svd_f64_scratch!(ev::_SvdF64Scratch; sync = !capturing)
-        end
-        stored || _free_svd_f64_scratch!(sc; sync = !capturing)
-    end
+    _pool_checkin!(_SVD_F64_POOL, (sc.ctx_id, sc.stream_id, M), sc, _free_svd_f64_scratch!; capturing)
     return nothing
 end
 
-function _reclaim_svd_f64_scratch!()::Nothing
-    CUDA.functional() && _is_gemm_capturing() && return nothing
-    entries = @lock _SVD_F64_LOCK begin
-        out = Tuple{Tuple{UInt, UInt64, DataType}, Any}[]
-        for (k, stack) in _SVD_F64_POOL
-            for sc in stack
-                push!(out, (k, sc))
-            end
-        end
-        empty!(_SVD_F64_POOL)
-        out
-    end
-    isempty(entries) && return nothing
-    ctxs = CUDA.CuContext[]
-    for (_, sc) in entries
-        ctx = (sc::_SvdF64Scratch).ctx
-        CUDA.CUDACore.isvalid(ctx) && !any(c -> c == ctx, ctxs) && push!(ctxs, ctx)
-    end
-    synced = CUDA.CuContext[]
-    for ctx in ctxs
-        _sync_context!(ctx) && push!(synced, ctx)
-    end
-    for (k, item) in entries
-        sc = item::_SvdF64Scratch
-        if !CUDA.CUDACore.isvalid(sc.ctx) || any(c -> c == sc.ctx, synced)
-            _free_svd_f64_scratch!(sc)
-        else
-            @lock _SVD_F64_LOCK push!(get!(_SVD_F64_POOL, k, Any[]), sc)
-        end
-    end
-    return nothing
-end
+_reclaim_svd_f64_scratch!()::Nothing = _pool_reclaim!(_SVD_F64_POOL, _free_svd_f64_scratch!)
 
 # `_cast_mat_kernel!` lives in `mpskit_gpu_kernels.jl` (shared with `mpskit_gpu_qr.jl`).
 function _cast_adjoint_kernel!(dst, src, m::Int32, n::Int32)
@@ -349,47 +263,7 @@ function _extract_phase_diag_kernel!(ph, R, k::Int32)
     return nothing
 end
 
-function _pad_gram_diag_kernel!(G_arr, db::Int32, d_pad::Int32, bidx::Int32)
-    tid = Int(threadIdx().x)
-    sh = CuStaticSharedArray(Float64, 256)
-    local_tr = 0.0
-    idx_d = tid
-    while idx_d <= Int(db)
-        @inbounds local_tr += abs(Float64(real(G_arr[idx_d, idx_d, bidx])))
-        idx_d += Int(blockDim().x)
-    end
-    @inbounds sh[tid] = local_tr
-    sync_threads()
-    s = 128
-    while s >= 1
-        if tid <= s
-            @inbounds sh[tid] += sh[tid + s]
-        end
-        sync_threads()
-        s >>= 1
-    end
-    if tid == 1
-        tr_g = @inbounds sh[1]
-        max_pv = Float64(floatmax(Float64)) / 4.0
-        pv = isfinite(tr_g) ? (tr_g > 0.0 ? min(max_pv, 2.0 * tr_g) : 1.0) : max_pv
-        @inbounds sh[1] = -pv
-    end
-    sync_threads()
-    pad_val = @inbounds sh[1]
-    tot32 = d_pad * d_pad
-    idx32 = Int32(tid)
-    bdim32 = Int32(blockDim().x)
-    while idx32 <= tot32
-        p32 = idx32 - Int32(1)
-        i = p32 % d_pad + Int32(1)
-        j = p32 ÷ d_pad + Int32(1)
-        if i > db || j > db
-            @inbounds G_arr[i, j, bidx] = (i == j) ? convert(eltype(G_arr), pad_val) : zero(eltype(G_arr))
-        end
-        idx32 += bdim32
-    end
-    return nothing
-end
+# `_pad_gram_diag_kernel!` unified into `_gram_pad_kernel!` in `mpskit_gpu_kernels.jl`.
 
 for (gb, gf, ob, of, elty) in (
     (:cusolverDnDgeqrf_bufferSize, :cusolverDnDgeqrf, :cusolverDnDorgqr_bufferSize, :cusolverDnDorgqr, :Float64),
@@ -425,7 +299,7 @@ for (gb, gf, ob, of, elty) in (
                 TensorOperations.tensorfree!(tau_d, sc.temp_alloc)
                 TensorOperations.allocator_reset!(sc.temp_alloc, cp)
             else
-                CUDA.unsafe_free!(info_d); CUDA.unsafe_free!(tau_d)
+                _safe_unsafe_free!(info_d); _safe_unsafe_free!(tau_d)
             end
         end
         return nothing
@@ -463,7 +337,7 @@ function _qr_reorth_f64!(
             TensorOperations.tensorfree!(G, sc.temp_alloc)
             TensorOperations.allocator_reset!(sc.temp_alloc, cp)
         else
-            CUDA.unsafe_free!(info_d); CUDA.unsafe_free!(G)
+            _safe_unsafe_free!(info_d); _safe_unsafe_free!(G)
         end
     end
     ok || _householder_qr_reorth_f64!(W, ph_d, sc)
@@ -595,11 +469,11 @@ function _svd_gesvdp_f64_fullbuf!(
         @cuda threads = 256 blocks = cld(p * n, 256) _cast_adjoint_kernel!(Vh_d, V_full, Int32(p), Int32(n))
         return _copy_s64_to_host!(Tr, S64_d, p, sc)
     finally
-        info_d !== nothing && CUDA.unsafe_free!(info_d)
-        S64_d !== nothing && CUDA.unsafe_free!(S64_d)
-        V_full !== nothing && CUDA.unsafe_free!(V_full)
-        U_full !== nothing && CUDA.unsafe_free!(U_full)
-        A64_d !== nothing && CUDA.unsafe_free!(A64_d)
+        _safe_unsafe_free!(info_d)
+        _safe_unsafe_free!(S64_d)
+        _safe_unsafe_free!(V_full)
+        _safe_unsafe_free!(U_full)
+        _safe_unsafe_free!(A64_d)
     end
 end
 
@@ -648,11 +522,11 @@ function _svd_gesvd_f64!(
         end
         return _copy_s64_to_host!(Tr, S64_d, p, sc)
     finally
-        info_d !== nothing && CUDA.unsafe_free!(info_d)
-        S64_d !== nothing && CUDA.unsafe_free!(S64_d)
-        Vt_work !== nothing && CUDA.unsafe_free!(Vt_work)
-        U_work !== nothing && CUDA.unsafe_free!(U_work)
-        A_work !== nothing && CUDA.unsafe_free!(A_work)
+        _safe_unsafe_free!(info_d)
+        _safe_unsafe_free!(S64_d)
+        _safe_unsafe_free!(Vt_work)
+        _safe_unsafe_free!(U_work)
+        _safe_unsafe_free!(A_work)
     end
 end
 
@@ -711,8 +585,8 @@ function _svd_gesvdp_f64!(
     finally
         own_sc && _checkin_svd_f64_scratch!(sc)
         if !ok
-            Vh_d !== nothing && CUDA.unsafe_free!(Vh_d)
-            U_d !== nothing && CUDA.unsafe_free!(U_d)
+            _safe_unsafe_free!(Vh_d)
+            _safe_unsafe_free!(U_d)
         end
     end
 end
@@ -997,7 +871,7 @@ function _run_tier2_gram_f64!(
                         G_sub = view(G_arr, 1:db, 1:db, si)
                         d.m <= d.n ? mul!(G_sub, A64, A64') : mul!(G_sub, A64', A64)
                         if db < d_pad
-                            @cuda threads = 256 blocks = 1 _pad_gram_diag_kernel!(G_arr, Int32(db), Int32(d_pad), Int32(si))
+                            @cuda threads = 256 blocks = 1 _gram_pad_kernel!(G_arr, G_arr, Int32(db), Int32(d_pad), Int32(si), Val(false))
                         end
                     end
                     _xsyev_batched!(G_arr, W_b, info_d)

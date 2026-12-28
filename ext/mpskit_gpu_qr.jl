@@ -177,8 +177,9 @@ end
 const _QR_POOL_MAX_PER_KEY = 2
 const _QR_POOL_MAX_TOTAL = 8
 const _CHOL_STATS_LEN = 5
-const _QR_LOCK = ReentrantLock()
-const _QR_POOL = Dict{Tuple{UInt, UInt64, DataType}, Vector{Any}}()
+const _QR_POOL = StreamScratchPool{Tuple{UInt, UInt64, DataType}, Any}(;
+    max_per_key = _QR_POOL_MAX_PER_KEY, max_total = _QR_POOL_MAX_TOTAL,
+)
 
 mutable struct _QrScratch{M}
     const ctx::CUDA.CuContext
@@ -217,24 +218,11 @@ function _checkout_qr_scratch(::Type{M})::_QrScratch{M} where {M}
     ctx_id = _gemm_ctx_id(ctx)
     stream_id = _gemm_stream_id()
     key = (ctx_id, stream_id, M)
-    sc = @lock _QR_LOCK begin
-        stack = get(_QR_POOL, key, nothing)
-        picked = nothing
-        if !isnothing(stack)
-            while !isempty(stack)
-                cand = pop!(stack)::_QrScratch{M}
-                if _cuda_ctx_isvalid(cand.ctx)
-                    picked = cand
-                    break
-                end
-            end
-            isempty(stack) && delete!(_QR_POOL, key)
-        end
-        picked
-    end
+    sc = _pool_checkout(_QR_POOL, key, cand -> _cuda_ctx_isvalid((cand::_QrScratch).ctx))
     if sc !== nothing
-        sc.h_stats.freed && (sc.h_stats = _alloc_pinned_buf(Float64, _CHOL_STATS_LEN))
-        return sc
+        qr_sc = sc::_QrScratch{M}
+        qr_sc.h_stats.freed && (qr_sc.h_stats = _alloc_pinned_buf(Float64, _CHOL_STATS_LEN))
+        return qr_sc
     end
     return _QrScratch{M}(
         ctx, ctx_id, stream_id,
@@ -251,85 +239,11 @@ function _checkin_qr_scratch!(sc::_QrScratch{M})::Nothing where {M}
         _free_qr_scratch!(sc; sync = true)
         return nothing
     end
-    key = (sc.ctx_id, sc.stream_id, M)
-    evicted = Any[]
-    stored = @lock _QR_LOCK begin
-        stack = get(_QR_POOL, key, nothing)
-        if !isnothing(stack) && length(stack) >= _QR_POOL_MAX_PER_KEY
-            false
-        else
-            total = sum(length, values(_QR_POOL); init = 0)
-            if !capturing
-                while total >= _QR_POOL_MAX_TOTAL
-                    victim_key = nothing
-                    for (k, st) in _QR_POOL
-                        isempty(st) && continue
-                        if k != key
-                            victim_key = k
-                            break
-                        elseif isnothing(victim_key)
-                            victim_key = k
-                        end
-                    end
-                    isnothing(victim_key) && break
-                    vst = _QR_POOL[victim_key]
-                    push!(evicted, popfirst!(vst))
-                    isempty(vst) && delete!(_QR_POOL, victim_key)
-                    total -= 1
-                end
-            end
-            dst = get!(_QR_POOL, key) do
-                Any[]
-            end
-            if length(dst) < _QR_POOL_MAX_PER_KEY && (capturing || total < _QR_POOL_MAX_TOTAL)
-                push!(dst, sc)
-                true
-            else
-                false
-            end
-        end
-    end
-    if !capturing
-        for ev in evicted
-            _free_qr_scratch!(ev::_QrScratch; sync = true)
-        end
-        stored || _free_qr_scratch!(sc; sync = true)
-    end
+    _pool_checkin!(_QR_POOL, (sc.ctx_id, sc.stream_id, M), sc, _free_qr_scratch!; capturing)
     return nothing
 end
 
-function _reclaim_qr_scratch!()::Nothing
-    CUDA.functional() && _is_gemm_capturing() && return nothing
-    entries = @lock _QR_LOCK begin
-        out = Tuple{Tuple{UInt, UInt64, DataType}, Any}[]
-        for (k, stack) in _QR_POOL
-            for sc in stack
-                push!(out, (k, sc))
-            end
-        end
-        empty!(_QR_POOL)
-        out
-    end
-    isempty(entries) && return nothing
-    ctxs = CUDA.CuContext[]
-    for (_, sc) in entries
-        ctx = (sc::_QrScratch).ctx
-        CUDA.CUDACore.isvalid(ctx) && !any(c -> c == ctx, ctxs) && push!(ctxs, ctx)
-    end
-    synced = CUDA.CuContext[]
-    for ctx in ctxs
-        _sync_context!(ctx) && push!(synced, ctx)
-    end
-    for (k, item) in entries
-        sc = item::_QrScratch
-        if !CUDA.CUDACore.isvalid(sc.ctx) || any(c -> c == sc.ctx, synced)
-            _free_qr_scratch!(sc)
-        else
-            @lock _QR_LOCK push!(get!(_QR_POOL, k, Any[]), sc)
-        end
-    end
-    return nothing
-end
+_reclaim_qr_scratch!()::Nothing = _pool_reclaim!(_QR_POOL, _free_qr_scratch!)
 
 # Triangular-cast & fused Cholesky status/condition kernels (zero scalar indexing;
 # `_tri_zero_kernel!` and `_tri_inplace!` live in `mpskit_gpu_kernels.jl`).
@@ -605,7 +519,7 @@ function _cpu_hybrid_orth_subset!(t::TensorMap{T, S, N₁, N₂, <:CuVector{T}},
             did_h2d && CUDA.synchronize(CUDA.stream())
             sc_ref !== nothing && _trim_host_scratch_idle_locked!(sc_ref)
         finally
-            unlock(_HOST_LOCK); CUDA.unsafe_free!(d_pout); CUDA.unsafe_free!(d_pin); CUDA.unsafe_free!(d_meta)
+            unlock(_HOST_LOCK); _safe_unsafe_free!(d_pout); _safe_unsafe_free!(d_pin); _safe_unsafe_free!(d_meta)
         end
     end
     return out1, out2

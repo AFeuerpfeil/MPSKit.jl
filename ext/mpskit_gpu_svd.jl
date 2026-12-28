@@ -7,46 +7,8 @@
     return Tr === Float32 ? convert(Tr, 1.0e-2) : convert(Tr, 1.0e-6)
 end
 
-# CUDA helper kernels (zero scalar indexing, zero per-column host loops)
-function _pack_gram_pad_kernel!(dst, src, d_b::Int32, d_pad::Int32, bidx::Int32)
-    tid = Int(threadIdx().x)
-    sh = CuStaticSharedArray(Float64, 256)
-    local_tr = 0.0
-    idx_d = tid
-    while idx_d <= Int(d_b)
-        @inbounds local_tr += abs(Float64(real(src[idx_d, idx_d])))
-        idx_d += Int(blockDim().x)
-    end
-    @inbounds sh[tid] = local_tr
-    sync_threads()
-    s = 128
-    while s >= 1
-        if tid <= s
-            @inbounds sh[tid] += sh[tid + s]
-        end
-        sync_threads()
-        s >>= 1
-    end
-    if tid == 1
-        tr_g = @inbounds sh[1]
-        max_pv = Float64(floatmax(real(eltype(dst)))) / 4.0
-        pv = isfinite(tr_g) ? (tr_g > 0.0 ? min(max_pv, 2.0 * tr_g) : 1.0) : max_pv
-        @inbounds sh[1] = -pv
-    end
-    sync_threads()
-    pad_val = convert(eltype(dst), @inbounds sh[1])
-    tot32 = d_pad * d_pad
-    idx32 = Int32(tid)
-    bdim32 = Int32(blockDim().x)
-    while idx32 <= tot32
-        p32 = idx32 - Int32(1)
-        i = p32 % d_pad + Int32(1)
-        j = p32 ÷ d_pad + Int32(1)
-        @inbounds dst[i, j, bidx] = (i <= d_b && j <= d_b) ? src[i, j] : (i == j ? pad_val : zero(eltype(dst)))
-        idx32 += bdim32
-    end
-    return nothing
-end
+# CUDA helper kernels (zero scalar indexing, zero per-column host loops;
+# `_pack_gram_pad_kernel!` unified into `_gram_pad_kernel!` in `mpskit_gpu_kernels.jl`).
 
 function _scale_mat_kernel!(A, s_inv, d1::Int32, d2::Int32, ::Val{ROWS}) where {ROWS}
     idx = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
@@ -260,7 +222,7 @@ function _exact_fallback_block!(
             finally
                 own_sc && _checkin_svd_f64_scratch!(sc_use)
                 if !ok
-                    CUDA.unsafe_free!(Vh_d); CUDA.unsafe_free!(U_d)
+                    _safe_unsafe_free!(Vh_d); _safe_unsafe_free!(U_d)
                 end
             end
         end
@@ -279,7 +241,7 @@ function _exact_fallback_block!(
             _MAK.svd_compact!(A_tmp, (U, Diagonal(S), Vh), _MAK.Jacobi())
             return (:gpu, U, Vector{Tr}(S), Vh)
         finally
-            CUDA.unsafe_free!(A_tmp); CUDA.unsafe_free!(S)
+            _safe_unsafe_free!(A_tmp); _safe_unsafe_free!(S)
         end
     end
 end
@@ -315,8 +277,8 @@ function _recover_gram_block!(U_out::StridedCuMatrix{T}, Vh_out::StridedCuMatrix
             @cuda threads = 256 blocks = cld(m * k, 256) _scale_mat_kernel!(U_out, s_inv_d, Int32(m), Int32(k), Val(false))
         end
     finally
-        contig || CUDA.unsafe_free!(cols_d)
-        CUDA.unsafe_free!(s_inv_d)
+        contig || _safe_unsafe_free!(cols_d)
+        _safe_unsafe_free!(s_inv_d)
     end
     return nothing
 end
@@ -342,7 +304,7 @@ function _run_tier2_gram!(t::TensorMap{T}, tier2::Vector{Int}, sectors, descs, s
         W_pad = CuMatrix{Tr}(undef, d_pad, nb_s); push!(tmp_allocs, W_pad)
         info_d = CUDA.CuVector{Cint}(undef, nb_s); push!(tmp_allocs, info_d)
         for (bi, i) in enumerate(small_le32)
-            @cuda threads = 256 blocks = 1 _pack_gram_pad_kernel!(G_pad, G_list[i], Int32(descs[i].minmn), Int32(d_pad), Int32(bi))
+            @cuda threads = 256 blocks = 1 _gram_pad_kernel!(G_pad, G_list[i], Int32(descs[i].minmn), Int32(d_pad), Int32(bi), Val(true))
         end
         _syevj_batched!(G_pad, W_pad, info_d)
         _store_gram_eigs!(h_S, info_ok, eig_meta, s_struct, sectors, descs, small_le32, G_pad, Matrix{Tr}(W_pad), Vector{Cint}(info_d), d_pad)
@@ -555,9 +517,9 @@ function _MAK.svd_trunc!(t::TensorMap{T, S, N₁, N₂, <:CuVector{T}}, out, alg
         return out_U, out_S, out_Vh, _MAK.truncation_error!(S_sv, inds)
     finally
         for res in exact_res
-            res !== nothing && res[1] === :gpu && (CUDA.unsafe_free!(res[2]); CUDA.unsafe_free!(res[4]))
+            res !== nothing && res[1] === :gpu && (_safe_unsafe_free!(res[2]); _safe_unsafe_free!(res[4]))
         end
-        for buf in tmp_allocs; CUDA.unsafe_free!(buf); end
+        for buf in tmp_allocs; _safe_unsafe_free!(buf); end
         f64_sc !== nothing && _checkin_svd_f64_scratch!(f64_sc)
     end
 end

@@ -29,8 +29,9 @@ mutable struct _KrylovReduceScratch
     host_meta::Union{Nothing, Vector{UInt64}}
 end
 
-const _KRYLOV_REDUCE_POOL = Dict{Tuple{UInt, UInt}, Vector{_KrylovReduceScratch}}()
-const _KRYLOV_REDUCE_LOCK = ReentrantLock()
+const _KRYLOV_REDUCE_POOL = StreamScratchPool{Tuple{UInt, UInt}, _KrylovReduceScratch}(;
+    max_per_key = _KRYLOV_REDUCE_MAX_PER_KEY, max_keys = _KRYLOV_REDUCE_MAX_KEYS,
+)
 
 function _krylov_weights_lookup(key)
     return @lock _KRYLOV_WEIGHTS_LOCK begin
@@ -46,21 +47,12 @@ function _krylov_weights_lookup(key)
 end
 
 function _krylov_weights_upload(ends_host::Vector{Int64}, weights_host::Vector{Float64})::_KrylovBlockWeights
-    # Allocate and synchronize on default_stream() so short-lived capture streams cannot dangle.
-    if isdefined(CUDA, :is_capturing) && CUDA.is_capturing()
-        return (
-            CuVector{Int64, CUDA.DeviceMemory}(ends_host),
-            CuVector{Float64, CUDA.DeviceMemory}(weights_host),
-        )
-    end
-    return CUDA.stream!(CUDA.default_stream()) do
-        d_ends = CuVector{Int64, CUDA.DeviceMemory}(undef, length(ends_host))
-        d_weights = CuVector{Float64, CUDA.DeviceMemory}(undef, length(weights_host))
-        copyto!(d_ends, ends_host)
-        copyto!(d_weights, weights_host)
-        CUDA.synchronize(CUDA.default_stream())
-        (d_ends, d_weights)
-    end
+    # Upload on the active task stream (no default-stream host sync in hot paths).
+    d_ends = CuVector{Int64, CUDA.DeviceMemory}(undef, length(ends_host))
+    d_weights = CuVector{Float64, CUDA.DeviceMemory}(undef, length(weights_host))
+    copyto!(d_ends, ends_host)
+    copyto!(d_weights, weights_host)
+    return (d_ends, d_weights)
 end
 
 function _krylov_weights_store!(key, w::Union{Nothing, _KrylovBlockWeights})
@@ -157,22 +149,11 @@ end
 
 function _checkout_reduce_scratch()
     key = (_cuda_ctx_id(), _cuda_stream_id())
-    sc = @lock _KRYLOV_REDUCE_LOCK begin
-        stack = get(_KRYLOV_REDUCE_POOL, key, nothing)
-        picked = nothing
-        if !isnothing(stack)
-            while !isempty(stack)
-                cand = pop!(stack)
-                if _cuda_ctx_isvalid(cand.ctx) && !cand.host_buf.freed &&
-                        (isnothing(cand.host_meta_buf) || !cand.host_meta_buf.freed)
-                    picked = cand
-                    break
-                end
-            end
-            isempty(stack) && delete!(_KRYLOV_REDUCE_POOL, key)
-        end
-        picked
-    end
+    sc = _pool_checkout(
+        _KRYLOV_REDUCE_POOL, key,
+        cand -> _cuda_ctx_isvalid(cand.ctx) && !cand.host_buf.freed &&
+            (isnothing(cand.host_meta_buf) || !cand.host_meta_buf.freed),
+    )
     if isnothing(sc)
         ctx = _cuda_ctx()
         dev = CuVector{Float64, CUDA.DeviceMemory}(undef, _KRYLOV_REDUCE_BUF_LEN)
@@ -189,38 +170,7 @@ function _checkin_reduce_scratch!(key::Tuple{UInt, UInt}, sc::_KrylovReduceScrat
         _free_reduce_scratch!(sc; sync = !capturing)
         return nothing
     end
-    evicted = nothing
-    stored = @lock _KRYLOV_REDUCE_LOCK begin
-        stack = get(_KRYLOV_REDUCE_POOL, key, nothing)
-        if isnothing(stack)
-            if !capturing && length(_KRYLOV_REDUCE_POOL) >= _KRYLOV_REDUCE_MAX_KEYS
-                _, evicted = pop!(_KRYLOV_REDUCE_POOL)
-            end
-            _KRYLOV_REDUCE_POOL[key] = _KrylovReduceScratch[sc]
-            true
-        elseif length(stack) < _KRYLOV_REDUCE_MAX_PER_KEY
-            push!(stack, sc)
-            true
-        else
-            false
-        end
-    end
-    if !capturing
-        if !isnothing(evicted) && !isempty(evicted)
-            ctxs = CUDA.CuContext[]
-            _collect_valid_ctxs!(ctxs, evicted)
-            synced = CUDA.CuContext[]
-            for ctx in ctxs
-                _sync_context!(ctx) && push!(synced, ctx)
-            end
-            for e in evicted
-                if !CUDA.CUDACore.isvalid(e.ctx) || any(c -> c == e.ctx, synced)
-                    _free_reduce_scratch!(e)
-                end
-            end
-        end
-        stored || _free_reduce_scratch!(sc; sync = !capturing)
-    end
+    _pool_checkin!(_KRYLOV_REDUCE_POOL, key, sc, _free_reduce_scratch!; capturing)
     return nothing
 end
 
@@ -244,34 +194,7 @@ end
 function _reclaim_reduce_scratch!()::Nothing
     _reclaim_krylov_weights_cache!()
     _reclaim_bond_meta_cache!()
-    CUDA.functional() && _is_gemm_capturing() && return nothing
-    entries = @lock _KRYLOV_REDUCE_LOCK begin
-        out = Tuple{Tuple{UInt, UInt}, _KrylovReduceScratch}[]
-        for (k, stack) in _KRYLOV_REDUCE_POOL
-            for sc in stack
-                push!(out, (k, sc))
-            end
-        end
-        empty!(_KRYLOV_REDUCE_POOL)
-        out
-    end
-    isempty(entries) && return nothing
-    ctxs = CUDA.CuContext[]
-    for (_, sc) in entries
-        ctx = sc.ctx
-        CUDA.CUDACore.isvalid(ctx) && !any(c -> c == ctx, ctxs) && push!(ctxs, ctx)
-    end
-    synced = CUDA.CuContext[]
-    for ctx in ctxs
-        _sync_context!(ctx) && push!(synced, ctx)
-    end
-    for (k, sc) in entries
-        if !CUDA.CUDACore.isvalid(sc.ctx) || any(c -> c == sc.ctx, synced)
-            _free_reduce_scratch!(sc)
-        else
-            @lock _KRYLOV_REDUCE_LOCK push!(get!(_KRYLOV_REDUCE_POOL, k, _KrylovReduceScratch[]), sc)
-        end
-    end
+    _pool_reclaim!(_KRYLOV_REDUCE_POOL, _free_reduce_scratch!)
     return nothing
 end
 
@@ -1442,24 +1365,17 @@ function _reclaim_bond_meta_cache!()::Nothing
 end
 
 function _bond_meta_upload(meta_host::Vector{Int64}, weights_host::Union{Nothing, Vector{Float64}})
-    if isdefined(CUDA, :is_capturing) && CUDA.is_capturing()
-        d_m = CuVector{Int64, CUDA.DeviceMemory}(meta_host)
-        d_w = isnothing(weights_host) ? nothing : CuVector{Float64, CUDA.DeviceMemory}(weights_host)
-        return d_m, d_w
+    # Upload on the active task stream (no default-stream host sync in hot paths).
+    d_m = CuVector{Int64, CUDA.DeviceMemory}(undef, length(meta_host))
+    copyto!(d_m, meta_host)
+    d_w = if isnothing(weights_host)
+        nothing
+    else
+        dw = CuVector{Float64, CUDA.DeviceMemory}(undef, length(weights_host))
+        copyto!(dw, weights_host)
+        dw
     end
-    return CUDA.stream!(CUDA.default_stream()) do
-        d_m = CuVector{Int64, CUDA.DeviceMemory}(undef, length(meta_host))
-        copyto!(d_m, meta_host)
-        d_w = if isnothing(weights_host)
-            nothing
-        else
-            dw = CuVector{Float64, CUDA.DeviceMemory}(undef, length(weights_host))
-            copyto!(dw, weights_host)
-            dw
-        end
-        CUDA.synchronize(CUDA.default_stream())
-        (d_m, d_w)
-    end
+    return (d_m, d_w)
 end
 
 function _bond_transpose_meta_for(v_rem::TensorMap, other::TensorMap)::_BondTransposeMeta

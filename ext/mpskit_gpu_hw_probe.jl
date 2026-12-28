@@ -46,12 +46,13 @@ function _reset_gpu_fp64_probe_cache!()::Nothing
     return nothing
 end
 
+const _CU_SINGLE_TO_DOUBLE_PERF_RATIO_FALLBACK = 87
 const _CU_SINGLE_TO_DOUBLE_PERF_RATIO_ATTR =
     isdefined(CUDA, :DEVICE_ATTRIBUTE_SINGLE_TO_DOUBLE_PRECISION_PERF_RATIO) ?
     CUDA.DEVICE_ATTRIBUTE_SINGLE_TO_DOUBLE_PRECISION_PERF_RATIO :
     isdefined(CUDA.CUDACore, :CU_DEVICE_ATTRIBUTE_SINGLE_TO_DOUBLE_PRECISION_PERF_RATIO) ?
     CUDA.CUDACore.CU_DEVICE_ATTRIBUTE_SINGLE_TO_DOUBLE_PRECISION_PERF_RATIO :
-    CUDA.CUDACore.CUdevice_attribute(87)
+    CUDA.CUDACore.CUdevice_attribute(_CU_SINGLE_TO_DOUBLE_PERF_RATIO_FALLBACK)
 
 function _gpu_driver_fp32_to_fp64_ratio(dev::CUDA.CuDevice)::Union{Nothing, Float64}
     return try
