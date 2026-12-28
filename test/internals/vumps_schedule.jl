@@ -265,7 +265,7 @@ end
 
 _fast_tests || @testset "VUMPS U(1) XXZ :auto vs :legacy identity from converged state" begin
     with_scheduler(MPSKit.SerialScheduler()) do
-        H = heisenberg_XXZ(U1Irrep; Δ = 1.0)
+        H = heisenberg_XXX(ComplexF64, U1Irrep; spin = 1 // 2)
         H2 = repeat(H, 2)
         pspace = U1Space(-1 // 2 => 1, 1 // 2 => 1)
         vs = [U1Space(-1 => 2, 0 => 4, 1 => 2), U1Space(-1 // 2 => 4, 1 // 2 => 4)]
