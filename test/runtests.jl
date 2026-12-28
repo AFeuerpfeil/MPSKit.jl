@@ -14,10 +14,48 @@ filter!(!(startswith("setup") ∘ first), testsuite)
 is_buildkite = get(ENV, "BUILDKITE", "false") == "true"
 is_buildkite && filter!(startswith("gpu") ∘ first, testsuite)
 
-# only run CUDA/cuTENSOR if available
-using CUDA, cuTENSOR
-(CUDA.functional() && cuTENSOR.functional()) ||
+# only run CUDA if available; gate cuTENSOR-dependent files separately
+using CUDA
+const _has_cutensor = try
+    @eval using cuTENSOR
+    Base.invokelatest(() -> cuTENSOR.functional())
+catch
+    false
+end
+if !CUDA.functional()
     filter!(!(startswith("gpu/cuda") ∘ first), testsuite)
+elseif !_has_cutensor
+    const _cutensor_cuda_tests = Set((
+        "gpu/cuda/allocator",
+        "gpu/cuda/allocator_release",
+        "gpu/cuda/blockview_refcount",
+        "gpu/cuda/blockwise_derivative",
+        "gpu/cuda/blockwise_transfer",
+        "gpu/cuda/changebonds_m12",
+        "gpu/cuda/cu_adapt",
+        "gpu/cuda/device_cache_trim",
+        "gpu/cuda/eager_free",
+        "gpu/cuda/env_liveset",
+        "gpu/cuda/env_peak",
+        "gpu/cuda/env_slots",
+        "gpu/cuda/graph_capture",
+        "gpu/cuda/grouped_gemm",
+        "gpu/cuda/host_env_storage",
+        "gpu/cuda/host_staging_throughput",
+        "gpu/cuda/krylov_vec",
+        "gpu/cuda/memory_phases",
+        "gpu/cuda/operators",
+        "gpu/cuda/prepare_optout_gpu",
+        "gpu/cuda/prepare_peak_gpu",
+        "gpu/cuda/qp_excitations",
+        "gpu/cuda/reclaim_device_memory",
+        "gpu/cuda/residency",
+        "gpu/cuda/residency_peak",
+        "gpu/cuda/states",
+        "gpu/cuda/vumps_stagnation",
+    ))
+    filter!(((k, _),) -> !(k in _cutensor_cuda_tests), testsuite)
+end
 
 # only run AMDGPU if available
 using AMDGPU
