@@ -20,6 +20,9 @@ function StreamScratchPool{K, V}(;
     return StreamScratchPool{K, V}(ReentrantLock(), Dict{K, Vector{V}}(), max_per_key, max_total, max_keys)
 end
 
+Base.isempty(pool::StreamScratchPool)::Bool = @lock pool.lock isempty(pool.pools)
+Base.length(pool::StreamScratchPool)::Int = @lock pool.lock length(pool.pools)
+
 function _pool_checkout(pool::StreamScratchPool{K, V}, key::K, is_valid::F)::Union{Nothing, V} where {K, V, F}
     return @lock pool.lock begin
         stack = get(pool.pools, key, nothing)
