@@ -5,6 +5,7 @@ println("
 ")
 
 using Test
+using MPSKit
 
 const _ALL_UNDERSCORE_RE = r"^_+$"
 
@@ -159,20 +160,24 @@ end
     end
 
     # Scan all package sources and extensions
-    repo_root = normpath(joinpath(@__DIR__, "..", ".."))
+    repo_root = something(pkgdir(MPSKit), normpath(joinpath(@__DIR__, "..", "..")))
     violations = String[]
+    scanned = 0
     for sub in ("src", "ext")
         dir = joinpath(repo_root, sub)
+        @test isdir(dir)
         isdir(dir) || continue
         for (root, _, files) in walkdir(dir)
             for f in files
                 endswith(f, ".jl") || continue
+                scanned += 1
                 path = joinpath(root, f)
                 rel = relpath(path, repo_root)
                 append!(violations, _scan_source(read(path, String), rel))
             end
         end
     end
+    @test scanned > 0
     @test isempty(violations)
     isempty(violations) || @error "Underscore-argument default violations found" violations
 end

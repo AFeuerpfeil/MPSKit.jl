@@ -108,6 +108,26 @@ end
         env_alg = GMRES(; tol = 1e-4, krylovdim = 8, maxiter = 1)
         solve_alg_base = (; tol = 1e-12, krylovdim, maxiter = 1)
 
+        # Under default B2 retention settings, idle scratch allocators stay bounded by the
+        # effective trim threshold. The residency tests below set trim threshold to 0 so
+        # retained per-environment scratch buffers do not mask live-byte deltas.
+        @testset "Default scratch retention stays within trim threshold" begin
+            ψ, H = _build_tfim_infinite_cpu(8, D; seed = 1010)
+            mktempdir() do dir
+                withenv_config("MPSKIT_CPU_BUFFER_TRIM_BYTES" => nothing) do
+                    ds = DiskStorage(; dir, threshold = 0, fallback = false)
+                    envs = environments(ψ, H, ψ, env_alg; storage = ds)
+                    compact_environments!(envs; force = true)
+                    thresh = MPSKit._cpu_buffer_trim_threshold_bytes()
+                    retained = isnothing(envs.scratch.halves) ? 0 :
+                        sum(a -> a isa BufferAllocator ? length(a) : 0, envs.scratch.halves)
+                    @test retained <= thresh
+                end
+            end
+        end
+
+        withenv_config("MPSKIT_CPU_BUFFER_TRIM_BYTES" => "0") do
+
         @testset "Local AC eigsolve residency & L-independence (DiskStorage + MmapBasisSpec)" begin
             deltas = Dict{Int, Int64}()
             b_env_totals = Dict{Int, Int64}()
@@ -225,8 +245,9 @@ end
                 B_env = _residency_tensor_bytes(envs.GLs[1])
                 B_env_total = _residency_env_total_bytes(envs)
 
-                # Warmup
-                linsolve(T_op, b, x0, GMRES(; tol = 1e-12, krylovdim = 4, maxiter = 1, basis = alg_gm_resolved.basis), 1, -1)
+                # Warmup with CPUResidencyProbeOp at full krylovdim so one-time
+                # MmapBasis/KrylovKit and probe specialization allocations are settled.
+                linsolve(CPUResidencyProbeOp(T_op, _cpu_live_bytes()), b, x0, alg_gm_resolved, 1, -1)
 
                 base = _cpu_live_bytes()
                 probe = CPUResidencyProbeOp(T_op, base)
@@ -361,5 +382,6 @@ end
                 @test after_maps == base_maps
             end
         end
+        end # withenv_config("MPSKIT_CPU_BUFFER_TRIM_BYTES" => "0")
     end
 end

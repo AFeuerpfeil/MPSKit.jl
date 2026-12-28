@@ -305,7 +305,7 @@ end
 end
 
 @testset "E2: Every MPSKIT_* literal in src/ and ext/ is documented in KnobSpec" begin
-    repo_root = normpath(joinpath(@__DIR__, "..", ".."))
+    repo_root = something(pkgdir(MPSKit), normpath(joinpath(@__DIR__, "..", "..")))
     documented = Defaults.all_knob_env_vars()
     missing_knobs = String[]
     re = r"\"(MPSKIT_[A-Z0-9_]+)\""
