@@ -174,14 +174,7 @@ function _checkin_reduce_scratch!(key::Tuple{UInt, UInt}, sc::_KrylovReduceScrat
     return nothing
 end
 
-@inline function MPSKit._device_free_vram_bytes(::Type{<:CuArray})
-    CUDA.functional() || return nothing
-    try
-        return Int(isdefined(CUDA, :free_memory) ? CUDA.free_memory() : CUDA.available_memory())
-    catch
-        return nothing
-    end
-end
+# `_device_free_vram_bytes` now delegates through `MPSKit.device_free_bytes(::CUDABackend)`.
 
 function _reclaim_krylov_weights_cache!()::Nothing
     @lock _KRYLOV_WEIGHTS_LOCK begin

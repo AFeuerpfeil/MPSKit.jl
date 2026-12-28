@@ -1,31 +1,23 @@
-# Device staging cache hooks for `HostEnvStorage` (delegated via `Base.get_extension` to avoid
-# method overwrites in `MPSKitCUDAExt`, matching `reclaim_gpu_caches!`).
+# Device staging cache hooks for `HostEnvStorage` (dispatched via `AbstractDeviceBackend`).
 function _clear_host_env_dev_caches!(
         slots; unregister_host::Bool = false, drop_lru::Bool = true
     )::Nothing
-    ext = Base.get_extension(@__MODULE__, :MPSKitCUDAExt)
-    isnothing(ext) || ext._clear_host_env_dev_caches_ext!(slots; unregister_host, drop_lru)
-    return nothing
+    return device_clear_host_env_caches!(
+        active_device_backend(), slots; unregister_host, drop_lru
+    )
 end
 function _invalidate_host_env_dev_slot!(slots, i)::Nothing
-    ext = Base.get_extension(@__MODULE__, :MPSKitCUDAExt)
-    isnothing(ext) || ext._invalidate_host_env_dev_slot_ext!(slots, i)
-    return nothing
+    return device_invalidate_host_env_slot!(active_device_backend(), slots, i)
 end
 function _trim_host_env_dev_cache!(slots; keep = nothing)::Nothing
-    ext = Base.get_extension(@__MODULE__, :MPSKitCUDAExt)
-    isnothing(ext) || ext._trim_host_env_dev_cache_ext!(slots; keep)
-    return nothing
+    return device_trim_host_env_cache!(active_device_backend(), slots; keep)
 end
 function _set_slot_block!(
         storage::HostEnvStorage, slots, site, block_idx::Int, x_block
     )
-    if _is_device_storage(TensorKit.storagetype(x_block))
-        ext = Base.get_extension(@__MODULE__, :MPSKitCUDAExt)
-        if !isnothing(ext)
-            return ext._set_dev_slot_block_ext!(storage, slots, site, block_idx, x_block)
-        end
-        throw(ArgumentError("HostEnvStorage device staging is not implemented for $(typeof(x_block))"))
+    b = device_backend(TensorKit.storagetype(x_block))
+    if is_device(b)
+        return device_set_slot_block!(b, storage, slots, site, block_idx, x_block)
     end
     h_full = @inbounds slots[site]
     h_blk = h_full[block_idx]
@@ -42,12 +34,9 @@ end
 function _zero_slot_block!(
         storage::HostEnvStorage, slots, site, block_idx::Int, dev_slot
     )
-    if _is_device_storage(TensorKit.storagetype(dev_slot))
-        ext = Base.get_extension(@__MODULE__, :MPSKitCUDAExt)
-        if !isnothing(ext)
-            return ext._zero_dev_slot_block_ext!(storage, slots, site, block_idx, dev_slot)
-        end
-        throw(ArgumentError("HostEnvStorage device staging is not implemented for $(typeof(dev_slot))"))
+    b = device_backend(TensorKit.storagetype(dev_slot))
+    if is_device(b)
+        return device_zero_slot_block!(b, storage, slots, site, block_idx, dev_slot)
     end
     h_blk = (@inbounds slots[site])[block_idx]
     h_blk === dev_slot[block_idx] || zerovector!(h_blk)

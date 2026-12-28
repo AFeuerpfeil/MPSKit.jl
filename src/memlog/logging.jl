@@ -15,37 +15,21 @@ const _LAST_MEMLOG_INFO = Ref{NamedTuple}(
     )
 )
 
-# GPU hooks (delegated to `MPSKitCUDAExt` via `Base.get_extension` to avoid zero-arg method overwrites)
-@inline function _gpu_memlog_available()::Bool
-    ext = Base.get_extension(MPSKit, :MPSKitCUDAExt)
-    return !isnothing(ext) && ext._gpu_memlog_available()
-end
-@inline function _gpu_memlog_reset_hwm!()::Nothing
-    ext = Base.get_extension(MPSKit, :MPSKitCUDAExt)
-    isnothing(ext) || ext._gpu_memlog_reset_hwm!()
-    return nothing
-end
-@inline function _gpu_memlog_snapshot()
-    ext = Base.get_extension(MPSKit, :MPSKitCUDAExt)
-    return isnothing(ext) ? nothing : ext._gpu_memlog_snapshot()
-end
-@inline function _gpu_memlog_clear_oom_snapshot!()::Nothing
-    ext = Base.get_extension(MPSKit, :MPSKitCUDAExt)
-    isnothing(ext) || ext._gpu_memlog_clear_oom_snapshot!()
-    return nothing
-end
-@inline function _gpu_memlog_take_oom_snapshot!(err)
-    ext = Base.get_extension(MPSKit, :MPSKitCUDAExt)
-    return isnothing(ext) ? nothing : ext._gpu_memlog_take_oom_snapshot!(err)
-end
-@inline function _gpu_memlog_stage_stats()
-    ext = Base.get_extension(MPSKit, :MPSKitCUDAExt)
-    return isnothing(ext) ? nothing : ext._gpu_memlog_stage_stats()
-end
-@inline function _gpu_memlog_host_breakdown()
-    ext = Base.get_extension(MPSKit, :MPSKitCUDAExt)
-    return isnothing(ext) ? nothing : ext._gpu_memlog_host_breakdown()
-end
+# Device hooks (dispatched through `MPSKit.AbstractDeviceBackend` / `active_device_backend()`).
+@inline _gpu_memlog_available()::Bool =
+    MPSKit.device_memlog_available(MPSKit.active_device_backend())
+@inline _gpu_memlog_reset_hwm!()::Nothing =
+    MPSKit.device_memlog_reset_hwm!(MPSKit.active_device_backend())
+@inline _gpu_memlog_snapshot() =
+    MPSKit.device_memlog_snapshot(MPSKit.active_device_backend())
+@inline _gpu_memlog_clear_oom_snapshot!()::Nothing =
+    MPSKit.device_memlog_clear_oom_snapshot!(MPSKit.active_device_backend())
+@inline _gpu_memlog_take_oom_snapshot!(err) =
+    MPSKit.device_memlog_take_oom_snapshot!(MPSKit.active_device_backend(), err)
+@inline _gpu_memlog_stage_stats() =
+    MPSKit.device_memlog_stage_stats(MPSKit.active_device_backend())
+@inline _gpu_memlog_host_breakdown() =
+    MPSKit.device_memlog_host_breakdown(MPSKit.active_device_backend())
 @inline _is_oom_error(err)::Bool = false
 @inline _oom_requested_bytes(err)::Int64 = Int64(-1)
 

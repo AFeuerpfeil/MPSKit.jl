@@ -209,6 +209,7 @@ end
 end
 
 function __init__()
+    MPSKit._register_device_backend!(CUDABackend())
     @static if isdefined(@__MODULE__, :_MEMLOG_RECLAIM_HOOK)
         CUDA.CUDACore.register_reclaimable!(_MEMLOG_RECLAIM_HOOK)
     end

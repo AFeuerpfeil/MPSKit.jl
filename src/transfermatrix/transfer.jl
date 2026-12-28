@@ -254,8 +254,8 @@ function _select_blockwise_chunks_oop_with_out(
 end
 
 @noinline function _transfer_oom_reclaim!()::Bool
-    ext = Base.get_extension(@__MODULE__, :MPSKitCUDAExt)
-    (isnothing(ext) || ext._is_cuda_stream_capturing()) && return false
+    b = active_device_backend()
+    (!is_device(b) || is_capturing(b)) && return false
     reclaim_device_memory!(; gc = false)
     return true
 end

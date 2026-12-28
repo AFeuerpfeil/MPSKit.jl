@@ -68,6 +68,8 @@ using Compat: @compat
 @compat public default_tmpdir_path, set_default_tmpdir_path!
 @compat public MmapBasisSpec, HostStagedBasisSpec
 @compat public TieredGPUSVD, TieredGPUQR, reclaim_gpu_caches!, reclaim_device_memory!, gpu_fp32_to_fp64_ratio
+@compat public AbstractDeviceBackend, HostBackend, device_backend, active_device_backend, is_device
+@compat public device_free!, device_reclaim!, device_reclaim_caches!, device_reclaim_pool!, device_free_bytes, device_sync!, is_capturing
 @compat public reload_config!, with_config, MemLog
 
 # Imports
@@ -136,6 +138,7 @@ using .DynamicTols
 
 include("config/defaults.jl")
 using .Defaults: VERBOSE_NONE, VERBOSE_WARN, VERBOSE_CONV, VERBOSE_ITER, VERBOSE_ALL, reload_config!, with_config
+include("device_interface.jl")
 include("utility/gpu_linalg.jl")
 include("utility/allocator.jl")
 include("utility/eager_free.jl")

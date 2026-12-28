@@ -539,7 +539,7 @@ const _UNKNOWN_MEM_PREPARE_LIMIT_BYTES = 64 * 1024 * 1024
 # throw `OutOfMemoryError()` or `CUDA.OutOfGPUMemoryError(...)`) in tests only.
 const _PREPARE_OOM_HOOK = Ref{Any}(nothing)
 
-@inline _device_free_vram_bytes(::Type) = nothing
+@inline _device_free_vram_bytes(::Type{M}) where {M} = device_free_bytes(M)
 @inline _is_prepare_oom_error(err)::Bool = err isa OutOfMemoryError || _is_oom_error(err)
 
 @noinline function _log_prepare_oom_once(op_tag::Symbol, is_dev::Bool, err)::Nothing
@@ -558,10 +558,7 @@ const _PREPARE_OOM_HOOK = Ref{Any}(nothing)
 end
 
 @noinline function _prepare_oom_reclaim!()::Bool
-    ext = Base.get_extension(@__MODULE__, :MPSKitCUDAExt)
-    if !isnothing(ext) && ext._is_cuda_stream_capturing()
-        return false
-    end
+    is_capturing(active_device_backend()) && return false
     reclaim_device_memory!(; gc = true)
     return true
 end

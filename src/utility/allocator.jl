@@ -206,10 +206,9 @@ default_allocator(::Type, ::Scheduler) = DefaultAllocator()
 const _HostByteBuffer = @static isdefined(Core, :Memory) ?
     Union{Memory{UInt8}, Vector{UInt8}} : Vector{UInt8}
 
-# Device-storage execution traits and cleanup hooks (overridden in `MPSKitCUDAExt`).
-@inline _is_device_storage(::Type) = false
+# Device-storage execution traits and cleanup hooks (delegated via `device_interface.jl`).
 @inline _excitation_scheduler(x, scheduler) =
-    _is_device_storage(storagetype(x)) ? SerialScheduler() : scheduler
+    is_device(device_backend(storagetype(x))) ? SerialScheduler() : scheduler
 @inline _release_allocator!(alloc) = nothing
 function _release_allocator!(alloc::BufferAllocator{<:_HostByteBuffer}; force::Bool = false)
     isempty(alloc) || return nothing
@@ -230,7 +229,7 @@ function _release_allocator!(alloc::BufferAllocator{<:_HostByteBuffer}; force::B
     _maybe_trim_tk_weights_cache!()
     return nothing
 end
-@inline _free_temp_gpu_tensor!(x) = nothing
+@inline _free_temp_gpu_tensor!(x) = device_free!(x)
 @inline function _free_temp_tensor!(x, allocator)
     isnothing(x) && return nothing
     if _has_device_storage(x)

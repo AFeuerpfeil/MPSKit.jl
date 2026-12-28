@@ -54,8 +54,7 @@ Plans whose workspace exceeds `max_workspace_bytes` run uncached and are destroy
 synchronization on every call (and cannot be CUDA graph-captured).
 """
 function cached_cutensor_backend(; kwargs...)
-    ext = Base.get_extension(@__MODULE__, :MPSKitCUDAExt)
-    return isnothing(ext) ? DefaultBackend() : ext._cached_cutensor_backend(; kwargs...)
+    return device_cutensor_backend(active_device_backend(); kwargs...)
 end
 
 _is_graph_captured(op) = false

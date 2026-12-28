@@ -441,12 +441,10 @@ end
     reclaim_gpu_caches!(; include_pinned::Bool = false)::Nothing
 
 Reclaim cached GPU scratch, SVD parameter, grouped GEMM, and cuTENSOR plan buffers.
-A no-op when `MPSKitCUDAExt` is not loaded.
+A no-op on `HostBackend`.
 """
 function reclaim_gpu_caches!(; include_pinned::Bool = false)::Nothing
-    ext = Base.get_extension(@__MODULE__, :MPSKitCUDAExt)
-    isnothing(ext) || ext.reclaim_gpu_caches!(; include_pinned)
-    return nothing
+    return device_reclaim_caches!(active_device_backend(); include_pinned)
 end
 
 # Trim TensorKit's KrylovKit inner-product weights cache when its tracked bytes strictly
@@ -510,12 +508,10 @@ function reclaim_device_memory!(;
         gc::Bool = true,
         clear_host_caches::Bool = false,
     )::Nothing
-    ext = Base.get_extension(@__MODULE__, :MPSKitCUDAExt)
-    if !isnothing(ext) && ext._is_cuda_stream_capturing()
-        return nothing
-    end
+    b = active_device_backend()
+    is_capturing(b) && return nothing
     gc && GC.gc(true)
-    reclaim_gpu_caches!(; include_pinned)
+    device_reclaim_caches!(b; include_pinned)
     if clear_host_caches && isdefined(TensorKit, :empty_globalcaches!)
         TensorKit.empty_globalcaches!()
     else
@@ -523,7 +519,7 @@ function reclaim_device_memory!(;
         _maybe_trim_tk_device_cache!()
     end
     gc && GC.gc(false)
-    isnothing(ext) || ext._cuda_reclaim_pool!()
+    device_reclaim_pool!(b)
     return nothing
 end
 
@@ -547,27 +543,24 @@ end
 # Lightweight per-round device cache/pool reclaim (no full GC). Called automatically at the
 # end of device-backed `changebonds`/`changebonds!` rounds unless `MPSKIT_AUTO_RECLAIM=off`.
 @inline function _maybe_auto_reclaim!(x)::Nothing
-    _is_device_storage(TensorKit.storagetype(x)) || return nothing
+    b = device_backend(TensorKit.storagetype(x))
+    is_device(b) || return nothing
     _auto_reclaim_mode() === :auto || return nothing
-    ext = Base.get_extension(@__MODULE__, :MPSKitCUDAExt)
-    isnothing(ext) && return nothing
-    ext._is_cuda_stream_capturing() && return nothing
-    reclaim_gpu_caches!()
+    is_capturing(b) && return nothing
+    device_reclaim_caches!(b)
     _maybe_trim_tk_weights_cache!()
     _maybe_trim_tk_device_cache!()
-    ext._cuda_reclaim_pool!()
+    device_reclaim_pool!(b)
     return nothing
 end
 
 """
     gpu_fp32_to_fp64_ratio()::Float64
 
-Return the active CUDA device's FP32-to-FP64 throughput ratio (`t_fp64 / t_fp32`),
-cached per physical device ID when `MPSKitCUDAExt` is loaded. Returns `1.0` when
-no CUDA extension or functional GPU is available.
+Return the active accelerator device's FP32-to-FP64 throughput ratio (`t_fp64 / t_fp32`),
+cached per physical device ID when a device backend is loaded. Returns `1.0` on `HostBackend`
+or when no functional GPU is available.
 """
 function gpu_fp32_to_fp64_ratio()::Float64
-    ext = Base.get_extension(@__MODULE__, :MPSKitCUDAExt)
-    isnothing(ext) && return 1.0
-    return ext.gpu_fp32_to_fp64_ratio()
+    return device_fp32_to_fp64_ratio(active_device_backend())
 end

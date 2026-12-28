@@ -14,7 +14,9 @@ using VectorInterface
 
 const _MAK = MPSKit.MatrixAlgebraKit
 
-@inline MPSKit._is_device_storage(::Type{<:CuArray}) = true
+struct CUDABackend <: MPSKit.AbstractDeviceBackend end
+
+@inline MPSKit.device_backend(::Type{<:CuArray}) = CUDABackend()
 @inline MPSKit._propagate_operator_allocator(::TensorOperations.CUDAAllocator) = true
 @inline function MPSKit._device_default_basis_spec(::Type{<:CuArray})
     return MPSKit.Defaults.device_krylov_basis_kind() === :strided ?
@@ -55,19 +57,19 @@ end
 # sharing the same `Managed` allocation without throwing.
 @inline MPSKit._buffer_dataids(x::CuArray) = Base.dataids(x.data)
 
-function MPSKit._free_temp_gpu_tensor!(t::TensorMap{<:Any, <:Any, <:Any, <:Any, <:CuVector})
+function MPSKit.device_free!(::CUDABackend, t::TensorMap{<:Any, <:Any, <:Any, <:Any, <:CuVector})::Nothing
     # Never free a derived/offset view (e.g. StridedBasis column backed by a shared CuMatrix
     # allocation): `unsafe_free!` would release the entire shared `Managed` buffer!
     !isempty(t.data) && !_is_derived_cu_vec(t.data) && _safe_unsafe_free!(t.data)
     return nothing
 end
-function MPSKit._free_temp_gpu_tensor!(t::BlockTensorMap{<:TensorMap{<:Any, <:Any, <:Any, <:Any, <:CuVector}})
+function MPSKit.device_free!(::CUDABackend, t::BlockTensorMap{<:TensorMap{<:Any, <:Any, <:Any, <:Any, <:CuVector}})::Nothing
     for b in parent(t)
         !isempty(b.data) && !_is_derived_cu_vec(b.data) && _safe_unsafe_free!(b.data)
     end
     return nothing
 end
-function MPSKit._free_temp_gpu_tensor!(t::SparseBlockTensorMap{<:TensorMap{<:Any, <:Any, <:Any, <:Any, <:CuVector}})
+function MPSKit.device_free!(::CUDABackend, t::SparseBlockTensorMap{<:TensorMap{<:Any, <:Any, <:Any, <:Any, <:CuVector}})::Nothing
     for b in nonzero_values(t)
         !isempty(b.data) && !_is_derived_cu_vec(b.data) && _safe_unsafe_free!(b.data)
     end
@@ -275,6 +277,49 @@ function _cuda_reclaim_pool!()::Nothing
     CUDA.reclaim()
     return nothing
 end
+
+# AbstractDeviceBackend hook implementations for CUDABackend
+@inline MPSKit.device_reclaim_caches!(::CUDABackend; include_pinned::Bool = false)::Nothing =
+    reclaim_gpu_caches!(; include_pinned)
+@inline MPSKit.device_reclaim_pool!(::CUDABackend)::Nothing = _cuda_reclaim_pool!()
+@inline MPSKit.is_capturing(::CUDABackend)::Bool = _is_cuda_stream_capturing()
+@inline function MPSKit.device_sync!(::CUDABackend)::Nothing
+    CUDA.functional() && !_is_cuda_stream_capturing() && CUDA.synchronize()
+    return nothing
+end
+@inline function MPSKit.device_free_bytes(::CUDABackend)
+    CUDA.functional() || return nothing
+    try
+        return Int(isdefined(CUDA, :free_memory) ? CUDA.free_memory() : CUDA.available_memory())
+    catch
+        return nothing
+    end
+end
+@inline MPSKit.device_cutensor_backend(::CUDABackend; kwargs...) =
+    _cached_cutensor_backend(; kwargs...)
+@inline MPSKit.device_fp32_to_fp64_ratio(::CUDABackend)::Float64 = gpu_fp32_to_fp64_ratio()
+@inline MPSKit.device_clear_host_env_caches!(
+    ::CUDABackend, slots; unregister_host::Bool = false, drop_lru::Bool = true
+)::Nothing = _clear_host_env_dev_caches_ext!(slots; unregister_host, drop_lru)
+@inline MPSKit.device_invalidate_host_env_slot!(::CUDABackend, slots, i)::Nothing =
+    _invalidate_host_env_dev_slot_ext!(slots, i)
+@inline MPSKit.device_trim_host_env_cache!(::CUDABackend, slots; keep = nothing)::Nothing =
+    _trim_host_env_dev_cache_ext!(slots; keep)
+@inline MPSKit.device_set_slot_block!(
+    ::CUDABackend, storage, slots, site, block_idx::Int, x_block
+) = _set_dev_slot_block_ext!(storage, slots, site, block_idx, x_block)
+@inline MPSKit.device_zero_slot_block!(
+    ::CUDABackend, storage, slots, site, block_idx::Int, dev_slot
+) = _zero_dev_slot_block_ext!(storage, slots, site, block_idx, dev_slot)
+@inline MPSKit.device_memlog_available(::CUDABackend)::Bool = _gpu_memlog_available()
+@inline MPSKit.device_memlog_reset_hwm!(::CUDABackend)::Nothing = _gpu_memlog_reset_hwm!()
+@inline MPSKit.device_memlog_snapshot(::CUDABackend) = _gpu_memlog_snapshot()
+@inline MPSKit.device_memlog_clear_oom_snapshot!(::CUDABackend)::Nothing =
+    _gpu_memlog_clear_oom_snapshot!()
+@inline MPSKit.device_memlog_take_oom_snapshot!(::CUDABackend, err) =
+    _gpu_memlog_take_oom_snapshot!(err)
+@inline MPSKit.device_memlog_stage_stats(::CUDABackend) = _gpu_memlog_stage_stats()
+@inline MPSKit.device_memlog_host_breakdown(::CUDABackend) = _gpu_memlog_host_breakdown()
 
 const _ALLOC_PAIR_POOL_MAX_PER_KEY = 4
 const _ALLOC_PAIR_POOL_MAX_TOTAL = 16
