@@ -83,7 +83,8 @@ function _hs_foreach_rows(f::F, n::Int, nt::Int) where {F}
     for t in 1:nt
         lo = div((t - 1) * n, nt) + 1
         hi = div(t * n, nt)
-        tasks[t] = Threads.@spawn f(t, lo, hi)
+        # Config-inheriting spawn so `with_config` overrides propagate into worker tasks.
+        tasks[t] = MPSKit.Defaults._spawn_with_config(() -> f(t, lo, hi))
     end
     foreach(wait, tasks)
     return nothing

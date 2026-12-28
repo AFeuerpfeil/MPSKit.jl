@@ -281,6 +281,18 @@ function _compute_stage_delta(st0, st1)
     )
 end
 
+# E19: per-phase host-staged Krylov basis time split (Givens vs orthogonalisation; Givens
+# flushes ≈ GMRES restarts). Emitted only when a host-staged basis did work in this phase.
+function _emit_host_basis_perf(phase::Symbol, iter::Int, site::Int, st0, st1)
+    (st0 === nothing || st1 === nothing) && return nothing
+    flushes = get(st1, :hs_givens_flushes, Int64(0)) - get(st0, :hs_givens_flushes, Int64(0))
+    orth_ns = get(st1, :hs_orth_ns, Int64(0)) - get(st0, :hs_orth_ns, Int64(0))
+    (flushes > 0 || orth_ns > 0) || return nothing
+    givens_s = (get(st1, :hs_givens_ns, Int64(0)) - get(st0, :hs_givens_ns, Int64(0))) * 1.0e-9
+    @info "MEMLOG host_basis" phase iter site givens_s givens_flushes = flushes orth_s = orth_ns * 1.0e-9 _group = :mpskit_memlog
+    return nothing
+end
+
 function _emit_memlog_event(
         event::Symbol, phase::Symbol, iter::Int, site::Int, v_bytes::Int64, is_dev::Bool,
         err = nothing, bt = nothing, stage_start = nothing,
@@ -294,6 +306,7 @@ function _emit_memlog_event(
     pre_captured = !isnothing(gpu_pre)
     stage_end = (is_dev && _gpu_memlog_available()) ? _gpu_memlog_stage_stats() : nothing
     sd = _compute_stage_delta(stage_start, stage_end)
+    _emit_host_basis_perf(phase, iter, site, stage_start, stage_end)
     ts = Base.time()
     host_env_lru = MPSKit._host_env_lru_stats(; reset_phase = true)
     envdir_fs = Defaults.envdir_fstype()

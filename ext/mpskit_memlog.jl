@@ -210,7 +210,13 @@ end
 
 # Cumulative H2D / D2H staging counters for per-phase throughput reporting in MEMLOG (E16b).
 function _gpu_memlog_stage_stats()
-    return _host_env_stage_stats()
+    # E19: append host-staged Krylov basis timing (Givens flushes ≈ GMRES restarts, ortho time).
+    return merge(
+        _host_env_stage_stats(), (;
+            hs_givens_ns = Int64(_HS_GIVENS_NS[]), hs_givens_flushes = Int64(_HS_GIVENS_FLUSHES[]),
+            hs_orth_ns = Int64(_HS_ORTH_NS[]),
+        ),
+    )
 end
 
 # Host-memory breakdown counters owned by `MPSKitCUDAExt` for MEMLOG `host_breakdown` (E2).
