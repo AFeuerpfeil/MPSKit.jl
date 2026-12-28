@@ -15,6 +15,8 @@ using MPSKit: MemoryStorage, DiskStorage, HostEnvStorage, JordanMPOTensor,
     TransferMatrix, recalculate!, release_environments!, compact_environments!,
     inbuffer
 
+const _fast_tests = @isdefined(fast_tests) ? fast_tests : false
+
 function _withenv_config(f, pairs...)
     try
         return withenv(pairs...) do
@@ -261,7 +263,7 @@ end
         end
     end
 
-    @testset "recalculate! passes release_retired = true for DiskStorage & HostEnvStorage{DiskStorage}" begin
+    _fast_tests || @testset "recalculate! passes release_retired = true for DiskStorage & HostEnvStorage{DiskStorage}" begin
         if MPSKit.REFCOUNTED_MMAP
             L = 3
             H = _make_jordan_1D1_ham(ComplexF64, L, 4; seed = 4301)

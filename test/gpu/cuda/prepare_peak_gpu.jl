@@ -17,6 +17,8 @@ using LinearAlgebra
 using Random
 using Printf
 
+const _fast_tests = @isdefined(fast_tests) ? fast_tests : false
+
 function _pp_pool_attr(names::Tuple)
     for mod in (CUDA, isdefined(CUDA, :CUDACore) ? CUDA.CUDACore : CUDA)
         for nm in names

@@ -20,6 +20,8 @@ using Adapt
 using LinearAlgebra
 using Random
 
+const _fast_tests = @isdefined(fast_tests) ? fast_tests : false
+
 const CuVecCF32 = CuVector{ComplexF32, CUDA.DeviceMemory}
 
 # Exact backing-storage byte size (works on CPU or GPU tensors).
@@ -295,7 +297,7 @@ end
         MPSKit.reclaim_gpu_caches!()
     end
 
-    @testset "Infinite-env GMRES linsolve residency & M5 mid-build cache check" begin
+    _fast_tests || @testset "Infinite-env GMRES linsolve residency & M5 mid-build cache check" begin
         _ts("START testset 3: GMRES linsolve + M5")
         L = 16
         MPSKit.reclaim_gpu_caches!()
@@ -461,7 +463,7 @@ end
         MPSKit.reclaim_gpu_caches!()
     end
 
-    @testset "No retention over 3 environments(...) builds" begin
+    _fast_tests || @testset "No retention over 3 environments(...) builds" begin
         _ts("START testset 5: 3-build retention")
         L = 16
         MPSKit.reclaim_gpu_caches!()

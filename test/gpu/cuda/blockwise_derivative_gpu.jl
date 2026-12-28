@@ -17,6 +17,8 @@ using MPSKit
 using MPSKit: Defaults, MemoryStorage, release_environments!,
     MPO_C_Hamiltonian, MPO_AC_Hamiltonian, MPO_AC2_Hamiltonian
 
+const _fast_tests = @isdefined(fast_tests) ? fast_tests : false
+
 const _BWD_ATTR_HIGH = let
     attr = nothing
     for mod in (CUDA, isdefined(CUDA, :CUDACore) ? CUDA.CUDACore : CUDA)
@@ -199,7 +201,7 @@ end
         @test dpeak_d <= Int64(ceil(0.5 * v_bytes))
     end
 
-    @testset "C, AC, AC2 parity (F64 & F32) + JordanMPO [1, D, 1] + Z2 split" begin
+    _fast_tests || @testset "C, AC, AC2 parity (F64 & F32) + JordanMPO [1, D, 1] + Z2 split" begin
         for (T, rtol) in ((ComplexF64, 1.0e-12), (ComplexF32, 1.0f-4))
             rng = MersenneTwister(303)
             V = _make_u1_bond(64, 4)
@@ -238,7 +240,7 @@ end
         end
     end
 
-    @testset "JordanMPO_AC_Hamiltonian unprepared + :auto engagement on GPU" begin
+    _fast_tests || @testset "JordanMPO_AC_Hamiltonian unprepared + :auto engagement on GPU" begin
         T = ComplexF32
         P = U1Space(0 => 1, 1 => 1)
         Sz = TensorMap(T[-0.5 0; 0 0.5], P ← P)

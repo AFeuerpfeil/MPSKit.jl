@@ -14,6 +14,8 @@ using TensorKit
 using BlockTensorKit
 using BlockTensorKit: nonzero_values
 
+const _fast_tests = @isdefined(fast_tests) ? fast_tests : false
+
 # stand-in for a storage type in device memory
 struct FakeDeviceVector{T} <: DenseVector{T} end
 
@@ -614,7 +616,7 @@ end
 end
 
 if MPSKit.REFCOUNTED_MMAP
-    @testset "W1 storage regressions: A1, A4, A5, A6, B4, B5" begin
+    _fast_tests || @testset "W1 storage regressions: A1, A4, A5, A6, B4, B5" begin
         # A1: _HOST_ENV_LRU.resident_bytes is atomic and safe to read concurrently without lock
         MPSKit._host_env_lru_reset!()
         @test (@atomic MPSKit._HOST_ENV_LRU.resident_bytes) == Int64(0)

@@ -17,6 +17,8 @@ using VectorInterface: zerovector!, One, Zero
 using TensorKitTensors.HubbardOperators: e_hopping, ud_num
 using TensorKitTensors.SpinOperators: S_exchange
 
+const _fast_tests = @isdefined(fast_tests) ? fast_tests : false
+
 const FU1SU2 = FermionParity ⊠ U1Irrep ⊠ SU2Irrep
 
 # SU(2)-symmetric Hubbard model at half filling, with next-nearest neighbour hopping to have
@@ -235,7 +237,7 @@ function test_environments(H, ψ)
     return nothing
 end
 
-@testset "InfiniteMPOHamiltonian environments (fermionic Hubbard, L = $L, scaled = $scaled)" for L in (1, 2),
+_fast_tests || @testset "InfiniteMPOHamiltonian environments (fermionic Hubbard, L = $L, scaled = $scaled)" for L in (1, 2),
         scaled in (false, true)
 
     H = hubbard_hamiltonian(; L)
@@ -245,7 +247,7 @@ end
     test_environments(H, ψ)
 end
 
-@testset "InfiniteMPOHamiltonian environments (SU(2) Heisenberg, L = $L)" for L in (1, 2)
+_fast_tests || @testset "InfiniteMPOHamiltonian environments (SU(2) Heisenberg, L = $L)" for L in (1, 2)
     H = heisenberg_hamiltonian(; L)
     for site in 1:L
         H[site][CartesianIndex(2, 1, 1, 2)] = 0.4

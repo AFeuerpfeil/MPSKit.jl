@@ -17,6 +17,8 @@ using MPSKit
 using MPSKit: MemoryStorage, DiskStorage, HostEnvStorage, JordanMPOTensor,
     release_environments!, recalculate!, compact_environments!, inbuffer
 
+const _fast_tests = @isdefined(fast_tests) ? fast_tests : false
+
 function _withenv_config(f, pairs...)
     try
         return withenv(pairs...) do
@@ -233,7 +235,7 @@ end
         end
     end
 
-    @testset "E1 GPU live-set peak in units of v (L=3, chi=288, D=16, v>=10 MiB, K=8)" begin
+    _fast_tests || @testset "E1 GPU live-set peak in units of v (L=3, chi=288, D=16, v>=10 MiB, K=8)" begin
         T = ComplexF32
         L = 3
         D = 16

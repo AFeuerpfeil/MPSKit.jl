@@ -17,6 +17,8 @@ using MPSKit
 using MPSKit: Defaults, MemoryStorage, release_environments!, recalculate!,
     transfer_left!, transfer_right!, TransferMatrix
 
+const _fast_tests = @isdefined(fast_tests) ? fast_tests : false
+
 function _withenv_config(f, pairs...)
     try
         return withenv(pairs...) do
@@ -525,7 +527,7 @@ end
         end
     end
 
-    @testset "E14 scratch 1/chunks scaling (incl. skewed U1 & K up to 64)" begin
+    _fast_tests || @testset "E14 scratch 1/chunks scaling (incl. skewed U1 & K up to 64)" begin
         ext_cuda = Base.get_extension(MPSKit, :MPSKitCUDAExt)
         rng = MersenneTwister(2027)
         # Skewed U1 bond where q=0 holds ~45% of χ (previously floored peak at ~1.8v regardless of K!)
@@ -587,7 +589,7 @@ end
         @test peaks_R[64] <= 0.25 * v_bytes
     end
 
-    @testset "E14 parity vs unchunked (F64 <= 1e-12, F32 <= 1e-5, K up to 64)" begin
+    _fast_tests || @testset "E14 parity vs unchunked (F64 <= 1e-12, F32 <= 1e-5, K up to 64)" begin
         rng = MersenneTwister(2028)
         V = U1Space(-2 => 10, -1 => 24, 0 => 50, 1 => 24, 2 => 10)
         W = U1Space(-1 => 4, 0 => 8, 1 => 4)
@@ -620,7 +622,7 @@ end
         end
     end
 
-    @testset "E14 forced-OOM retry & budget override hooks" begin
+    _fast_tests || @testset "E14 forced-OOM retry & budget override hooks" begin
         ext_cuda = Base.get_extension(MPSKit, :MPSKitCUDAExt)
         rng = MersenneTwister(2029)
         V = U1Space(-2 => 16, -1 => 48, 0 => 112, 1 => 48, 2 => 16)

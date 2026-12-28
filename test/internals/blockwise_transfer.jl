@@ -13,6 +13,8 @@ using VectorInterface
 using MPSKit
 using MPSKit: Defaults, transfer_left, transfer_right, transfer_left!, transfer_right!
 
+const _fast_tests = @isdefined(fast_tests) ? fast_tests : false
+
 function _with_blockwise(f, mode::Symbol; chunks::Int = 8, min_bytes::Int = 0)
     old_m = Defaults.transfer_blockwise[]
     old_k = Defaults.transfer_blockwise_chunks[]

@@ -14,6 +14,8 @@ using KrylovKit
 using LinearAlgebra
 using Random
 
+const _fast_tests = @isdefined(fast_tests) ? fast_tests : false
+
 @testset "reclaim_device_memory! (CPU)" begin
     @test isdefined(MPSKit, :reclaim_device_memory!)
     @test reclaim_device_memory!() === nothing

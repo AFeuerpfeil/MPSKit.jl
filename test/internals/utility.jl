@@ -23,6 +23,8 @@ using BlockTensorKit: BlockTensorMap, SumSpace, nonzero_values
 using VectorInterface: One, Zero, scale!
 using Random
 
+const _fast_tests = @isdefined(fast_tests) ? fast_tests : false
+
 function _ref_mul_front!(C, A, B, α, β)
     for ((f₁, f₂), c) in subblocks(C)
         u = first(f₁.uncoupled)
@@ -434,7 +436,7 @@ end
         end
     end
 
-    @testset "DMRG, DMRG3S, and TDVP smoke tests" begin
+    _fast_tests || @testset "DMRG, DMRG3S, and TDVP smoke tests" begin
         P = ℂ^2
         D = ℂ^4
         O = randn(rng, ComplexF64, P ← P)
@@ -586,7 +588,7 @@ end
     end
 end
 
-@testset "PR A5: cached CPU PrecomputedDerivative, ScratchOutputOperator integrate, JordanMPO & Float64 hardening" begin
+_fast_tests || @testset "PR A5: cached CPU PrecomputedDerivative, ScratchOutputOperator integrate, JordanMPO & Float64 hardening" begin
     rng = MersenneTwister(9001)
 
     @testset "PrecomputedDerivative CPU plan parity & low allocations" begin

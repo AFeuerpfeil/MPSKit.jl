@@ -9,6 +9,8 @@ using TensorOperations
 using VectorInterface
 using MPSKit
 
+const _fast_tests = @isdefined(fast_tests) ? fast_tests : false
+
 const CuVecF32 = CuVector{Float32, CUDA.DeviceMemory}
 
 const _FAKE_FREE_CALLS = Ref(0)
@@ -295,7 +297,7 @@ end
         MPSKit.release!(cb_al)
     end
 
-    @testset "CachedCuTENSORBackend workspace byte budget, LRU & pinned guard" begin
+    _fast_tests || @testset "CachedCuTENSORBackend workspace byte budget, LRU & pinned guard" begin
         # Distinct contraction shapes produce plans with private `workspace::CuArray{UInt8}`.
         function _run_distinct_contract!(backend, k::Int)
             # Varying inner/outer dimensions produces distinct plan keys and workspaces.
@@ -517,7 +519,7 @@ end
         @test ext_cuda.cache_stats(cb_b).workspace_bytes == 0
     end
 
-    @testset "GraphCapturedOperator preserves custom AbstractBackend" begin
+    _fast_tests || @testset "GraphCapturedOperator preserves custom AbstractBackend" begin
         rng = MersenneTwister(4321)
         P, D_mps, D_mpo, L, pos = ℂ^2, ℂ^8, ℂ^3, 6, 3
         ψ = adapt(CuVecF32, FiniteMPS(randn, Float32, L, P, D_mps))

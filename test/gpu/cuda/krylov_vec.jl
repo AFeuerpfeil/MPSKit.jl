@@ -8,6 +8,8 @@ using TensorKit
 using TensorOperations
 using VectorInterface
 using MPSKit
+
+const _fast_tests = @isdefined(fast_tests) ? fast_tests : false
 if !isdefined(@__MODULE__, :heisenberg_XXX)
     if isdefined(@__MODULE__, :TestSetup)
         using .TestSetup: heisenberg_XXX
@@ -304,7 +306,7 @@ const CuVecCF32 = CuVector{ComplexF32, CUDA.DeviceMemory}
         end
     end
 
-    @testset "GraphCapturedOperator CUDABufferAllocator pool reuse & caps" begin
+    _fast_tests || @testset "GraphCapturedOperator CUDABufferAllocator pool reuse & caps" begin
         empty!(ext_cuda._GRAPH_ALLOC_POOL)
         P, D = ℂ^2, ℂ^8
         ψ = adapt(CuVecF32, FiniteMPS(randn, Float32, 4, P, D))
@@ -368,7 +370,7 @@ const CuVecCF32 = CuVector{ComplexF32, CUDA.DeviceMemory}
         end
     end
 
-    @testset "End-to-end GPU TDVP parity (cudagraph on vs off)" begin
+    _fast_tests || @testset "End-to-end GPU TDVP parity (cudagraph on vs off)" begin
         L = 4
         for (label, H_cpu, P, D) in (
                 ("Trivial", heisenberg_XXX(Float32, Trivial; spin = 1 // 2, L), ℂ^2, ℂ^6),

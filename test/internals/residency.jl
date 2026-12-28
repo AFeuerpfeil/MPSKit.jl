@@ -17,6 +17,8 @@ using KrylovKit
 using LinearAlgebra
 using Random
 
+const _fast_tests = @isdefined(fast_tests) ? fast_tests : false
+
 # Exact backing-storage byte size (works for TensorMap, BlockTensorMap, SparseBlockTensorMap).
 _residency_tensor_bytes(t::TensorMap) = Int64(length(t.data) * sizeof(eltype(t.data)))
 _residency_tensor_bytes(t::BlockTensorMap) =
@@ -197,7 +199,7 @@ end
             end
         end
 
-        @testset "Infinite-env GMRES linsolve residency (TransferMatrix + resolve_environment_solver)" begin
+        _fast_tests || @testset "Infinite-env GMRES linsolve residency (TransferMatrix + resolve_environment_solver)" begin
             L = 16
             mktempdir() do dir
                 ψ, H = _build_tfim_infinite_cpu(L, D; seed = 4040)
@@ -319,7 +321,7 @@ end
             end
         end
 
-        @testset "No retention over 3 environments(...) builds" begin
+        _fast_tests || @testset "No retention over 3 environments(...) builds" begin
             L = 8
             ψ, H = _build_tfim_infinite_cpu(L, D; seed = 6060)
             function _build_and_drop_cpu_env(ψ, H, dir, env_alg)

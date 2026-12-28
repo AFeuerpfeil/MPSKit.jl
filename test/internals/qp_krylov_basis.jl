@@ -14,6 +14,8 @@ using LinearAlgebra
 using Random
 using Serialization
 
+const _fast_tests = @isdefined(fast_tests) ? fast_tests : false
+
 # Minimal custom `DenseVector` subtype (not `Vector` or `CuVector`) to verify opt-in packing
 # never attempts `SubArray` carving on unknown `DenseVector` backends.
 struct _CustomDenseVec{T} <: DenseVector{T}
@@ -236,7 +238,7 @@ Base.pointer(v::_CustomDenseVec) = pointer(v.data)
         end
     end
 
-    @testset "GC rooting, non-mutation, zero-channel, non-bits & serialization regressions ($QPCtor)" for QPCtor in (LeftGaugedQP, RightGaugedQP)
+    _fast_tests || @testset "GC rooting, non-mutation, zero-channel, non-bits & serialization regressions ($QPCtor)" for QPCtor in (LeftGaugedQP, RightGaugedQP)
         ψ = FiniteMPS(randn, Float64, 6, ℂ^2, ℂ^6)
         normalize!(ψ)
         qp = QPCtor(randn, ψ)

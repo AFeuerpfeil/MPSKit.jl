@@ -14,6 +14,8 @@ using CUDA, cuTENSOR
 using Adapt
 using Random
 
+const _fast_tests = @isdefined(fast_tests) ? fast_tests : false
+
 _m12_tensor_bytes(t::TensorMap) = Int64(length(t.data) * sizeof(eltype(t.data)))
 _m12_tensor_bytes(t::BlockTensorMap) = sum(_m12_tensor_bytes, parent(t); init = Int64(0))
 _m12_tensor_bytes(t::SparseBlockTensorMap) = sum(_m12_tensor_bytes, nonzero_values(t); init = Int64(0))
@@ -174,7 +176,7 @@ end
     end
 end
 
-@testset "M12 GPU multi-alg, HostEnvStorage & device-MemoryStorage non-mutation" begin
+_fast_tests || @testset "M12 GPU multi-alg, HostEnvStorage & device-MemoryStorage non-mutation" begin
     T = ComplexF32
     Random.seed!(2027)
     P = ℂ^2

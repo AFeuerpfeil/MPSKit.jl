@@ -17,6 +17,8 @@ using MPSKit: Defaults, MPO_C_Hamiltonian, MPO_AC_Hamiltonian, MPO_AC2_Hamiltoni
     JordanMPO_C_Hamiltonian, JordanMPO_AC_Hamiltonian, JordanMPO_AC2_Hamiltonian,
     apply_into_scratch
 
+const _fast_tests = @isdefined(fast_tests) ? fast_tests : false
+
 function _withenv_config(f, pairs...)
     try
         return withenv(pairs...) do
@@ -208,7 +210,7 @@ end
         @test MPSKit._choose_auto_derivative_chunks(1 * GiB, 100 * MiB, 0.25, 2; min_bytes = MiB) == 32
     end
 
-    @testset "Dense parity across symmetries & precisions" begin
+    _fast_tests || @testset "Dense parity across symmetries & precisions" begin
         # 1. Trivial (F64 & F32, duals & non-equal dims)
         _check_dense_derivatives("Trivial F64", ℂ^11, ℂ^9, ℂ^8, ℂ^10, ℂ^5, ℂ^4, ℂ^6, ℂ^2, ℂ^2; T = ComplexF64, chunks = 4)
         _check_dense_derivatives("Trivial F32", ℂ^11, ℂ^9, ℂ^8, ℂ^10, ℂ^5, ℂ^4, ℂ^6, ℂ^2, ℂ^2; T = ComplexF32, chunks = 4)
@@ -241,7 +243,7 @@ end
         _check_dense_derivatives("U1xZ3xU1", V3, V3, V3, V3, W3, W3, W3, P3, P3; T = ComplexF64, chunks = 4)
     end
 
-    @testset "Multi-block & JordanMPO_AC/AC2/C parity (prepare=:never)" begin
+    _fast_tests || @testset "Multi-block & JordanMPO_AC/AC2/C parity (prepare=:never)" begin
         P = U1Space(0 => 1, 1 => 1)
         T = ComplexF64
         Sz = TensorMap(T[-0.5 0; 0 0.5], P ← P)

@@ -16,6 +16,8 @@ using TensorOperations: DefaultBackend, DefaultAllocator
 using BlockTensorKit
 using Random
 
+const _fast_tests = @isdefined(fast_tests) ? fast_tests : false
+
 function _pp_dense_prepare_left_ref(GL, O)
     TC = TensorOperations.promote_contract(scalartype(GL), scalartype(O))
     GL_O = TensorOperations.tensoralloc_contract(
@@ -211,7 +213,7 @@ end
     @test isempty(relevant)
 end
 
-@testset "Transient peak estimator, unknown-memory fail-closed, perms skip & OOM fallback" begin
+_fast_tests || @testset "Transient peak estimator, unknown-memory fail-closed, perms skip & OOM fallback" begin
     rng = Random.MersenneTwister(99)
     P = U1Space(0 => 1, 1 => 1)
     V = U1Space(-2 => 2, -1 => 4, 0 => 12, 1 => 8, 2 => 2)

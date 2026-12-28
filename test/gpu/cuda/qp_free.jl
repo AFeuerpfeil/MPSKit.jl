@@ -8,6 +8,8 @@ using TensorKit
 using MPSKit
 using MPSKit: LeftGaugedQP, RightGaugedQP, FiniteMPS
 
+const _fast_tests = @isdefined(fast_tests) ? fast_tests : false
+
 const ext = Base.get_extension(MPSKit, :MPSKitCUDAExt)
 const _GPUArrays = isdefined(CUDA, :GPUArrays) ? CUDA.GPUArrays : CUDA.CUDACore.GPUArrays
 
@@ -309,7 +311,7 @@ const _GPUArrays = isdefined(CUDA, :GPUArrays) ? CUDA.GPUArrays : CUDA.CUDACore.
         end
     end
 
-    @testset "GPUArrays.AllocCache recycling does not poison StridedBasis(maxdim=1) (L=1 & L=5)" begin
+    _fast_tests || @testset "GPUArrays.AllocCache recycling does not poison StridedBasis(maxdim=1) (L=1 & L=5)" begin
         for (L, P, D) in ((1, ℂ^2, ℂ^64), (5, ℂ^4, ℂ^16))
             ψ_gpu = Adapt.adapt(CuArray, FiniteMPS(randn, ComplexF64, L, P, D))
             qp_proto = LeftGaugedQP(randn, ψ_gpu, ψ_gpu)

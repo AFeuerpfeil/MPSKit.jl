@@ -10,6 +10,8 @@ using TensorKit
 using TensorOperations
 using MPSKit
 
+const _fast_tests = @isdefined(fast_tests) ? fast_tests : false
+
 const _GG_HAS_CUTENSOR = !isnothing(Base.get_extension(TensorOperations, :TensorOperationscuTENSORExt))
 const _CuVecF32 = CuVector{Float32, CUDA.DeviceMemory}
 const _CuVecC32 = CuVector{ComplexF32, CUDA.DeviceMemory}
@@ -372,7 +374,7 @@ end
         end
     end
 
-    @testset "Zero-kwarg DMRG2 & TDVP parity on GPU (U1Irrep & SU2Irrep, graph_capture off vs on)" begin
+    _fast_tests || @testset "Zero-kwarg DMRG2 & TDVP parity on GPU (U1Irrep & SU2Irrep, graph_capture off vs on)" begin
         # Shared ComplexF32 per symmetry tests zero-kwarg DMRG2 + TDVP (with NNN terms on U1Irrep)
         # while avoiding compiling duplicate real+complex MPS/MPO/environment stacks.
         P_u, D_u, L_u = U1Space(-1 => 1, 1 => 1), U1Space(-1 => 4, 0 => 6, 1 => 4), 6

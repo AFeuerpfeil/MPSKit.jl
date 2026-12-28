@@ -16,6 +16,8 @@ using BlockTensorKit: BlockTensorMap, SparseBlockTensorMap, SumSpace
 using KrylovKit
 using LinearAlgebra
 
+const _fast_tests = @isdefined(fast_tests) ? fast_tests : false
+
 struct _CpuOpaqueWrapper{T}
     inner::T
 end
@@ -68,7 +70,7 @@ end
         @test !_may_alias_conservative(a, sb)
     end
 
-    @testset "VUMPS on MultilineEnvironments (leading_boundary)" begin
+    _fast_tests || @testset "VUMPS on MultilineEnvironments (leading_boundary)" begin
         O = classical_ising()
         ψ = MultilineMPS(fill(ℂ^2, 1, 1), fill(ℂ^4, 1, 1))
         ψ_out, envs, _ = leading_boundary(ψ, MultilineMPO([O]), VUMPS(; maxiter = 3, tol = 1e-4, verbosity = 0))
@@ -96,7 +98,7 @@ end
         @test isfinite(abs(leading_eigenvalue(ψ_2, O2, e_2)))
     end
 
-    @testset "VUMPS on MultipleEnvironments (LazySum) and LinearCombination" begin
+    _fast_tests || @testset "VUMPS on MultipleEnvironments (LazySum) and LinearCombination" begin
         H1 = transverse_field_ising(; g = 1.0)
         H2 = transverse_field_ising(; g = 0.5)
         ψ = InfiniteMPS(ℂ^2, ℂ^6)
@@ -115,7 +117,7 @@ end
         @test MPSKit._clear_env_dev_caches!(envs_lc) === nothing
     end
 
-    @testset "VUMPS on released environments matches fresh run (M12 interop)" begin
+    _fast_tests || @testset "VUMPS on released environments matches fresh run (M12 interop)" begin
         H = transverse_field_ising(; g = 1.1)
         ψ0 = InfiniteMPS(ℂ^2, ℂ^6)
         alg = VUMPS(; maxiter = 4, tol = 1e-6, verbosity = 0)

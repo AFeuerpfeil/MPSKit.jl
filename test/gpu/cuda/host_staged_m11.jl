@@ -16,6 +16,8 @@ using Adapt
 using LinearAlgebra
 using Random
 
+const _fast_tests = @isdefined(fast_tests) ? fast_tests : false
+
 @testset "CUDA HostStagedBasis M11 fixes" begin
     ext = Base.get_extension(MPSKit, :MPSKitCUDAExt)
     @test !isnothing(ext)
@@ -377,7 +379,7 @@ using Random
         end
     end
 
-    @testset "Mid-size GMRES benchmark & chunked-pinned vs pageable bandwidth" begin
+    _fast_tests || @testset "Mid-size GMRES benchmark & chunked-pinned vs pageable bandwidth" begin
         rng = MersenneTwister(808)
         d = 1024 # vector size = 1M ComplexF64 = 16 MiB
         n = d * d

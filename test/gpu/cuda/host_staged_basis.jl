@@ -15,6 +15,8 @@ using Adapt
 using LinearAlgebra
 using Random
 
+const _fast_tests = @isdefined(fast_tests) ? fast_tests : false
+
 @testset "CUDA HostStagedBasis & GPUKrylovVec traits" begin
     ext = Base.get_extension(MPSKit, :MPSKitCUDAExt)
     @test !isnothing(ext)
@@ -553,7 +555,7 @@ using Random
         end
     end
 
-    @testset "HostStagedBasis Phase 2: disk=true mmap backing, orth=:host/:device, cleanup & 3-tier auto" begin
+    _fast_tests || @testset "HostStagedBasis Phase 2: disk=true mmap backing, orth=:host/:device, cleanup & 3-tier auto" begin
         rng_d = MersenneTwister(271828)
         base_mappings = MPSKit.live_mappings()
         mktempdir() do ddir

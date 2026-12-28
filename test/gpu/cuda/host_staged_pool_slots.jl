@@ -16,6 +16,8 @@ using Adapt
 using LinearAlgebra
 using Random
 
+const _fast_tests = @isdefined(fast_tests) ? fast_tests : false
+
 @testset "HostStagedBasis default pool_slots=2 & canonical alias helpers (GPU)" begin
     spec = HostStagedBasisSpec(; threshold = 0)
     @test spec.pool_slots == 2

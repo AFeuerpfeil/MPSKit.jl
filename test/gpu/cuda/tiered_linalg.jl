@@ -13,6 +13,8 @@ using MatrixAlgebraKit: TruncatedAlgorithm, DefaultAlgorithm, Householder, Jacob
 using MPSKit
 using MPSKit: TieredGPUSVD, TieredGPUQR, _resolve_svd_alg, _resolve_orth_alg
 
+const _fast_tests = @isdefined(fast_tests) ? fast_tests : false
+
 _make_test_spaces() = (
     ("Trivial", ComplexSpace(6) ⊗ ComplexSpace(5) ← ComplexSpace(4) ⊗ ComplexSpace(7)),
     ("U1Irrep", (U1Space(-1 => 2, 0 => 3, 1 => 2) ⊗ U1Space(-1 => 2, 0 => 2, 1 => 2)) ← (U1Space(-1 => 2, 0 => 3, 1 => 2) ⊗ U1Space(-1 => 2, 0 => 2, 1 => 2))),
@@ -369,7 +371,7 @@ if CUDA.functional()
             end
         end
 
-    @testset "CUDA: Tier 2 Batched Gram & Tier 3 Xgesvdp (κ=1e8, κ=1e12, rank-0/1/half, tall & wide)" begin
+    _fast_tests || @testset "CUDA: Tier 2 Batched Gram & Tier 3 Xgesvdp (κ=1e8, κ=1e12, rank-0/1/half, tall & wide)" begin
         rng = MersenneTwister(126)
             alg_t2 = TieredGPUSVD(; cpu_max_elems = 0, cpu_total_max = 0, gram_max_dim = 1024)
             alg_t3 = TieredGPUSVD(; cpu_max_elems = 0, cpu_total_max = 0, gram_max_dim = 0)
@@ -760,7 +762,7 @@ if CUDA.functional()
             ext._reclaim_host_scratch!()
         end
 
-    @testset "CUDA: Zero-kwarg out-of-the-box GPU DMRG2 & TDVP across Trivial / U1Irrep / SU2Irrep" begin
+    _fast_tests || @testset "CUDA: Zero-kwarg out-of-the-box GPU DMRG2 & TDVP across Trivial / U1Irrep / SU2Irrep" begin
         ext = Base.get_extension(MPSKit, :MPSKitCUDAExt)
             L = 4
             for (sym_name, sym, Tgpu) in (

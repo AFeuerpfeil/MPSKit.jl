@@ -9,6 +9,8 @@ using .TestSetup
 using MPSKit
 using MPSKit: Defaults
 
+const _fast_tests = @isdefined(fast_tests) ? fast_tests : false
+
 @testset "Public reload_config! and lazy caching" begin
     @static if VERSION >= v"1.11"
         @test Base.ispublic(MPSKit, :reload_config!)
@@ -131,7 +133,7 @@ end
     end
 end
 
-@testset "Thread-safe concurrent reads and reload_config!" begin
+_fast_tests || @testset "Thread-safe concurrent reads and reload_config!" begin
     stop = Threads.Atomic{Bool}(false)
     ok = Threads.Atomic{Bool}(true)
     reloader = Threads.@spawn begin

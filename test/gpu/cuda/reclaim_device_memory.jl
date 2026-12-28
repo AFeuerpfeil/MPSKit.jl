@@ -13,6 +13,8 @@ using CUDA, cuTENSOR
 using Adapt
 using Random
 
+const _fast_tests = @isdefined(fast_tests) ? fast_tests : false
+
 function _pool_reserved_bytes()::Int64
     for name in (:MEMPOOL_ATTR_RESERVED_MEM_CURRENT, :CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT)
         if isdefined(CUDA, name)

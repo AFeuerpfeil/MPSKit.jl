@@ -19,6 +19,8 @@ using Adapt
 using LinearAlgebra
 using Random
 
+const _fast_tests = @isdefined(fast_tests) ? fast_tests : false
+
 const CuVecCF32 = CuVector{ComplexF32, CUDA.DeviceMemory}
 
 _ef_tensor_bytes(t::TensorMap) = Int64(length(t.data) * sizeof(eltype(t.data)))
@@ -246,7 +248,7 @@ end
         _free_temp_gpu_tensor!(v)
     end
 
-    @testset "InfiniteMPOHamiltonian nonzero-diag env build & OptimalExpand correctness" begin
+    _fast_tests || @testset "InfiniteMPOHamiltonian nonzero-diag env build & OptimalExpand correctness" begin
         L, D_bond, D_mid, K = 4, 64, 16, 8
         ψ_cpu, H_cpu = _build_sumspace_diag_ham(L, D_bond, D_mid; seed = 42)
         alg_cpu = GMRES(; tol = 1.0f-4, krylovdim = K, maxiter = 2)

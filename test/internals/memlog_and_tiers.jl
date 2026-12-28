@@ -14,6 +14,8 @@ using LinearAlgebra
 using Random
 using Base.CoreLogging
 
+const _fast_tests = @isdefined(fast_tests) ? fast_tests : false
+
 function _parse_mini_jsonl(path::AbstractString)
     lines = filter(!isempty, readlines(path))
     return lines
@@ -85,7 +87,7 @@ end
     end
 end
 
-@testset "E11 VUMPS / OptimalExpand / IDMRG / DMRG MEMLOG phases" begin
+_fast_tests || @testset "E11 VUMPS / OptimalExpand / IDMRG / DMRG MEMLOG phases" begin
     Random.seed!(7)
     H_inf = repeat(transverse_field_ising(; g = 1.5), 2)
     ψ_inf = InfiniteMPS(fill(ℂ^2, 2), fill(ℂ^4, 2))
@@ -122,7 +124,7 @@ end
     end
 end
 
-@testset "E11 vumps_env_init emitted exactly once across init paths" begin
+_fast_tests || @testset "E11 vumps_env_init emitted exactly once across init paths" begin
     Random.seed!(13)
     H_inf = repeat(transverse_field_ising(; g = 1.5), 2)
     ψ_inf = InfiniteMPS(fill(ℂ^2, 2), fill(ℂ^4, 2))

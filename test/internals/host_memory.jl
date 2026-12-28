@@ -14,6 +14,8 @@ using TensorKit
 using BlockTensorKit
 using Random
 
+const _fast_tests = @isdefined(fast_tests) ? fast_tests : false
+
 function with_mock_cgroup(f, root::AbstractString, proc_cgroup::AbstractString)
     old_root, old_proc = _CGROUP_ROOT[], _PROC_SELF_CGROUP[]
     _CGROUP_ROOT[] = root
@@ -626,7 +628,7 @@ if Sys.islinux() && MPSKit.REFCOUNTED_MMAP
         end
     end
 
-    @testset "E16: solve-scope protection & multi-site recalculate! zero-eviction counter test" begin
+    _fast_tests || @testset "E16: solve-scope protection & multi-site recalculate! zero-eviction counter test" begin
         mktempdir() do dir
             # Part 1: Solve-scope protects all slots touched in the current solve over other containers
             nbytes = 4 * MiB

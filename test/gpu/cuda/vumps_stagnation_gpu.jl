@@ -14,6 +14,8 @@ using MPSKit
 using MPSKit: HostEnvStorage, MemoryStorage, VUMPSStagnation, vumps_lbfgs_memory_bytes,
     reclaim_device_memory!, GrassmannMPS, OptimKit
 
+const _fast_tests = @isdefined(fast_tests) ? fast_tests : false
+
 # Method-error trap verifying device-backed Grassmann operations never reach the scalar-indexing
 # `TensorKitManifolds.Grassmann._sincosSV` or `_lmul!` fallbacks. Uses strictly more-specific
 # `CuArray` tensor signatures gated by `_VS_GRASSMANN_TRAP_ON` (zero overwrite warnings, zero
@@ -244,7 +246,7 @@ end
     @test abs(cur_base1 - cur_base0) <= max(est_bytes ÷ 4, 4 * 2^20)
 end
 
-@testset "CUDA GrassmannMPS retract/transport/GradientGrassmann parity vs CPU" begin
+_fast_tests || @testset "CUDA GrassmannMPS retract/transport/GradientGrassmann parity vs CPU" begin
     CUDA.allowscalar(false)
 
     # Confirm the method-error trap itself fires on direct CuArray-backed calls.

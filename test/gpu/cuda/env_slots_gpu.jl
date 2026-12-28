@@ -15,6 +15,8 @@ using CUDA, cuTENSOR
 using Adapt
 using Random
 
+const _fast_tests = @isdefined(fast_tests) ? fast_tests : false
+
 const CuVecCF32 = CuVector{ComplexF32, CUDA.DeviceMemory}
 
 _slot_tbytes(t::TensorMap) = Int64(length(t.data) * sizeof(eltype(t.data)))
@@ -106,7 +108,7 @@ end
         release_environments!(envs) # idempotent
     end
 
-    @testset "Finite DMRG2 sweep GPU pool stays <= 1E + small (no forced GC)" begin
+    _fast_tests || @testset "Finite DMRG2 sweep GPU pool stays <= 1E + small (no forced GC)" begin
         Random.seed!(203)
         L = 12
         D = 96
@@ -181,7 +183,7 @@ end
         @test delta_gc <= max(Int64(256 << 10), E ÷ 4)
     end
 
-    @testset "InfiniteMPO recalculate! GPU pool stays <= 1E + small (no forced GC)" begin
+    _fast_tests || @testset "InfiniteMPO recalculate! GPU pool stays <= 1E + small (no forced GC)" begin
         Random.seed!(204)
         L = 4
         D = 128

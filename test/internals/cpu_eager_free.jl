@@ -15,6 +15,8 @@ using MPSKit: Defaults, TransferMatrix, AC_hamiltonian, C_hamiltonian,
     _release_allocator!, _free_temp_tensor!, _free_non_aliasing_tensor!,
     _KrylovRawOp, ScratchOutputOperator, MemoryStorage, recalculate!
 
+const _fast_tests = @isdefined(fast_tests) ? fast_tests : false
+
 function _withenv_config(f, pairs...)
     try
         return withenv(pairs...) do
@@ -160,7 +162,7 @@ end
     @test _free_non_aliasing_tensor!(m, ManualAllocator(), t) === nothing
 end
 
-@testset "KrylovKit _apply_inplace! overwrites NaN and matches apply bit-identically" begin
+_fast_tests || @testset "KrylovKit _apply_inplace! overwrites NaN and matches apply bit-identically" begin
     Random.seed!(7)
     L = 2
     P = ℂ^2

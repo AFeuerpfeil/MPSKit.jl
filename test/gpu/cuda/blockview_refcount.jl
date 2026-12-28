@@ -15,6 +15,8 @@ using Adapt
 using LinearAlgebra
 using Random
 
+const _fast_tests = @isdefined(fast_tests) ? fast_tests : false
+
 const _BV_CuVecCF32 = CuVector{ComplexF32, CUDA.DeviceMemory}
 
 @inline _bv_rc(t::Union{TensorMap, DiagonalTensorMap}) = t.data.data.rc.count[]
@@ -82,7 +84,7 @@ end
         _bv_check_eager_free!(Vh, "TieredGPUSVD Vh")
     end
 
-    @testset "ortho (_split_unit) and TieredGPUQR leave DataRef rc == 1 and free without GC" begin
+    _fast_tests || @testset "ortho (_split_unit) and TieredGPUQR leave DataRef rc == 1 and free without GC" begin
         # Direct `_split_unit` check on a multi-block CuVector-backed TensorMap storage.
         X = U1Space(0 => 8, 1 => 6, -1 => 6)
         unit = U1Space(0 => 1)

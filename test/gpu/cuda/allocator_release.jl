@@ -10,6 +10,8 @@ using MPSKit
 using MPSKit: default_allocator, SerialScheduler, DynamicScheduler,
     BufferAllocator, DefaultAllocator, HostEnvStorage, MemoryStorage
 
+const _fast_tests = @isdefined(fast_tests) ? fast_tests : false
+
 const _CuVecF32_AR = CuVector{Float32, CUDA.DeviceMemory}
 const _CuVecCF32_AR = CuVector{ComplexF32, CUDA.DeviceMemory}
 
@@ -168,7 +170,7 @@ end
         @test op.scratch_calls[] == 0
     end
 
-    @testset "M4 & M5: identity-level buffer defense & HostEnvStorage half cache clear" begin
+    _fast_tests || @testset "M4 & M5: identity-level buffer defense & HostEnvStorage half cache clear" begin
         ψ_inf = adapt(_CuVecCF32_AR, InfiniteMPS(randn, ComplexF32, [ℂ^2], [ℂ^4]))
         H_inf = adapt(_CuVecCF32_AR, heisenberg_XXX(ComplexF32, Trivial; spin = 1 // 2))
         alg_env = MPSKit.Defaults.alg_environments(ComplexF32; tol = 1.0f-5, krylovdim = 8)

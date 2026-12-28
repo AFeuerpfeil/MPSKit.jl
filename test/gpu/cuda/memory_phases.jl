@@ -15,6 +15,8 @@ using CUDA, cuTENSOR
 using Adapt
 using Random
 
+const _fast_tests = @isdefined(fast_tests) ? fast_tests : false
+
 _mp_tensor_bytes(t::TensorMap) = Int64(length(t.data) * sizeof(eltype(t.data)))
 _mp_tensor_bytes(t::BlockTensorMap) = sum(_mp_tensor_bytes, parent(t); init = Int64(0))
 _mp_tensor_bytes(t::SparseBlockTensorMap) = sum(_mp_tensor_bytes, nonzero_values(t); init = Int64(0))
@@ -221,7 +223,7 @@ end
     end
 end
 
-@testset "E7 VRAM held between χ rounds after changebonds! + auto reclaim" begin
+_fast_tests || @testset "E7 VRAM held between χ rounds after changebonds! + auto reclaim" begin
     T = _MP_T
     L = _MP_L
     χ0 = 32
@@ -260,7 +262,7 @@ end
     _mp_settle!()
 end
 
-@testset "E8 peak VRAM per extra Krylov dimension ≈ 1v" begin
+_fast_tests || @testset "E8 peak VRAM per extra Krylov dimension ≈ 1v" begin
     T = _MP_T
     L = _MP_L
     χ = 48

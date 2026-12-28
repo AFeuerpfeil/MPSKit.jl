@@ -12,6 +12,8 @@ using TensorKit: ℙ
 using KrylovKit
 using Random
 
+const _fast_tests = @isdefined(fast_tests) ? fast_tests : false
+
 @testset "Defaults.vumps_tol_schedule & env var validation" begin
     old = MPSKit.Defaults.vumps_tol_schedule[]
     try
@@ -149,7 +151,7 @@ end
     end
 end
 
-@testset "VUMPS :auto vs :legacy agreement & init recalculate skip" begin
+_fast_tests || @testset "VUMPS :auto vs :legacy agreement & init recalculate skip" begin
     H = force_planar(transverse_field_ising(; g = 4.0))
     ψ0 = repeat(InfiniteMPS(ℙ^2, ℙ^4), 2)
     H2 = repeat(H, 2)
@@ -171,7 +173,7 @@ end
     end
 end
 
-@testset "VUMPS :auto vs :legacy bitwise identity on converged state" begin
+_fast_tests || @testset "VUMPS :auto vs :legacy bitwise identity on converged state" begin
     # Use SerialScheduler and reuse the same planar L=2 Ising space already compiled above
     # so CPU thread scheduling cannot introduce non-deterministic rounding.
     with_scheduler(MPSKit.SerialScheduler()) do

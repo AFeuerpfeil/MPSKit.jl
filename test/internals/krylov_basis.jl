@@ -16,6 +16,8 @@ using Accessors
 using LinearAlgebra
 using Random
 
+const _fast_tests = @isdefined(fast_tests) ? fast_tests : false
+
 @testset "Storage-driven Krylov basis" begin
     @testset "AdaptiveKrylov & _precision_integrator basis handling" begin
         spec = StridedBasisSpec()
@@ -710,7 +712,7 @@ using Random
             end
         end
 
-        @testset "InfiniteMPS & QP environment solves: DiskStorage (MmapBasis) vs MemoryStorage" begin
+        _fast_tests || @testset "InfiniteMPS & QP environment solves: DiskStorage (MmapBasis) vs MemoryStorage" begin
             GC.gc(true)
             base_mappings = live_mappings()
 

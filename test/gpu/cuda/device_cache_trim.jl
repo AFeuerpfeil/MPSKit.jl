@@ -13,6 +13,8 @@ using CUDA, cuTENSOR
 using Adapt
 using Random
 
+const _fast_tests = @isdefined(fast_tests) ? fast_tests : false
+
 @testset "TensorKit device tree-cache trim threshold" begin
     old_mode = Defaults.tk_cache_trim[]
     old_dev_bytes = Defaults.tk_device_cache_trim_bytes[]

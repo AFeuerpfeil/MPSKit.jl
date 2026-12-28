@@ -36,6 +36,8 @@ using Adapt
 using LinearAlgebra
 using Random
 
+const _fast_tests = @isdefined(fast_tests) ? fast_tests : false
+
 const CuVecCF64 = CuVector{ComplexF64, CUDA.DeviceMemory}
 
 # Exact backing-storage byte size (CPU or GPU tensors)
@@ -315,7 +317,7 @@ end
     end
 
     # 3. Pass Criterion 2: Uncapped peak <= (K + 20) * v and slope <= 1.5 * v per K
-    @testset "Criterion 2: Uncapped peak & slope vs krylovdim K" begin
+    _fast_tests || @testset "Criterion 2: Uncapped peak & slope vs krylovdim K" begin
         peak_deltas_v = Float64[]
         peak_deltas_bytes = Int64[]
         bases_bytes = Int64[]

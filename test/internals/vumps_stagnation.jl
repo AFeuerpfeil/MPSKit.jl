@@ -14,6 +14,8 @@ using TensorKit
 using TensorKit: ℙ
 using Random
 
+const _fast_tests = @isdefined(fast_tests) ? fast_tests : false
+
 @testset "VUMPSStagnation config & env parsing" begin
     # Default config is enabled (LBFGS-only with m=4, window=5; sequential opt-in)
     cfg = withenv("MPSKIT_VUMPS_STAGNATION" => nothing) do
@@ -119,7 +121,7 @@ end
     @test vumps_lbfgs_memory_bytes(ψ_auto; m = 4) > 0
 end
 
-@testset "Stagnation triggers sequential & LBFGS fallbacks" begin
+_fast_tests || @testset "Stagnation triggers sequential & LBFGS fallbacks" begin
     # Build a small frustrated 4-site J1-J2 U(1) Heisenberg cylinder (fast on CPU)
     P = U1Space(1 // 2 => 1, -1 // 2 => 1)
     h_ex = zeros(ComplexF64, 2, 2, 2, 2)

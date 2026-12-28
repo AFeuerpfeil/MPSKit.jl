@@ -15,6 +15,8 @@ using MPSKit: MemoryStorage, DiskStorage, HostEnvStorage,
 using TensorKit
 using Random
 
+const _fast_tests = @isdefined(fast_tests) ? fast_tests : false
+
 @testset "MemoryStorage CPU setslot!/update_slot! preserve old tensor" begin
     Random.seed!(101)
     V = ℂ^4
@@ -149,7 +151,7 @@ end
     @test isfinite(f) && length(g) == L
 end
 
-@testset "MultilineEnvironments and MultipleEnvironments recalculate!" begin
+_fast_tests || @testset "MultilineEnvironments and MultipleEnvironments recalculate!" begin
     Random.seed!(103)
     O = repeat(convert(MultilineMPO, classical_ising()), 2, 1)
     ψ1 = convert(MultilineMPS, InfiniteMPS([ℂ^2], [ℂ^4]))
@@ -188,7 +190,7 @@ end
     )
 end
 
-@testset "VOMPS fresh envs vs supplied envs" begin
+_fast_tests || @testset "VOMPS fresh envs vs supplied envs" begin
     Random.seed!(104)
     O = convert(MultilineMPO, classical_ising())
     ψ0 = convert(MultilineMPS, InfiniteMPS([ℂ^2], [ℂ^4]))
@@ -208,7 +210,7 @@ end
     @test abs(dot(ϕ_fresh, ϕ_given)) ≈ 1.0 atol = 1.0e-6
 end
 
-@testset "time_evolve real->complex promotion releases owned envs only" begin
+_fast_tests || @testset "time_evolve real->complex promotion releases owned envs only" begin
     Random.seed!(105)
     H = transverse_field_ising(Float64; g = 2.0)
     ψr = InfiniteMPS(randn, Float64, [ℂ^2], [ℂ^4])

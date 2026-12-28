@@ -9,6 +9,8 @@ using MPSKit
 using MPSKit: HostEnvStorage, MemoryStorage, DiskStorage, Defaults,
     compact_environments!, release_environments!, recalculate!
 
+const _fast_tests = @isdefined(fast_tests) ? fast_tests : false
+
 const CuVecF32 = CuVector{Float32, CUDA.DeviceMemory}
 const CuVecCF32 = CuVector{ComplexF32, CUDA.DeviceMemory}
 
@@ -19,14 +21,14 @@ function _make_u1_nn_ham_cpu(rng, L, P, ::Type{T}) where {T}
     return InfiniteMPOHamiltonian(PeriodicVector(fill(P, L)), terms...)
 end
 
-@testset "CUDA HostEnvStorage Hybrid Staging Throughput, Registration & BLAS Check" begin
+_fast_tests || @testset "CUDA HostEnvStorage Hybrid Staging Throughput, Registration & BLAS Check" begin
     CUDA.allowscalar(false)
     ext_cuda = Base.get_extension(MPSKit, :MPSKitCUDAExt)
     @test !isnothing(ext_cuda)
 
     disk_modes = MPSKit.REFCOUNTED_MMAP ? (false, true) : (false,)
 
-    @testset "Throughput floor & bit-exact parity (disk = $disk)" for disk in disk_modes
+    _fast_tests || @testset "Throughput floor & bit-exact parity (disk = $disk)" for disk in disk_modes
         MPSKit.reclaim_gpu_caches!()
         ext_cuda._drain_retired_host_registrations!()
         CUDA.synchronize()
@@ -200,7 +202,7 @@ end
         @test ext_cuda._host_env_registered_bytes() == 0
     end
 
-    @testset "MEMLOG throughput & host_breakdown fields present on GPU HostEnvStorage" begin
+    _fast_tests || @testset "MEMLOG throughput & host_breakdown fields present on GPU HostEnvStorage" begin
         MPSKit.reclaim_gpu_caches!()
         rng = MersenneTwister(1603)
         P = U1Space(0 => 1, 1 => 1)

@@ -9,6 +9,8 @@ using TensorOperations
 using VectorInterface
 using MPSKit
 
+const _fast_tests = @isdefined(fast_tests) ? fast_tests : false
+
 @testset "CUDA GPU QP Excitations, KrylovQPVec & Allocator Pool" begin
     CUDA.allowscalar(false)
     ext_cuda = Base.get_extension(MPSKit, :MPSKitCUDAExt)
@@ -190,7 +192,7 @@ using MPSKit
         @test isempty(ext_cuda._GRAPH_ALLOC_POOL)
     end
 
-    @testset "Repeated excitation matvec VRAM pool growth without forced GC (FiniteQP + InfiniteQP)" begin
+    _fast_tests || @testset "Repeated excitation matvec VRAM pool growth without forced GC (FiniteQP + InfiniteQP)" begin
         # 1. FiniteQP + FiniteMPOHamiltonian (MemoryStorage & HostEnvStorage)
         L = 8
         P = ℂ^2

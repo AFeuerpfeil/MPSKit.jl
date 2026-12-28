@@ -18,6 +18,8 @@ using Aqua
 using LinearAlgebra
 using Random
 
+const _fast_tests = @isdefined(fast_tests) ? fast_tests : false
+
 struct _OffsetTestVec{T} <: AbstractVector{T}
     data::Vector{T}
 end
@@ -217,7 +219,7 @@ MPSKit.VectorInterface.scalartype(::Type{_RoutingTestHermitianOp{M}}) where {M} 
         @test !in_scratch(x_lss, buf)
     end
 
-    @testset "TimedOperator, LazySum _eval_t, TransferMatrix, LinearCombination & Fix1/Fix2" begin
+    _fast_tests || @testset "TimedOperator, LazySum _eval_t, TransferMatrix, LinearCombination & Fix1/Fix2" begin
         alg_lan = KrylovKit.Lanczos(; tol = 1e-10, krylovdim = 10, maxiter = 5)
         alg_arn = KrylovKit.Arnoldi(; tol = 1e-10, krylovdim = 10, maxiter = 5)
         alg_gmres = KrylovKit.GMRES(; tol = 1e-10, krylovdim = 10, maxiter = 5)

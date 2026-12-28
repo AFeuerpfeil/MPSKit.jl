@@ -13,6 +13,8 @@ using TensorKit: ℙ
 using LinearAlgebra
 using Random
 
+const _fast_tests = @isdefined(fast_tests) ? fast_tests : false
+
 @testset "Defaults.prepare & env var validation" begin
     old = MPSKit.Defaults.prepare[]
     try
@@ -150,7 +152,7 @@ end
     end
 end
 
-@testset "VUMPS / DMRG2 / TDVP prepare=:never parity" begin
+_fast_tests || @testset "VUMPS / DMRG2 / TDVP prepare=:never parity" begin
     # VUMPS
     H_inf = force_planar(transverse_field_ising(; g = 1.5))
     rng = MersenneTwister(7)

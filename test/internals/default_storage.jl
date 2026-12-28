@@ -10,6 +10,8 @@ using MPSKit
 using MPSKit: DiskStorage, MemoryStorage, environment_storage, compact_environments!
 using TensorKit
 
+const _fast_tests = @isdefined(fast_tests) ? fast_tests : false
+
 const SUPPORTED = MPSKit.REFCOUNTED_MMAP
 const DEFAULT = SUPPORTED ? DiskStorage : MemoryStorage
 
@@ -99,7 +101,7 @@ end
     end
 end
 
-@testset "default and memory give identical results" begin
+_fast_tests || @testset "default and memory give identical results" begin
     withenv_config("MPSKIT_ENV_STORAGE" => nothing) do
         L = 8
         H = transverse_field_ising(; L)
@@ -241,7 +243,7 @@ end
     end
 end
 
-@testset "leading_boundary GradientGrassmann respects scheduler and disk_environments" begin
+_fast_tests || @testset "leading_boundary GradientGrassmann respects scheduler and disk_environments" begin
     SUPPORTED || return
     O = convert(MultilineMPO, classical_ising())
     ψ₀ = convert(MultilineMPS, InfiniteMPS([ℂ^2], [ℂ^4]))

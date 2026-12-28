@@ -17,6 +17,8 @@ using MPSKit
 using MPSKit: MemoryStorage, release_environments!, recalculate!,
     resolve_environment_solver, DefaultAlgorithm
 
+const _fast_tests = @isdefined(fast_tests) ? fast_tests : false
+
 _ep_tensor_bytes(t::TensorMap) = Int64(length(t.data) * sizeof(eltype(t.data)))
 _ep_tensor_bytes(t::BlockTensorMap) = sum(_ep_tensor_bytes, parent(t); init = Int64(0))
 _ep_tensor_bytes(t::SparseBlockTensorMap) = sum(_ep_tensor_bytes, nonzero_values(t); init = Int64(0))
@@ -252,7 +254,7 @@ end
         @test st_after.shared_workspace_bytes == 0
     end
 
-    @testset "Infinite env rebuild peak bound & restart-count invariance (chi=96, L=4, D_mpo=12)" begin
+    _fast_tests || @testset "Infinite env rebuild peak bound & restart-count invariance (chi=96, L=4, D_mpo=12)" begin
         T = ComplexF32
         L = 4
         chi = 96
