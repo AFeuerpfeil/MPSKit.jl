@@ -35,6 +35,7 @@ struct HostBackend <: AbstractDeviceBackend end
 # `cached_cutensor_backend`, `gpu_fp32_to_fp64_ratio`, `HostEnvStorage` cache maintenance),
 # never inside tight inner tensor contraction loops.
 const _ACTIVE_DEVICE_BACKEND = Ref{AbstractDeviceBackend}(HostBackend())
+const _ACTIVE_DEVICE_BACKEND_LOCK = ReentrantLock()
 
 """
     active_device_backend() -> AbstractDeviceBackend
@@ -45,13 +46,26 @@ if no device extension is loaded.
 @inline active_device_backend()::AbstractDeviceBackend = _ACTIVE_DEVICE_BACKEND[]
 
 """
-    _register_device_backend!(b::AbstractDeviceBackend) -> AbstractDeviceBackend
+    _register_device_backend!(b::AbstractDeviceBackend; force::Bool = false) -> AbstractDeviceBackend
 
 Register `b` as the active accelerator backend (called from a device extension's `__init__`).
+Emits a warning if overwriting a different active non-host device backend unless `force = true`.
 """
-function _register_device_backend!(b::AbstractDeviceBackend)::AbstractDeviceBackend
-    _ACTIVE_DEVICE_BACKEND[] = b
-    return b
+function _register_device_backend!(
+        b::AbstractDeviceBackend; force::Bool = false
+    )::AbstractDeviceBackend
+    @lock _ACTIVE_DEVICE_BACKEND_LOCK begin
+        cur = _ACTIVE_DEVICE_BACKEND[]
+        if !force && is_device(cur) && cur !== b
+            @warn "Overwriting active device backend $(typeof(cur)) with $(typeof(b)); only one active accelerator backend is supported at a time." _group = :mpskit_warning
+        end
+        _ACTIVE_DEVICE_BACKEND[] = b
+        return b
+    end
+end
+
+@noinline function _unimplemented_device_hook(hook::Symbol, b::AbstractDeviceBackend)
+    throw(ArgumentError("device backend $(typeof(b)) must implement `MPSKit.$hook`"))
 end
 
 # Trait queries
@@ -92,28 +106,32 @@ Return `true` if `b` (or `device_backend(x)`) represents a non-host accelerator 
     device_free!(b::AbstractDeviceBackend, x) -> Nothing
     device_free!(x) -> Nothing
 
-Eagerly free exclusively owned device storage backing `x`. No-op on `HostBackend`.
+Eagerly free exclusively owned device storage backing `x`. No-op on `HostBackend`; throws
+`ArgumentError` if an accelerator backend fails to implement it.
 """
 @inline device_free!(::HostBackend, x)::Nothing = nothing
-@inline device_free!(::AbstractDeviceBackend, x)::Nothing = nothing
+device_free!(b::AbstractDeviceBackend, x)::Nothing = _unimplemented_device_hook(:device_free!, b)
 @inline device_free!(x)::Nothing = device_free!(device_backend(x), x)
 
 """
     device_reclaim_caches!(b::AbstractDeviceBackend; include_pinned::Bool = false) -> Nothing
 
 Reclaim idle device scratch, factorization, GEMM, and contraction plan caches for backend `b`.
-No-op on `HostBackend`.
+No-op on `HostBackend`; throws `ArgumentError` if an accelerator backend fails to implement it.
 """
 @inline device_reclaim_caches!(::HostBackend; include_pinned::Bool = false)::Nothing = nothing
-@inline device_reclaim_caches!(::AbstractDeviceBackend; include_pinned::Bool = false)::Nothing = nothing
+device_reclaim_caches!(b::AbstractDeviceBackend; include_pinned::Bool = false)::Nothing =
+    _unimplemented_device_hook(:device_reclaim_caches!, b)
 
 """
     device_reclaim_pool!(b::AbstractDeviceBackend) -> Nothing
 
-Return freed blocks to the device memory pool for backend `b`. No-op on `HostBackend`.
+Return freed blocks to the device memory pool for backend `b`. No-op on `HostBackend`; throws
+`ArgumentError` if an accelerator backend fails to implement it.
 """
 @inline device_reclaim_pool!(::HostBackend)::Nothing = nothing
-@inline device_reclaim_pool!(::AbstractDeviceBackend)::Nothing = nothing
+device_reclaim_pool!(b::AbstractDeviceBackend)::Nothing =
+    _unimplemented_device_hook(:device_reclaim_pool!, b)
 
 """
     device_reclaim!(b::AbstractDeviceBackend; include_pinned::Bool = false) -> Nothing
@@ -140,10 +158,11 @@ returning `nothing` on `HostBackend` or when unavailable.
 """
     device_sync!(b::AbstractDeviceBackend) -> Nothing
 
-Synchronize the active device stream/context for backend `b`. No-op on `HostBackend`.
+Synchronize the active device stream/context for backend `b`. No-op on `HostBackend`; throws
+`ArgumentError` if an accelerator backend fails to implement it.
 """
 @inline device_sync!(::HostBackend)::Nothing = nothing
-@inline device_sync!(::AbstractDeviceBackend)::Nothing = nothing
+device_sync!(b::AbstractDeviceBackend)::Nothing = _unimplemented_device_hook(:device_sync!, b)
 
 """
     is_capturing(b::AbstractDeviceBackend) -> Bool
@@ -153,6 +172,16 @@ Always `false` on `HostBackend`.
 """
 @inline is_capturing(::HostBackend)::Bool = false
 @inline is_capturing(::AbstractDeviceBackend)::Bool = false
+
+"""
+    device_is_device_error(b::AbstractDeviceBackend, err) -> Bool
+
+Return `true` if `err` is a backend/driver runtime error (such as `CUDA.CuError` or
+`CUDA.OutOfGPUMemoryError`) that cleanup helpers must rethrow rather than swallow.
+Defaults to `false`.
+"""
+@inline device_is_device_error(::HostBackend, err)::Bool = false
+@inline device_is_device_error(::AbstractDeviceBackend, err)::Bool = false
 
 """
     device_cutensor_backend(b::AbstractDeviceBackend; kwargs...) -> TensorOperations.AbstractBackend
@@ -170,20 +199,22 @@ Return the active device's FP32-to-FP64 throughput ratio (`t_fp64 / t_fp32`), or
 @inline device_fp32_to_fp64_ratio(::HostBackend)::Float64 = 1.0
 @inline device_fp32_to_fp64_ratio(::AbstractDeviceBackend)::Float64 = 1.0
 
-# HostEnvStorage device staging cache hooks (HostBackend no-op defaults)
-# ----------------------------------------------------------------------
+# HostEnvStorage device staging cache hooks (HostBackend no-op defaults; non-host backends must implement)
+# ---------------------------------------------------------------------------------------------------------
 @inline device_clear_host_env_caches!(
     ::HostBackend, slots; unregister_host::Bool = false, drop_lru::Bool = true
 )::Nothing = nothing
-@inline device_clear_host_env_caches!(
-    ::AbstractDeviceBackend, slots; unregister_host::Bool = false, drop_lru::Bool = true
-)::Nothing = nothing
+device_clear_host_env_caches!(
+    b::AbstractDeviceBackend, slots; unregister_host::Bool = false, drop_lru::Bool = true
+)::Nothing = _unimplemented_device_hook(:device_clear_host_env_caches!, b)
 
 @inline device_invalidate_host_env_slot!(::HostBackend, slots, i)::Nothing = nothing
-@inline device_invalidate_host_env_slot!(::AbstractDeviceBackend, slots, i)::Nothing = nothing
+device_invalidate_host_env_slot!(b::AbstractDeviceBackend, slots, i)::Nothing =
+    _unimplemented_device_hook(:device_invalidate_host_env_slot!, b)
 
 @inline device_trim_host_env_cache!(::HostBackend, slots; keep = nothing)::Nothing = nothing
-@inline device_trim_host_env_cache!(::AbstractDeviceBackend, slots; keep = nothing)::Nothing = nothing
+device_trim_host_env_cache!(b::AbstractDeviceBackend, slots; keep = nothing)::Nothing =
+    _unimplemented_device_hook(:device_trim_host_env_cache!, b)
 
 function device_set_slot_block!(
         ::AbstractDeviceBackend, storage, slots, site, block_idx::Int, x_block

@@ -77,15 +77,41 @@ using TensorOperations: DefaultBackend
 
     @testset "Custom AbstractDeviceBackend subtype default hooks" begin
         struct _DummyTestBackend <: MPSKit.AbstractDeviceBackend end
+        struct _DummyTestBackend2 <: MPSKit.AbstractDeviceBackend end
         db = _DummyTestBackend()
         @test MPSKit.is_device(db) === true
-        @test MPSKit.device_free!(db, zeros(2)) === nothing
-        @test MPSKit.device_reclaim!(db) === nothing
+        # Resource-free, reclaim, sync, and staging-cache mutation hooks must NOT silently no-op
+        @test_throws ArgumentError MPSKit.device_free!(db, zeros(2))
+        @test_throws ArgumentError MPSKit.device_reclaim_caches!(db)
+        @test_throws ArgumentError MPSKit.device_reclaim_pool!(db)
+        @test_throws ArgumentError MPSKit.device_reclaim!(db)
+        @test_throws ArgumentError MPSKit.device_sync!(db)
+        @test_throws ArgumentError MPSKit.device_clear_host_env_caches!(db, ())
+        @test_throws ArgumentError MPSKit.device_invalidate_host_env_slot!(db, (), 1)
+        @test_throws ArgumentError MPSKit.device_trim_host_env_cache!(db, ())
+        # Queries and optional diagnostics keep safe defaults
         @test MPSKit.device_free_bytes(db) === nothing
-        @test MPSKit.device_sync!(db) === nothing
         @test MPSKit.is_capturing(db) === false
+        @test MPSKit.device_is_device_error(db, ErrorException("x")) === false
         @test MPSKit.device_cutensor_backend(db) === DefaultBackend()
         @test MPSKit.device_fp32_to_fp64_ratio(db) == 1.0
         @test MPSKit.device_memlog_available(db) === false
+        @test MPSKit.device_memlog_snapshot(db) === nothing
+
+        # Conflicting _register_device_backend! emits warning
+        prev = MPSKit.active_device_backend()
+        try
+            MPSKit._register_device_backend!(MPSKit.HostBackend(); force = true)
+            @test (@test_logs MPSKit._register_device_backend!(db)) === db
+            @test MPSKit.active_device_backend() === db
+            # Re-registering identical backend is silent
+            @test (@test_logs MPSKit._register_device_backend!(db)) === db
+            # Overwriting with a different device backend warns
+            db2 = _DummyTestBackend2()
+            @test (@test_logs (:warn, r"Overwriting active device backend") MPSKit._register_device_backend!(db2)) === db2
+            @test MPSKit.active_device_backend() === db2
+        finally
+            MPSKit._register_device_backend!(prev; force = true)
+        end
     end
 end

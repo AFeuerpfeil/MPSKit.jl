@@ -240,6 +240,40 @@ operator's own contractions will read them from as well.
 """
 prepare_operator!!(O) = O
 
+const _CLEANUP_PREPARED_WARNED = Set{DataType}()
+const _CLEANUP_PREPARED_WARN_LOCK = ReentrantLock()
+
+@noinline function _cleanup_debug_enabled()::Bool
+    dbg = strip(get(ENV, "JULIA_DEBUG", ""))
+    isempty(dbg) && return false
+    for tok in split(dbg, ',')
+        t = strip(tok)
+        (t == "all" || t == "MPSKit" || t == "derivatives") && return true
+    end
+    return false
+end
+
+@noinline function _should_rethrow_cleanup_error(err)::Bool
+    return err isa InterruptException ||
+        err isa OutOfMemoryError ||
+        _is_oom_error(err) ||
+        device_is_device_error(active_device_backend(), err) ||
+        Defaults._test_hooks_enabled() ||
+        _cleanup_debug_enabled()
+end
+
+@noinline function _warn_cleanup_prepared_once(err, bt)::Nothing
+    T = typeof(err)
+    already = @lock _CLEANUP_PREPARED_WARN_LOCK begin
+        seen = T in _CLEANUP_PREPARED_WARNED
+        seen || push!(_CLEANUP_PREPARED_WARNED, T)
+        seen
+    end
+    already && return nothing
+    @warn "Failed to eagerly free prepared derivative operator" exception = (err, bt) _group = :mpskit_warning _id = (:mpskit_cleanup_prepared_failed, T) maxlog = 1
+    return nothing
+end
+
 # Release exclusively owned device buffers inside a one-shot prepared derivative operator
 # after a local solve (`DMRG`, `DMRG2`, `IDMRG`, `IDMRG2`, `TDVP`, `TDVP2`, `VUMPS`).
 # No-op on CPU, when `envs` caches `PreparedHalves` (shared across sweeps), or for
@@ -253,7 +287,8 @@ prepare_operator!!(O) = O
         free_lr = envs.storage isa MemoryStorage
         _free_prepared!(H, free_lr, envs.GLs, envs.GRs, x₀, x)
     catch err
-        @warn "Failed to eagerly free prepared derivative operator" exception = (err, catch_backtrace()) _group = :mpskit_warning
+        _should_rethrow_cleanup_error(err) && rethrow()
+        _warn_cleanup_prepared_once(err, catch_backtrace())
     end
     return nothing
 end
