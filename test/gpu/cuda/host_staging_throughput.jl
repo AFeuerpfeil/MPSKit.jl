@@ -215,6 +215,7 @@ end
         old_env = had_env ? ENV["MPSKIT_MEMLOG"] : ""
         try
             had_env && delete!(ENV, "MPSKIT_MEMLOG")
+            MPSKit.reload_config!()
             Defaults.set_memlog!(tmp)
             envs = environments(ψ_gpu, H_gpu, ψ_gpu; storage = HostEnvStorage(; disk = false))
             recalculate!(envs, ψ_gpu, H_gpu, ψ_gpu)
@@ -263,6 +264,7 @@ end
             else
                 delete!(ENV, "MPSKIT_MEMLOG")
             end
+            MPSKit.reload_config!()
             isfile(tmp) && rm(tmp; force = true)
             MPSKit.reclaim_gpu_caches!()
         end

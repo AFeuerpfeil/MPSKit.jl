@@ -24,7 +24,7 @@ export transverse_field_ising, heisenberg_XXX, bilinear_biquadratic_model, XY_mo
 export long_range_ising, long_range_ising_infinite, three_site_ising, long_range_heisenberg
 export classical_ising_tensors, classical_ising, sixvertex
 export bad_initial_state
-export SCHEDULERS, with_scheduler
+export SCHEDULERS, with_scheduler, withenv_config
 export PSPACES_TRIPLE, VSPACES_TRIPLE
 export MPS_TEST_SPACES
 export perm_mpo, product_mps
@@ -46,6 +46,17 @@ function with_scheduler(f, scheduler)
         return f()
     finally
         MPSKit.Defaults.scheduler[] = old
+    end
+end
+
+function withenv_config(f, pairs...)
+    try
+        return withenv(pairs...) do
+            MPSKit.reload_config!()
+            return f()
+        end
+    finally
+        MPSKit.reload_config!()
     end
 end
 

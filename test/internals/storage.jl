@@ -151,7 +151,7 @@ else
         end
 
         # the default directory comes from the environment
-        withenv("MPSKIT_ENV_DIR" => dir) do
+        withenv_config("MPSKIT_ENV_DIR" => dir) do
             @test MPSKit.Defaults.envdir() == dir
             @test MmapStorage(undef, 16).dir == dir
             @test DiskStorage().dir == dir

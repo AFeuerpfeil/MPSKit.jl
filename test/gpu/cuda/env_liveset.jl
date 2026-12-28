@@ -17,6 +17,17 @@ using MPSKit
 using MPSKit: MemoryStorage, DiskStorage, HostEnvStorage, JordanMPOTensor,
     release_environments!, recalculate!, compact_environments!, inbuffer
 
+function _withenv_config(f, pairs...)
+    try
+        return withenv(pairs...) do
+            MPSKit.reload_config!()
+            return f()
+        end
+    finally
+        MPSKit.reload_config!()
+    end
+end
+
 const CuVecCF32 = CuVector{ComplexF32, CUDA.DeviceMemory}
 
 _ls_tensor_bytes(t::TensorMap) = Int64(length(t.data) * sizeof(eltype(t.data)))
@@ -208,7 +219,7 @@ end
         # MPSKIT_HOST_ENV_DISK=auto (default) activates DiskStorage when MPSKIT_ENV_DIR is set
         if MPSKit.REFCOUNTED_MMAP
             dir = mktempdir()
-            withenv("MPSKIT_HOST_ENV_DISK" => nothing, "MPSKIT_ENV_DIR" => dir) do
+            _withenv_config("MPSKIT_HOST_ENV_DISK" => nothing, "MPSKIT_ENV_DIR" => dir) do
                 e_disk = environments(ψ_gpu, H_gpu, ψ_gpu; storage = HostEnvStorage(), krylovdim = 8, tol = 1.0f-4)
                 @test e_disk.storage isa HostEnvStorage{DiskStorage}
                 @test e_disk.storage.backing.dir == dir
@@ -216,7 +227,7 @@ end
                 @test isapprox(real(sum(expectation_value(ψ_gpu, H_gpu, e_disk))), E_ref; rtol = 1.0f-3, atol = 1.0f-3)
                 release_environments!(e_disk)
             end
-            withenv("MPSKIT_HOST_ENV_DISK" => "0", "MPSKIT_ENV_DIR" => dir) do
+            _withenv_config("MPSKIT_HOST_ENV_DISK" => "0", "MPSKIT_ENV_DIR" => dir) do
                 @test HostEnvStorage() isa HostEnvStorage{MemoryStorage}
             end
         end

@@ -194,7 +194,7 @@ verbosity_conv = 1
         old_val = MPSKit.Defaults.krylov_basis_storage_mode()
         mktempdir() do dir
             ds = MPSKit.DiskStorage(; dir, threshold = 0, fallback = false)
-            withenv("MPSKIT_KRYLOV_BASIS_STORAGE" => "1") do
+            withenv_config("MPSKIT_KRYLOV_BASIS_STORAGE" => "1") do
                 MPSKit.Defaults.set_krylov_basis_storage!(true)
                 try
                     # Resolving `DefaultAlgorithm(; basis = OrthonormalBasisSpec())` once keeps OrthonormalBasisSpec

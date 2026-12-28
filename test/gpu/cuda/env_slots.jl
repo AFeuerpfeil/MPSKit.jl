@@ -72,7 +72,7 @@ end
         big3_ref = Array(big3.data)
         big4 = adapt(CuVecCF32, randn(ComplexF32, ℂ^128 ← ℂ^128))
         cslots = [big3]
-        withenv("MPSKIT_ENV_EAGER_FREE" => "false") do
+        withenv_config("MPSKIT_ENV_EAGER_FREE" => "false") do
             setslot!(MemoryStorage(), cslots, 1, big4)
         end
         @test !MPSKit._is_freed(big3.data)

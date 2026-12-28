@@ -15,6 +15,17 @@ using MPSKit: Defaults, TransferMatrix, AC_hamiltonian, C_hamiltonian,
     _release_allocator!, _free_temp_tensor!, _free_non_aliasing_tensor!,
     _KrylovRawOp, ScratchOutputOperator, MemoryStorage, recalculate!
 
+function _withenv_config(f, pairs...)
+    try
+        return withenv(pairs...) do
+            MPSKit.reload_config!()
+            return f()
+        end
+    finally
+        MPSKit.reload_config!()
+    end
+end
+
 @testset "Defaults validation: cpu_buffer_trim & cpu_temp_allocator" begin
     old_trim = Defaults.cpu_buffer_trim[]
     old_alloc = Defaults.cpu_temp_allocator[]
@@ -28,10 +39,10 @@ using MPSKit: Defaults, TransferMatrix, AC_hamiltonian, C_hamiltonian,
         @test Defaults.cpu_buffer_trim_mode() === :auto
         @test_throws ArgumentError Defaults.set_cpu_buffer_trim!(:invalid)
 
-        withenv("MPSKIT_CPU_BUFFER_TRIM" => "off") do
+        _withenv_config("MPSKIT_CPU_BUFFER_TRIM" => "off") do
             @test Defaults.cpu_buffer_trim_mode() === :off
         end
-        withenv("MPSKIT_CPU_BUFFER_TRIM" => "bogus") do
+        _withenv_config("MPSKIT_CPU_BUFFER_TRIM" => "bogus") do
             @test_throws ArgumentError Defaults.cpu_buffer_trim_mode()
         end
 
@@ -41,10 +52,10 @@ using MPSKit: Defaults, TransferMatrix, AC_hamiltonian, C_hamiltonian,
         @test Defaults.cpu_temp_allocator_mode() === :gc
         @test_throws ArgumentError Defaults.set_cpu_temp_allocator!(:nope)
 
-        withenv("MPSKIT_CPU_TEMP_ALLOCATOR" => "manual") do
+        _withenv_config("MPSKIT_CPU_TEMP_ALLOCATOR" => "manual") do
             @test Defaults.cpu_temp_allocator_mode() === :manual
         end
-        withenv("MPSKIT_CPU_TEMP_ALLOCATOR" => "bogus") do
+        _withenv_config("MPSKIT_CPU_TEMP_ALLOCATOR" => "bogus") do
             @test_throws ArgumentError Defaults.cpu_temp_allocator_mode()
         end
     finally

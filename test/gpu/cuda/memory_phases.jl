@@ -133,6 +133,7 @@ end
     old_env = had_env ? ENV["MPSKIT_MEMLOG"] : ""
     try
         had_env && delete!(ENV, "MPSKIT_MEMLOG")
+        MPSKit.reload_config!()
         Defaults.set_memlog!(tmp)
         MPSKit._reset_decision_log!()
         ψ1, envs1, _ = find_groundstate(
@@ -215,6 +216,7 @@ end
         else
             delete!(ENV, "MPSKIT_MEMLOG")
         end
+        MPSKit.reload_config!()
         isfile(tmp) && rm(tmp; force = true)
     end
 end

@@ -32,19 +32,19 @@ using Random
         @test !isempty(ss_cache)
 
         # At or below threshold: reclaim keeps device tree caches
-        withenv("MPSKIT_TK_CACHE_TRIM" => "auto", "MPSKIT_TK_DEVICE_CACHE_TRIM_BYTES" => string(db)) do
+        withenv_config("MPSKIT_TK_CACHE_TRIM" => "auto", "MPSKIT_TK_DEVICE_CACHE_TRIM_BYTES" => string(db)) do
             reclaim_device_memory!(; gc = false)
             @test TensorKit.cache_bytes(; device_only = true) == db
         end
 
         # Above threshold with opt-out: reclaim keeps device tree caches
-        withenv("MPSKIT_TK_CACHE_TRIM" => "off", "MPSKIT_TK_DEVICE_CACHE_TRIM_BYTES" => string(db - 1)) do
+        withenv_config("MPSKIT_TK_CACHE_TRIM" => "off", "MPSKIT_TK_DEVICE_CACHE_TRIM_BYTES" => string(db - 1)) do
             reclaim_device_memory!(; gc = false)
             @test TensorKit.cache_bytes(; device_only = true) == db
         end
 
         # Above threshold with :auto: reclaim clears device tree caches, preserves host caches
-        withenv("MPSKIT_TK_CACHE_TRIM" => "auto", "MPSKIT_TK_DEVICE_CACHE_TRIM_BYTES" => string(db - 1)) do
+        withenv_config("MPSKIT_TK_CACHE_TRIM" => "auto", "MPSKIT_TK_DEVICE_CACHE_TRIM_BYTES" => string(db - 1)) do
             reclaim_device_memory!(; gc = false)
             @test TensorKit.cache_bytes(; device_only = true) == 0
             @test !isempty(ss_cache)
@@ -55,22 +55,22 @@ using Random
         @test TensorKit.cache_bytes(; device_only = true) == db
 
         # _maybe_auto_reclaim! respects threshold and MPSKIT_TK_CACHE_TRIM=off
-        withenv("MPSKIT_AUTO_RECLAIM" => "auto", "MPSKIT_TK_CACHE_TRIM" => "auto", "MPSKIT_TK_DEVICE_CACHE_TRIM_BYTES" => string(db)) do
+        withenv_config("MPSKIT_AUTO_RECLAIM" => "auto", "MPSKIT_TK_CACHE_TRIM" => "auto", "MPSKIT_TK_DEVICE_CACHE_TRIM_BYTES" => string(db)) do
             MPSKit._maybe_auto_reclaim!(t_gpu)
             @test TensorKit.cache_bytes(; device_only = true) == db
         end
-        withenv("MPSKIT_AUTO_RECLAIM" => "auto", "MPSKIT_TK_CACHE_TRIM" => "off", "MPSKIT_TK_DEVICE_CACHE_TRIM_BYTES" => "0") do
+        withenv_config("MPSKIT_AUTO_RECLAIM" => "auto", "MPSKIT_TK_CACHE_TRIM" => "off", "MPSKIT_TK_DEVICE_CACHE_TRIM_BYTES" => "0") do
             MPSKit._maybe_auto_reclaim!(t_gpu)
             @test TensorKit.cache_bytes(; device_only = true) == db
         end
-        withenv("MPSKIT_AUTO_RECLAIM" => "auto", "MPSKIT_TK_CACHE_TRIM" => "auto", "MPSKIT_TK_DEVICE_CACHE_TRIM_BYTES" => string(db - 1)) do
+        withenv_config("MPSKIT_AUTO_RECLAIM" => "auto", "MPSKIT_TK_CACHE_TRIM" => "auto", "MPSKIT_TK_DEVICE_CACHE_TRIM_BYTES" => string(db - 1)) do
             MPSKit._maybe_auto_reclaim!(t_gpu)
             @test TensorKit.cache_bytes(; device_only = true) == 0
         end
 
         # Explicit clear_host_caches = true clears even when opted out
         @test Array(braid(t_gpu, p, (1, 2, 3, 4)).data) == ref_data
-        withenv("MPSKIT_TK_CACHE_TRIM" => "off", "MPSKIT_TK_DEVICE_CACHE_TRIM_BYTES" => string(db + 1024)) do
+        withenv_config("MPSKIT_TK_CACHE_TRIM" => "off", "MPSKIT_TK_DEVICE_CACHE_TRIM_BYTES" => string(db + 1024)) do
             reclaim_device_memory!(; gc = false, clear_host_caches = true)
             @test TensorKit.cache_bytes(; device_only = true) == 0
         end
@@ -81,7 +81,7 @@ using Random
         @test Array(braid(t_gpu, p, (1, 2, 3, 4)).data) == ref_data
         st = CUDA.CuStream(; flags = CUDA.STREAM_NON_BLOCKING)
         a = CUDA.zeros(Float32, 64)
-        withenv("MPSKIT_TK_CACHE_TRIM" => "auto", "MPSKIT_TK_DEVICE_CACHE_TRIM_BYTES" => "0") do
+        withenv_config("MPSKIT_TK_CACHE_TRIM" => "auto", "MPSKIT_TK_DEVICE_CACHE_TRIM_BYTES" => "0") do
             CUDA.stream!(st) do
                 ext._cuda_capture(st, CUDA.STREAM_CAPTURE_MODE_RELAXED) do
                     @test ext._is_cuda_stream_capturing()

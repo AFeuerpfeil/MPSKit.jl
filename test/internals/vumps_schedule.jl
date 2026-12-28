@@ -15,7 +15,7 @@ using Random
 @testset "Defaults.vumps_tol_schedule & env var validation" begin
     old = MPSKit.Defaults.vumps_tol_schedule[]
     try
-        withenv("MPSKIT_VUMPS_TOL_SCHEDULE" => nothing) do
+        withenv_config("MPSKIT_VUMPS_TOL_SCHEDULE" => nothing) do
             @test MPSKit.Defaults.vumps_tol_schedule[] === :auto
             @test MPSKit.Defaults.vumps_tol_schedule_mode() === :auto
             @test MPSKit.Defaults.set_vumps_tol_schedule!(:legacy) === :legacy
@@ -24,13 +24,13 @@ using Random
             @test MPSKit.Defaults.vumps_tol_schedule_mode() === :auto
             @test_throws ArgumentError MPSKit.Defaults.set_vumps_tol_schedule!(:bogus)
         end
-        withenv("MPSKIT_VUMPS_TOL_SCHEDULE" => "legacy") do
+        withenv_config("MPSKIT_VUMPS_TOL_SCHEDULE" => "legacy") do
             @test MPSKit.Defaults.vumps_tol_schedule_mode() === :legacy
         end
-        withenv("MPSKIT_VUMPS_TOL_SCHEDULE" => " Auto ") do
+        withenv_config("MPSKIT_VUMPS_TOL_SCHEDULE" => " Auto ") do
             @test MPSKit.Defaults.vumps_tol_schedule_mode() === :auto
         end
-        withenv("MPSKIT_VUMPS_TOL_SCHEDULE" => "invalid") do
+        withenv_config("MPSKIT_VUMPS_TOL_SCHEDULE" => "invalid") do
             @test_throws ArgumentError MPSKit.Defaults.vumps_tol_schedule_mode()
         end
     finally
@@ -191,7 +191,7 @@ end
         function run_pair(ψ_init; tol = 1.0e-10, miniter = 1, pass_envs = true, static_gauge = false)
             res = Dict{String, Any}()
             for mode in ("legacy", "auto")
-                withenv("MPSKIT_VUMPS_TOL_SCHEDULE" => mode) do
+                withenv_config("MPSKIT_VUMPS_TOL_SCHEDULE" => mode) do
                     alg_g = static_gauge ? MPSKit.Defaults.alg_gauge(; dynamic_tols = false) :
                         MPSKit.Defaults.alg_gauge()
                     alg = VUMPS(; tol, maxiter = 20, miniter, verbosity = 0, alg_gauge = alg_g)

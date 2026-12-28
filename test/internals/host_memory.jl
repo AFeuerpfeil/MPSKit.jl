@@ -119,25 +119,25 @@ const MiB = Int64(1024)^2
 end
 
 @testset "MPSKIT_HOST_ENV_DROP_PAGES parsing & resident fraction" begin
-    withenv("MPSKIT_HOST_ENV_DROP_PAGES" => nothing) do
+    withenv_config("MPSKIT_HOST_ENV_DROP_PAGES" => nothing) do
         @test MPSKit._host_env_drop_pages_mode() === :auto
     end
     for (raw, m) in (("auto", :auto), ("AUTO", :auto), ("sync", :sync), ("ASYNC", :async), ("off", :off), ("0", :off))
-        withenv("MPSKIT_HOST_ENV_DROP_PAGES" => raw) do
+        withenv_config("MPSKIT_HOST_ENV_DROP_PAGES" => raw) do
             @test MPSKit._host_env_drop_pages_mode() === m
         end
     end
-    withenv("MPSKIT_HOST_ENV_DROP_PAGES" => "bogus") do
+    withenv_config("MPSKIT_HOST_ENV_DROP_PAGES" => "bogus") do
         @test_throws ArgumentError MPSKit._host_env_drop_pages_mode()
     end
-    withenv("MPSKIT_HOST_ENV_RESIDENT_FRACTION" => nothing) do
+    withenv_config("MPSKIT_HOST_ENV_RESIDENT_FRACTION" => nothing) do
         @test MPSKit._host_env_resident_fraction() == 0.5
     end
-    withenv("MPSKIT_HOST_ENV_RESIDENT_FRACTION" => "0.35") do
+    withenv_config("MPSKIT_HOST_ENV_RESIDENT_FRACTION" => "0.35") do
         @test MPSKit._host_env_resident_fraction() == 0.35
     end
     for bad in ("-0.1", "1.5", "NaN", "bogus")
-        withenv("MPSKIT_HOST_ENV_RESIDENT_FRACTION" => bad) do
+        withenv_config("MPSKIT_HOST_ENV_RESIDENT_FRACTION" => bad) do
             @test_throws ArgumentError MPSKit._host_env_resident_fraction()
         end
     end
@@ -260,7 +260,7 @@ end
     try
         # Unconfigured: envdir_configured() is false; usable_for_auto_disk depends on fstype
         ENVDIR_PREFERENCE[] = ""
-        withenv("MPSKIT_ENV_DIR" => nothing) do
+        withenv_config("MPSKIT_ENV_DIR" => nothing) do
             @test !envdir_configured()
             @test envdir() == tempdir()
             @test MPSKit.default_tmpdir_path() == tempdir()
@@ -275,7 +275,7 @@ end
 
         # Preference-only (no env var): envdir_configured() is true, HostEnvStorage() auto-engages unless tmpfs
         ENVDIR_PREFERENCE[] = "/mock/pref/dir"
-        withenv("MPSKIT_ENV_DIR" => nothing, "MPSKIT_HOST_ENV_DISK" => nothing) do
+        withenv_config("MPSKIT_ENV_DIR" => nothing, "MPSKIT_HOST_ENV_DISK" => nothing) do
             @test envdir_configured()
             @test envdir() == "/mock/pref/dir"
             @test MPSKit.default_tmpdir_path() == "/mock/pref/dir"
@@ -291,7 +291,7 @@ end
         end
 
         # Env var overrides preference
-        withenv("MPSKIT_ENV_DIR" => "/mock/env/dir", "MPSKIT_HOST_ENV_DISK" => nothing) do
+        withenv_config("MPSKIT_ENV_DIR" => "/mock/env/dir", "MPSKIT_HOST_ENV_DISK" => nothing) do
             @test envdir_configured()
             @test envdir() == "/mock/env/dir"
             _ENVDIR_FSTYPE_OVERRIDE[] = :local
@@ -349,7 +349,7 @@ if Sys.islinux() && MPSKit.REFCOUNTED_MMAP
                 MPSKit._HOST_ENV_CGROUP_LIMIT_OVERRIDE[] = -1
                 MPSKit._HOST_ENV_CGROUP_USAGE_OVERRIDE[] = -1
 
-                withenv("MPSKIT_HOST_ENV_DROP_PAGES" => "auto") do
+                withenv_config("MPSKIT_HOST_ENV_DROP_PAGES" => "auto") do
                     # Touch slots 1, 2 -> resident == 2 slots, zero evictions
                     MPSKit._host_env_after_read!(slots, 1, slots[1])
                     MPSKit._host_env_after_read!(slots, 2, slots[2])
@@ -396,7 +396,7 @@ if Sys.islinux() && MPSKit.REFCOUNTED_MMAP
                     # Budget subtracts pinned staging bytes
                     MPSKit._HOST_ENV_BUDGET_OVERRIDE[] = -1
                     MPSKit._HOST_ENV_MEMORY_LIMIT_OVERRIDE[] = 100 * MiB
-                    withenv("MPSKIT_HOST_ENV_RESIDENT_FRACTION" => "0.5") do
+                    withenv_config("MPSKIT_HOST_ENV_RESIDENT_FRACTION" => "0.5") do
                         @test MPSKit._host_env_resident_budget_bytes(0) == 50 * MiB
                         @test MPSKit._host_env_resident_budget_bytes(10 * MiB) == 40 * MiB
                     end
@@ -551,7 +551,7 @@ if Sys.islinux() && MPSKit.REFCOUNTED_MMAP
                 MPSKit._HOST_ENV_CGROUP_LIMIT_OVERRIDE[] = 10 * slot_b
                 MPSKit._HOST_ENV_CGROUP_USAGE_OVERRIDE[] = round(Int64, 9.2 * slot_b)
 
-                withenv("MPSKIT_HOST_ENV_DROP_PAGES" => "auto") do
+                withenv_config("MPSKIT_HOST_ENV_DROP_PAGES" => "auto") do
                     # Touch all 3 slots -> over budget, yet on :network (<95% cgroup) ZERO DONTNEED & ZERO warnings
                     @test_logs min_level = Base.CoreLogging.Warn begin
                         for i in 1:3
@@ -594,7 +594,7 @@ if Sys.islinux() && MPSKit.REFCOUNTED_MMAP
                 # MEMLOG reports drop mode, released bytes, and msync/madvise time per phase
                 tmp_log = tempname() * ".jsonl"
                 try
-                    withenv("MPSKIT_MEMLOG" => tmp_log, "MPSKIT_HOST_ENV_DROP_PAGES" => "auto") do
+                    withenv_config("MPSKIT_MEMLOG" => tmp_log, "MPSKIT_HOST_ENV_DROP_PAGES" => "auto") do
                         MPSKit._with_memlog(:e13_drop_phase; is_dev = false) do
                             return nothing
                         end
@@ -665,7 +665,7 @@ if Sys.islinux() && MPSKit.REFCOUNTED_MMAP
                 # Budget fits 4.5 slots: holds all 4 GLs slots, NOT GLs + GRs (8 slots)
                 MPSKit._HOST_ENV_BUDGET_OVERRIDE[] = 4 * slot_b + slot_b ÷ 2
 
-                withenv("MPSKIT_HOST_ENV_DROP_PAGES" => "auto") do
+                withenv_config("MPSKIT_HOST_ENV_DROP_PAGES" => "auto") do
                     # Seed GRs first (outside solve scope)
                     for i in 1:4
                         MPSKit._host_env_after_write!(GRs, i, GRs[i])
@@ -707,7 +707,7 @@ if Sys.islinux() && MPSKit.REFCOUNTED_MMAP
                 H = repeat(transverse_field_ising(; g = 1.5), L)
                 Random.seed!(1616)
                 ψ = InfiniteMPS(fill(ℂ^2, L), fill(ℂ^8, L))
-                withenv("MPSKIT_HOST_ENV_DROP_PAGES" => "auto", "MPSKIT_ENV_DIR" => dir) do
+                withenv_config("MPSKIT_HOST_ENV_DROP_PAGES" => "auto", "MPSKIT_ENV_DIR" => dir) do
                     st_env = MPSKit.HostEnvStorage(; disk = true, dir, sizehint = 4 * MiB)
                     envs = environments(ψ, H, ψ; storage = st_env)
                     # Warmup recalculate! so compilation and page allocation settle
@@ -756,7 +756,7 @@ end
 
             # MPSKIT_ENV_STORAGE=memory forces disk=false for HostEnvStorage under unset/auto
             for auto_val in (nothing, "", "auto", "AUTO")
-                withenv(
+                withenv_config(
                     "MPSKIT_ENV_DIR" => dir,
                     "MPSKIT_ENV_STORAGE" => "memory",
                     "MPSKIT_HOST_ENV_DISK" => auto_val,
@@ -768,7 +768,7 @@ end
 
             # Preference-based env_storage=:memory also forces disk=false
             MPSKit.Defaults.ENV_STORAGE_PREFERENCE[] = "memory"
-            withenv(
+            withenv_config(
                 "MPSKIT_ENV_DIR" => dir,
                 "MPSKIT_ENV_STORAGE" => nothing,
                 "MPSKIT_HOST_ENV_DISK" => nothing,
@@ -779,7 +779,7 @@ end
             MPSKit.Defaults.ENV_STORAGE_PREFERENCE[] = "disk"
 
             # Explicit MPSKIT_HOST_ENV_DISK=0 with MPSKIT_ENV_STORAGE=memory -> false, NO warning
-            withenv(
+            withenv_config(
                 "MPSKIT_ENV_DIR" => dir,
                 "MPSKIT_ENV_STORAGE" => "memory",
                 "MPSKIT_HOST_ENV_DISK" => "0",
@@ -790,7 +790,7 @@ end
             end
 
             # Explicit MPSKIT_HOST_ENV_DISK=1 with MPSKIT_ENV_STORAGE=memory -> warns (maxlog=1) & honors disk=true
-            withenv(
+            withenv_config(
                 "MPSKIT_ENV_DIR" => dir,
                 "MPSKIT_ENV_STORAGE" => "memory",
                 "MPSKIT_HOST_ENV_DISK" => "1",
@@ -813,13 +813,13 @@ end
             # Per-environment storage logging: silent at default verbosity + MEMLOG off, logged at verbosity >= 2 or MEMLOG
             H = transverse_field_ising(; g = 1.5, L = 4)
             ψ = FiniteMPS(4, ℂ^2, ℂ^4)
-            withenv("MPSKIT_MEMLOG" => nothing, "MPSKIT_VERBOSITY" => nothing) do
+            withenv_config("MPSKIT_MEMLOG" => nothing, "MPSKIT_VERBOSITY" => nothing) do
                 logs, _ = Test.collect_test_logs(; min_level = Base.CoreLogging.Info) do
                     environments(ψ, H, ψ; storage = MPSKit.HostEnvStorage(; disk = false))
                 end
                 @test isempty(filter(r -> r.message == "Environment storage", logs))
             end
-            withenv("MPSKIT_MEMLOG" => nothing, "MPSKIT_VERBOSITY" => "2") do
+            withenv_config("MPSKIT_MEMLOG" => nothing, "MPSKIT_VERBOSITY" => "2") do
                 logs, _ = Test.collect_test_logs(; min_level = Base.CoreLogging.Info) do
                     environments(ψ, H, ψ; storage = MPSKit.HostEnvStorage(; disk = false))
                 end
@@ -831,7 +831,7 @@ end
             end
             tmp_log = tempname() * ".jsonl"
             try
-                withenv("MPSKIT_MEMLOG" => tmp_log, "MPSKIT_VERBOSITY" => nothing) do
+                withenv_config("MPSKIT_MEMLOG" => tmp_log, "MPSKIT_VERBOSITY" => nothing) do
                     logs, _ = Test.collect_test_logs(; min_level = Base.CoreLogging.Info) do
                         environments(ψ, H, ψ; storage = MemoryStorage())
                     end

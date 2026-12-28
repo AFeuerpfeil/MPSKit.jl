@@ -17,6 +17,17 @@ using MPSKit
 using MPSKit: Defaults, MemoryStorage, release_environments!, recalculate!,
     transfer_left!, transfer_right!, TransferMatrix
 
+function _withenv_config(f, pairs...)
+    try
+        return withenv(pairs...) do
+            MPSKit.reload_config!()
+            return f()
+        end
+    finally
+        MPSKit.reload_config!()
+    end
+end
+
 const _BW_ATTR_HIGH = let
     attr = nothing
     for mod in (CUDA, isdefined(CUDA, :CUDACore) ? CUDA.CUDACore : CUDA)
@@ -497,7 +508,7 @@ end
             # Verify Krylov tier switches to HostStagedBasisSpec under a tiny VRAM fraction
             old_hf = Defaults.KRYLOV_BASIS_HOST_FRACTION_PREFERENCE[]
             try
-                withenv("MPSKIT_KRYLOV_BASIS_HOST_FRACTION" => "1e-12") do
+                _withenv_config("MPSKIT_KRYLOV_BASIS_HOST_FRACTION" => "1e-12") do
                     alg_sel = MPSKit.resolve_environment_solver(
                         Defaults.alg_environments(Ts; krylovdim = 8), ψ, H_gpu, ψ;
                         storage = MemoryStorage(),
@@ -635,7 +646,7 @@ end
         budget_2retries = Int64(round(0.75 * v_bytes))
         yL_retry = similar(x); yR_retry = similar(x)
         c0 = ext_cuda._BW_OOM_RETRY_COUNT[]
-        withenv("MPSKIT_TRANSFER_BLOCKWISE_VRAM_BUDGET_BYTES" => string(budget_2retries)) do
+        _withenv_config("MPSKIT_TRANSFER_BLOCKWISE_VRAM_BUDGET_BYTES" => string(budget_2retries)) do
             _with_bw(:always; chunks = 2) do
                 MPSKit._reset_decision_log!()
                 MPSKit._with_verbosity_hint(2) do
@@ -650,7 +661,7 @@ end
 
         # (2) Budget impossibly tiny -> exhausts 2 retries and rethrows OutOfGPUMemoryError
         c1 = ext_cuda._BW_OOM_RETRY_COUNT[]
-        withenv("MPSKIT_TRANSFER_BLOCKWISE_VRAM_BUDGET_BYTES" => "1024") do
+        _withenv_config("MPSKIT_TRANSFER_BLOCKWISE_VRAM_BUDGET_BYTES" => "1024") do
             _with_bw(:always; chunks = 2) do
                 @test_throws CUDA.OutOfGPUMemoryError transfer_left!(
                     yL_retry, x, OL, A, Ab, One(), Zero(); backend = bk, allocator = alloc
@@ -676,7 +687,7 @@ end
         # (4) :auto mode with MPSKIT_TRANSFER_BLOCKWISE_VRAM_BUDGET_BYTES selects chunks without OOM
         yL_auto = similar(x)
         c3 = ext_cuda._BW_OOM_RETRY_COUNT[]
-        withenv("MPSKIT_TRANSFER_BLOCKWISE_VRAM_BUDGET_BYTES" => string(Int64(round(0.35 * v_bytes)))) do
+        _withenv_config("MPSKIT_TRANSFER_BLOCKWISE_VRAM_BUDGET_BYTES" => string(Int64(round(0.35 * v_bytes)))) do
             _with_bw(:auto; min_bytes = 0) do
                 transfer_left!(yL_auto, x, OL, A, Ab, One(), Zero(); backend = bk, allocator = alloc)
             end

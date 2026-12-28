@@ -16,7 +16,7 @@ using Random
 @testset "Defaults.prepare & env var validation" begin
     old = MPSKit.Defaults.prepare[]
     try
-        withenv("MPSKIT_PREPARE" => nothing, "MPSKIT_PREPARE_RAM_FRACTION" => nothing) do
+        withenv_config("MPSKIT_PREPARE" => nothing, "MPSKIT_PREPARE_RAM_FRACTION" => nothing) do
             @test MPSKit.Defaults.prepare[] === :auto
             @test MPSKit.Defaults.prepare_mode() === :auto
             @test MPSKit.Defaults.set_prepare!(:never) === :never
@@ -28,28 +28,28 @@ using Random
             @test MPSKit._prepare_ram_fraction() === 0.25
         end
 
-        withenv("MPSKIT_PREPARE" => "never") do
+        withenv_config("MPSKIT_PREPARE" => "never") do
             @test MPSKit.Defaults.prepare_mode() === :never
         end
-        withenv("MPSKIT_PREPARE" => "always") do
+        withenv_config("MPSKIT_PREPARE" => "always") do
             @test MPSKit.Defaults.prepare_mode() === :always
         end
-        withenv("MPSKIT_PREPARE" => " Auto ") do
+        withenv_config("MPSKIT_PREPARE" => " Auto ") do
             @test MPSKit.Defaults.prepare_mode() === :auto
         end
-        withenv("MPSKIT_PREPARE" => "invalid") do
+        withenv_config("MPSKIT_PREPARE" => "invalid") do
             @test_throws ArgumentError MPSKit.Defaults.prepare_mode()
         end
-        withenv("MPSKIT_PREPARE_RAM_FRACTION" => "0") do
+        withenv_config("MPSKIT_PREPARE_RAM_FRACTION" => "0") do
             @test MPSKit._prepare_ram_fraction() == 0.0
         end
-        withenv("MPSKIT_PREPARE_RAM_FRACTION" => "-0.5") do
+        withenv_config("MPSKIT_PREPARE_RAM_FRACTION" => "-0.5") do
             @test_throws ArgumentError MPSKit._prepare_ram_fraction()
         end
-        withenv("MPSKIT_PREPARE_RAM_FRACTION" => "abc") do
+        withenv_config("MPSKIT_PREPARE_RAM_FRACTION" => "abc") do
             @test_throws ArgumentError MPSKit._prepare_ram_fraction()
         end
-        withenv("MPSKIT_PREPARE_VRAM_FRACTION" => "NaN") do
+        withenv_config("MPSKIT_PREPARE_VRAM_FRACTION" => "NaN") do
             @test_throws ArgumentError MPSKit._prepare_vram_fraction()
         end
 
@@ -92,7 +92,7 @@ end
     H_lr = long_range_ising_infinite(Float64; g = 1.5, L = 3)
     ψ_lr = InfiniteMPS(Float64, fill(ℂ^2, 3), fill(ℂ^6, 3))
     envs_lr = environments(ψ_lr, H_lr, ψ_lr; storage = MPSKit.MemoryStorage())
-    withenv("MPSKIT_PREPARE_RAM_FRACTION" => "0") do
+    withenv_config("MPSKIT_PREPARE_RAM_FRACTION" => "0") do
         H_skip = MPSKit.AC_hamiltonian(2, ψ_lr, H_lr, ψ_lr, envs_lr; prepare = :auto)
         H_force = MPSKit.AC_hamiltonian(2, ψ_lr, H_lr, ψ_lr, envs_lr; prepare = :always)
         @test !ismissing(H_force.A)
@@ -148,7 +148,7 @@ end
 @testset "Defaults.krylov_scratch & MPSKIT_KRYLOV_SCRATCH=off parity" begin
     old = MPSKit.Defaults.krylov_scratch[]
     try
-        withenv("MPSKIT_KRYLOV_SCRATCH" => nothing) do
+        withenv_config("MPSKIT_KRYLOV_SCRATCH" => nothing) do
             @test MPSKit.Defaults.krylov_scratch[] === :auto
             @test MPSKit.Defaults.krylov_scratch_mode() === :auto
             @test MPSKit.Defaults.set_krylov_scratch!(:off) === :off
@@ -157,10 +157,10 @@ end
             @test MPSKit.Defaults.krylov_scratch_mode() === :auto
             @test_throws ArgumentError MPSKit.Defaults.set_krylov_scratch!(:bogus)
         end
-        withenv("MPSKIT_KRYLOV_SCRATCH" => "off") do
+        withenv_config("MPSKIT_KRYLOV_SCRATCH" => "off") do
             @test MPSKit.Defaults.krylov_scratch_mode() === :off
         end
-        withenv("MPSKIT_KRYLOV_SCRATCH" => "invalid") do
+        withenv_config("MPSKIT_KRYLOV_SCRATCH" => "invalid") do
             @test_throws ArgumentError MPSKit.Defaults.krylov_scratch_mode()
         end
 
@@ -172,11 +172,11 @@ end
         Hac = MPSKit.AC_hamiltonian(3, ψ0, H, ψ0, envs; allocator = alloc)
         alg_l = Lanczos(; tol = 1e-10, maxiter = 10, krylovdim = 12, eager = true)
 
-        val_auto, vec_auto, _ = withenv("MPSKIT_KRYLOV_SCRATCH" => "auto") do
+        val_auto, vec_auto, _ = withenv_config("MPSKIT_KRYLOV_SCRATCH" => "auto") do
             @test MPSKit._default_scratch(Hac) === alloc
             MPSKit.fixedpoint(Hac, ψ0.AC[3], :SR, alg_l, alloc)
         end
-        val_off, vec_off, _ = withenv("MPSKIT_KRYLOV_SCRATCH" => "off") do
+        val_off, vec_off, _ = withenv_config("MPSKIT_KRYLOV_SCRATCH" => "off") do
             @test MPSKit._default_scratch(Hac) isa MPSKit.DefaultAllocator
             MPSKit.fixedpoint(Hac, ψ0.AC[3], :SR, alg_l, alloc)
         end

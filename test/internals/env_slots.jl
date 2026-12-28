@@ -38,19 +38,19 @@ using Random
     @test res !== old2
 
     # MPSKIT_ENV_EAGER_FREE opt-out parsing (irrelevant on CPU, controls device MemoryStorage)
-    withenv("MPSKIT_ENV_EAGER_FREE" => nothing) do
+    withenv_config("MPSKIT_ENV_EAGER_FREE" => nothing) do
         @test MPSKit._env_eager_free() === true
     end
-    withenv("MPSKIT_ENV_EAGER_FREE" => "false") do
+    withenv_config("MPSKIT_ENV_EAGER_FREE" => "false") do
         @test MPSKit._env_eager_free() === false
     end
-    withenv("MPSKIT_ENV_EAGER_FREE" => "0") do
+    withenv_config("MPSKIT_ENV_EAGER_FREE" => "0") do
         @test MPSKit._env_eager_free() === false
     end
-    withenv("MPSKIT_ENV_EAGER_FREE" => "true") do
+    withenv_config("MPSKIT_ENV_EAGER_FREE" => "true") do
         @test MPSKit._env_eager_free() === true
     end
-    withenv("MPSKIT_ENV_EAGER_FREE" => "bogus") do
+    withenv_config("MPSKIT_ENV_EAGER_FREE" => "bogus") do
         @test_throws ArgumentError MPSKit._env_eager_free()
     end
 end

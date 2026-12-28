@@ -105,10 +105,10 @@ end
         @test Defaults.tk_cache_trim_mode() === :auto
         @test_throws ArgumentError Defaults.set_tk_cache_trim!(:invalid)
 
-        withenv("MPSKIT_TK_CACHE_TRIM" => "off") do
+        withenv_config("MPSKIT_TK_CACHE_TRIM" => "off") do
             @test Defaults.tk_cache_trim_mode() === :off
         end
-        withenv("MPSKIT_TK_CACHE_TRIM" => "bogus") do
+        withenv_config("MPSKIT_TK_CACHE_TRIM" => "bogus") do
             @test_throws ArgumentError Defaults.tk_cache_trim_mode()
         end
 
@@ -117,13 +117,13 @@ end
         @test_throws ArgumentError Defaults.set_tk_cache_trim_bytes!(-1)
         Defaults.set_tk_cache_trim_bytes!(256 * 1024 * 1024)
 
-        withenv("MPSKIT_TK_CACHE_TRIM_BYTES" => "0") do
+        withenv_config("MPSKIT_TK_CACHE_TRIM_BYTES" => "0") do
             @test Defaults.tk_cache_trim_threshold_bytes() == 0
         end
-        withenv("MPSKIT_TK_CACHE_TRIM_BYTES" => "-5") do
+        withenv_config("MPSKIT_TK_CACHE_TRIM_BYTES" => "-5") do
             @test_throws ArgumentError Defaults.tk_cache_trim_threshold_bytes()
         end
-        withenv("MPSKIT_TK_CACHE_TRIM_BYTES" => "notanint") do
+        withenv_config("MPSKIT_TK_CACHE_TRIM_BYTES" => "notanint") do
             @test_throws ArgumentError Defaults.tk_cache_trim_threshold_bytes()
         end
 
@@ -144,19 +144,19 @@ end
         @test !isempty(ss_cache)
 
         # At or below threshold: reclaim keeps _WEIGHTS_CACHE
-        withenv("MPSKIT_TK_CACHE_TRIM" => "auto", "MPSKIT_TK_CACHE_TRIM_BYTES" => string(wb)) do
+        withenv_config("MPSKIT_TK_CACHE_TRIM" => "auto", "MPSKIT_TK_CACHE_TRIM_BYTES" => string(wb)) do
             reclaim_device_memory!(; gc = false)
             @test TensorKit.cache_bytes(; weights_only = true) == wb
         end
 
         # Above threshold with opt-out: reclaim keeps _WEIGHTS_CACHE
-        withenv("MPSKIT_TK_CACHE_TRIM" => "off", "MPSKIT_TK_CACHE_TRIM_BYTES" => string(wb - 1)) do
+        withenv_config("MPSKIT_TK_CACHE_TRIM" => "off", "MPSKIT_TK_CACHE_TRIM_BYTES" => string(wb - 1)) do
             reclaim_device_memory!(; gc = false)
             @test TensorKit.cache_bytes(; weights_only = true) == wb
         end
 
         # Above threshold with :auto: reclaim clears _WEIGHTS_CACHE, preserves MemoizationKit caches
-        withenv("MPSKIT_TK_CACHE_TRIM" => "auto", "MPSKIT_TK_CACHE_TRIM_BYTES" => string(wb - 1)) do
+        withenv_config("MPSKIT_TK_CACHE_TRIM" => "auto", "MPSKIT_TK_CACHE_TRIM_BYTES" => string(wb - 1)) do
             reclaim_device_memory!(; gc = false)
             @test TensorKit.cache_bytes(; weights_only = true) == 0
             @test !isempty(ss_cache)
@@ -170,27 +170,27 @@ end
         # CPU _release_allocator! respects threshold, opt-out, and active-buffer guard
         buf = BufferAllocator()
         buf.offset = 64
-        withenv("MPSKIT_TK_CACHE_TRIM" => "auto", "MPSKIT_TK_CACHE_TRIM_BYTES" => "0") do
+        withenv_config("MPSKIT_TK_CACHE_TRIM" => "auto", "MPSKIT_TK_CACHE_TRIM_BYTES" => "0") do
             MPSKit._release_allocator!(buf)
             @test TensorKit.cache_bytes(; weights_only = true) == wb
         end
         buf.offset = 0
-        withenv("MPSKIT_TK_CACHE_TRIM" => "auto", "MPSKIT_TK_CACHE_TRIM_BYTES" => string(wb)) do
+        withenv_config("MPSKIT_TK_CACHE_TRIM" => "auto", "MPSKIT_TK_CACHE_TRIM_BYTES" => string(wb)) do
             MPSKit._release_allocator!(buf)
             @test TensorKit.cache_bytes(; weights_only = true) == wb
         end
-        withenv("MPSKIT_TK_CACHE_TRIM" => "off", "MPSKIT_TK_CACHE_TRIM_BYTES" => "0") do
+        withenv_config("MPSKIT_TK_CACHE_TRIM" => "off", "MPSKIT_TK_CACHE_TRIM_BYTES" => "0") do
             MPSKit._release_allocator!(buf)
             @test TensorKit.cache_bytes(; weights_only = true) == wb
         end
-        withenv("MPSKIT_TK_CACHE_TRIM" => "auto", "MPSKIT_TK_CACHE_TRIM_BYTES" => string(wb - 1)) do
+        withenv_config("MPSKIT_TK_CACHE_TRIM" => "auto", "MPSKIT_TK_CACHE_TRIM_BYTES" => string(wb - 1)) do
             MPSKit._release_allocator!(buf)
             @test TensorKit.cache_bytes(; weights_only = true) == 0
         end
 
         # Explicit clear_host_caches = true clears even when opted out
         @test all(a === b for (a, b) in zip(KrylovKit.innerweights(x), w_ref))
-        withenv("MPSKIT_TK_CACHE_TRIM" => "off", "MPSKIT_TK_CACHE_TRIM_BYTES" => string(wb + 1024)) do
+        withenv_config("MPSKIT_TK_CACHE_TRIM" => "off", "MPSKIT_TK_CACHE_TRIM_BYTES" => string(wb + 1024)) do
             reclaim_device_memory!(; gc = false, clear_host_caches = true)
             @test TensorKit.cache_bytes(; weights_only = true) == 0
         end
@@ -201,7 +201,7 @@ end
         x0 = x0 + x0'
         alg = Lanczos(; tol = 1.0e-12, krylovdim = 12, maxiter = 30)
         vals1, vecs1, _ = eigsolve(op, copy(x0), 1, :LR, alg)
-        withenv("MPSKIT_TK_CACHE_TRIM" => "auto", "MPSKIT_TK_CACHE_TRIM_BYTES" => "0") do
+        withenv_config("MPSKIT_TK_CACHE_TRIM" => "auto", "MPSKIT_TK_CACHE_TRIM_BYTES" => "0") do
             reclaim_device_memory!(; gc = false)
         end
         vals2, vecs2, _ = eigsolve(op, copy(x0), 1, :LR, alg)
@@ -222,13 +222,13 @@ end
         @test_throws ArgumentError Defaults.set_tk_device_cache_trim_bytes!(-1)
         Defaults.set_tk_device_cache_trim_bytes!(256 * 1024 * 1024)
 
-        withenv("MPSKIT_TK_DEVICE_CACHE_TRIM_BYTES" => "0") do
+        withenv_config("MPSKIT_TK_DEVICE_CACHE_TRIM_BYTES" => "0") do
             @test Defaults.tk_device_cache_trim_threshold_bytes() == 0
         end
-        withenv("MPSKIT_TK_DEVICE_CACHE_TRIM_BYTES" => "-5") do
+        withenv_config("MPSKIT_TK_DEVICE_CACHE_TRIM_BYTES" => "-5") do
             @test_throws ArgumentError Defaults.tk_device_cache_trim_threshold_bytes()
         end
-        withenv("MPSKIT_TK_DEVICE_CACHE_TRIM_BYTES" => "notanint") do
+        withenv_config("MPSKIT_TK_DEVICE_CACHE_TRIM_BYTES" => "notanint") do
             @test_throws ArgumentError Defaults.tk_device_cache_trim_threshold_bytes()
         end
         @test TensorKit.cache_bytes(; device_only = true) == 0

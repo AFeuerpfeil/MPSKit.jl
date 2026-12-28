@@ -1020,16 +1020,16 @@ struct _M12BoomBackend <: MPSKit.AbstractBackend end
         @test MPSKit._default_envs_policy(fake, envs_lc) === :build
 
         # MPSKIT_AUTO_RECLAIM parsing
-        withenv("MPSKIT_AUTO_RECLAIM" => nothing) do
+        withenv_config("MPSKIT_AUTO_RECLAIM" => nothing) do
             @test MPSKit._auto_reclaim_mode() === :auto
         end
-        withenv("MPSKIT_AUTO_RECLAIM" => "auto") do
+        withenv_config("MPSKIT_AUTO_RECLAIM" => "auto") do
             @test MPSKit._auto_reclaim_mode() === :auto
         end
-        withenv("MPSKIT_AUTO_RECLAIM" => "off") do
+        withenv_config("MPSKIT_AUTO_RECLAIM" => "off") do
             @test MPSKit._auto_reclaim_mode() === :off
         end
-        withenv("MPSKIT_AUTO_RECLAIM" => "bogus") do
+        withenv_config("MPSKIT_AUTO_RECLAIM" => "bogus") do
             @test_throws ArgumentError MPSKit._auto_reclaim_mode()
         end
     end

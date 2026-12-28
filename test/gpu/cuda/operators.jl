@@ -368,7 +368,7 @@ end
     @test dim(space(S_lg_gpu, 1)) == dim(space(S_lg_cpu, 1)) == r_lg
 
     # Check MPSKIT_EXACT_SVD_TOL=0 disables automatic exact routing
-    withenv("MPSKIT_EXACT_SVD_TOL" => "0") do
+    withenv_config("MPSKIT_EXACT_SVD_TOL" => "0") do
         @test !MPSKit._trunc_needs_exact_svd(tr_tight, T_gpu_lg)
         @test MPSKit._resolve_svd_alg(DefaultAlgorithm(), T_gpu_lg, tr_tight) isa MPSKit.TieredGPUSVD
     end

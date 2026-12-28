@@ -115,13 +115,13 @@ using Random
                 ("orthonormal", :orthonormal), (" Orthonormal ", :orthonormal),
                 ("   ", :orthonormal),
             )
-            withenv("MPSKIT_DEVICE_KRYLOV_BASIS" => raw) do
+            withenv_config("MPSKIT_DEVICE_KRYLOV_BASIS" => raw) do
                 @test MPSKit.Defaults.device_krylov_basis_kind() === expected
             end
         end
 
         # Check MPSKIT_KRYLOV_BASIS_STORAGE=auto (new default) & _should_host_stage_basis decision fn
-        withenv("MPSKIT_KRYLOV_BASIS_STORAGE" => nothing, "MPSKIT_KRYLOV_BASIS_HOST_FRACTION" => nothing) do
+        withenv_config("MPSKIT_KRYLOV_BASIS_STORAGE" => nothing, "MPSKIT_KRYLOV_BASIS_HOST_FRACTION" => nothing) do
             prev_mode = MPSKit.Defaults.KRYLOV_BASIS_STORAGE_PREFERENCE[]
             prev_frac = MPSKit.Defaults.KRYLOV_BASIS_HOST_FRACTION_PREFERENCE[]
             MPSKit.Defaults.KRYLOV_BASIS_STORAGE_PREFERENCE[] = nothing
@@ -136,23 +136,23 @@ using Random
             end
         end
         for (raw, expected) in (("auto", :auto), (" AUTO ", :auto), ("disk", :disk), (" DISK ", :disk), ("1", :on), ("true", :on), ("0", :off), ("false", :off))
-            withenv("MPSKIT_KRYLOV_BASIS_STORAGE" => raw) do
+            withenv_config("MPSKIT_KRYLOV_BASIS_STORAGE" => raw) do
                 @test MPSKit.Defaults.krylov_basis_storage_mode() === expected
             end
         end
         for (raw, expected) in (("0", 0.0), ("0.25", 0.25), (" 0.5 ", 0.5), ("Inf", Inf))
-            withenv("MPSKIT_KRYLOV_BASIS_HOST_FRACTION" => raw) do
+            withenv_config("MPSKIT_KRYLOV_BASIS_HOST_FRACTION" => raw) do
                 @test MPSKit.Defaults.krylov_basis_host_fraction() == expected
             end
-            withenv("MPSKIT_KRYLOV_BASIS_RAM_FRACTION" => raw) do
+            withenv_config("MPSKIT_KRYLOV_BASIS_RAM_FRACTION" => raw) do
                 @test MPSKit.Defaults.krylov_basis_ram_fraction() == expected
             end
         end
         for bad in ("-0.1", "NaN", "abc")
-            withenv("MPSKIT_KRYLOV_BASIS_HOST_FRACTION" => bad) do
+            withenv_config("MPSKIT_KRYLOV_BASIS_HOST_FRACTION" => bad) do
                 @test_throws ArgumentError MPSKit.Defaults.krylov_basis_host_fraction()
             end
-            withenv("MPSKIT_KRYLOV_BASIS_RAM_FRACTION" => bad) do
+            withenv_config("MPSKIT_KRYLOV_BASIS_RAM_FRACTION" => bad) do
                 @test_throws ArgumentError MPSKit.Defaults.krylov_basis_ram_fraction()
             end
         end
@@ -216,7 +216,7 @@ using Random
         @test MPSKit._krylov_basis_reserved_bytes() == 0
 
         # MPSKIT_KRYLOV_BASIS_POOL_SLOTS validation & HostEnvStorage forwarding
-        withenv("MPSKIT_KRYLOV_BASIS_POOL_SLOTS" => nothing) do
+        withenv_config("MPSKIT_KRYLOV_BASIS_POOL_SLOTS" => nothing) do
             prev_ps_pref = MPSKit.Defaults.KRYLOV_BASIS_POOL_SLOTS_PREFERENCE[]
             MPSKit.Defaults.KRYLOV_BASIS_POOL_SLOTS_PREFERENCE[] = nothing
             try
@@ -226,18 +226,18 @@ using Random
             end
         end
         for (raw, expected) in (("2", 2), (" 4 ", 4), ("8", 8))
-            withenv("MPSKIT_KRYLOV_BASIS_POOL_SLOTS" => raw) do
+            withenv_config("MPSKIT_KRYLOV_BASIS_POOL_SLOTS" => raw) do
                 @test MPSKit.Defaults.krylov_basis_pool_slots() == expected
             end
         end
         for bad in ("0", "1", "-2", "abc", "3.5", "true")
-            withenv("MPSKIT_KRYLOV_BASIS_POOL_SLOTS" => bad) do
+            withenv_config("MPSKIT_KRYLOV_BASIS_POOL_SLOTS" => bad) do
                 @test_throws ArgumentError MPSKit.Defaults.krylov_basis_pool_slots()
             end
         end
         @test_throws ArgumentError MPSKit.Defaults.set_krylov_basis_pool_slots!(1)
         @test_throws ArgumentError MPSKit.Defaults.set_krylov_basis_pool_slots!(0)
-        withenv("MPSKIT_KRYLOV_BASIS_STORAGE" => "1", "MPSKIT_KRYLOV_BASIS_POOL_SLOTS" => "4") do
+        withenv_config("MPSKIT_KRYLOV_BASIS_STORAGE" => "1", "MPSKIT_KRYLOV_BASIS_POOL_SLOTS" => "4") do
             mktempdir() do ps_dir
                 hs_cpu = HostEnvStorage(; disk = true, dir = ps_dir, threshold = 123, fallback = false)
                 s_hs_cpu = resolve_environment_solver(
@@ -248,26 +248,26 @@ using Random
                 @test s_hs_cpu.basis.fallback == false
             end
         end
-        withenv("MPSKIT_DEVICE_KRYLOV_BASIS" => "invalid") do
+        withenv_config("MPSKIT_DEVICE_KRYLOV_BASIS" => "invalid") do
             @test_throws ArgumentError MPSKit.Defaults.device_krylov_basis_kind()
         end
         @test_throws ArgumentError MPSKit.Defaults.set_device_krylov_basis!(:bogus)
 
-        withenv("MPSKIT_STRIDED_BASIS_CHUNK_COLS" => nothing) do
+        withenv_config("MPSKIT_STRIDED_BASIS_CHUNK_COLS" => nothing) do
             prev_cc = MPSKit.Defaults.STRIDED_BASIS_CHUNK_COLS_PREFERENCE[]
             MPSKit.Defaults.STRIDED_BASIS_CHUNK_COLS_PREFERENCE[] = nothing
             try
                 @test MPSKit.Defaults.strided_basis_chunk_cols() == 1
-                withenv("MPSKIT_STRIDED_BASIS_CHUNK_COLS" => "0") do
+                withenv_config("MPSKIT_STRIDED_BASIS_CHUNK_COLS" => "0") do
                     @test MPSKit.Defaults.strided_basis_chunk_cols() == 0
                 end
-                withenv("MPSKIT_STRIDED_BASIS_CHUNK_COLS" => "3") do
+                withenv_config("MPSKIT_STRIDED_BASIS_CHUNK_COLS" => "3") do
                     @test MPSKit.Defaults.strided_basis_chunk_cols() == 3
                 end
-                withenv("MPSKIT_STRIDED_BASIS_CHUNK_COLS" => "-1") do
+                withenv_config("MPSKIT_STRIDED_BASIS_CHUNK_COLS" => "-1") do
                     @test_throws ArgumentError MPSKit.Defaults.strided_basis_chunk_cols()
                 end
-                withenv("MPSKIT_STRIDED_BASIS_CHUNK_COLS" => "abc") do
+                withenv_config("MPSKIT_STRIDED_BASIS_CHUNK_COLS" => "abc") do
                     @test_throws ArgumentError MPSKit.Defaults.strided_basis_chunk_cols()
                 end
             finally
@@ -279,7 +279,7 @@ using Random
         # #4 regression: environments(...; basis = OrthonormalBasisSpec()) and
         # recalculate!(...; basis = OrthonormalBasisSpec()) must NOT be clobbered by
         # MPSKIT_KRYLOV_BASIS_STORAGE=1 (double resolve_environment_solver bug).
-        withenv("MPSKIT_KRYLOV_BASIS_STORAGE" => "1") do
+        withenv_config("MPSKIT_KRYLOV_BASIS_STORAGE" => "1") do
             tmp_dir = mktempdir()
             try
                 ds = DiskStorage(; dir = tmp_dir, threshold = 0)
@@ -401,7 +401,7 @@ using Random
                 ds = DiskStorage(; dir, threshold = 0, fallback = true)
 
                 # Default (:auto): CPU DiskStorage stays on OrthonormalBasisSpec
-                withenv("MPSKIT_KRYLOV_BASIS_STORAGE" => nothing) do
+                withenv_config("MPSKIT_KRYLOV_BASIS_STORAGE" => nothing) do
                     prev_pref = MPSKit.Defaults.KRYLOV_BASIS_STORAGE_PREFERENCE[]
                     MPSKit.Defaults.KRYLOV_BASIS_STORAGE_PREFERENCE[] = nothing
                     try
@@ -415,7 +415,7 @@ using Random
                 end
 
                 # Toggle on via env var: DiskStorage -> MmapBasisSpec, failed DiskStorage -> default
-                withenv("MPSKIT_KRYLOV_BASIS_STORAGE" => "1") do
+                withenv_config("MPSKIT_KRYLOV_BASIS_STORAGE" => "1") do
                     @test MPSKit.Defaults.krylov_basis_storage()
                     s_disk = resolve_environment_solver(alg_def, ψ, H, ψ; storage = ds)
                     @test s_disk.basis isa MmapBasisSpec
@@ -452,7 +452,7 @@ using Random
                         ("no", false), ("OFF", false),
                         ("auto", false),
                     )
-                    withenv("MPSKIT_KRYLOV_BASIS_STORAGE" => raw) do
+                    withenv_config("MPSKIT_KRYLOV_BASIS_STORAGE" => raw) do
                         @test MPSKit.Defaults.krylov_basis_storage() === expected
                     end
                 end
@@ -467,7 +467,7 @@ using Random
                 @test MPSKit.Defaults._parse_bool_setting(true, "test") === true
                 @test MPSKit.Defaults._parse_bool_setting(false, "test") === false
                 for bad in ("maybe", "2", "invalid")
-                    withenv("MPSKIT_KRYLOV_BASIS_STORAGE" => bad) do
+                    withenv_config("MPSKIT_KRYLOV_BASIS_STORAGE" => bad) do
                         @test_throws ArgumentError MPSKit.Defaults.krylov_basis_storage()
                     end
                     @test_throws ArgumentError MPSKit.Defaults._parse_bool_setting(bad, "test")
@@ -485,7 +485,7 @@ using Random
                             "name = \"MPSKitPrefTest\"\n[deps]\nMPSKit = \"bb1c41ca-d63c-52ed-829e-0820dda26502\"\n",
                         )
                         Base.ACTIVE_PROJECT[] = joinpath(prefdir, "Project.toml")
-                        withenv("MPSKIT_KRYLOV_BASIS_STORAGE" => nothing) do
+                        withenv_config("MPSKIT_KRYLOV_BASIS_STORAGE" => nothing) do
                             for (toml_val, expected) in (
                                     ("true", true), ("\" TRUE \"", true), ("\"1\"", true),
                                     ("false", false), ("\" False \"", false), ("\"0\"", false),
@@ -723,7 +723,7 @@ using Random
                 )
 
                 let
-                    withenv("MPSKIT_KRYLOV_BASIS_STORAGE" => "1") do
+                    withenv_config("MPSKIT_KRYLOV_BASIS_STORAGE" => "1") do
                         ds = DiskStorage(; dir, threshold = 0, fallback = false)
                         envs_disk = environments(ψ, H, ψ; storage = ds)
                         @test envs_disk.storage isa DiskStorage

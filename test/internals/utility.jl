@@ -323,17 +323,17 @@ end
     @test MPSKit._clamp_mpo_tolgauge(1.0e-3, ComplexF32) == 1.0e-3
 
     # exact_svd_tol defaults & MPSKIT_EXACT_SVD_TOL env knob
-    withenv("MPSKIT_EXACT_SVD_TOL" => nothing) do
+    withenv_config("MPSKIT_EXACT_SVD_TOL" => nothing) do
         @test Defaults.exact_svd_tol(Float64) == 1.0e-6
         @test Defaults.exact_svd_tol(ComplexF64) == 1.0e-6
         @test Defaults.exact_svd_tol(Float32) == 1.0e-4
         @test Defaults.exact_svd_tol(ComplexF32) == 1.0e-4
     end
-    withenv("MPSKIT_EXACT_SVD_TOL" => "0") do
+    withenv_config("MPSKIT_EXACT_SVD_TOL" => "0") do
         @test Defaults.exact_svd_tol(Float64) == 0.0
         @test Defaults.exact_svd_tol(Float32) == 0.0
     end
-    withenv("MPSKIT_EXACT_SVD_TOL" => "1e-8") do
+    withenv_config("MPSKIT_EXACT_SVD_TOL" => "1e-8") do
         @test Defaults.exact_svd_tol(Float64) == 1.0e-8
         @test Defaults.exact_svd_tol(Float32) == 1.0e-8
     end
@@ -564,10 +564,10 @@ end
             @test Defaults.graph_capture_enabled()
             @test Defaults.set_graph_capture!(false) === false
             @test !Defaults.graph_capture_enabled()
-            withenv("MPSKIT_CUDA_GRAPH" => "1") do
+            withenv_config("MPSKIT_CUDA_GRAPH" => "1") do
                 @test Defaults.graph_capture_enabled()
             end
-            withenv("MPSKIT_CUDA_GRAPH" => "0") do
+            withenv_config("MPSKIT_CUDA_GRAPH" => "0") do
                 @test !Defaults.graph_capture_enabled()
             end
             # TimedOperator + integrate preserves time argument when graph capture toggle is enabled

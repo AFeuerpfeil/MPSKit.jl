@@ -23,7 +23,7 @@ end
     old_val = Defaults.memlog[]
     try
         Defaults.set_memlog!(false)
-        withenv("MPSKIT_MEMLOG" => nothing) do
+        withenv_config("MPSKIT_MEMLOG" => nothing) do
             @test !Defaults.memlog_enabled()
             @test isnothing(Defaults.memlog_path())
             # Warmup then verify 0-alloc fast path
@@ -35,21 +35,21 @@ end
         end
 
         for off in ("", "0", "false", "OFF", "no")
-            withenv("MPSKIT_MEMLOG" => off) do
+            withenv_config("MPSKIT_MEMLOG" => off) do
                 @test !Defaults.memlog_enabled()
                 @test isnothing(Defaults.memlog_path())
             end
         end
 
         for on in ("1", "true", "ON", "yes")
-            withenv("MPSKIT_MEMLOG" => on) do
+            withenv_config("MPSKIT_MEMLOG" => on) do
                 @test Defaults.memlog_enabled()
                 @test isnothing(Defaults.memlog_path())
             end
         end
 
         tmp = tempname() * ".jsonl"
-        withenv("MPSKIT_MEMLOG" => tmp) do
+        withenv_config("MPSKIT_MEMLOG" => tmp) do
             @test Defaults.memlog_enabled()
             @test Defaults.memlog_path() == tmp
         end
@@ -61,7 +61,7 @@ end
 @testset "E11 _with_memlog CPU logging & JSONL output" begin
     tmp = tempname() * ".jsonl"
     try
-        withenv("MPSKIT_MEMLOG" => tmp) do
+        withenv_config("MPSKIT_MEMLOG" => tmp) do
             res = @test_logs (:info, "MEMLOG") match_mode = :any begin
                 MPSKit._with_memlog(:unit_test; iter = 3, site = 2, is_dev = false) do
                     return sum(randn(64))
@@ -92,7 +92,7 @@ end
 
     tmp = tempname() * ".jsonl"
     try
-        withenv("MPSKIT_MEMLOG" => tmp) do
+        withenv_config("MPSKIT_MEMLOG" => tmp) do
             ψ1, envs1, _ = find_groundstate(ψ_inf, H_inf, VUMPS(; verbosity = 0, maxiter = 2))
             changebonds(ψ1, H_inf, OptimalExpand(; trunc = truncrank(2)), envs1)
             find_groundstate(ψ_inf, H_inf, IDMRG(; verbosity = 0, maxiter = 1))
@@ -131,7 +131,7 @@ end
     function _count_vumps_env_init(run_fn; schedule::String = "auto")
         tmp = tempname() * ".jsonl"
         try
-            withenv("MPSKIT_MEMLOG" => tmp, "MPSKIT_VUMPS_TOL_SCHEDULE" => schedule) do
+            withenv_config("MPSKIT_MEMLOG" => tmp, "MPSKIT_VUMPS_TOL_SCHEDULE" => schedule) do
                 run_fn()
             end
             return count(
@@ -162,7 +162,7 @@ end
     # not on minor phases (:unit_test).
     tmp_auto = tempname() * ".jsonl"
     try
-        withenv("MPSKIT_MEMLOG" => tmp_auto, "MPSKIT_MEMLOG_HOST_BREAKDOWN" => nothing) do
+        withenv_config("MPSKIT_MEMLOG" => tmp_auto, "MPSKIT_MEMLOG_HOST_BREAKDOWN" => nothing) do
             MPSKit._with_memlog(() -> 1, :unit_test)
             MPSKit._with_memlog(() -> 2, :recalculate)
         end
@@ -182,12 +182,12 @@ end
     tmp_off = tempname() * ".jsonl"
     tmp_all = tempname() * ".jsonl"
     try
-        withenv("MPSKIT_MEMLOG" => tmp_off, "MPSKIT_MEMLOG_HOST_BREAKDOWN" => "0") do
+        withenv_config("MPSKIT_MEMLOG" => tmp_off, "MPSKIT_MEMLOG_HOST_BREAKDOWN" => "0") do
             MPSKit._with_memlog(() -> 1, :recalculate)
         end
         @test length(_parse_mini_jsonl(tmp_off)) == 1
 
-        withenv("MPSKIT_MEMLOG" => tmp_all, "MPSKIT_MEMLOG_HOST_BREAKDOWN" => "1") do
+        withenv_config("MPSKIT_MEMLOG" => tmp_all, "MPSKIT_MEMLOG_HOST_BREAKDOWN" => "1") do
             MPSKit._with_memlog(() -> 1, :unit_test)
         end
         lines_all = _parse_mini_jsonl(tmp_all)
@@ -205,7 +205,7 @@ end
     ψ_inf = InfiniteMPS(fill(ℂ^2, 2), fill(ℂ^4, 2))
 
     # Verbosity 0 + MEMLOG off -> ZERO tier/memlog messages
-    withenv("MPSKIT_MEMLOG" => nothing) do
+    withenv_config("MPSKIT_MEMLOG" => nothing) do
         MPSKit._reset_decision_log!()
         @test_logs min_level = Base.CoreLogging.Info begin
             find_groundstate(ψ_inf, H_inf, VUMPS(; verbosity = 0, maxiter = 2))
@@ -213,7 +213,7 @@ end
     end
 
     # Verbosity 2 + MEMLOG off -> Krylov basis tier logged ONCE across multiple VUMPS iterations
-    withenv("MPSKIT_MEMLOG" => nothing) do
+    withenv_config("MPSKIT_MEMLOG" => nothing) do
         MPSKit._reset_decision_log!()
         logs, _ = Test.collect_test_logs(; min_level = Base.CoreLogging.Info) do
             find_groundstate(ψ_inf, H_inf, VUMPS(; verbosity = 2, maxiter = 3))
@@ -234,7 +234,7 @@ end
             PeriodicVector([P_lr]), (1,) => 1.5 * X_lr, (1, 2) => -(Z_lr ⊗ Z_lr), (1, 3) => 0.3 * (Z_lr ⊗ Z_lr)
         ), 2
     )
-    withenv("MPSKIT_MEMLOG" => "1", "MPSKIT_PREPARE_RAM_FRACTION" => "0.0") do
+    withenv_config("MPSKIT_MEMLOG" => "1", "MPSKIT_PREPARE_RAM_FRACTION" => "0.0") do
         MPSKit._reset_decision_log!()
         logs, _ = Test.collect_test_logs(; min_level = Base.CoreLogging.Info) do
             find_groundstate(ψ_inf, H_lr, VUMPS(; verbosity = 0, maxiter = 2))
@@ -249,12 +249,12 @@ end
 
 @testset "MPSKIT_KRYLOV_BASIS_STORAGE=0 explicit override warning" begin
     # Unset -> silent even when basis exceeds VRAM budget
-    withenv("MPSKIT_KRYLOV_BASIS_STORAGE" => nothing) do
+    withenv_config("MPSKIT_KRYLOV_BASIS_STORAGE" => nothing) do
         @test Defaults.krylov_basis_storage_mode() === :auto
         @test !MPSKit._maybe_warn_krylov_basis_off_override(10, 400_000_000, 1_000_000_000, 0.35)
     end
     for val in ("0", "off", "false")
-        withenv("MPSKIT_KRYLOV_BASIS_STORAGE" => val) do
+        withenv_config("MPSKIT_KRYLOV_BASIS_STORAGE" => val) do
             # Semantics of 0/off/false unchanged
             @test Defaults.krylov_basis_storage_mode() === :off
             # Fits in VRAM -> no warning

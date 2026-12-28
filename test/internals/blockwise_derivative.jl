@@ -17,6 +17,17 @@ using MPSKit: Defaults, MPO_C_Hamiltonian, MPO_AC_Hamiltonian, MPO_AC2_Hamiltoni
     JordanMPO_C_Hamiltonian, JordanMPO_AC_Hamiltonian, JordanMPO_AC2_Hamiltonian,
     apply_into_scratch
 
+function _withenv_config(f, pairs...)
+    try
+        return withenv(pairs...) do
+            MPSKit.reload_config!()
+            return f()
+        end
+    finally
+        MPSKit.reload_config!()
+    end
+end
+
 function _with_bw_deriv(f, mode::Symbol; chunks::Int = 8, min_bytes::Int = 0, frac::Float64 = 0.25)
     old_m = Defaults.derivative_blockwise[]
     old_k = Defaults.derivative_blockwise_chunks[]
@@ -146,7 +157,7 @@ end
 
 @testset "Blockwise derivative CPU parity, defaults & fallbacks" begin
     @testset "Defaults & env var parsing" begin
-        withenv(
+        _withenv_config(
             "MPSKIT_DERIVATIVE_BLOCKWISE" => nothing,
             "MPSKIT_DERIVATIVE_CHUNKS" => nothing,
             "MPSKIT_DERIVATIVE_MIN_BYTES" => nothing,
@@ -158,22 +169,22 @@ end
             @test Defaults.derivative_min_bytes() == 1 << 20
             @test Defaults.derivative_blockwise_vram_frac() == 0.25
         end
-        withenv("MPSKIT_DERIVATIVE_BLOCKWISE" => "on") do
+        _withenv_config("MPSKIT_DERIVATIVE_BLOCKWISE" => "on") do
             @test Defaults.derivative_blockwise_mode() === :on
         end
-        withenv("MPSKIT_DERIVATIVE_BLOCKWISE" => "always") do
+        _withenv_config("MPSKIT_DERIVATIVE_BLOCKWISE" => "always") do
             @test Defaults.derivative_blockwise_mode() === :on
         end
-        withenv("MPSKIT_DERIVATIVE_BLOCKWISE" => "off") do
+        _withenv_config("MPSKIT_DERIVATIVE_BLOCKWISE" => "off") do
             @test Defaults.derivative_blockwise_mode() === :off
         end
-        withenv("MPSKIT_DERIVATIVE_BLOCKWISE" => "bogus") do
+        _withenv_config("MPSKIT_DERIVATIVE_BLOCKWISE" => "bogus") do
             @test_throws ArgumentError Defaults.derivative_blockwise_mode()
         end
-        withenv("MPSKIT_DERIVATIVE_CHUNKS" => "4") do
+        _withenv_config("MPSKIT_DERIVATIVE_CHUNKS" => "4") do
             @test Defaults.derivative_chunk_count() == 4
         end
-        withenv("MPSKIT_DERIVATIVE_VRAM_FRACTION" => "0.4") do
+        _withenv_config("MPSKIT_DERIVATIVE_VRAM_FRACTION" => "0.4") do
             @test Defaults.derivative_blockwise_vram_frac() == 0.4
         end
     end

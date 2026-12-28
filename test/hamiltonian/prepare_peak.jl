@@ -185,19 +185,19 @@ end
 end
 
 @testset "Device VRAM prepare policy env parsing & CPU invariance" begin
-    withenv("MPSKIT_PREPARE_VRAM_FRACTION" => nothing) do
+    withenv_config("MPSKIT_PREPARE_VRAM_FRACTION" => nothing) do
         @test _prepare_vram_fraction() == 0.25
     end
-    withenv("MPSKIT_PREPARE_VRAM_FRACTION" => "0.0") do
+    withenv_config("MPSKIT_PREPARE_VRAM_FRACTION" => "0.0") do
         @test _prepare_vram_fraction() == 0.0
     end
-    withenv("MPSKIT_PREPARE_VRAM_FRACTION" => "Inf") do
+    withenv_config("MPSKIT_PREPARE_VRAM_FRACTION" => "Inf") do
         @test isinf(_prepare_vram_fraction())
     end
-    withenv("MPSKIT_PREPARE_VRAM_FRACTION" => "-0.1") do
+    withenv_config("MPSKIT_PREPARE_VRAM_FRACTION" => "-0.1") do
         @test_throws ArgumentError _prepare_vram_fraction()
     end
-    withenv("MPSKIT_PREPARE_VRAM_FRACTION" => "notanumber") do
+    withenv_config("MPSKIT_PREPARE_VRAM_FRACTION" => "notanumber") do
         @test_throws ArgumentError _prepare_vram_fraction()
     end
 end

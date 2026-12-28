@@ -198,7 +198,7 @@ using Random
 
         # K2-default & M6: device-backed env solves default to OrthonormalBasisSpec() and krylovdim = 10
         # (StridedBasisSpec is explicit opt-in via basis= or MPSKIT_DEVICE_KRYLOV_BASIS=strided).
-        withenv("MPSKIT_KRYLOV_BASIS_STORAGE" => "0", "MPSKIT_DEVICE_KRYLOV_BASIS" => nothing) do
+        withenv_config("MPSKIT_KRYLOV_BASIS_STORAGE" => "0", "MPSKIT_DEVICE_KRYLOV_BASIS" => nothing) do
             prev_dev_pref = MPSKit.Defaults.DEVICE_KRYLOV_BASIS_PREFERENCE[]
             MPSKit.Defaults.DEVICE_KRYLOV_BASIS_PREFERENCE[] = nothing
             try
@@ -222,17 +222,17 @@ using Random
                 prev_cc = MPSKit.Defaults.STRIDED_BASIS_CHUNK_COLS_PREFERENCE[]
                 MPSKit.Defaults.STRIDED_BASIS_CHUNK_COLS_PREFERENCE[] = nothing
                 try
-                    withenv("MPSKIT_DEVICE_KRYLOV_BASIS" => "strided", "MPSKIT_STRIDED_BASIS_CHUNK_COLS" => nothing) do
+                    withenv_config("MPSKIT_DEVICE_KRYLOV_BASIS" => "strided", "MPSKIT_STRIDED_BASIS_CHUNK_COLS" => nothing) do
                         s_optin = resolve_environment_solver(alg_def, ψ_gpu, H_gpu, ψ_gpu; storage = MemoryStorage())
                         @test s_optin.basis isa KrylovKit.StridedBasisSpec
                         @test s_optin.basis.chunk_cols == 1
                     end
-                    withenv("MPSKIT_DEVICE_KRYLOV_BASIS" => "strided", "MPSKIT_STRIDED_BASIS_CHUNK_COLS" => "0") do
+                    withenv_config("MPSKIT_DEVICE_KRYLOV_BASIS" => "strided", "MPSKIT_STRIDED_BASIS_CHUNK_COLS" => "0") do
                         s_contig = resolve_environment_solver(alg_def, ψ_gpu, H_gpu, ψ_gpu; storage = MemoryStorage())
                         @test s_contig.basis isa KrylovKit.StridedBasisSpec
                         @test s_contig.basis.chunk_cols == 0
                     end
-                    withenv("MPSKIT_DEVICE_KRYLOV_BASIS" => "strided", "MPSKIT_STRIDED_BASIS_CHUNK_COLS" => "2") do
+                    withenv_config("MPSKIT_DEVICE_KRYLOV_BASIS" => "strided", "MPSKIT_STRIDED_BASIS_CHUNK_COLS" => "2") do
                         s_c2 = resolve_environment_solver(alg_def, ψ_gpu, H_gpu, ψ_gpu; storage = MemoryStorage())
                         @test s_c2.basis isa KrylovKit.StridedBasisSpec
                         @test s_c2.basis.chunk_cols == 2
@@ -262,7 +262,7 @@ using Random
                 MPSKit.Defaults.STRIDED_BASIS_CHUNK_COLS_PREFERENCE[] = nothing
                 try
                     for (env_cc, expected_cc) in ((nothing, 1), ("2", 2), ("0", 0))
-                        withenv(
+                        withenv_config(
                             "MPSKIT_DEVICE_KRYLOV_BASIS" => "strided",
                             "MPSKIT_STRIDED_BASIS_CHUNK_COLS" => env_cc,
                         ) do
@@ -307,14 +307,14 @@ using Random
 
         # MPSKIT_KRYLOV_BASIS_STORAGE=1 with HostEnvStorage upgrades implicit device default to HostStagedBasisSpec,
         # while explicit basis=StridedBasisSpec() or OrthonormalBasisSpec() is preserved.
-        withenv("MPSKIT_KRYLOV_BASIS_STORAGE" => "1", "MPSKIT_DEVICE_KRYLOV_BASIS" => nothing, "MPSKIT_KRYLOV_BASIS_POOL_SLOTS" => nothing) do
+        withenv_config("MPSKIT_KRYLOV_BASIS_STORAGE" => "1", "MPSKIT_DEVICE_KRYLOV_BASIS" => nothing, "MPSKIT_KRYLOV_BASIS_POOL_SLOTS" => nothing) do
             s_gpu = resolve_environment_solver(alg_def, ψ_gpu, H_gpu, ψ_gpu; storage = HostEnvStorage())
             @test s_gpu.basis isa HostStagedBasisSpec
             @test s_gpu.basis.threshold == MPSKit.Defaults.environment_threshold
             @test s_gpu.basis.pool_slots == 2
 
             # Forward pool_slots, threshold, and fallback from env & DiskStorage backing
-            withenv("MPSKIT_KRYLOV_BASIS_POOL_SLOTS" => "4") do
+            withenv_config("MPSKIT_KRYLOV_BASIS_POOL_SLOTS" => "4") do
                 s_gpu_ps = resolve_environment_solver(
                     alg_def, ψ_gpu, H_gpu, ψ_gpu;
                     storage = HostEnvStorage(; disk = true, threshold = 4096, fallback = false),
@@ -341,11 +341,11 @@ using Random
         # Adaptive default (:auto): small GPU solve stays on OrthonormalBasisSpec; forcing
         # MPSKIT_KRYLOV_BASIS_HOST_FRACTION=0 automatically selects HostStagedBasisSpec, while
         # explicit basis= still wins and MPSKIT_KRYLOV_BASIS_HOST_FRACTION=Inf stays on device.
-        withenv("MPSKIT_KRYLOV_BASIS_STORAGE" => "auto", "MPSKIT_DEVICE_KRYLOV_BASIS" => nothing, "MPSKIT_KRYLOV_BASIS_HOST_FRACTION" => nothing) do
+        withenv_config("MPSKIT_KRYLOV_BASIS_STORAGE" => "auto", "MPSKIT_DEVICE_KRYLOV_BASIS" => nothing, "MPSKIT_KRYLOV_BASIS_HOST_FRACTION" => nothing) do
             s_auto_small = resolve_environment_solver(alg_def, ψ_gpu, H_gpu, ψ_gpu; storage = HostEnvStorage())
             @test s_auto_small.basis isa KrylovKit.OrthonormalBasisSpec
 
-            withenv("MPSKIT_KRYLOV_BASIS_HOST_FRACTION" => "0.0") do
+            withenv_config("MPSKIT_KRYLOV_BASIS_HOST_FRACTION" => "0.0") do
                 s_auto_forced = resolve_environment_solver(alg_def, ψ_gpu, H_gpu, ψ_gpu; storage = HostEnvStorage())
                 @test s_auto_forced.basis isa HostStagedBasisSpec
 
@@ -357,7 +357,7 @@ using Random
                 @test s_auto_exp.basis isa KrylovKit.OrthonormalBasisSpec
             end
 
-            withenv("MPSKIT_KRYLOV_BASIS_HOST_FRACTION" => "Inf") do
+            withenv_config("MPSKIT_KRYLOV_BASIS_HOST_FRACTION" => "Inf") do
                 s_auto_inf = resolve_environment_solver(alg_def, ψ_gpu, H_gpu, ψ_gpu; storage = HostEnvStorage())
                 @test s_auto_inf.basis isa KrylovKit.OrthonormalBasisSpec
             end
@@ -606,7 +606,7 @@ using Random
         ψ_gpu = Adapt.adapt(CuArray, InfiniteMPS(ℂ^2, ℂ^4))
         alg_def = MPSKit.Defaults.alg_environments()
         mktempdir() do edir
-            withenv(
+            withenv_config(
                 "MPSKIT_KRYLOV_BASIS_STORAGE" => "disk",
                 "MPSKIT_ENV_DIR" => edir,
                 "MPSKIT_DEVICE_KRYLOV_BASIS" => nothing,
@@ -616,7 +616,7 @@ using Random
                 @test s_disk.basis.disk === true
                 @test s_disk.basis.dir == edir
             end
-            withenv(
+            withenv_config(
                 "MPSKIT_KRYLOV_BASIS_STORAGE" => "auto",
                 "MPSKIT_KRYLOV_BASIS_HOST_FRACTION" => "0.0",
                 "MPSKIT_KRYLOV_BASIS_RAM_FRACTION" => "0.0",

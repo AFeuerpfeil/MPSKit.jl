@@ -304,7 +304,7 @@ end
         compact_environments!(envs; force = true)
 
         alg_gm_req = GMRES(; solve_alg_base...)
-        alg_gm_resolved = withenv("MPSKIT_KRYLOV_BASIS_STORAGE" => "1") do
+        alg_gm_resolved = withenv_config("MPSKIT_KRYLOV_BASIS_STORAGE" => "1") do
             resolve_environment_solver(alg_gm_req, ψ, H, ψ; storage = HostEnvStorage())
         end
         @test alg_gm_resolved.basis isa HostStagedBasisSpec

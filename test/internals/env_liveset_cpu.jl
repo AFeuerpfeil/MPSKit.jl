@@ -15,6 +15,17 @@ using MPSKit: MemoryStorage, DiskStorage, HostEnvStorage, JordanMPOTensor,
     TransferMatrix, recalculate!, release_environments!, compact_environments!,
     inbuffer
 
+function _withenv_config(f, pairs...)
+    try
+        return withenv(pairs...) do
+            MPSKit.reload_config!()
+            return f()
+        end
+    finally
+        MPSKit.reload_config!()
+    end
+end
+
 function _make_jordan_1D1_ham(::Type{T}, L::Int, D::Int; seed::Int = 2026) where {T}
     rng = MersenneTwister(seed)
     P = ℂ^2
@@ -92,13 +103,13 @@ end
 
 @testset "MPSKIT_HOST_ENV_DISK parsing (auto default) & HostEnvStorage" begin
     # Default auto: unset MPSKIT_ENV_DIR -> MemoryStorage
-    withenv("MPSKIT_HOST_ENV_DISK" => nothing, "MPSKIT_ENV_DIR" => nothing) do
+    _withenv_config("MPSKIT_HOST_ENV_DISK" => nothing, "MPSKIT_ENV_DIR" => nothing) do
         @test MPSKit._host_env_disk_default() === false
         s = HostEnvStorage()
         @test s isa HostEnvStorage{MemoryStorage}
     end
     for auto_val in ("", "auto", "AUTO", " Auto ")
-        withenv("MPSKIT_HOST_ENV_DISK" => auto_val, "MPSKIT_ENV_DIR" => nothing) do
+        _withenv_config("MPSKIT_HOST_ENV_DISK" => auto_val, "MPSKIT_ENV_DIR" => nothing) do
             @test MPSKit._host_env_disk_default() === false
             @test HostEnvStorage() isa HostEnvStorage{MemoryStorage}
         end
@@ -108,7 +119,7 @@ end
         dir = mktempdir()
         # Default auto: MPSKIT_ENV_DIR explicitly set -> DiskStorage under dir
         for auto_val in (nothing, "", "auto", "AUTO", " Auto ")
-            withenv("MPSKIT_HOST_ENV_DISK" => auto_val, "MPSKIT_ENV_DIR" => dir) do
+            _withenv_config("MPSKIT_HOST_ENV_DISK" => auto_val, "MPSKIT_ENV_DIR" => dir) do
                 @test MPSKit._host_env_disk_default() === true
                 s = HostEnvStorage()
                 @test s isa HostEnvStorage{DiskStorage}
@@ -123,7 +134,7 @@ end
 
         # Explicit falsy MPSKIT_HOST_ENV_DISK overrides MPSKIT_ENV_DIR
         for falsy in ("0", "false", "FALSE", "no", "off", " False ")
-            withenv("MPSKIT_HOST_ENV_DISK" => falsy, "MPSKIT_ENV_DIR" => dir) do
+            _withenv_config("MPSKIT_HOST_ENV_DISK" => falsy, "MPSKIT_ENV_DIR" => dir) do
                 @test MPSKit._host_env_disk_default() === false
                 @test HostEnvStorage() isa HostEnvStorage{MemoryStorage}
                 @test HostEnvStorage(; disk = true) isa HostEnvStorage{DiskStorage}
@@ -132,7 +143,7 @@ end
 
         # Explicit truthy MPSKIT_HOST_ENV_DISK forces disk=true even without MPSKIT_ENV_DIR
         for truthy in ("1", "true", "TRUE", "yes", "on", " True ")
-            withenv("MPSKIT_HOST_ENV_DISK" => truthy, "MPSKIT_ENV_DIR" => nothing) do
+            _withenv_config("MPSKIT_HOST_ENV_DISK" => truthy, "MPSKIT_ENV_DIR" => nothing) do
                 @test MPSKit._host_env_disk_default() === true
                 s = HostEnvStorage()
                 @test s isa HostEnvStorage{DiskStorage}
@@ -140,7 +151,7 @@ end
                 @test s.backing.fallback === true
                 @test HostEnvStorage(; disk = false) isa HostEnvStorage{MemoryStorage}
             end
-            withenv("MPSKIT_HOST_ENV_DISK" => truthy, "MPSKIT_ENV_DIR" => dir) do
+            _withenv_config("MPSKIT_HOST_ENV_DISK" => truthy, "MPSKIT_ENV_DIR" => dir) do
                 s = HostEnvStorage()
                 @test s isa HostEnvStorage{DiskStorage}
                 @test s.backing.dir == dir
@@ -149,7 +160,7 @@ end
     end
 
     for bad in ("bogus", "2", "   ", "disk", "maybe")
-        withenv("MPSKIT_HOST_ENV_DISK" => bad) do
+        _withenv_config("MPSKIT_HOST_ENV_DISK" => bad) do
             @test_throws ArgumentError MPSKit._host_env_disk_default()
             @test_throws ArgumentError HostEnvStorage()
         end
@@ -270,7 +281,7 @@ end
             )
 
             # HostEnvStorage{DiskStorage} via default auto rule when MPSKIT_ENV_DIR is set
-            withenv("MPSKIT_HOST_ENV_DISK" => nothing, "MPSKIT_ENV_DIR" => dir) do
+            _withenv_config("MPSKIT_HOST_ENV_DISK" => nothing, "MPSKIT_ENV_DIR" => dir) do
                 eh = environments(ψ1, H, ψ1; storage = HostEnvStorage())
                 @test eh.storage isa HostEnvStorage{DiskStorage}
                 @test isnothing(eh.storage.backing.retired)

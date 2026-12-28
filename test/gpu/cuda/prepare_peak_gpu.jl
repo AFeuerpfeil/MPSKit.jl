@@ -206,7 +206,7 @@ end
         envs_g = Adapt.adapt(CuArray, envs_c)
         alloc_g = MPSKit.default_allocator(ψ_g, MPSKit.SerialScheduler())
         y_skip = nothing
-        withenv("MPSKIT_PREPARE_VRAM_FRACTION" => "0") do
+        withenv_config("MPSKIT_PREPARE_VRAM_FRACTION" => "0") do
             H_skip = MPSKit.AC_hamiltonian(1, ψ_g, H_g, ψ_g, envs_g; prepare = true, allocator = alloc_g)
             @test !(H_skip.A isa MPSKit.PrecomputedDerivative)
             y_skip = H_skip(ψ_g.AC[1])

@@ -14,22 +14,22 @@ const SUPPORTED = MPSKit.REFCOUNTED_MMAP
 const DEFAULT = SUPPORTED ? DiskStorage : MemoryStorage
 
 @testset "the default storage" begin
-    withenv("MPSKIT_ENV_STORAGE" => nothing) do
+    withenv_config("MPSKIT_ENV_STORAGE" => nothing) do
         @test MPSKit.Defaults.environment_storage() isa DEFAULT
         # a new object every time
         @test MPSKit.Defaults.environment_storage() !== MPSKit.Defaults.environment_storage()
     end
     # the off switch
-    withenv("MPSKIT_ENV_STORAGE" => "memory") do
+    withenv_config("MPSKIT_ENV_STORAGE" => "memory") do
         @test MPSKit.Defaults.environment_storage_kind() === :memory
         @test MPSKit.Defaults.environment_storage() isa MemoryStorage
         ψ = FiniteMPS(6, ℂ^2, ℂ^4)
         @test environment_storage(environments(ψ, transverse_field_ising(; L = 6), ψ)) isa MemoryStorage
     end
-    withenv("MPSKIT_ENV_STORAGE" => "disk") do
+    withenv_config("MPSKIT_ENV_STORAGE" => "disk") do
         @test MPSKit.Defaults.environment_storage_kind() === :disk
     end
-    withenv("MPSKIT_ENV_STORAGE" => "bogus") do
+    withenv_config("MPSKIT_ENV_STORAGE" => "bogus") do
         @test_throws ArgumentError MPSKit.Defaults.environment_storage()
     end
     @test_throws ArgumentError MPSKit.Defaults.set_environment_storage!(:bogus)
@@ -38,7 +38,7 @@ const DEFAULT = SUPPORTED ? DiskStorage : MemoryStorage
 end
 
 @testset "environments are in the default storage, each with its own" begin
-    withenv("MPSKIT_ENV_STORAGE" => nothing) do
+    withenv_config("MPSKIT_ENV_STORAGE" => nothing) do
         L = 6
         H = transverse_field_ising(; L)
         ψ = FiniteMPS(L, ℂ^2, ℂ^4)
@@ -65,7 +65,7 @@ end
 end
 
 @testset "internal environments stay in memory" begin
-    withenv("MPSKIT_ENV_STORAGE" => nothing) do
+    withenv_config("MPSKIT_ENV_STORAGE" => nothing) do
         Hi = transverse_field_ising(; g = 4.0)
         ψ0 = InfiniteMPS(ℂ^2, ℂ^6)
         # all sites at once: VUMPS (default, parallel) and Grassmann with a concurrent scheduler
@@ -100,7 +100,7 @@ end
 end
 
 @testset "default and memory give identical results" begin
-    withenv("MPSKIT_ENV_STORAGE" => nothing) do
+    withenv_config("MPSKIT_ENV_STORAGE" => nothing) do
         L = 8
         H = transverse_field_ising(; L)
         ψ0 = FiniteMPS(L, ℂ^2, ℂ^4)
@@ -128,7 +128,7 @@ end
 end
 
 @testset "small environments do not create scratch files, large ones do" begin
-    withenv("MPSKIT_ENV_STORAGE" => nothing) do
+    withenv_config("MPSKIT_ENV_STORAGE" => nothing) do
         SUPPORTED || return
         H = transverse_field_ising(; L = 6)
         ψ = FiniteMPS(6, ℂ^2, ℂ^4)
@@ -208,7 +208,7 @@ end
 end
 
 @testset "default_storage checks all operands (BigFloat / mixed types)" begin
-    withenv("MPSKIT_ENV_STORAGE" => nothing) do
+    withenv_config("MPSKIT_ENV_STORAGE" => nothing) do
         L = 4
         ψ_f64 = FiniteMPS(L, ℂ^2, ℂ^4)
         ψ_bf = FiniteMPS(randn, BigFloat, L, ℂ^2, ℂ^4)
