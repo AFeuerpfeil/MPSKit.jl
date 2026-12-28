@@ -985,12 +985,182 @@ end
     end
 end
 
+# Chunked (blockwise) prepare build (E18). For multi-block Jordan/`SumSpace` operators with
+# `UniqueFusion` sectors, the prepared environment is built one free-virtual-MPO block at a time:
+# each chunk `GL ⋅ O[:, :, :, j]` (left) or `O[i, :, :, :] ⋅ GR` (right) is contracted, fused and
+# repartitioned on its own, and copied straight into its sector-offset slice of the preallocated
+# result. The free MPO leg is never fused, so every fusion-tree pair of a chunk is a fusion-tree
+# pair of the result with identical repartition coefficients; the chunk only occupies the
+# `BlockTensorKit` `SumSpace` offset range of block `j` along that leg. The build peak is then
+# `≈ 1× result + one chunk` instead of `≈ 2–3× result` (block-sparse `GL_O`, dense copy and the
+# repartitioned result live together on the unchunked path). Below `_PREPARE_CHUNK_MIN_BYTES`
+# the unchunked path is kept (tests set the threshold to `0` to force the chunked build).
+const _PREPARE_CHUNK_MIN_BYTES = Ref{Int}(64 * 1024 * 1024)
+
+@inline function _prepare_chunk_eligible(G, O, free_leg::Int, est_bytes::Int)::Bool
+    (G isa AbstractBlockTensorMap && O isa AbstractBlockTensorMap) || return false
+    I = sectortype(G)
+    (I !== Trivial && FusionStyle(I) isa UniqueFusion && BraidingStyle(I) isa Bosonic) || return false
+    (size(G, 1) == 1 && size(G, 3) == 1 && size(O, 2) == 1 && size(O, 3) == 1) || return false
+    size(O, free_leg) > 1 || return false
+    return est_bytes >= _PREPARE_CHUNK_MIN_BYTES[]
+end
+
+@inline function _env_block_or_nothing(G::AbstractBlockTensorMap, I::CartesianIndex{3})
+    BlockTensorKit.issparse(G) && !haskey(G, I) && return nothing
+    return G[I]
+end
+
+@inline function _free_prepare_chunk!(t)
+    _has_device_storage(t) && _free_temp_gpu_tensor!(t)
+    return nothing
+end
+
+# Merge dims `d` and `d + 1` (`d ∈ (1, 3)`) of a 4-D `StridedView` into a 3-D view (zero-copy),
+# or return `nothing` when the strides are not mergeable. Keeps chunk scatters on the 3-D
+# `_strided_subblock_copy!` path (direct CUDA kernel for `CuVector`-backed views).
+@inline function _merge_strided_dims(v::TensorKit.StridedView{T, 4}, ::Val{d}) where {T, d}
+    sz, st = size(v), strides(v)
+    (sz[d] == 1 || sz[d + 1] == 1 || st[d + 1] == st[d] * sz[d]) || return nothing
+    s = sz[d] == 1 ? st[d + 1] : st[d]
+    nsz = d == 1 ? (sz[1] * sz[2], sz[3], sz[4]) : (sz[1], sz[2], sz[3] * sz[4])
+    nst = d == 1 ? (s, st[3], st[4]) : (st[1], st[2], s)
+    return TensorKit.StridedView(v.parent, nsz, nst, v.offset, v.op)
+end
+
+# Copy chunk `env_k` (block `k` along leg `ax` of the 4-leg result) into `dst` at its
+# `SumSpace` offsets `offs` (`BlockTensorKit._sumspace_offsets` convention).
+function _scatter_prepare_chunk!(dst::TensorMap, env_k::TensorMap, offs, k::Int, ::Val{ax}) where {ax}
+    for (f1, f2) in fusiontrees(space(env_k))
+        s = ax <= 2 ? f1.uncoupled[ax] : f2.uncoupled[ax - 2]
+        r = (offs[s][k] + 1):offs[s][k + 1]
+        dview = TensorKit.subblock(dst, (f1, f2))
+        dsub = ax == 2 ? view(dview, :, r, :, :) : view(dview, :, :, :, r)
+        sview = TensorKit.subblock(env_k, (f1, f2))
+        md = ax == 2 ? Val(3) : Val(1)
+        d3 = _merge_strided_dims(dsub, md)
+        s3 = _merge_strided_dims(sview, md)
+        if isnothing(d3) || isnothing(s3)
+            _subblock_copy!(dsub, sview)
+        else
+            _subblock_copy!(d3, s3)
+        end
+    end
+    return dst
+end
+
+# Contract chunk `j` of the left prepare: `Σᵢ GL[1, i, 1] ⋅ O[i, 1, 1, j]`, then fuse and repartition.
+function _prepare_left_chunk(GL, O, j::Int, ::Type{TC}, backend, allocator) where {TC}
+    GL_O = nothing
+    try
+        for (I, Oij) in BlockTensorKit.nonzero_pairs(O)
+            I[4] == j || continue
+            GLi = _env_block_or_nothing(GL, CartesianIndex(1, I[1], 1))
+            isnothing(GLi) && continue
+            if isnothing(GL_O)
+                GL_O = TensorOperations.tensoralloc_contract(
+                    TC,
+                    GLi, ((1, 3), (2,)), false,
+                    Oij, ((1,), (2, 3, 4)), false,
+                    ((1, 3, 5), (2, 4)), Val(true), allocator
+                )
+                @plansor backend = backend allocator = allocator begin
+                    GL_O[-1 -2 -3; -4 -5] = GLi[-1 1; -4] * Oij[1 -2; -5 -3]
+                end
+            else
+                @plansor backend = backend allocator = allocator begin
+                    GL_O[-1 -2 -3; -4 -5] += GLi[-1 1; -4] * Oij[1 -2; -5 -3]
+                end
+            end
+        end
+    catch
+        isnothing(GL_O) || _free_prepare_tmp!(GL_O, allocator)
+        rethrow()
+    end
+    isnothing(GL_O) && return nothing
+    return _fuse_env(GL_O, 1, 2, backend, allocator; free_src = true)
+end
+
+# Contract chunk `i` of the right prepare: `Σⱼ O[i, 1, 1, j] ⋅ GR[1, j, 1]`, then fuse and repartition.
+function _prepare_right_chunk(GR, O, i::Int, ::Type{TC}, backend, allocator) where {TC}
+    O_GR = nothing
+    try
+        for (I, Oij) in BlockTensorKit.nonzero_pairs(O)
+            I[1] == i || continue
+            GRj = _env_block_or_nothing(GR, CartesianIndex(1, I[4], 1))
+            isnothing(GRj) && continue
+            if isnothing(O_GR)
+                O_GR = TensorOperations.tensoralloc_contract(
+                    TC,
+                    Oij, ((1, 2, 3), (4,)), false,
+                    GRj, ((2,), (1, 3)), false,
+                    ((4, 3), (5, 2, 1)), Val(true), allocator
+                )
+                @plansor backend = backend allocator = allocator begin
+                    O_GR[-1 -2; -4 -5 -3] = Oij[-3 -5; -2 1] * GRj[-1 1; -4]
+                end
+            else
+                @plansor backend = backend allocator = allocator begin
+                    O_GR[-1 -2; -4 -5 -3] += Oij[-3 -5; -2 1] * GRj[-1 1; -4]
+                end
+            end
+        end
+    catch
+        isnothing(O_GR) || _free_prepare_tmp!(O_GR, allocator)
+        rethrow()
+    end
+    isnothing(O_GR) && return nothing
+    return _fuse_env(O_GR, 2, 1, backend, allocator; free_src = true)
+end
+
+# Shared chunk loop. `side = Val(:left)` chunks over `O`'s domain leg 2 (result domain leg 2,
+# axis 4); `Val(:right)` over `O`'s codomain leg 1 (result codomain leg 2, axis 2). Returns
+# `nothing` when every chunk is structurally zero (caller falls back to the unchunked path).
+function _prepare_env_chunked(side::Val{S}, G, O, backend, allocator) where {S}
+    TC = S === :left ? TensorOperations.promote_contract(scalartype(G), scalartype(O)) :
+        TensorOperations.promote_contract(scalartype(O), scalartype(G))
+    Vfree = S === :left ? domain(O)[2] : codomain(O)[1]
+    offs = BlockTensorKit._sumspace_offsets(Vfree)
+    ax = S === :left ? Val(4) : Val(2)
+    dst = nothing
+    try
+        for k in 1:size(O, S === :left ? 4 : 1)
+            cp = allocator_checkpoint!(allocator)
+            env_k = nothing
+            try
+                env_k = S === :left ? _prepare_left_chunk(G, O, k, TC, backend, allocator) :
+                    _prepare_right_chunk(G, O, k, TC, backend, allocator)
+                isnothing(env_k) && continue
+                if isnothing(dst)
+                    Vc = BlockTensorKit.oplus(Vfree)
+                    cod, dom = codomain(env_k), domain(env_k)
+                    V = S === :left ? (cod ← (dom[1] ⊗ Vc)) : ((cod[1] ⊗ Vc) ← dom)
+                    dst = similar(env_k, V)
+                    zerovector!(dst)
+                end
+                _scatter_prepare_chunk!(dst, env_k, offs, k, ax)
+            finally
+                isnothing(env_k) || _free_prepare_chunk!(env_k)
+                allocator_reset!(allocator, cp)
+            end
+        end
+    catch
+        isnothing(dst) || _free_prepare_chunk!(dst)
+        rethrow()
+    end
+    return dst
+end
+
 # The prepared left and right environments of a `PrecomputedDerivative` of an `N`-site window:
 # a single-site operator is absorbed into the left one, and each operator of a two-site window
 # into its own side.
 function prepare_operator_left(::Val, GL, O, backend, allocator)
     cp = allocator_checkpoint!(allocator)
     try
+        if _prepare_chunk_eligible(GL, O, 4, _estimated_prepared_left_bytes(GL, O))
+            L = _prepare_env_chunked(Val(:left), GL, O, backend, allocator)
+            isnothing(L) || return L
+        end
         # Single-block fast path: when both GL and O are 1-block AbstractBlockTensorMaps
         # (e.g. Jordan middle channel [1, D, 1]), contract their underlying TensorMap blocks
         # directly so GL_O is already a TensorMap and `_fuse_env` skips `tdense` entirely.
@@ -1057,6 +1227,10 @@ end
 function prepare_operator_right(::Val{2}, GR, O, backend, allocator)
     cp = allocator_checkpoint!(allocator)
     try
+        if _prepare_chunk_eligible(GR, O, 1, _estimated_prepared_right_bytes(GR, O))
+            R = _prepare_env_chunked(Val(:right), GR, O, backend, allocator)
+            isnothing(R) || return R
+        end
         if GR isa AbstractBlockTensorMap && O isa AbstractBlockTensorMap &&
                 length(GR) == 1 && length(O) == 1 &&
                 (!BlockTensorKit.issparse(GR) || BlockTensorKit.nonzero_length(GR) == 1) &&

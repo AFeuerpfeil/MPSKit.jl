@@ -283,3 +283,46 @@ end
         @test isfinite(norm(Adapt.adapt(Array, envs_g.GLs[1])))
     end
 end
+
+@testset "E18 chunked prepare on GPU: parity, peak, estimate" begin
+    if CUDA.functional()
+        ψ_c, H_c = _pp_make_sumspace_u1(; D = 16, chi = _fast_tests ? 128 : 256, L = 2, n_mid_blocks = 8)
+        envs_c = environments(ψ_c, H_c, ψ_c; krylovdim = 6)
+        GL = Adapt.adapt(CuArray, envs_c.GLs[1][2:(end - 1)])
+        GR = Adapt.adapt(CuArray, envs_c.GRs[2][2:(end - 1)])
+        O1 = Adapt.adapt(CuArray, H_c[1].A)
+        O2 = Adapt.adapt(CuArray, H_c[2].A)
+        bk, al = MPSKit.DefaultBackend(), MPSKit.DefaultAllocator()
+        est_ac = 2 * MPSKit._estimated_prepared_left_bytes(GL, O1) + MPSKit._tensor_storage_bytes(GL)
+        old_min = MPSKit._PREPARE_CHUNK_MIN_BYTES[]
+        out = Dict{Symbol, Any}()
+        try
+            for (tag, thr) in ((:unchunked, typemax(Int)), (:chunked, 0))
+                MPSKit._PREPARE_CHUNK_MIN_BYTES[] = thr
+                # Warm up (compile) before measuring the pool high-water mark.
+                Lw = MPSKit.prepare_operator_left(Val(1), GL, O1, bk, al); CUDA.unsafe_free!(Lw.data)
+                Rw = MPSKit.prepare_operator_right(Val(2), GR, O2, bk, al); CUDA.unsafe_free!(Rw.data)
+                GC.gc(true); MPSKit.reclaim_gpu_caches!(); CUDA.reclaim()
+                base = _pp_get_pool_curr(); _pp_reset_pool_high!()
+                L = MPSKit.prepare_operator_left(Val(1), GL, O1, bk, al)
+                pL = _pp_get_pool_high() - base
+                base = _pp_get_pool_curr(); _pp_reset_pool_high!()
+                R = MPSKit.prepare_operator_right(Val(2), GR, O2, bk, al)
+                pR = _pp_get_pool_high() - base
+                out[tag] = (Array(L.data), Array(R.data), pL, pR,
+                    length(L.data) * sizeof(eltype(L.data)), length(R.data) * sizeof(eltype(R.data)))
+                CUDA.unsafe_free!(L.data); CUDA.unsafe_free!(R.data)
+            end
+        finally
+            MPSKit._PREPARE_CHUNK_MIN_BYTES[] = old_min
+        end
+        u, c = out[:unchunked], out[:chunked]
+        @printf("E18 GPU: L=%.2f MiB peak unchunked=%.2fx chunked=%.2fx est_ac=%.2fx | R=%.2f MiB peak unchunked=%.2fx chunked=%.2fx\n",
+            u[5] / 2^20, u[3] / u[5], c[3] / c[5], est_ac / u[5], u[6] / 2^20, u[4] / u[6], c[4] / c[6])
+        @test norm(u[1] - c[1]) <= 8 * eps(Float64) * norm(u[1])
+        @test norm(u[2] - c[2]) <= 8 * eps(Float64) * norm(u[2])
+        @test c[3] <= u[3]
+        @test c[4] <= u[4]
+        @test est_ac >= u[3]
+    end
+end

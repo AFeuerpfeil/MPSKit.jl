@@ -14,6 +14,7 @@ using TensorKit
 using TensorOperations
 using TensorOperations: DefaultBackend, DefaultAllocator
 using BlockTensorKit
+using LinearAlgebra: norm
 using Random
 
 const _fast_tests = @isdefined(fast_tests) ? fast_tests : false
@@ -114,6 +115,62 @@ end
             L_ref, R2_ref, DefaultBackend(), DefaultAllocator()
         )
         @test Hac2_fast.AA(AC2).data == A_ref_ac2(AC2).data
+    end
+end
+
+@testset "E18 chunked prepare (multi-block U1 Jordan) matches dense path" begin
+    old_min = MPSKit._PREPARE_CHUNK_MIN_BYTES[]
+    try
+        for T in (Float64, ComplexF64)
+            rng = Random.MersenneTwister(1818)
+            P = U1Space(0 => 1, 1 => 1)
+            V = U1Space(-1 => 4, 0 => 6, 1 => 4)
+            Vc = U1Space(-1 => 1, 0 => 2, 1 => 1)
+            V_triv = U1Space(0 => 1)
+            V_sum = SumSpace(V_triv, Vc, Vc, Vc, V_triv)
+            Ws = map(1:2) do _
+                W = MPSKit.JordanMPOTensor{T}(undef, V_sum ⊗ P ← P ⊗ V_sum)
+                h_loc = randn(rng, T, P ← P)
+                W[1, 1, 1, 5] = MPSKit.add_util_leg(0.05 * (h_loc + h_loc'))
+                for k in 2:4
+                    W[1, 1, 1, k] = 0.02 * randn(rng, T, V_triv ⊗ P ← P ⊗ Vc)
+                    W[k, 1, 1, 5] = 0.02 * randn(rng, T, Vc ⊗ P ← P ⊗ V_triv)
+                end
+                # A-block sparsity: A column 3 (W column 4) and A row 2 (W row 3) stay empty
+                # so the chunked build exercises structurally-zero chunks.
+                for (i, j) in ((2, 2), (2, 3), (4, 2), (4, 3))
+                    W[i, 1, 1, j] = 0.01 * randn(rng, T, Vc ⊗ P ← P ⊗ Vc)
+                end
+                W
+            end
+            H = InfiniteMPOHamiltonian(Ws)
+            ψ = InfiniteMPS(randn, T, fill(P, 2), fill(V, 2))
+            envs = environments(ψ, H, ψ; krylovdim = 8)
+            GL_b = envs.GLs[1][2:(end - 1)]
+            GR_b2 = envs.GRs[2][2:(end - 1)]
+            O1, O2 = H[1].A, H[2].A
+            @test size(O1, 4) == 3 && size(O2, 1) == 3
+
+            MPSKit._PREPARE_CHUNK_MIN_BYTES[] = 0
+            @test MPSKit._prepare_chunk_eligible(GL_b, O1, 4, 1)
+            L_ch = prepare_operator_left(Val(1), GL_b, O1, DefaultBackend(), DefaultAllocator())
+            R_ch = prepare_operator_right(Val(2), GR_b2, O2, DefaultBackend(), DefaultAllocator())
+            MPSKit._PREPARE_CHUNK_MIN_BYTES[] = typemax(Int)
+            L_un = prepare_operator_left(Val(1), GL_b, O1, DefaultBackend(), DefaultAllocator())
+            R_un = prepare_operator_right(Val(2), GR_b2, O2, DefaultBackend(), DefaultAllocator())
+            L_ref = _pp_dense_prepare_left_ref(GL_b, O1)
+            R_ref = _pp_dense_prepare_right_val2_ref(GR_b2, O2)
+
+            @test space(L_ch) == space(L_ref) && space(R_ch) == space(R_ref)
+            tolL = 8 * eps(real(T)) * max(norm(L_ref), 1)
+            tolR = 8 * eps(real(T)) * max(norm(R_ref), 1)
+            @test norm(L_ch - L_ref) <= tolL
+            @test norm(R_ch - R_ref) <= tolR
+            @test norm(L_ch - L_un) <= tolL
+            @test norm(R_ch - R_un) <= tolR
+        end
+    finally
+        MPSKit._PREPARE_CHUNK_MIN_BYTES[] = old_min
     end
 end
 
