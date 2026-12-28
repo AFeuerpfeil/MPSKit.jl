@@ -39,36 +39,43 @@ end
 @inline _snapshot_i64(s::NamedTuple, k::Symbol)::Int64 = Int64(get(s, k, -1))
 
 """
-    _with_transfer_alloc_retry(f, ::Type{M}, site::Symbol, V, ::Type{T})
+    _with_transfer_alloc_retry(f, ::Type{M}, site::Symbol, V, ::Type{T}, pins::Tuple = ())
 
 Run the allocation thunk `f()` (an output / intermediate buffer of space `V` and scalar type
 `T` in storage `M`). Host storage calls `f()` directly. On device storage, an
-`OutOfGPUMemoryError` triggers one `_transfer_oom_reclaim!()` (MPSKit device caches + pool
-trim via `CUDA.reclaim()`) and a single retry; the outcome is logged as a MEMLOG / tier
-decision (`category = :transfer_alloc_oom_retry`, `retry = :ok | :failed`, in-allocation
-pre-reclaim, pre and post free/current/pool-reserved bytes). A second OOM is rethrown.
+`OutOfGPUMemoryError` triggers one `_transfer_oom_reclaim!(pins)` (MPSKit device caches + pool
+trim via `CUDA.reclaim()`, preserving any buffers referenced by `pins`) and a single retry;
+the outcome is logged as a MEMLOG / tier decision (`category = :transfer_alloc_oom_retry`,
+`retry = :ok | :failed`, in-allocation pre-reclaim, pre and post free/current/pool-reserved
+bytes). A second OOM is rethrown.
 """
-@inline function _with_transfer_alloc_retry(f::F, ::Type{M}, site::Symbol, V, ::Type{T}) where {F, M, T}
+@inline function _with_transfer_alloc_retry(
+        f::F, ::Type{M}, site::Symbol, V, ::Type{T}, pins::Tuple = ()
+    ) where {F, M, T}
     _is_device_storage(M) || return f()
-    return _transfer_alloc_retry_device(f, site, V, T)
+    return _transfer_alloc_retry_device(f, site, V, T, pins)
 end
 
-function _transfer_alloc_retry_device(f::F, site::Symbol, V, ::Type{T}) where {F, T}
+function _transfer_alloc_retry_device(
+        f::F, site::Symbol, V, ::Type{T}, pins::Tuple = ()
+    ) where {F, T}
     try
         _maybe_transfer_alloc_hook(site, V, T)
         return f()
     catch err
         (_is_oom_error(err) && !is_capturing(active_device_backend())) || rethrow()
-        return _transfer_alloc_retry_slow(f, site, V, T, err)
+        return _transfer_alloc_retry_slow(f, site, V, T, err, pins)
     end
 end
 
-@noinline function _transfer_alloc_retry_slow(f::F, site::Symbol, V, ::Type{T}, err) where {F, T}
+@noinline function _transfer_alloc_retry_slow(
+        f::F, site::Symbol, V, ::Type{T}, err, pins::Tuple = ()
+    ) where {F, T}
     # Pre-reclaim snapshot recorded inside the failing allocation (CUDA reclaim purge hook,
     # MEMLOG only), then the state after CUDA's own retry ladder, then after our reclaim.
     inalloc = _gpu_memlog_take_oom_snapshot!(err)
     pre = _gpu_memlog_snapshot()
-    _transfer_oom_reclaim!()
+    _transfer_oom_reclaim!(pins)
     post = _gpu_memlog_snapshot()
     req_bytes = _oom_requested_bytes(err)
     req_bytes < 0 && (req_bytes = _transfer_alloc_bytes(V, T))

@@ -120,7 +120,8 @@ function _apply_buffered(
     TT(W) = _transfer_tensortype(W, M)
     Vout, Tout = V, T # single-assignment captures (no `Core.Box`)
     # Device allocations of `out` / intermediates get one MPSKit-cache reclaim + retry on OOM (E17).
-    alloc_out() = _with_transfer_alloc_retry(M, :apply_buffered_out, Vout, Tout) do
+    # Pass `pins` explicitly so mutable loop state (`x`, `spare`) is never captured (`Core.Box`).
+    alloc_out(pins::Tuple) = _with_transfer_alloc_retry(M, :apply_buffered_out, Vout, Tout, pins) do
         isnothing(outalloc) ? TT(Vout)(undef, Vout) :
             TensorOperations.tensoralloc(TT(Vout), Vout, Val(true), outalloc)
     end
@@ -131,7 +132,7 @@ function _apply_buffered(
     # coexists with both intermediate buffers `x` and `y` (−1v peak).
     lazy_mode = _E1_LAZY_TRANSFER_OUT[]
     lazy_out = lazy_mode && !(outalloc isa BufferAllocator)
-    out = lazy_out ? nothing : alloc_out()
+    out = lazy_out ? nothing : alloc_out((tms, vec))
 
     cp = allocator_checkpoint!(allocator)
     x = vec
@@ -148,7 +149,7 @@ function _apply_buffered(
                     TensorOperations.tensorfree!(old_spare, allocator)
                 end
                 if isnothing(out)
-                    out = alloc_out()
+                    out = alloc_out((tms, vec, x, spare))
                 end
                 y = out
             else
@@ -163,7 +164,9 @@ function _apply_buffered(
                         spare = nothing
                         TensorOperations.tensorfree!(old_spare, allocator)
                     end
-                    y = _with_transfer_alloc_retry(M, :apply_buffered_tmp, W, T) do
+                    y = _with_transfer_alloc_retry(
+                        M, :apply_buffered_tmp, W, T, (tms, vec, x, out, spare)
+                    ) do
                         TensorOperations.tensoralloc(WT, W, Val(true), allocator)
                     end
                 end
@@ -354,7 +357,9 @@ function KrylovKit._apply_inplace!(
                         spare = nothing
                         _free_temp_tensor!(old_spare, allocator)
                     end
-                    y = _with_transfer_alloc_retry(M, :apply_inplace_tmp, W, T) do
+                    y = _with_transfer_alloc_retry(
+                        M, :apply_inplace_tmp, W, T, (tms, vec, dst, x, spare)
+                    ) do
                         TensorOperations.tensoralloc(WT, W, Val(true), allocator)
                     end
                 end

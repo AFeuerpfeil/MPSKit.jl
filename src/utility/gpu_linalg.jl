@@ -492,6 +492,14 @@ end
     elseif hasproperty(x, :leftenv) && hasproperty(x, :rightenv)
         _record_reclaim_pins!(getproperty(x, :leftenv), delta)
         _record_reclaim_pins!(getproperty(x, :rightenv), delta)
+    elseif hasproperty(x, :above) && hasproperty(x, :middle) && hasproperty(x, :below)
+        _record_reclaim_pins!(getproperty(x, :above), delta)
+        _record_reclaim_pins!(getproperty(x, :middle), delta)
+        _record_reclaim_pins!(getproperty(x, :below), delta)
+    elseif hasproperty(x, :tm) && hasproperty(x, :lvec) && hasproperty(x, :rvec)
+        _record_reclaim_pins!(getproperty(x, :tm), delta)
+        _record_reclaim_pins!(getproperty(x, :lvec), delta)
+        _record_reclaim_pins!(getproperty(x, :rvec), delta)
     end
     return nothing
 end

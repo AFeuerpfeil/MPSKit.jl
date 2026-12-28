@@ -143,4 +143,48 @@ end
         @test Base.n_avail(scratch.pairs) == 1
         @test isapprox(expectation_value(ψ1, H, envs), e0; rtol = 1.0f-5)
     end
+
+    @testset "E20: _with_transfer_alloc_retry pins HostEnvStorage-cached operands" begin
+        storage = MPSKit.HostEnvStorage(; disk = false)
+        h_x = [Array(x.data) |> d -> TensorMap(d, space(x)), Array(x.data) |> d -> TensorMap(d, space(x))]
+        h_al = [TensorMap(Array(ψ_inf.AL[k].data), space(ψ_inf.AL[k])) for k in 1:2]
+        DT_x = typeof(x)
+        DT_al = typeof(ψ_inf.AL[1])
+
+        for site in (:apply_buffered_out, :apply_buffered_tmp, :apply_inplace_tmp)
+            x_cached = MPSKit._get_dev_slot(storage, h_x, 1, DT_x)
+            al1_cached = MPSKit._get_dev_slot(storage, h_al, 1, DT_al)
+            cold_slots = [similar(h_x[1])]
+            cold_cached = MPSKit._get_dev_slot(storage, cold_slots, 1, DT_x)
+            tm_cached = MPSKit.ProductTransferMatrix([
+                MPSKit.SingleTransferMatrix(al1_cached, nothing, al1_cached, tm.tms[1].isflipped, tm.tms[1].backend, alloc),
+                tm.tms[2],
+            ])
+            @test !MPSKit._is_freed(x_cached.data)
+            @test !MPSKit._is_freed(al1_cached.data)
+            @test !MPSKit._is_freed(cold_cached.data)
+            n0 = MPSKit._TRANSFER_ALLOC_RETRY_COUNT[]
+            if site === :apply_inplace_tmp
+                dst = similar(y_ref)
+                w = _e17_with_hook(
+                    () -> KrylovKit._apply_inplace!(dst, tm_cached, x_cached),
+                    _e17_oom_hook(site, 1),
+                )
+                @test w === dst
+                @test maximum(abs, Array(dst.data) .- y_ref_h) == 0
+            else
+                y = _e17_with_hook(() -> tm_cached(x_cached), _e17_oom_hook(site, 1))
+                @test maximum(abs, Array(y.data) .- y_ref_h) == 0
+            end
+            @test MPSKit._TRANSFER_ALLOC_RETRY_COUNT[] == n0 + 1
+            @test MPSKit._TRANSFER_ALLOC_RETRY_LAST[] === :ok
+            @test !MPSKit._is_freed(x_cached.data)
+            @test !MPSKit._is_freed(al1_cached.data)
+            @test MPSKit._is_freed(cold_cached.data)
+            @test isempty(MPSKit._RECLAIM_PINNED_BUFFERS)
+        end
+
+        MPSKit.reclaim_gpu_caches!()
+        @test isempty(MPSKit._RECLAIM_PINNED_BUFFERS)
+    end
 end
