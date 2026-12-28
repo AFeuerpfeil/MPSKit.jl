@@ -42,7 +42,8 @@ function _gpu_memlog_reset_hwm!()::Nothing
             pool = CUDA.memory_pool(CUDA.device())
             CUDA.CUDACore.attribute!(pool, attr, UInt64(0))
         end
-    catch
+    catch err
+        @debug "MPSKit memlog: failed to reset GPU pool high-water mark" exception = (err, catch_backtrace())
     end
     return nothing
 end
@@ -52,7 +53,8 @@ function _gpu_memlog_snapshot(; sync::Bool = true)
     if sync && !_is_gemm_capturing()
         try
             CUDA.synchronize()
-        catch
+        catch err
+            @debug "MPSKit memlog: CUDA.synchronize() failed during snapshot" exception = (err, catch_backtrace())
         end
     end
 
@@ -70,14 +72,16 @@ function _gpu_memlog_snapshot(; sync::Bool = true)
         if !isnothing(_MEMLOG_ATTR_RESERVED)
             pool_reserved = Int64(CUDA.CUDACore.attribute(UInt64, pool, _MEMLOG_ATTR_RESERVED))
         end
-    catch
+    catch err
+        @debug "MPSKit memlog: failed to query GPU pool attributes" exception = (err, catch_backtrace())
     end
 
     if current < 0
         try
             u = CUDA.used_memory()
             (ismissing(u) || isnothing(u)) || (current = Int64(u))
-        catch
+        catch err
+            @debug "MPSKit memlog: CUDA.used_memory() failed" exception = (err, catch_backtrace())
         end
     end
     peak < 0 && (peak = current)
@@ -86,11 +90,13 @@ function _gpu_memlog_snapshot(; sync::Bool = true)
     total_b = Int64(-1)
     try
         free_b = Int64(isdefined(CUDA, :free_memory) ? CUDA.free_memory() : CUDA.available_memory())
-    catch
+    catch err
+        @debug "MPSKit memlog: failed to query free GPU memory" exception = (err, catch_backtrace())
     end
     try
         total_b = Int64(CUDA.total_memory())
-    catch
+    catch err
+        @debug "MPSKit memlog: CUDA.total_memory() failed" exception = (err, catch_backtrace())
     end
 
     # CUDA.jl 6.x `memory_stats()` tracks heap GC stats (no `pool_alloc`/`pool_reserved` fields);
@@ -100,7 +106,8 @@ function _gpu_memlog_snapshot(; sync::Bool = true)
         try
             c = CUDA.cached_memory()
             (ismissing(c) || isnothing(c)) || (pool_reserved = Int64(c))
-        catch
+        catch err
+            @debug "MPSKit memlog: CUDA.cached_memory() failed" exception = (err, catch_backtrace())
         end
     end
 
@@ -144,7 +151,8 @@ function _memlog_on_reclaim_purge!()::Nothing
             end
             _MEMLOG_OOM_SNAP[] = _PreReclaimOOMSnapshot(tid, now_ts, cur_gc, false, UInt(0), snap)
         end
-    catch
+    catch err
+        @debug "MPSKit memlog: failed to capture pre-reclaim OOM snapshot" exception = (err, catch_backtrace())
     finally
         _MEMLOG_IN_SNAPSHOT[] = false
     end
