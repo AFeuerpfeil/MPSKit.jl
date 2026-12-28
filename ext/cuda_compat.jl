@@ -17,8 +17,9 @@
 #     `_OWNED_QP_PACKS` ownership registration, and `AllocCache` exclusion.
 #   - `_cu_ctx_isvalid`, `_cu_stream_isvalid`: `CUDACore.isvalid` (not exported
 #     on `CUDA`; `Base.isvalid` is not extended for `CuContext`/`CuStream`).
-#   - `_cu_aligned_sizeof`, `_cu_memset_d8_async!`, `_cu_reclaim_*`,
-#     `_CU_SINGLE_TO_DOUBLE_PERF_RATIO_ATTR`: non-exported `CUDACore` helpers.
+#   - `_cu_aligned_sizeof`, `_cu_memset_d8_async!`, `_CuReclaimHook`,
+#     `_cu_register_reclaimable!`, `_CU_SINGLE_TO_DOUBLE_PERF_RATIO_ATTR`:
+#     non-exported `CUDACore` helpers validated loudly here.
 
 function _check_cuda_layout_error(msg::AbstractString)
     throw(
@@ -117,3 +118,53 @@ end
 @inline _cu_aligned_sizeof(::Type{T}) where {T} = CUDA.CUDACore.aligned_sizeof(T)
 @inline _cu_memset_d8_async!(ptr, val::UInt8, nbytes, st) =
     CUDA.CUDACore.cuMemsetD8Async(ptr, val, nbytes, st)
+
+# Non-exported `CUDACore` submodule & feature validation helper.
+const _CUDACore = isdefined(CUDA, :CUDACore) ? CUDA.CUDACore :
+    _check_cuda_layout_error("CUDA missing CUDACore submodule")
+
+function _require_cudacore_symbol(name::Symbol)
+    isdefined(_CUDACore, name) ||
+        _check_cuda_layout_error("CUDACore missing required symbol :$name")
+    return getfield(_CUDACore, name)
+end
+
+# FP32/FP64 perf-ratio device attribute (`CU_DEVICE_ATTRIBUTE_SINGLE_TO_DOUBLE_PRECISION_PERF_RATIO`).
+const _CU_SINGLE_TO_DOUBLE_PERF_RATIO_FALLBACK = 87
+const _CU_SINGLE_TO_DOUBLE_PERF_RATIO_ATTR =
+    isdefined(CUDA, :DEVICE_ATTRIBUTE_SINGLE_TO_DOUBLE_PRECISION_PERF_RATIO) ?
+    CUDA.DEVICE_ATTRIBUTE_SINGLE_TO_DOUBLE_PRECISION_PERF_RATIO :
+    isdefined(_CUDACore, :CU_DEVICE_ATTRIBUTE_SINGLE_TO_DOUBLE_PRECISION_PERF_RATIO) ?
+    _CUDACore.CU_DEVICE_ATTRIBUTE_SINGLE_TO_DOUBLE_PRECISION_PERF_RATIO :
+    isdefined(_CUDACore, :CUdevice_attribute) ?
+    _CUDACore.CUdevice_attribute(_CU_SINGLE_TO_DOUBLE_PERF_RATIO_FALLBACK) :
+    _check_cuda_layout_error(
+        "missing CU_DEVICE_ATTRIBUTE_SINGLE_TO_DOUBLE_PRECISION_PERF_RATIO and CUdevice_attribute"
+    )
+
+# Pre-reclaim hook interface (`CUDACore.Reclaimable`, `purge!`, `drop!`, `register_reclaimable!`).
+const _CuReclaimable = let T = _require_cudacore_symbol(:Reclaimable)
+    (T isa DataType && isabstracttype(T)) ||
+        _check_cuda_layout_error("CUDACore.Reclaimable is not an abstract type: $T")
+    T
+end
+let f = _require_cudacore_symbol(:purge!)
+    f isa Function || _check_cuda_layout_error("CUDACore.purge! is not a Function: $f")
+end
+let f = _require_cudacore_symbol(:drop!)
+    f isa Function || _check_cuda_layout_error("CUDACore.drop! is not a Function: $f")
+end
+const _cu_register_reclaimable_fn = let f = _require_cudacore_symbol(:register_reclaimable!)
+    f isa Function || _check_cuda_layout_error("CUDACore.register_reclaimable! is not a Function: $f")
+    hasmethod(f, Tuple{_CuReclaimable}) ||
+        _check_cuda_layout_error("CUDACore.register_reclaimable! missing method for Reclaimable")
+    f
+end
+
+struct _CuReclaimHook{P, D} <: _CuReclaimable
+    on_purge::P
+    on_drop::D
+end
+@eval $(GlobalRef(_CUDACore, :purge!))(h::_CuReclaimHook) = h.on_purge()
+@eval $(GlobalRef(_CUDACore, :drop!))(h::_CuReclaimHook) = h.on_drop()
+@inline _cu_register_reclaimable!(h::_CuReclaimHook) = _cu_register_reclaimable_fn(h)

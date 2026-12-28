@@ -199,21 +199,12 @@ function _gpu_memlog_take_oom_snapshot!(err)
     end
 end
 
-@static if isdefined(CUDA, :CUDACore) &&
-        isdefined(CUDA.CUDACore, :Reclaimable) &&
-        isdefined(CUDA.CUDACore, :register_reclaimable!)
-    struct _MemlogPreReclaimHook <: CUDA.CUDACore.Reclaimable end
-    const _MEMLOG_RECLAIM_HOOK = _MemlogPreReclaimHook()
-    CUDA.CUDACore.purge!(::_MemlogPreReclaimHook) = _memlog_on_reclaim_purge!()
-    CUDA.CUDACore.drop!(::_MemlogPreReclaimHook) = _memlog_on_reclaim_drop!()
-end
+const _MEMLOG_RECLAIM_HOOK = _CuReclaimHook(_memlog_on_reclaim_purge!, _memlog_on_reclaim_drop!)
 
 function __init__()
     MPSKit._register_device_backend!(CUDABackend())
     MPSKit.Defaults._register_reload_hook!(_reset_host_env_pinned_cap_cache!)
-    @static if isdefined(@__MODULE__, :_MEMLOG_RECLAIM_HOOK)
-        CUDA.CUDACore.register_reclaimable!(_MEMLOG_RECLAIM_HOOK)
-    end
+    _cu_register_reclaimable!(_MEMLOG_RECLAIM_HOOK)
     return nothing
 end
 
