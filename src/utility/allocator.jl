@@ -89,35 +89,69 @@ end
 # Gating thresholds for automatic CPU buffer trimming and Linux `GC.gc(false)` + `malloc_trim(0)`.
 # Avoids trimming `BufferAllocator` scratch buffers and invoking GC/`malloc_trim` on every solver
 # iteration while still protecting against runaway RSS growth and memory pressure.
+# Effective threshold is `min(env_or_default, limit ÷ 50)` (2% of cgroup/SLURM/host RAM limit) so
+# small containers and laptops stay OOM-safe while large machines retain up to 256 MiB for speed.
 const _HOST_TRIM_DEFAULT_ALLOC_BYTES = 256 * 1024 * 1024
 const _HOST_TRIM_DEFAULT_RSS_GROWTH_BYTES = Int64(256 * 1024 * 1024)
+const _HOST_TRIM_RAM_FRACTION_DIVISOR = Int64(50)
 const _HOST_TRIM_RSS_PRESSURE_FRACTION = 0.70
 const _HOST_TRIM_RSS_PROBE_MIN_ALLOC_BYTES = 1 << 20
 const _HOST_TRIM_LAST_RSS = Threads.Atomic{Int64}(Int64(0))
+const _HOST_TRIM_MEM_LIMIT_CACHE = Threads.Atomic{Int64}(Int64(0))
 
-@inline function _cpu_buffer_trim_threshold_bytes()::Int
+@inline function _cached_host_memory_limit_bytes()::Int64
+    lim = _HOST_TRIM_MEM_LIMIT_CACHE[]
+    lim > 0 && return lim
+    lim = Defaults._host_memory_limit_bytes()
+    lim > 0 && (_HOST_TRIM_MEM_LIMIT_CACHE[] = lim)
+    return lim
+end
+
+@inline function _cpu_buffer_trim_threshold_bytes(
+        limit::Int64 = _cached_host_memory_limit_bytes(),
+    )::Int
     raw = strip(get(ENV, "MPSKIT_CPU_BUFFER_TRIM_BYTES", ""))
-    isempty(raw) && return _HOST_TRIM_DEFAULT_ALLOC_BYTES
-    val = tryparse(Int, raw)
-    if val === nothing || val < 0
-        throw(ArgumentError("invalid `MPSKIT_CPU_BUFFER_TRIM_BYTES` value $(repr(raw)), expected non-negative Int"))
+    base = if isempty(raw)
+        _HOST_TRIM_DEFAULT_ALLOC_BYTES
+    else
+        val = tryparse(Int, raw)
+        if val === nothing || val < 0
+            throw(ArgumentError("invalid `MPSKIT_CPU_BUFFER_TRIM_BYTES` value $(repr(raw)), expected non-negative Int"))
+        end
+        val
     end
-    return val
+    if limit > 0
+        cap = Int(min(Int64(typemax(Int)), limit ÷ _HOST_TRIM_RAM_FRACTION_DIVISOR))
+        return min(base, cap)
+    end
+    return base
 end
 
-@inline function _host_malloc_trim_growth_bytes()::Int64
+@inline function _host_malloc_trim_growth_bytes(
+        limit::Int64 = _cached_host_memory_limit_bytes(),
+    )::Int64
     raw = strip(get(ENV, "MPSKIT_HOST_MALLOC_TRIM_GROWTH_BYTES", ""))
-    isempty(raw) && return _HOST_TRIM_DEFAULT_RSS_GROWTH_BYTES
-    val = tryparse(Int64, raw)
-    if val === nothing || val < 0
-        throw(ArgumentError("invalid `MPSKIT_HOST_MALLOC_TRIM_GROWTH_BYTES` value $(repr(raw)), expected non-negative Int64"))
+    base = if isempty(raw)
+        _HOST_TRIM_DEFAULT_RSS_GROWTH_BYTES
+    else
+        val = tryparse(Int64, raw)
+        if val === nothing || val < 0
+            throw(ArgumentError("invalid `MPSKIT_HOST_MALLOC_TRIM_GROWTH_BYTES` value $(repr(raw)), expected non-negative Int64"))
+        end
+        val
     end
-    return val
+    if limit > 0
+        cap = limit ÷ _HOST_TRIM_RAM_FRACTION_DIVISOR
+        return min(base, cap)
+    end
+    return base
 end
 
-@inline function _host_rss_under_pressure(rss::Int64 = Defaults._self_rss_bytes())::Bool
+@inline function _host_rss_under_pressure(
+        rss::Int64 = Defaults._self_rss_bytes(),
+        limit::Int64 = _cached_host_memory_limit_bytes(),
+    )::Bool
     rss <= 0 && return false
-    limit = Defaults._host_memory_limit_bytes()
     return limit > 0 && Float64(rss) >= _HOST_TRIM_RSS_PRESSURE_FRACTION * Float64(limit)
 end
 

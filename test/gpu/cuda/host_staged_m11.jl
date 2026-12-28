@@ -339,6 +339,14 @@ using Random
 
         old_override = ext._HOST_ENV_MAX_PINNED_BYTES_OVERRIDE[]
         slots = [h_src]
+        is_host_registered = (v, ctx_id) -> begin
+            ptr = GC.@preserve v UInt(pointer(v))
+            nb = sizeof(v)
+            @lock ext._HOST_ENV_REG_LOCK begin
+                r = get(ext._HOST_ENV_REG_MAP, (ctx_id, ptr), nothing)
+                r !== nothing && r.data_ref.value === v && r.nbytes == nb && !r.unregistered
+            end
+        end
         try
             ext._HOST_ENV_MAX_PINNED_BYTES_OVERRIDE[] = 64 * 1024
             cache = ext._get_dev_cache(slots, typeof(d_buf))
@@ -346,14 +354,20 @@ using Random
                 ext._copy_host_to_dev_sync_locked!(cache, d_buf, h_src)
             end
             @test Array(d_buf.data) == h_ref
-            @test !isnothing(cache.sync_pinned)
-            @test length(cache.sync_pinned.data) == 64 * 1024
+            # Accept either Path A (`cuMemHostRegister` direct DMA) or chunked `sync_pinned`.
+            @test is_host_registered(h_src.data, cache.ctx_id) || !isnothing(cache.sync_pinned)
+            if !isnothing(cache.sync_pinned)
+                @test length(cache.sync_pinned.data) == 64 * 1024
+            end
 
             @lock cache.lock begin
                 ext._copy_dev_to_host_sync_locked!(cache, h_dst, d_buf)
             end
             @test h_dst.data == h_ref
-            @test length(cache.sync_pinned.data) == 64 * 1024
+            @test is_host_registered(h_dst.data, cache.ctx_id) || !isnothing(cache.sync_pinned)
+            if !isnothing(cache.sync_pinned)
+                @test length(cache.sync_pinned.data) == 64 * 1024
+            end
 
             ext._clear_dev_slot_cache!(cache; free = true, sync_pf = true)
             @test isnothing(cache.sync_pinned)

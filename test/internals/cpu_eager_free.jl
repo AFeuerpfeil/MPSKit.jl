@@ -99,6 +99,23 @@ end
         _release_allocator!(buf; force = true)
         @test length(buf) == 0
 
+        # B2: effective trim & growth thresholds scale with host RAM / cgroup limit:
+        # min(env_or_default, limit ÷ 50)
+        gib = Int64(1024)^3
+        withenv("MPSKIT_CPU_BUFFER_TRIM_BYTES" => nothing) do
+            @test MPSKit._cpu_buffer_trim_threshold_bytes(2 * gib) == (2 * gib) ÷ 50
+            @test MPSKit._cpu_buffer_trim_threshold_bytes(64 * gib) == 256 * 1024 * 1024
+        end
+        withenv("MPSKIT_CPU_BUFFER_TRIM_BYTES" => string(10 * gib)) do
+            @test MPSKit._cpu_buffer_trim_threshold_bytes(4 * gib) == (4 * gib) ÷ 50
+        end
+        withenv("MPSKIT_HOST_MALLOC_TRIM_GROWTH_BYTES" => nothing) do
+            @test MPSKit._host_malloc_trim_growth_bytes(2 * gib) == (2 * gib) ÷ 50
+            @test MPSKit._host_malloc_trim_growth_bytes(64 * gib) == Int64(256 * 1024 * 1024)
+        end
+        @test MPSKit._host_rss_under_pressure(Int64(ceil(0.70 * 4 * gib)), 4 * gib) === true
+        @test MPSKit._host_rss_under_pressure(Int64(floor(0.69 * 4 * gib)), 4 * gib) === false
+
         # B2: _maybe_host_gc_trim! is gated on RSS growth / pressure (returns false on steady RSS)
         if Sys.islinux()
             MPSKit._HOST_TRIM_LAST_RSS[] = Int64(0)
