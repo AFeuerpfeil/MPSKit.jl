@@ -412,7 +412,7 @@ end
         # must synchronize before freeing cached plan descriptor buffers (no UAF/illegal addr).
         xL = adapt(CuArray{ComplexF32}, randn(rng, ComplexF32, Va ⊗ Wu ← Vb))
         AL = adapt(CuArray{ComplexF32}, randn(rng, ComplexF32, Vb ⊗ Pu ← Va))
-        OL = adapt(CuArray{ComplexF32}, randn(rng, ComplexF32, Wu' ⊗ Pu ← Pu ⊗ Wu'))
+        OL = adapt(CuArray{ComplexF32}, randn(rng, ComplexF32, Wu' ⊗ Pu ← Pu ⊗ Wu))
         AbL = adapt(CuArray{ComplexF32}, randn(rng, ComplexF32, Va ⊗ Pu ← Va))
         yL_ref = adapt(CuArray{ComplexF32}, zeros(ComplexF32, Va ⊗ Wu' ← Va))
         yL_st = adapt(CuArray{ComplexF32}, zeros(ComplexF32, Va ⊗ Wu' ← Va))
