@@ -47,10 +47,11 @@ end
 
     for (k, V) in pairs(Vs)
         venvs = environments(state, V, state; storage = MemoryStorage())
-        # `environments` returns a Union{FiniteEnvironments{Nothing,...}, ...}; break
-        # inference here so `linsolve` only compiles on concrete `venvs`.
-        tangent_vecs[k] = Base.invokelatest(
-            _fidelity_susceptibility_term, state, H₀, V, alg, henvs, venvs, x₀
+        # `environments` may return a `Union` (e.g. `FiniteEnvironments{Nothing,...}`);
+        # break inference in the current world age so `linsolve` only compiles on concrete
+        # `venvs`.
+        tangent_vecs[k] = Base.inferencebarrier(_fidelity_susceptibility_term)(
+            state, H₀, V, alg, henvs, venvs, x₀
         )
     end
 
@@ -67,6 +68,9 @@ function fidelity_susceptibility(
     # Isolate from callers that pass abstract/Union `henvs` (e.g. `find_groundstate` /
     # `environments` returning `FiniteEnvironments{A,...} where A`) or boxed `Core.Box`
     # captures inside `map` closures, avoiding Julia 1.13 `Compiler.append_edges!` O(N^2)
-    # stalls when inferring `EffectiveExcitationHamiltonian` + `GMRES`.
-    return Base.invokelatest(_fidelity_susceptibility_impl, state, H₀, Vs, alg, henvs)::Matrix{E}
+    # stalls when inferring `EffectiveExcitationHamiltonian` + `GMRES`. Uses
+    # `Base.inferencebarrier` (matching `mpohamiltonian.jl`) to preserve world-age semantics.
+    return Base.inferencebarrier(_fidelity_susceptibility_impl)(
+        state, H₀, Vs, alg, henvs
+    )::Matrix{E}
 end
