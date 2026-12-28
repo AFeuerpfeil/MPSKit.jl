@@ -327,4 +327,37 @@ end
     # 5. _free_prepared! on JordanMPO_AC2_Hamiltonian is a safe no-op on CPU
     @test MPSKit._free_prepared!(Hac2_p, true, envs.GLs, envs.GRs) === nothing
     @test MPSKit._free_prepared!(Hac2_p, envs.GLs, envs.GRs) === nothing
+
+    # 6. Non-integer quantum dimensions (FibonacciAnyon) must not throw InexactError in estimator/gate
+    Pfib = Vect[FibonacciAnyon](:I => 1, :τ => 1)
+    Vfib = Vect[FibonacciAnyon](:I => 2, :τ => 2)
+    h_fib = randn(rng, ComplexF64, Pfib ⊗ Pfib ← Pfib ⊗ Pfib)
+    h_fib = h_fib + h_fib'
+    H_fib_ham = FiniteMPOHamiltonian(fill(Pfib, 4), [(i, i + 1) => h_fib for i in 1:3])
+    ψ_fib = FiniteMPS(randn, ComplexF64, 4, Pfib, Vfib)
+    envs_fib = environments(ψ_fib, H_fib_ham, ψ_fib)
+    # Dense FiniteMPO with FibonacciAnyon (exercises MPO_AC/AC2/C directly)
+    Vm_fib = Vect[FibonacciAnyon](:I => 1, :τ => 2)
+    Vt_fib = oneunit(Pfib)
+    W_fib_mpo = [
+        randn(rng, ComplexF64, Vt_fib ⊗ Pfib ← Pfib ⊗ Vm_fib),
+        randn(rng, ComplexF64, Vm_fib ⊗ Pfib ← Pfib ⊗ Vm_fib),
+        randn(rng, ComplexF64, Vm_fib ⊗ Pfib ← Pfib ⊗ Vm_fib),
+        randn(rng, ComplexF64, Vm_fib ⊗ Pfib ← Pfib ⊗ Vt_fib),
+    ]
+    O_fib = FiniteMPO(W_fib_mpo)
+    envs_ofib = environments(ψ_fib, O_fib, ψ_fib)
+    Hac_fib_u = AC_hamiltonian(2, ψ_fib, O_fib, ψ_fib, envs_ofib; prepare = :never)
+    Hac2_fib_u = AC2_hamiltonian(2, ψ_fib, O_fib, ψ_fib, envs_ofib; prepare = :never)
+    Hc_fib_u = C_hamiltonian(2, ψ_fib, O_fib, ψ_fib, envs_ofib; prepare = :never)
+    @test _estimated_prepared_env_bytes(Hac_fib_u) > 0
+    @test _estimated_prepared_env_bytes(Hac2_fib_u) > 0
+    @test _estimated_prepared_env_bytes(Hc_fib_u) > 0
+    # Tiny positive RAM fraction forces the exact estimator path (bypasses frac==0 and fast upper bound)
+    withenv_config("MPSKIT_PREPARE_RAM_FRACTION" => "1e-18") do
+        @test !(AC_hamiltonian(2, ψ_fib, O_fib, ψ_fib, envs_ofib; prepare = :auto) isa MPSKit.PrecomputedDerivative)
+        @test !(AC2_hamiltonian(2, ψ_fib, O_fib, ψ_fib, envs_ofib; prepare = :auto) isa MPSKit.PrecomputedDerivative)
+        @test AC_hamiltonian(2, ψ_fib, H_fib_ham, ψ_fib, envs_fib; prepare = :auto) !== nothing
+        @test AC2_hamiltonian(2, ψ_fib, H_fib_ham, ψ_fib, envs_fib; prepare = :auto) !== nothing
+    end
 end

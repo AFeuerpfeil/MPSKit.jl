@@ -646,11 +646,19 @@ end
 @inline function _dense_tensor_bytes(t::TensorMap)::Int
     return _tensor_storage_bytes(t)
 end
+@inline function _space_dim_bytes(V, ::Type{T})::Int where {T}
+    # Use `ceil(Int, ...)` in `Float64` so non-integer quantum dimensions (e.g. `FibonacciAnyon`,
+    # where `dim(V)` is a `Float64`) never throw `InexactError`, and saturate safely to avoid
+    # signed `Int` overflow when summing multiple terms.
+    bytes = Float64(dim(V)) * Float64(sizeof(T))
+    return ceil(Int, min(bytes, Float64(typemax(Int) ÷ 8)))
+end
+
 @inline function _dense_tensor_bytes(t::AbstractBlockTensorMap)::Int
     S = spacetype(t)
     V = ProductSpace{S, numout(t)}(_collapse_sumspace.(codomain(t).spaces)) ←
         ProductSpace{S, numin(t)}(_collapse_sumspace.(domain(t).spaces))
-    return Int(dim(V)) * sizeof(scalartype(t))
+    return _space_dim_bytes(V, scalartype(t))
 end
 @inline _dense_tensor_bytes(::Any)::Int = 0
 
@@ -698,7 +706,7 @@ end
     S = TensorKit.check_spacetype(GL, O)
     V = (_collapse_sumspace(codomain(GL)[1]) ⊗ _collapse_sumspace(codomain(O)[2]) ⊗ _collapse_sumspace(domain(O)[2])') ←
         (_collapse_sumspace(domain(GL)[1]) ⊗ _collapse_sumspace(domain(O)[1]))
-    return Int(dim(V)) * sizeof(TC)
+    return _space_dim_bytes(V, TC)
 end
 
 @inline function _estimated_prepared_right_bytes(GR, O)::Int
@@ -708,7 +716,7 @@ end
     # O_GR[-1 -2; -4 -5 -3] = O[-3 -5; -2 1] * GR[-1 1; -4]
     V = (_collapse_sumspace(codomain(GR)[1]) ⊗ _collapse_sumspace(domain(O)[1])') ←
         (_collapse_sumspace(domain(GR)[1]) ⊗ _collapse_sumspace(codomain(O)[2])' ⊗ _collapse_sumspace(codomain(O)[1])')
-    return Int(dim(V)) * sizeof(TC)
+    return _space_dim_bytes(V, TC)
 end
 
 @inline function _estimated_prepared_env_bytes(H::MPO_AC_Hamiltonian)::Int

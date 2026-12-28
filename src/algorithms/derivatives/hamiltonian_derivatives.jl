@@ -109,7 +109,7 @@ function _estimated_jordan_ac_prepare_bytes(GL, W::JordanMPOTensor, GR)::Int
         S = TensorKit.check_spacetype(W, GR)
         Vc = (_collapse_sumspace(codomain(W)[2]) ⊗ _collapse_sumspace(domain(GR)[1])) ←
             (_collapse_sumspace(domain(W)[1]) ⊗ _collapse_sumspace(codomain(GR)[1]))
-        perm = Int(dim(Vc)) * sizeof(TC)
+        perm = _space_dim_bytes(Vc, TC)
     end
     return bulk + perm
 end
@@ -414,13 +414,13 @@ function _estimated_jordan_ac2_prepare_bytes(GL, W1::JordanMPOTensor, W2::Jordan
             TC = TensorOperations.promote_contract(scalartype(W1), scalartype(GR))
             Vca = (_collapse_sumspace(codomain(W1)[2]) ⊗ _collapse_sumspace(codomain(W2)[2]) ⊗ _collapse_sumspace(domain(GR)[1])) ←
                 (_collapse_sumspace(domain(W1)[1]) ⊗ _collapse_sumspace(domain(W2)[1]) ⊗ _collapse_sumspace(codomain(GR)[1]))
-            perm += Int(dim(Vca)) * sizeof(TC)
+            perm += _space_dim_bytes(Vca, TC)
         end
         if nonzero_length(A1) > 0 && nonzero_length(B2) > 0
             TC = TensorOperations.promote_contract(scalartype(GL), scalartype(W1))
             Vab = (_collapse_sumspace(codomain(GL)[1]) ⊗ _collapse_sumspace(codomain(W1)[2]) ⊗ _collapse_sumspace(codomain(W2)[2])) ←
                 (_collapse_sumspace(domain(GL)[1]) ⊗ _collapse_sumspace(domain(W1)[1]) ⊗ _collapse_sumspace(domain(W2)[1]))
-            perm += Int(dim(Vab)) * sizeof(TC)
+            perm += _space_dim_bytes(Vab, TC)
         end
     end
     return bulk + perm
