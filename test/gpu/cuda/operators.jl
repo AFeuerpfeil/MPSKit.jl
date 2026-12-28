@@ -6,6 +6,7 @@ using TensorKit
 using MatrixAlgebraKit
 using TensorKit: tensormaptype, TensorMapWithStorage
 using Adapt, CUDA, cuTENSOR
+using Random
 
 @testset "CuFiniteMPO" for V in (ℂ^2, U1Space(0 => 1, 1 => 1))
     # start from random operators
