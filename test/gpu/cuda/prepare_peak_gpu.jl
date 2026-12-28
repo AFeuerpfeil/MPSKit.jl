@@ -17,41 +17,34 @@ using LinearAlgebra
 using Random
 using Printf
 
-function _pp_reset_pool_high!()::Bool
-    cc = CUDA.CUDACore
-    try
-        pool = cc.default_memory_pool(CUDA.device())
-        val = Ref{UInt64}(0)
-        cc.cuMemPoolSetAttribute(pool, cc.CU_MEMPOOL_ATTR_USED_MEM_HIGH, val)
-        return true
-    catch e
-        @warn "Failed to reset CU_MEMPOOL_ATTR_USED_MEM_HIGH" exception = e
-        return false
+function _pp_pool_attr(names::Tuple)
+    for mod in (CUDA, isdefined(CUDA, :CUDACore) ? CUDA.CUDACore : CUDA)
+        for nm in names
+            isdefined(mod, nm) && return getfield(mod, nm)
+        end
     end
+    error("CUDA mempool attribute not found: $names")
+end
+const _PP_ATTR_HIGH = _pp_pool_attr((:MEMPOOL_ATTR_USED_MEM_HIGH, :CU_MEMPOOL_ATTR_USED_MEM_HIGH))
+const _PP_ATTR_CURR = _pp_pool_attr((:MEMPOOL_ATTR_USED_MEM_CURRENT, :CU_MEMPOOL_ATTR_USED_MEM_CURRENT))
+
+function _pp_reset_pool_high!()::Bool
+    CUDA.synchronize()
+    pool = CUDA.memory_pool(CUDA.device())
+    CUDA.attribute!(pool, _PP_ATTR_HIGH, UInt64(0))
+    return true
 end
 
 function _pp_get_pool_high()::Int64
-    cc = CUDA.CUDACore
-    try
-        pool = cc.default_memory_pool(CUDA.device())
-        val = Ref{UInt64}(0)
-        cc.cuMemPoolGetAttribute(pool, cc.CU_MEMPOOL_ATTR_USED_MEM_HIGH, val)
-        return Int64(val[])
-    catch
-        return Int64(-1)
-    end
+    CUDA.synchronize()
+    pool = CUDA.memory_pool(CUDA.device())
+    return Int64(CUDA.attribute(UInt64, pool, _PP_ATTR_HIGH))
 end
 
 function _pp_get_pool_curr()::Int64
-    cc = CUDA.CUDACore
-    try
-        pool = cc.default_memory_pool(CUDA.device())
-        val = Ref{UInt64}(0)
-        cc.cuMemPoolGetAttribute(pool, cc.CU_MEMPOOL_ATTR_USED_MEM_CURRENT, val)
-        return Int64(val[])
-    catch
-        return Int64(CUDA.used_memory())
-    end
+    CUDA.synchronize()
+    pool = CUDA.memory_pool(CUDA.device())
+    return Int64(CUDA.attribute(UInt64, pool, _PP_ATTR_CURR))
 end
 
 function _pp_make_sumspace_u1(; D::Int = 64, chi::Int = 128, L::Int = 2, T = ComplexF64, n_mid_blocks::Int = 1)
