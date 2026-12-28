@@ -226,10 +226,7 @@ function _recalculate_impl!(
             merge_subtimer!(timeroutput, sub_timeroutput; tree_point)
         end
     finally
-        if release_scratch
-            foreach(_release_allocator!, allocators)
-            envs.scratch.halves = nothing
-        elseif Defaults.cpu_buffer_trim_mode() === :auto
+        if release_scratch || Defaults.cpu_buffer_trim_mode() === :auto
             foreach(_release_allocator!, allocators)
         end
     end

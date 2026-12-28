@@ -364,7 +364,6 @@ function rightenv(
         finally
             if release_scratch
                 _release_allocator!(allocator_eff)
-                ca.scratch.halves = nothing
             end
         end
     end
@@ -419,7 +418,6 @@ function leftenv(
         finally
             if release_scratch
                 _release_allocator!(allocator_eff)
-                ca.scratch.halves = nothing
             end
         end
     end

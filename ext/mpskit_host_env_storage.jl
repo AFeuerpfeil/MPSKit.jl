@@ -117,11 +117,12 @@ mutable struct _RegisteredHostRange
     const data_ref::WeakRef
     const owner_id::UInt
     unregistered::Bool
+    @atomic retired::Bool
     last_touch::UInt64
 end
 
 mutable struct _RegFinalizerBox
-    reg::Union{Nothing, _RegisteredHostRange}
+    @atomic reg::Union{Nothing, _RegisteredHostRange}
 end
 
 const _HOST_ENV_REG_LOCK = ReentrantLock()
@@ -131,8 +132,16 @@ const _HOST_ENV_REG_MAP = Dict{Tuple{UInt, UInt}, _RegisteredHostRange}()
 const _HOST_ENV_REG_FINALIZED = WeakKeyDict{Any, _RegFinalizerBox}()
 const _HOST_ENV_REG_TOTAL_BYTES = Threads.Atomic{Int64}(Int64(0))
 const _HOST_ENV_REG_TICK = Ref{UInt64}(UInt64(0))
-const _HOST_ENV_REG_RETIRED_LOCK = Threads.SpinLock()
-const _HOST_ENV_REG_RETIRED = Tuple{_RegisteredHostRange, Any}[]
+const _HOST_ENV_REG_RETIRED_FLAG = Threads.Atomic{Bool}(false)
+
+# Lock-free, allocation-free, non-resurrecting finalizer: only flips flags for safe-point draining.
+function (box::_RegFinalizerBox)(_)
+    rr = @atomic box.reg
+    rr === nothing && return nothing
+    @atomic rr.retired = true
+    _HOST_ENV_REG_RETIRED_FLAG[] = true
+    return nothing
+end
 
 @inline _host_env_registered_bytes()::Int64 = max(Int64(0), _HOST_ENV_REG_TOTAL_BYTES[])
 function _host_env_registered_count()::Int
@@ -154,36 +163,27 @@ function _unregister_host_range!(reg::_RegisteredHostRange)::Nothing
 end
 
 function _drain_retired_host_registrations!()::Int
-    retired = Tuple{_RegisteredHostRange, Any}[]
-    lock(_HOST_ENV_REG_RETIRED_LOCK)
-    try
-        if !isempty(_HOST_ENV_REG_RETIRED)
-            append!(retired, _HOST_ENV_REG_RETIRED)
-            empty!(_HOST_ENV_REG_RETIRED)
-        end
-    finally
-        unlock(_HOST_ENV_REG_RETIRED_LOCK)
-    end
-    isempty(retired) && return 0
+    Threads.atomic_xchg!(_HOST_ENV_REG_RETIRED_FLAG, false) || return 0
     to_unreg = _RegisteredHostRange[]
     @lock _HOST_ENV_REG_LOCK begin
-        for (reg, _arr) in retired
+        for (_, reg) in _HOST_ENV_REG_MAP
+            if (@atomic reg.retired) || reg.data_ref.value === nothing
+                push!(to_unreg, reg)
+            end
+        end
+        for reg in to_unreg
             key = (reg.ctx_id, reg.ptr)
             cur = get(_HOST_ENV_REG_MAP, key, nothing)
             if cur === reg
                 delete!(_HOST_ENV_REG_MAP, key)
                 Threads.atomic_sub!(_HOST_ENV_REG_TOTAL_BYTES, Int64(reg.nbytes))
             end
-            reg.unregistered || push!(to_unreg, reg)
         end
     end
     for reg in to_unreg
         _unregister_host_range!(reg)
     end
-    # Keep `retired` (holding strong refs to `_arr`) alive until every `cuMemHostUnregister` returns.
-    GC.@preserve retired begin
-        return length(to_unreg)
-    end
+    return length(to_unreg)
 end
 
 function _unregister_host_ranges_for_owner!(owner_id::UInt)::Int
@@ -191,14 +191,14 @@ function _unregister_host_ranges_for_owner!(owner_id::UInt)::Int
     evicted = _RegisteredHostRange[]
     @lock _HOST_ENV_REG_LOCK begin
         for (k, reg) in collect(_HOST_ENV_REG_MAP)
-            if reg.owner_id == owner_id || reg.data_ref.value === nothing || !_cuda_ctx_isvalid(reg.ctx)
+            if reg.owner_id == owner_id || (@atomic reg.retired) || reg.data_ref.value === nothing || !_cuda_ctx_isvalid(reg.ctx)
                 delete!(_HOST_ENV_REG_MAP, k)
                 Threads.atomic_sub!(_HOST_ENV_REG_TOTAL_BYTES, Int64(reg.nbytes))
                 arr = reg.data_ref.value
                 if arr !== nothing
                     box = get(_HOST_ENV_REG_FINALIZED, arr, nothing)
-                    if box !== nothing && box.reg === reg
-                        box.reg = nothing
+                    if box !== nothing && (@atomic box.reg) === reg
+                        @atomic box.reg = nothing
                     end
                 end
                 push!(evicted, reg)
@@ -220,8 +220,8 @@ function _unregister_all_host_ranges!()::Int
             arr = reg.data_ref.value
             if arr !== nothing
                 box = get(_HOST_ENV_REG_FINALIZED, arr, nothing)
-                if box !== nothing && box.reg === reg
-                    box.reg = nothing
+                if box !== nothing && (@atomic box.reg) === reg
+                    @atomic box.reg = nothing
                 end
             end
             push!(evicted, reg)
@@ -244,8 +244,8 @@ function _unregister_host_vector!(d::Vector{T})::Nothing where {T}
                 delete!(_HOST_ENV_REG_MAP, k)
                 Threads.atomic_sub!(_HOST_ENV_REG_TOTAL_BYTES, Int64(reg.nbytes))
                 box = get(_HOST_ENV_REG_FINALIZED, d, nothing)
-                if box !== nothing && box.reg === reg
-                    box.reg = nothing
+                if box !== nothing && (@atomic box.reg) === reg
+                    @atomic box.reg = nothing
                 end
                 evicted === nothing && (evicted = _RegisteredHostRange[])
                 push!(evicted, reg)
@@ -289,7 +289,7 @@ function _try_register_host_vector!(
     # Never attempt `cuMemHostRegister` on `MmapStorage` file-backed `MAP_SHARED` ranges.
     MPSKit._is_registered_mmap_range(ptr, nb) && return false
 
-    isempty(_HOST_ENV_REG_RETIRED) || _drain_retired_host_registrations!()
+    _HOST_ENV_REG_RETIRED_FLAG[] && _drain_retired_host_registrations!()
 
     key = (ctx_id, ptr)
     evicted = nothing
@@ -317,7 +317,7 @@ function _try_register_host_vector!(
         @lock _HOST_ENV_REG_LOCK begin
             # Prune dead entries first
             for (k, r) in collect(_HOST_ENV_REG_MAP)
-                if r.data_ref.value === nothing || !_cuda_ctx_isvalid(r.ctx)
+                if (@atomic r.retired) || r.data_ref.value === nothing || !_cuda_ctx_isvalid(r.ctx)
                     delete!(_HOST_ENV_REG_MAP, k)
                     Threads.atomic_sub!(_HOST_ENV_REG_TOTAL_BYTES, Int64(r.nbytes))
                     evicted === nothing && (evicted = _RegisteredHostRange[])
@@ -342,8 +342,8 @@ function _try_register_host_vector!(
                         arr = r.data_ref.value
                         if arr !== nothing
                             box = get(_HOST_ENV_REG_FINALIZED, arr, nothing)
-                            if box !== nothing && box.reg === r
-                                box.reg = nothing
+                            if box !== nothing && (@atomic box.reg) === r
+                                @atomic box.reg = nothing
                             end
                         end
                         evicted === nothing && (evicted = _RegisteredHostRange[])
@@ -406,26 +406,16 @@ function _try_register_host_vector!(
             dup = true
             existing
         else
-            r_new = _RegisteredHostRange(ctx, ctx_id, ptr, nb, mem, WeakRef(d), owner_id, false, tick)
+            r_new = _RegisteredHostRange(ctx, ctx_id, ptr, nb, mem, WeakRef(d), owner_id, false, false, tick)
             _HOST_ENV_REG_MAP[key] = r_new
             Threads.atomic_add!(_HOST_ENV_REG_TOTAL_BYTES, Int64(nb))
             box = get(_HOST_ENV_REG_FINALIZED, d, nothing)
             if box === nothing
                 box_new = _RegFinalizerBox(r_new)
                 _HOST_ENV_REG_FINALIZED[d] = box_new
-                finalizer(d) do arr
-                    rr = box_new.reg
-                    (rr === nothing || rr.unregistered) && return nothing
-                    lock(_HOST_ENV_REG_RETIRED_LOCK)
-                    try
-                        push!(_HOST_ENV_REG_RETIRED, (rr, arr))
-                    finally
-                        unlock(_HOST_ENV_REG_RETIRED_LOCK)
-                    end
-                    return nothing
-                end
+                finalizer(box_new, d)
             else
-                box.reg = r_new
+                @atomic box.reg = r_new
             end
             r_new
         end
@@ -880,13 +870,14 @@ end
 # the direct DMA path across VUMPS/env steps; pass `unregister_host = true` only on environment
 # release, explicit cache reclaim, or compaction.
 function _clear_dev_slot_cache!(
-        c::_DevSlotCache; free::Bool = true, sync_pf::Bool = false, unregister_host::Bool = false
+        c::_DevSlotCache; free::Bool = true, sync_pf::Bool = false,
+        unregister_host::Bool = false, drop_lru::Bool = true
     )::Nothing
     owner = c.owner_ref.value
     if owner !== nothing
-        MPSKit._host_env_lru_drop_owner!(owner)
+        drop_lru && MPSKit._host_env_lru_drop_owner!(owner)
         unregister_host && _unregister_host_ranges_for_owner!(objectid(owner))
-    elseif !isempty(_HOST_ENV_REG_RETIRED)
+    elseif _HOST_ENV_REG_RETIRED_FLAG[]
         _drain_retired_host_registrations!()
     end
     v1, v2, pv, pp, sp, do_free = @lock c.lock begin
@@ -1488,7 +1479,14 @@ function _copy_dev_to_host_sync_locked!(cache::_DevSlotCache, dst_host, src_dev)
     r = _copy_dev_to_host_sync_locked_impl!(cache, dst_host, src_dev)
     owner = cache.owner_ref.value
     if owner !== nothing
-        MPSKit._host_env_after_write!(owner, cache.key1 == 0 ? cache.key2 : cache.key1, dst_host)
+        slot_idx = if src_dev === cache.val1 && cache.key1 != 0
+            cache.key1
+        elseif src_dev === cache.val2 && cache.key2 != 0
+            cache.key2
+        else
+            0
+        end
+        slot_idx != 0 && MPSKit._host_env_after_write!(owner, slot_idx, dst_host)
     end
     return r
 end
@@ -2421,17 +2419,22 @@ function MPSKit._zero_dev_slot!(
     return committed::DT
 end
 
-function _clear_host_env_dev_caches_ext!(slots; unregister_host::Bool = false)::Nothing
+function _clear_host_env_dev_caches_ext!(
+        slots; unregister_host::Bool = false, drop_lru::Bool = true
+    )::Nothing
     CUDA.functional() && _is_host_env_capturing() && return nothing
     if isempty(_HOST_ENV_DEV_CACHES) &&
-            (!unregister_host || (isempty(_HOST_ENV_REG_MAP) && isempty(_HOST_ENV_REG_RETIRED)))
+            (!unregister_host || (isempty(_HOST_ENV_REG_MAP) && !_HOST_ENV_REG_RETIRED_FLAG[]))
         return nothing
     end
     ids = Set{UInt}()
     for (c, _) in slots
         owner = MPSKit._slot_container_key(c)
-        push!(ids, objectid(owner))
-        MPSKit._host_env_lru_drop_owner!(owner)
+        oid = objectid(owner)
+        if !(oid in ids)
+            push!(ids, oid)
+            drop_lru && MPSKit._host_env_lru_drop_owner!(owner)
+        end
     end
     isempty(ids) && return nothing
     evicted = Any[]
@@ -2456,7 +2459,7 @@ function _clear_host_env_dev_caches_ext!(slots; unregister_host::Bool = false)::
         # pending kernel or async DMA still uses them; caches on contexts that did not sync are only
         # unlinked, and their buffers left to the garbage collector.
         for c in evicted
-            _clear_dev_slot_cache!(c; free = any(==(c.ctx), synced), unregister_host)
+            _clear_dev_slot_cache!(c; free = any(==(c.ctx), synced), unregister_host, drop_lru)
         end
     end
     if unregister_host

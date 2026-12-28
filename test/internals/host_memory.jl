@@ -480,7 +480,7 @@ if Sys.islinux() && MPSKit.REFCOUNTED_MMAP
             @test rss_dirty - vmrss_bytes() >= sizeof(t.data) ÷ 2
             @test hash(t.data) == ref2
 
-            # BlockTensorMap with blocks in the mapping
+            # BlockTensorMap with sub-page blocks: A4 inward alignment never drops shared boundary pages
             W = SumSpace(ℂ^8, ℂ^8)
             bt = allocate_tensor(
                 storage, BlockTensorKit.blocktensormaptype(ComplexSpace, 1, 1, Vector{Float64}),
@@ -490,8 +490,21 @@ if Sys.islinux() && MPSKit.REFCOUNTED_MMAP
                 randn!(b.data)
             end
             bt_ref = [copy(b.data) for b in parent(bt)]
-            @test MPSKit._release_host_tensor_pages!(bt, :sync) == sum(b -> sizeof(b.data), parent(bt))
+            @test MPSKit._release_host_tensor_pages!(bt, :sync) == 0
             @test all(i -> parent(bt)[i].data == bt_ref[i], eachindex(bt_ref))
+
+            # BlockTensorMap with multi-page blocks (32 KiB each) releases wholly-contained pages
+            W_big = SumSpace(ℂ^64, ℂ^64)
+            bt_big = allocate_tensor(
+                storage, BlockTensorKit.blocktensormaptype(ComplexSpace, 1, 1, Vector{Float64}),
+                W_big ← W_big
+            )
+            for b in parent(bt_big)
+                randn!(b.data)
+            end
+            bt_big_ref = [copy(b.data) for b in parent(bt_big)]
+            @test MPSKit._release_host_tensor_pages!(bt_big, :sync) == sum(b -> sizeof(b.data), parent(bt_big))
+            @test all(i -> parent(bt_big)[i].data == bt_big_ref[i], eachindex(bt_big_ref))
 
             # heap memory is NEVER touched (MADV_DONTNEED would zero anonymous pages)
             th = randn(Float64, ℂ^64 ← ℂ^64)

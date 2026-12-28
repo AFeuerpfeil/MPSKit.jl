@@ -598,3 +598,139 @@ end
     sp_det = MPSKit.detach_scratch(sp_buf, buffer)
     @test sp_det !== sp_buf && sp_det == sp_buf && !MPSKit.in_scratch(sp_det, buffer)
 end
+
+if MPSKit.REFCOUNTED_MMAP
+    @testset "W1 storage regressions: A1, A4, A5, A6, B4, B5" begin
+        # A1: _HOST_ENV_LRU.resident_bytes is atomic and safe to read concurrently without lock
+        MPSKit._host_env_lru_reset!()
+        @test (@atomic MPSKit._HOST_ENV_LRU.resident_bytes) == Int64(0)
+
+        # A4: outward alignment for msync vs inward alignment for MADV_DONTNEED / MADV_PAGEOUT
+        ps = UInt(MPSKit.Mmap.PAGESIZE)
+        base_aligned = ps * UInt(100)
+        # Sub-page range: outward covers 1 page, inward returns length 0 (must not touch neighbors)
+        out_p, out_len = MPSKit._mmap_page_align(base_aligned + UInt(64), 128)
+        in_p, in_len = MPSKit._mmap_page_align_inward(base_aligned + UInt(64), 128)
+        @test out_p == Ptr{Cvoid}(base_aligned) && out_len == Csize_t(ps)
+        @test in_len == Csize_t(0)
+        # Range spanning 3 pages with unaligned start/end: inward covers ONLY the middle full page
+        p_span = base_aligned + UInt(128)
+        nb_span = Int(2 * ps)
+        out_p2, out_len2 = MPSKit._mmap_page_align(p_span, nb_span)
+        in_p2, in_len2 = MPSKit._mmap_page_align_inward(p_span, nb_span)
+        @test out_p2 == Ptr{Cvoid}(base_aligned) && out_len2 == Csize_t(3 * ps)
+        @test in_p2 == Ptr{Cvoid}(base_aligned + ps) && in_len2 == Csize_t(ps)
+        # Exact page-aligned range matches identically
+        in_p3, in_len3 = MPSKit._mmap_page_align_inward(base_aligned, Int(2 * ps))
+        @test in_p3 == Ptr{Cvoid}(base_aligned) && in_len3 == Csize_t(2 * ps)
+
+        # A4 runtime: adjacent tensors sharing a page are preserved on MADV_DONTNEED
+        if Sys.islinux()
+            mktempdir() do dir
+                buf_sz = Int(4 * ps)
+                s = DiskStorage(; dir, sizehint = buf_sz)
+                # Force a small sub-page tensor; _release_mmap_range! must return false (0 full pages)
+                t_small = allocate_tensor(s, tensormaptype(ComplexSpace, 1, 1, Float64), ℂ^4 ← ℂ^4)
+                fill!(t_small.data, 3.14)
+                @test MPSKit._release_host_tensor_pages!(t_small, :dontneed) == 0
+                @test all(==(3.14), t_small.data)
+            end
+        end
+
+        # A5: MmapStorage cleans up registry & LIVE_MAPPINGS if wrap_mapping fails
+        @noinline function _check_mmap_registry_b5(dir, live_before, reg_before)
+            s_ok = MmapStorage(undef, 4096; dir)
+            @test MPSKit.live_mappings() == live_before + 1
+            @test MPSKit._MMAP_REGISTRY_COUNT[] == reg_before + 1
+            # Test binary search lookup (B5) across multiple mappings
+            s_ok2 = MmapStorage(undef, 8192; dir)
+            s_ok3 = MmapStorage(undef, 4096; dir)
+            @test MPSKit._MMAP_REGISTRY_COUNT[] == reg_before + 3
+            p1 = UInt(pointer(s_ok))
+            p2 = UInt(pointer(s_ok2))
+            p3 = UInt(pointer(s_ok3))
+            @test MPSKit._registered_mmap_dir(p1, 4096) == dir
+            @test MPSKit._registered_mmap_dir(p1 + 64, 128) == dir
+            @test MPSKit._registered_mmap_dir(p1, 4097) === nothing
+            @test MPSKit._registered_mmap_dir(p2, 8192) == dir
+            @test MPSKit._registered_mmap_dir(p3 + 4095, 1) == dir
+            @test MPSKit._registered_mmap_dir(p3 + 4095, 2) === nothing
+            @test MPSKit._registered_mmap_dir(UInt(0x1000), 64) === nothing
+            # Confirm registry vector is strictly sorted by base address
+            lock(MPSKit._MMAP_REGISTRY_LOCK)
+            try
+                bases = [e.base for e in MPSKit._MMAP_REGISTRY_SORTED]
+                @test issorted(bases)
+            finally
+                unlock(MPSKit._MMAP_REGISTRY_LOCK)
+            end
+            return nothing
+        end
+        mktempdir() do dir
+            GC.gc(true); GC.gc(true)
+            live_before = MPSKit.live_mappings()
+            reg_before = MPSKit._MMAP_REGISTRY_COUNT[]
+            _check_mmap_registry_b5(dir, live_before, reg_before)
+            GC.gc(true); GC.gc(true)
+            @test MPSKit.live_mappings() == live_before
+            @test MPSKit._MMAP_REGISTRY_COUNT[] == reg_before
+        end
+
+        # A6: compact!(::HostEnvStorage) preserves LRU entries when compaction is skipped
+        if Sys.islinux()
+            mktempdir() do dir
+                TT = tensormaptype(ComplexSpace, 1, 1, Float64)
+                st = MPSKit.HostEnvStorage(; disk = true, dir, sizehint = Int(64 * ps))
+                t1 = randn!(allocate_tensor(st, TT, ℂ^16 ← ℂ^16))
+                slots = [t1]
+                MPSKit._host_env_lru_reset!()
+                withenv("MPSKIT_HOST_ENV_DROP_PAGES" => "auto") do
+                    @test MPSKit._host_env_touch_slot!(slots, 1, t1) > 0
+                    @test MPSKit._host_env_lru_stats().resident_slots == 1
+                    # No overflow, no outside tensors, no fragmentation -> compaction skipped
+                    compacted = compact!(st, tensor_slots(slots))
+                    @test compacted === false
+                    @test MPSKit._host_env_lru_stats().resident_slots == 1
+                    # Force compaction -> entries dropped so stale pointers are not retained
+                    compacted_f = compact!(st, tensor_slots(slots); force = true)
+                    @test compacted_f === true
+                    @test MPSKit._host_env_lru_stats().resident_slots == 0
+
+                    # B5: zero-allocation fast path on warm LRU hit and on heap tensor (explicit mode
+                    # avoids per-call ENV parsing, which B1 caches separately)
+                    _touch_alloc(s, idx, t) = @allocated MPSKit._host_env_touch_slot!(s, idx, t; mode = :auto)
+                    MPSKit._host_env_touch_slot!(slots, 1, slots[1]; mode = :auto)
+                    _touch_alloc(slots, 1, slots[1]) # warmup
+                    alloc_hit = _touch_alloc(slots, 1, slots[1])
+                    @test alloc_hit == 0
+                    t_heap = randn(Float64, ℂ^16 ← ℂ^16)
+                    MPSKit._host_env_touch_slot!(slots, 2, t_heap; mode = :auto) # warmup
+                    _touch_alloc(slots, 2, t_heap) # warmup
+                    alloc_heap = _touch_alloc(slots, 2, t_heap)
+                    @test alloc_heap == 0
+                end
+                MPSKit._host_env_lru_reset!()
+            end
+        end
+
+        # B4: FiniteEnvironments reuses BufferAllocator shells across recalculations on DiskStorage
+        mktempdir() do dir
+            H = transverse_field_ising(; g = 1.5, L = 4)
+            ψ = FiniteMPS(4, ℂ^2, ℂ^6)
+            envs = environments(ψ, H, ψ; storage = DiskStorage(; dir, sizehint = 1 << 16))
+            leftenv(envs, 4, ψ)
+            rightenv(envs, 1, ψ)
+            halves1 = envs.scratch.halves
+            @test !isnothing(halves1)
+            a1_l, a1_r = halves1
+            # Mutate state reference to force recalculation
+            ψ2 = copy(ψ)
+            leftenv(envs, 4, ψ2)
+            rightenv(envs, 1, ψ2)
+            halves2 = envs.scratch.halves
+            @test halves2 === halves1
+            @test halves2[1] === a1_l
+            @test halves2[2] === a1_r
+        end
+    end
+end

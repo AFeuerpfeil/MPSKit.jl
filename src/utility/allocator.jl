@@ -86,14 +86,69 @@ function _host_malloc_trim!()::Bool
     end
 end
 
+# Gating thresholds for automatic CPU buffer trimming and Linux `GC.gc(false)` + `malloc_trim(0)`.
+# Avoids trimming `BufferAllocator` scratch buffers and invoking GC/`malloc_trim` on every solver
+# iteration while still protecting against runaway RSS growth and memory pressure.
+const _HOST_TRIM_DEFAULT_ALLOC_BYTES = 256 * 1024 * 1024
+const _HOST_TRIM_DEFAULT_RSS_GROWTH_BYTES = Int64(256 * 1024 * 1024)
+const _HOST_TRIM_RSS_PRESSURE_FRACTION = 0.70
+const _HOST_TRIM_RSS_PROBE_MIN_ALLOC_BYTES = 1 << 20
+const _HOST_TRIM_LAST_RSS = Threads.Atomic{Int64}(Int64(0))
+
+@inline function _cpu_buffer_trim_threshold_bytes()::Int
+    raw = strip(get(ENV, "MPSKIT_CPU_BUFFER_TRIM_BYTES", ""))
+    isempty(raw) && return _HOST_TRIM_DEFAULT_ALLOC_BYTES
+    val = tryparse(Int, raw)
+    if val === nothing || val < 0
+        throw(ArgumentError("invalid `MPSKIT_CPU_BUFFER_TRIM_BYTES` value $(repr(raw)), expected non-negative Int"))
+    end
+    return val
+end
+
+@inline function _host_malloc_trim_growth_bytes()::Int64
+    raw = strip(get(ENV, "MPSKIT_HOST_MALLOC_TRIM_GROWTH_BYTES", ""))
+    isempty(raw) && return _HOST_TRIM_DEFAULT_RSS_GROWTH_BYTES
+    val = tryparse(Int64, raw)
+    if val === nothing || val < 0
+        throw(ArgumentError("invalid `MPSKIT_HOST_MALLOC_TRIM_GROWTH_BYTES` value $(repr(raw)), expected non-negative Int64"))
+    end
+    return val
+end
+
+@inline function _host_rss_under_pressure(rss::Int64 = Defaults._self_rss_bytes())::Bool
+    rss <= 0 && return false
+    limit = Defaults._host_memory_limit_bytes()
+    return limit > 0 && Float64(rss) >= _HOST_TRIM_RSS_PRESSURE_FRACTION * Float64(limit)
+end
+
 # Cheap minor GC followed by glibc `malloc_trim(0)` on Linux to return freed host heap arenas
-# back to the OS at major release/iteration boundaries (E2). No-op on non-Linux or when
-# `MPSKIT_HOST_MALLOC_TRIM=off`.
-@inline function _maybe_host_gc_trim!()::Bool
+# back to the OS at major release/iteration boundaries (E2). In default mode, gated on host RSS
+# pressure (>= 70% of memory limit) or RSS growth since the previous trim/baseline
+# (`MPSKIT_HOST_MALLOC_TRIM_GROWTH_BYTES`, default 256 MiB) so hot CPU loops do not run GC +
+# `malloc_trim` on every iteration. No-op on non-Linux or when `MPSKIT_HOST_MALLOC_TRIM=off`.
+@inline function _maybe_host_gc_trim!(; force::Bool = false)::Bool
     @static if Sys.islinux()
         _host_malloc_trim_enabled() || return false
+        if !force
+            rss = Defaults._self_rss_bytes()
+            growth = _host_malloc_trim_growth_bytes()
+            if growth > 0 && !_host_rss_under_pressure(rss)
+                last = _HOST_TRIM_LAST_RSS[]
+                if last <= 0
+                    Threads.atomic_cas!(_HOST_TRIM_LAST_RSS, last, rss)
+                    return false
+                elseif rss < last
+                    _HOST_TRIM_LAST_RSS[] = rss
+                    return false
+                elseif rss - last < growth
+                    return false
+                end
+            end
+        end
         GC.gc(false)
-        return _host_malloc_trim!()
+        trimmed = _host_malloc_trim!()
+        _HOST_TRIM_LAST_RSS[] = Defaults._self_rss_bytes()
+        return trimmed
     else
         return false
     end
@@ -117,13 +172,21 @@ const _HostByteBuffer = @static isdefined(Core, :Memory) ?
 @inline _excitation_scheduler(x, scheduler) =
     _is_device_storage(storagetype(x)) ? SerialScheduler() : scheduler
 @inline _release_allocator!(alloc) = nothing
-function _release_allocator!(alloc::BufferAllocator{<:_HostByteBuffer})
+function _release_allocator!(alloc::BufferAllocator{<:_HostByteBuffer}; force::Bool = false)
     isempty(alloc) || return nothing
     if Defaults.cpu_buffer_trim_mode() === :auto
-        if !isempty(alloc.buffer)
-            resize!(alloc, 0)
+        nb = length(alloc.buffer)
+        if nb > 0
+            thresh = _cpu_buffer_trim_threshold_bytes()
+            should_trim = force || (nb > thresh) ||
+                (nb >= _HOST_TRIM_RSS_PROBE_MIN_ALLOC_BYTES && _host_rss_under_pressure())
+            if should_trim
+                resize!(alloc, 0)
+                alloc.max_offset = 0
+            end
+        else
+            alloc.max_offset = 0
         end
-        alloc.max_offset = 0
     end
     _maybe_trim_tk_weights_cache!()
     return nothing

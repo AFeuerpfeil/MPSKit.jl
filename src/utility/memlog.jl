@@ -223,11 +223,12 @@ function _read_proc_smaps_anon_bytes()::Int64
 end
 
 function _mmap_registry_total_bytes()::Int64
+    _MMAP_REGISTRY_COUNT[] > 0 || return Int64(0)
     total = Int64(0)
     lock(_MMAP_REGISTRY_LOCK)
     try
-        for (_, len) in _MMAP_REGISTRY
-            total += Int64(len)
+        for e in _MMAP_REGISTRY_SORTED
+            total += Int64(e.len)
         end
     finally
         unlock(_MMAP_REGISTRY_LOCK)

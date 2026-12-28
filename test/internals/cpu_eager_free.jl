@@ -53,7 +53,7 @@ using MPSKit: Defaults, TransferMatrix, AC_hamiltonian, C_hamiltonian,
     end
 end
 
-@testset "CPU _release_allocator! trims idle BufferAllocator" begin
+@testset "CPU _release_allocator! trims idle BufferAllocator (gated by threshold)" begin
     old_trim = Defaults.cpu_buffer_trim[]
     try
         buf = BufferAllocator(; sizehint = 1 << 20)
@@ -67,20 +67,46 @@ end
         @test length(buf) >= (1 << 20)
         @test buf.max_offset == (1 << 20)
 
-        # When :auto and idle, trims backing buffer to 0 and resets max_offset
+        # B2: When :auto and below threshold (default 256 MiB), idle buffer is retained for reuse
         Defaults.set_cpu_buffer_trim!(:auto)
-        _release_allocator!(buf)
+        withenv("MPSKIT_CPU_BUFFER_TRIM_BYTES" => nothing) do
+            _release_allocator!(buf)
+            @test length(buf) >= (1 << 20)
+            @test buf.max_offset == (1 << 20)
+        end
+
+        # Explicit force=true or lowering threshold trims backing buffer to 0 and resets max_offset
+        withenv("MPSKIT_CPU_BUFFER_TRIM_BYTES" => "0") do
+            _release_allocator!(buf)
+            @test length(buf) == 0
+            @test buf.max_offset == 0
+        end
+
+        resize!(buf, 1 << 20)
+        buf.max_offset = 1 << 20
+        _release_allocator!(buf; force = true)
         @test length(buf) == 0
         @test buf.max_offset == 0
 
-        # Non-empty (active) allocator is never resized
+        # Non-empty (active) allocator is never resized even when above threshold or forced
         resize!(buf, 4096)
         buf.offset = 128
-        _release_allocator!(buf)
-        @test length(buf) == 4096
+        withenv("MPSKIT_CPU_BUFFER_TRIM_BYTES" => "0") do
+            _release_allocator!(buf; force = true)
+            @test length(buf) == 4096
+        end
         buf.offset = 0
-        _release_allocator!(buf)
+        _release_allocator!(buf; force = true)
         @test length(buf) == 0
+
+        # B2: _maybe_host_gc_trim! is gated on RSS growth / pressure (returns false on steady RSS)
+        if Sys.islinux()
+            MPSKit._HOST_TRIM_LAST_RSS[] = Int64(0)
+            withenv("MPSKIT_HOST_MALLOC_TRIM_GROWTH_BYTES" => string(Int64(1024)^4)) do
+                @test MPSKit._maybe_host_gc_trim!() === false
+                @test MPSKit._maybe_host_gc_trim!() === false
+            end
+        end
 
         # DefaultAllocator / ManualAllocator are safe no-ops
         @test _release_allocator!(DefaultAllocator()) === nothing
@@ -153,13 +179,22 @@ end
         @test y == ref
     end
 
-    # Environment recalculate! trims CPU scratch buffers when cpu_buffer_trim == :auto
+    # Environment recalculate! retains CPU scratch buffers below threshold (B2),
+    # and trims when MPSKIT_CPU_BUFFER_TRIM_BYTES=0
     old_trim = Defaults.cpu_buffer_trim[]
     try
         Defaults.set_cpu_buffer_trim!(:auto)
-        recalculate!(envs, ψ, H, ψ)
-        @test !isnothing(envs.scratch.halves)
-        @test all(a -> !(a isa BufferAllocator) || (length(a) == 0 && a.max_offset == 0), envs.scratch.halves)
+        withenv("MPSKIT_CPU_BUFFER_TRIM_BYTES" => "0") do
+            recalculate!(envs, ψ, H, ψ)
+            @test !isnothing(envs.scratch.halves)
+            @test all(a -> !(a isa BufferAllocator) || (length(a) == 0 && a.max_offset == 0), envs.scratch.halves)
+        end
+        prev_halves = envs.scratch.halves
+        withenv("MPSKIT_CPU_BUFFER_TRIM_BYTES" => nothing) do
+            recalculate!(envs, ψ, H, ψ)
+            @test envs.scratch.halves === prev_halves
+            @test any(a -> a isa BufferAllocator && length(a) > 0, envs.scratch.halves)
+        end
     finally
         Defaults.cpu_buffer_trim[] = old_trim
     end
