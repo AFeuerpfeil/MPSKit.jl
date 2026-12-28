@@ -160,6 +160,7 @@ using .MemLog: _MEMLOG_LOCK, _DECISION_LOG_LOCK, _DECISION_LOG_GLOBAL,
     _json_escape, _json_write_val, _append_memlog_json,
     _memlog_tensor_bytes, _memlog_v_bytes, _compute_stage_delta,
     _emit_memlog_event, _with_memlog_active, _with_memlog,
+    with_phase, @phase,
     _emit_tier_decision, _log_tier_decision
 include("utility/iterativesolvers.jl")
 include("utility/algorithminfo.jl")
