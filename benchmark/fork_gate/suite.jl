@@ -124,7 +124,10 @@ function _prepare_cpu_vumps()
     ψ0 = make_u1_init_inf(ComplexF64, P, 2, 20; seed = 42)
     envs0 = environments(ψ0, H, ψ0; storage = MemoryStorage())
     alg = VUMPS(; tol = 1.0e-14, maxiter = 10, miniter = 10, verbosity = 0, stagnation = false)
-    return (; H, ψ0, envs0, alg, params = Dict{String, Any}("W" => 2, "Δ" => 1.0, "d_scale" => 20, "max_chi" => maximum(dim, left_virtualspace(ψ0)), "iters" => 10, "T" => "ComplexF64"))
+    # Unconverged fixed-iteration case (stops at iter=10, galerkin ≈ 3.5e-4): its energy
+    # depends on the subproblem tolerance schedule while g >= 1e-2 (e.g. ΔE ≈ 4.7e-12 vs
+    # legacy floor scheduling), so allow energy_rtol = 1e-10 instead of 100·eps(T).
+    return (; H, ψ0, envs0, alg, params = Dict{String, Any}("W" => 2, "Δ" => 1.0, "d_scale" => 20, "max_chi" => maximum(dim, left_virtualspace(ψ0)), "iters" => 10, "T" => "ComplexF64", "energy_rtol" => 1.0e-10))
 end
 
 function _exec_cpu_vumps(ctx)
