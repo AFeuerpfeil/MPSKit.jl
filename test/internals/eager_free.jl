@@ -131,4 +131,19 @@ end
         e_rel = real(expectation_value(ψ_rel, H, envs_rel_out))
         @test isapprox(e_rel, e_fresh; rtol = 1e-6, atol = 1e-6)
     end
+
+    @testset "C6 with_temp_tensors / with_temp_scope on CPU" begin
+        a = randn(ComplexF64, ℂ^2 ← ℂ^2)
+        b = randn(ComplexF64, ℂ^2 ← ℂ^2)
+        @test MPSKit.with_temp_tensors(() -> a + b, a; protect = (b,)) == a + b
+        @test MPSKit.with_temp_tensors(() -> a + b, (a, nothing); protect = (b,)) == a + b
+        res = MPSKit.with_temp_scope(false) do ts
+            @test ts === nothing
+            t = MPSKit._track!(ts, a)
+            MPSKit._keep!(ts, b)
+            MPSKit._free_now!(ts, t)
+            t + b
+        end
+        @test res == a + b
+    end
 end
