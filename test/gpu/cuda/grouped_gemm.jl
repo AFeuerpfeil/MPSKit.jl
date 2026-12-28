@@ -44,6 +44,8 @@ end
     CUDA.allowscalar(false)
     ext = Base.get_extension(MPSKit, :MPSKitCUDAExt)
     @test !isnothing(ext)
+    tk_ext = Base.get_extension(TensorKit, :TensorKitCUDAExt)
+    @test !isnothing(tk_ext)
     rng = MersenneTwister(2026)
 
     @testset "Zero Ambiguities & Zero Piracies" begin
@@ -51,8 +53,6 @@ end
         mpskit_ambs = [p for p in ambs if any(m -> m.module === ext || occursin("CachedCuTENSORBackend", string(m)), p)]
         @test isempty(mpskit_ambs)
         Aqua.test_piracies(MPSKit)
-        tk_ext = Base.get_extension(TensorKit, :TensorKitCUDAExt)
-        @test tk_ext !== nothing
         @test !isdefined(ext, :_TK_CUDA)
         @test ext._GemmPlan === TensorKit.AbstractGemmPlan
         @test ext.GemmBlockDesc === TensorKit.GemmBlockDesc
@@ -425,7 +425,6 @@ end
     end
 
     @testset "Stream-independent _GemmPlan, signed-zero/-1 capture, capture miss & graph pin regressions" begin
-        tk_ext = Base.get_extension(TensorKit, :TensorKitCUDAExt)
         ctx = ext._cuda_ctx()
         cid = ext._gemm_ctx_id(ctx)
         bk = MPSKit.cached_cutensor_backend()
@@ -565,7 +564,6 @@ end
     end
 
     @testset "Cross-stream UAF, unique_id reuse, cuBLAS TLS guard & sid==0 sentinel regressions" begin
-        tk_ext = Base.get_extension(TensorKit, :TensorKitCUDAExt)
         ctx = ext._cuda_ctx()
         cid = ext._gemm_ctx_id(ctx)
         _gg_capture(f, s) = ext._cuda_capture(f, s, CUDA.STREAM_CAPTURE_MODE_RELAXED)
@@ -745,7 +743,6 @@ end
     end
 
     @testset "Direct cublasGemmEx singles dispatch & coalesced TA/TB tile kernel" begin
-        tk_ext = Base.get_extension(TensorKit, :TensorKitCUDAExt)
         ctx = ext._cuda_ctx()
         cid = ext._gemm_ctx_id(ctx)
         _gg_capture(f, s) = ext._cuda_capture(f, s, CUDA.STREAM_CAPTURE_MODE_RELAXED)
