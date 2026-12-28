@@ -68,6 +68,7 @@ using Compat: @compat
 @compat public default_tmpdir_path, set_default_tmpdir_path!
 @compat public MmapBasisSpec, HostStagedBasisSpec
 @compat public TieredGPUSVD, TieredGPUQR, reclaim_gpu_caches!, reclaim_device_memory!, gpu_fp32_to_fp64_ratio
+@compat public reload_config!
 
 # Imports
 # -------
@@ -134,7 +135,7 @@ include("utility/dynamictols.jl")
 using .DynamicTols
 
 include("utility/defaults.jl")
-using .Defaults: VERBOSE_NONE, VERBOSE_WARN, VERBOSE_CONV, VERBOSE_ITER, VERBOSE_ALL
+using .Defaults: VERBOSE_NONE, VERBOSE_WARN, VERBOSE_CONV, VERBOSE_ITER, VERBOSE_ALL, reload_config!
 include("utility/gpu_linalg.jl")
 include("utility/allocator.jl")
 include("utility/eager_free.jl")
@@ -298,6 +299,7 @@ include("utility/show.jl")
 end
 
 function __init__()
+    Defaults.reload_config!()
     Defaults.set_scheduler!()
     return nothing
 end

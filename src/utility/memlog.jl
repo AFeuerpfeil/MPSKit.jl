@@ -284,12 +284,16 @@ const _HOST_BREAKDOWN_MAJOR_PHASES = (
     :recalculate, :expand_optimal, :changebonds_envs,
 )
 
-function _host_breakdown_mode()::Symbol
-    raw = lowercase(strip(get(ENV, "MPSKIT_MEMLOG_HOST_BREAKDOWN", "")))
-    (isempty(raw) || raw == "auto") && return :auto
-    raw in ("1", "true", "yes", "on") && return :all
-    raw in ("0", "false", "no", "off") && return :off
-    return :auto
+const _CACHE_HOST_BREAKDOWN = Defaults._CachedConfig{Symbol}(:auto)
+
+@inline function _host_breakdown_mode()::Symbol
+    return Defaults._get_cached_config(_CACHE_HOST_BREAKDOWN) do
+        raw = lowercase(strip(get(ENV, "MPSKIT_MEMLOG_HOST_BREAKDOWN", "")))
+        (isempty(raw) || raw == "auto") && return :auto
+        raw in ("1", "true", "yes", "on") && return :all
+        raw in ("0", "false", "no", "off") && return :off
+        return :auto
+    end
 end
 
 @inline function _should_emit_host_breakdown(event::Symbol, phase::Symbol)::Bool

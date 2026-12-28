@@ -217,8 +217,6 @@ or eagerly freed on subsequent mutations or `release_environments!`). Copy a ret
 tensor explicitly if it must outlive a subsequent mutation, or
 set `MPSKIT_ENV_EAGER_FREE=false` (preference `"env_eager_free"`) to revert to plain rebinding.
 CPU `MemoryStorage` never frees or mutates replaced slots in place.
-- Runtime setter / getter: `MPSKit.Defaults.set_krylov_basis_storage!(true)` and
-  `MPSKit.Defaults.krylov_basis_storage()`.
 
 ### Recommendation and limitations
 

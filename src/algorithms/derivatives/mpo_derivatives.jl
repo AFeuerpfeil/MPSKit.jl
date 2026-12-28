@@ -444,8 +444,15 @@ function _prepare_fraction(envkey::String, default::Float64)::Float64
     end
     return val
 end
-_prepare_vram_fraction()::Float64 = _prepare_fraction("MPSKIT_PREPARE_VRAM_FRACTION", _DEFAULT_PREPARE_VRAM_FRACTION)
-_prepare_ram_fraction()::Float64 = _prepare_fraction("MPSKIT_PREPARE_RAM_FRACTION", _DEFAULT_PREPARE_RAM_FRACTION)
+const _CACHE_PREPARE_VRAM_FRAC = Defaults._CachedConfig{Float64}(_DEFAULT_PREPARE_VRAM_FRACTION)
+const _CACHE_PREPARE_RAM_FRAC = Defaults._CachedConfig{Float64}(_DEFAULT_PREPARE_RAM_FRACTION)
+
+@inline _prepare_vram_fraction()::Float64 = Defaults._get_cached_config(_CACHE_PREPARE_VRAM_FRAC) do
+    _prepare_fraction("MPSKIT_PREPARE_VRAM_FRACTION", _DEFAULT_PREPARE_VRAM_FRACTION)
+end
+@inline _prepare_ram_fraction()::Float64 = Defaults._get_cached_config(_CACHE_PREPARE_RAM_FRAC) do
+    _prepare_fraction("MPSKIT_PREPARE_RAM_FRACTION", _DEFAULT_PREPARE_RAM_FRACTION)
+end
 
 @inline function _tensor_storage_bytes(t::TensorMap)::Int
     return length(t.data) * sizeof(eltype(t.data))

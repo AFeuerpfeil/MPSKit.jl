@@ -62,12 +62,16 @@ end
 
 # Gated glibc `malloc_trim(0)` on Linux to return freed heap arenas back to the OS (E2).
 # Controlled by `MPSKIT_HOST_MALLOC_TRIM` (`auto` [default, enabled on Linux], `off`/`0`/`false`).
-function _host_malloc_trim_enabled()::Bool
+const _CACHE_HOST_MALLOC_TRIM = Defaults._CachedConfig{Bool}(true)
+
+@inline function _host_malloc_trim_enabled()::Bool
     @static if Sys.islinux()
-        raw = lowercase(strip(get(ENV, "MPSKIT_HOST_MALLOC_TRIM", "")))
-        (isempty(raw) || raw == "auto" || raw in ("1", "true", "yes", "on")) && return true
-        raw in ("0", "false", "no", "off") && return false
-        return true
+        return Defaults._get_cached_config(_CACHE_HOST_MALLOC_TRIM) do
+            raw = lowercase(strip(get(ENV, "MPSKIT_HOST_MALLOC_TRIM", "")))
+            (isempty(raw) || raw == "auto" || raw in ("1", "true", "yes", "on")) && return true
+            raw in ("0", "false", "no", "off") && return false
+            return true
+        end
     else
         return false
     end

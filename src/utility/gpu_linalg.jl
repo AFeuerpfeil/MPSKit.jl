@@ -527,17 +527,21 @@ function reclaim_device_memory!(;
     return nothing
 end
 
-function _auto_reclaim_mode()::Symbol
-    raw = get(ENV, "MPSKIT_AUTO_RECLAIM", "")
-    isempty(raw) && return :auto
-    s = lowercase(strip(raw))
-    s in ("auto", "on", "true", "1") && return :auto
-    s in ("off", "false", "0") && return :off
-    throw(
-        ArgumentError(
-            "invalid MPSKIT_AUTO_RECLAIM=$(repr(raw)), expected \"auto\" or \"off\""
+const _CACHE_AUTO_RECLAIM = Defaults._CachedConfig{Symbol}(:auto)
+
+@inline function _auto_reclaim_mode()::Symbol
+    return Defaults._get_cached_config(_CACHE_AUTO_RECLAIM) do
+        raw = get(ENV, "MPSKIT_AUTO_RECLAIM", "")
+        isempty(raw) && return :auto
+        s = lowercase(strip(raw))
+        s in ("auto", "on", "true", "1") && return :auto
+        s in ("off", "false", "0") && return :off
+        throw(
+            ArgumentError(
+                "invalid MPSKIT_AUTO_RECLAIM=$(repr(raw)), expected \"auto\" or \"off\""
+            )
         )
-    )
+    end
 end
 
 # Lightweight per-round device cache/pool reclaim (no full GC). Called automatically at the

@@ -29,14 +29,19 @@
 const _BLOCKWISE_CHUNK_CANDIDATES = (2, 4, 8, 16, 32, 64)
 const _BLOCKWISE_MAX_CHUNKS = 64
 
-function _transfer_vram_budget_override_bytes()::Union{Nothing, Int64}
-    raw = strip(get(ENV, "MPSKIT_TRANSFER_BLOCKWISE_VRAM_BUDGET_BYTES", ""))
-    isempty(raw) && return nothing
-    val = tryparse(Int64, raw)
-    if val === nothing || val < Int64(0)
-        throw(ArgumentError("invalid MPSKIT_TRANSFER_BLOCKWISE_VRAM_BUDGET_BYTES=$(repr(raw)), expected non-negative integer bytes"))
+const _CACHE_TRANSFER_VRAM_BUDGET = Defaults._CachedConfig{Int64}(Int64(-1))
+
+@inline function _transfer_vram_budget_override_bytes()::Union{Nothing, Int64}
+    val = Defaults._get_cached_config(_CACHE_TRANSFER_VRAM_BUDGET) do
+        raw = strip(get(ENV, "MPSKIT_TRANSFER_BLOCKWISE_VRAM_BUDGET_BYTES", ""))
+        isempty(raw) && return Int64(-1)
+        v = tryparse(Int64, raw)
+        if v === nothing || v < Int64(0)
+            throw(ArgumentError("invalid MPSKIT_TRANSFER_BLOCKWISE_VRAM_BUDGET_BYTES=$(repr(raw)), expected non-negative integer bytes"))
+        end
+        return v
     end
-    return val
+    return val < Int64(0) ? nothing : val
 end
 
 # Device VRAM reserved for the active Krylov basis during chunk selection:

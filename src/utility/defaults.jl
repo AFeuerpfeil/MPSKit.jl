@@ -240,6 +240,94 @@ function set_buffering!(b::Bool)
     return b
 end
 
+# Lock-free read, generation-invalidated lazy cache for `MPSKIT_*` runtime configuration.
+# Readers perform two atomic loads (pointer-sized, zero allocation, zero lock) and hit the fast
+# path unless `reload_config!()` or a `set_*!` setter has bumped `_CONFIG_GENERATION`.
+# `compute` runs lazily outside `_CONFIG_LOCK` so invalid `ENV` values still throw at the
+# specific accessor call site rather than at `reload_config!()` or package load, and nested
+# accessor calls cannot deadlock.
+const _CONFIG_LOCK = ReentrantLock()
+const _CONFIG_GENERATION = Threads.Atomic{UInt64}(UInt64(1))
+
+mutable struct _ConfigBox{T}
+    const gen::UInt64
+    const value::T
+end
+
+mutable struct _CachedConfig{T}
+    @atomic box::_ConfigBox{T}
+end
+
+_CachedConfig{T}(initial::T) where {T} = _CachedConfig{T}(_ConfigBox{T}(UInt64(0), initial))
+
+@noinline function _get_cached_config_slow(compute::F, slot::_CachedConfig{T}, cur::UInt64)::T where {F, T}
+    val = compute()::T
+    @lock _CONFIG_LOCK begin
+        if _CONFIG_GENERATION[] === cur
+            b = @atomic :acquire slot.box
+            b.gen === cur && return b.value
+            @atomic :release slot.box = _ConfigBox{T}(cur, val)
+        end
+    end
+    return val
+end
+
+@inline function _get_cached_config(compute::F, slot::_CachedConfig{T})::T where {F, T}
+    cur = _CONFIG_GENERATION[]
+    b = @atomic :acquire slot.box
+    b.gen === cur && return b.value
+    return _get_cached_config_slow(compute, slot, cur)
+end
+
+function _bump_config_generation!()::UInt64
+    @lock _CONFIG_LOCK begin
+        return Threads.atomic_add!(_CONFIG_GENERATION, UInt64(1)) + UInt64(1)
+    end
+end
+
+# Parse an optional non-negative/bounded `Int` env var; warn and return `-1` (sentinel for
+# "use fallback default") when malformed or below `min_val`.
+function _parse_int_env_warn(key::AbstractString, min_val::Int)::Int
+    env = strip(get(ENV, key, ""))
+    isempty(env) && return -1
+    val = tryparse(Int, env)
+    if val === nothing || val < min_val
+        @warn "Ignoring invalid $key=$(repr(env)), expected integer >= $min_val; falling back to default"
+        return -1
+    end
+    return val
+end
+
+const _CACHE_ENV_DIR = _CachedConfig{String}("")
+const _CACHE_ENV_STORAGE = _CachedConfig{Symbol}(:__unset__)
+const _CACHE_KRYLOV_BASIS_STORAGE = _CachedConfig{Symbol}(:__unset__)
+const _CACHE_VERBOSITY = _CachedConfig{Int}(1)
+const _CACHE_KRYLOV_BASIS_RAM_FRAC = _CachedConfig{Float64}(-1.0)
+const _CACHE_KRYLOV_BASIS_HOST_FRAC = _CachedConfig{Float64}(-1.0)
+const _CACHE_KRYLOV_BASIS_POOL_SLOTS = _CachedConfig{Int}(-1)
+const _CACHE_DEVICE_KRYLOV_BASIS = _CachedConfig{Symbol}(:__unset__)
+const _CACHE_STRIDED_BASIS_CHUNK_COLS = _CachedConfig{Int}(-1)
+const _CACHE_CUDA_GRAPH = _CachedConfig{Int8}(Int8(-1))
+const _CACHE_PREPARE = _CachedConfig{Symbol}(:__unset__)
+const _CACHE_KRYLOV_SCRATCH = _CachedConfig{Symbol}(:__unset__)
+const _CACHE_TRANSFER_BLOCKWISE = _CachedConfig{Symbol}(:__unset__)
+const _CACHE_TRANSFER_CHUNKS = _CachedConfig{Int}(-1)
+const _CACHE_TRANSFER_MIN_BYTES = _CachedConfig{Int}(-1)
+const _CACHE_TRANSFER_VRAM_FRAC = _CachedConfig{Float64}(-1.0)
+const _CACHE_DERIVATIVE_BLOCKWISE = _CachedConfig{Symbol}(:__unset__)
+const _CACHE_DERIVATIVE_CHUNKS = _CachedConfig{Int}(-1)
+const _CACHE_DERIVATIVE_MIN_BYTES = _CachedConfig{Int}(-1)
+const _CACHE_DERIVATIVE_VRAM_FRAC = _CachedConfig{Float64}(-1.0)
+const _CACHE_CPU_BUFFER_TRIM = _CachedConfig{Symbol}(:__unset__)
+const _CACHE_CPU_TEMP_ALLOCATOR = _CachedConfig{Symbol}(:__unset__)
+const _CACHE_TK_CACHE_TRIM = _CachedConfig{Symbol}(:__unset__)
+const _CACHE_TK_CACHE_TRIM_BYTES = _CachedConfig{Int}(-1)
+const _CACHE_TK_DEVICE_CACHE_TRIM_BYTES = _CachedConfig{Int}(-1)
+const _CACHE_VUMPS_TOL_SCHEDULE = _CachedConfig{Symbol}(:__unset__)
+const _CACHE_EXACT_SVD_TOL = _CachedConfig{Float64}(-1.0)
+const _CACHE_MEMLOG_ENABLED = _CachedConfig{Int8}(Int8(-1))
+const _CACHE_MEMLOG = _CachedConfig{Union{Nothing, Bool, String}}(nothing)
+
 # Looking up a preference is slow compared to the creation of small environments, so the ones that are
 # read at runtime are cached: read on first use, and updated by their setters.
 const ENVDIR_PREFERENCE = Ref{Union{Nothing, String}}(nothing)
@@ -297,8 +385,12 @@ Precedence:
     a node-local one on clusters. In particular, `/tmp` is a memory-backed `tmpfs` on some systems,
     in which case the scratch files take up just as much memory as regular environments would.
 """
+@inline _cached_env_dir()::String = _get_cached_config(_CACHE_ENV_DIR) do
+    String(get(ENV, "MPSKIT_ENV_DIR", ""))
+end
+
 function envdir()
-    dir = get(ENV, "MPSKIT_ENV_DIR", "")
+    dir = _cached_env_dir()
     isempty(dir) || return dir
     dir = cached_preference(ENVDIR_PREFERENCE, "envdir", "")
     return isempty(dir) ? tempdir() : dir
@@ -312,7 +404,7 @@ environment variable or the `"envdir"` LocalPreference (see [`set_envdir!`](@ref
 [`MPSKit.set_default_tmpdir_path!`](@ref)).
 """
 function envdir_configured()::Bool
-    isempty(get(ENV, "MPSKIT_ENV_DIR", "")) || return true
+    isempty(_cached_env_dir()) || return true
     dir = cached_preference(ENVDIR_PREFERENCE, "envdir", "")
     return !isempty(dir)
 end
@@ -562,6 +654,7 @@ function set_envdir!(dir::AbstractString)
     _ENVDIR_FSTYPE_CACHE[] = ("", :uninit)
     _ENVDIR_FSSUBTYPE_CACHE[] = ("", "")
     _ENVDIR_FSTYPE_LOGGED[] = false
+    _bump_config_generation!()
     return dir
 end
 
@@ -576,9 +669,16 @@ This is taken from the environment variable `MPSKIT_ENV_STORAGE` if it is set, f
 is set. Note that `:disk` only has an effect where memory-mapped storage is supported.
 """
 function environment_storage_kind()
-    kind = get(ENV, "MPSKIT_ENV_STORAGE", "")
-    isempty(kind) && (kind = cached_preference(ENV_STORAGE_PREFERENCE, "env_storage", "disk"))
-    kind = lowercase(strip(kind))
+    env = _get_cached_config(_CACHE_ENV_STORAGE) do
+        raw = get(ENV, "MPSKIT_ENV_STORAGE", "")
+        isempty(raw) && return :__unset__
+        k = lowercase(strip(raw))
+        k in ("disk", "memory") ||
+            throw(ArgumentError("invalid environment storage `$k`, expected `disk` or `memory`"))
+        return Symbol(k)
+    end
+    env === :__unset__ || return env
+    kind = lowercase(strip(cached_preference(ENV_STORAGE_PREFERENCE, "env_storage", "disk")))
     kind in ("disk", "memory") ||
         throw(ArgumentError("invalid environment storage `$kind`, expected `disk` or `memory`"))
     return Symbol(kind)
@@ -636,6 +736,7 @@ function set_environment_storage!(kind::Union{Symbol, AbstractString})
         throw(ArgumentError("invalid environment storage `$kind`, expected `disk` or `memory`"))
     @set_preferences!("env_storage" => kind)
     ENV_STORAGE_PREFERENCE[] = kind
+    _bump_config_generation!()
     return Symbol(kind)
 end
 
@@ -696,9 +797,13 @@ Effective storage-driven Krylov basis mode: `:auto` (default), `:on`, `:off`, or
 Controlled by `MPSKIT_KRYLOV_BASIS_STORAGE` (takes precedence) or the `"krylov_basis_storage"`
 preference via [`set_krylov_basis_storage!`](@ref).
 """
-function krylov_basis_storage_mode()::Symbol
-    env = get(ENV, "MPSKIT_KRYLOV_BASIS_STORAGE", "")
-    isempty(env) || return _parse_krylov_basis_storage_setting(env, "`MPSKIT_KRYLOV_BASIS_STORAGE`")
+@inline function krylov_basis_storage_mode()::Symbol
+    env = _get_cached_config(_CACHE_KRYLOV_BASIS_STORAGE) do
+        raw = get(ENV, "MPSKIT_KRYLOV_BASIS_STORAGE", "")
+        isempty(raw) && return :__unset__
+        return _parse_krylov_basis_storage_setting(raw, "`MPSKIT_KRYLOV_BASIS_STORAGE`")
+    end
+    env === :__unset__ || return env
     cached = KRYLOV_BASIS_STORAGE_PREFERENCE[]
     cached === nothing || return cached
     raw = Preferences.load_preference(@__MODULE__, "krylov_basis_storage", "auto")
@@ -731,6 +836,7 @@ function set_krylov_basis_storage!(mode::Union{Bool, Symbol, AbstractString})
     pref_val = m === :auto ? "auto" : (m === :disk ? "disk" : (m === :on))
     @set_preferences!("krylov_basis_storage" => pref_val)
     KRYLOV_BASIS_STORAGE_PREFERENCE[] = m
+    _bump_config_generation!()
     return m
 end
 
@@ -889,10 +995,17 @@ function _self_rss_bytes()::Int64
     return Int64(0)
 end
 
-# Memory-sizing diagnostics are logged when `MPSKIT_VERBOSITY >= 2` (default `1`).
-function _memory_log_verbosity()::Int
-    v = tryparse(Int, strip(get(ENV, "MPSKIT_VERBOSITY", "")))
-    return isnothing(v) ? 1 : v
+# Memory-sizing diagnostics are logged when the effective verbosity is `>= 2` (default `1`).
+# Honors task-local `with_verbosity` overrides (`:mpskit_verbosity`) over `MPSKIT_VERBOSITY`.
+@inline function _memory_log_verbosity()::Int
+    tls = current_task().storage
+    if tls !== nothing && haskey(tls, :mpskit_verbosity)
+        return tls[:mpskit_verbosity]::Int
+    end
+    return _get_cached_config(_CACHE_VERBOSITY) do
+        v = tryparse(Int, strip(get(ENV, "MPSKIT_VERBOSITY", "")))
+        return isnothing(v) ? 1 : v
+    end
 end
 
 const _HOST_MEMORY_LIMIT_LOGGED = Threads.Atomic{Bool}(false)
@@ -919,8 +1032,12 @@ Controlled by `MPSKIT_KRYLOV_BASIS_RAM_FRACTION` (takes precedence) or the
 `"krylov_basis_ram_fraction"` preference via [`set_krylov_basis_ram_fraction!`](@ref).
 """
 function krylov_basis_ram_fraction()::Float64
-    env = get(ENV, "MPSKIT_KRYLOV_BASIS_RAM_FRACTION", "")
-    isempty(env) || return _parse_host_fraction_setting(env, "`MPSKIT_KRYLOV_BASIS_RAM_FRACTION`")
+    env = _get_cached_config(_CACHE_KRYLOV_BASIS_RAM_FRAC) do
+        raw = get(ENV, "MPSKIT_KRYLOV_BASIS_RAM_FRACTION", "")
+        isempty(raw) && return -1.0
+        return _parse_host_fraction_setting(raw, "`MPSKIT_KRYLOV_BASIS_RAM_FRACTION`")
+    end
+    env >= 0.0 && return env
     cached = KRYLOV_BASIS_RAM_FRACTION_PREFERENCE[]
     cached === nothing || return cached
     raw = Preferences.load_preference(@__MODULE__, "krylov_basis_ram_fraction", _DEFAULT_KRYLOV_BASIS_RAM_FRACTION)
@@ -939,6 +1056,7 @@ function set_krylov_basis_ram_fraction!(frac::Real)::Float64
     val = _parse_host_fraction_setting(frac, "krylov_basis_ram_fraction")
     @set_preferences!("krylov_basis_ram_fraction" => val)
     KRYLOV_BASIS_RAM_FRACTION_PREFERENCE[] = val
+    _bump_config_generation!()
     return val
 end
 
@@ -957,8 +1075,12 @@ or `Inf` to disable automatic host staging. Controlled by `MPSKIT_KRYLOV_BASIS_H
 [`set_krylov_basis_host_fraction!`](@ref).
 """
 function krylov_basis_host_fraction()::Float64
-    env = get(ENV, "MPSKIT_KRYLOV_BASIS_HOST_FRACTION", "")
-    isempty(env) || return _parse_host_fraction_setting(env, "`MPSKIT_KRYLOV_BASIS_HOST_FRACTION`")
+    env = _get_cached_config(_CACHE_KRYLOV_BASIS_HOST_FRAC) do
+        raw = get(ENV, "MPSKIT_KRYLOV_BASIS_HOST_FRACTION", "")
+        isempty(raw) && return -1.0
+        return _parse_host_fraction_setting(raw, "`MPSKIT_KRYLOV_BASIS_HOST_FRACTION`")
+    end
+    env >= 0.0 && return env
     cached = KRYLOV_BASIS_HOST_FRACTION_PREFERENCE[]
     cached === nothing || return cached
     raw = Preferences.load_preference(@__MODULE__, "krylov_basis_host_fraction", _DEFAULT_KRYLOV_BASIS_HOST_FRACTION)
@@ -977,6 +1099,7 @@ function set_krylov_basis_host_fraction!(frac::Real)::Float64
     val = _parse_host_fraction_setting(frac, "krylov_basis_host_fraction")
     @set_preferences!("krylov_basis_host_fraction" => val)
     KRYLOV_BASIS_HOST_FRACTION_PREFERENCE[] = val
+    _bump_config_generation!()
     return val
 end
 
@@ -1009,8 +1132,12 @@ be an integer `>= 2`) or the `"krylov_basis_pool_slots"` preference via
 [`set_krylov_basis_pool_slots!`](@ref).
 """
 function krylov_basis_pool_slots()::Int
-    env = get(ENV, "MPSKIT_KRYLOV_BASIS_POOL_SLOTS", "")
-    isempty(env) || return _parse_pool_slots_setting(env, "`MPSKIT_KRYLOV_BASIS_POOL_SLOTS`")
+    env = _get_cached_config(_CACHE_KRYLOV_BASIS_POOL_SLOTS) do
+        raw = get(ENV, "MPSKIT_KRYLOV_BASIS_POOL_SLOTS", "")
+        isempty(raw) && return -1
+        return _parse_pool_slots_setting(raw, "`MPSKIT_KRYLOV_BASIS_POOL_SLOTS`")
+    end
+    env >= 0 && return env
     cached = KRYLOV_BASIS_POOL_SLOTS_PREFERENCE[]
     cached === nothing || return cached
     raw = Preferences.load_preference(@__MODULE__, "krylov_basis_pool_slots", 2)
@@ -1033,6 +1160,7 @@ function set_krylov_basis_pool_slots!(slots::Integer)::Int
     val = _parse_pool_slots_setting(slots, "krylov_basis_pool_slots")
     @set_preferences!("krylov_basis_pool_slots" => val)
     KRYLOV_BASIS_POOL_SLOTS_PREFERENCE[] = val
+    _bump_config_generation!()
     return val
 end
 
@@ -1047,10 +1175,16 @@ Controlled by the `MPSKIT_DEVICE_KRYLOV_BASIS` environment variable (takes prece
 the `"device_krylov_basis"` preference via [`set_device_krylov_basis!`](@ref).
 """
 function device_krylov_basis_kind()::Symbol
-    kind = strip(get(ENV, "MPSKIT_DEVICE_KRYLOV_BASIS", ""))
-    isempty(kind) &&
-        (kind = cached_preference(DEVICE_KRYLOV_BASIS_PREFERENCE, "device_krylov_basis", "orthonormal"))
-    kind = lowercase(strip(kind))
+    env = _get_cached_config(_CACHE_DEVICE_KRYLOV_BASIS) do
+        raw = strip(get(ENV, "MPSKIT_DEVICE_KRYLOV_BASIS", ""))
+        isempty(raw) && return :__unset__
+        k = lowercase(raw)
+        k in ("strided", "orthonormal") ||
+            throw(ArgumentError("invalid device Krylov basis `$k`, expected `strided` or `orthonormal`"))
+        return Symbol(k)
+    end
+    env === :__unset__ || return env
+    kind = lowercase(strip(cached_preference(DEVICE_KRYLOV_BASIS_PREFERENCE, "device_krylov_basis", "orthonormal")))
     kind in ("strided", "orthonormal") ||
         throw(ArgumentError("invalid device Krylov basis `$kind`, expected `strided` or `orthonormal`"))
     return Symbol(kind)
@@ -1072,6 +1206,7 @@ function set_device_krylov_basis!(kind::Union{Symbol, AbstractString})
         throw(ArgumentError("invalid device Krylov basis `$k`, expected `strided` or `orthonormal`"))
     @set_preferences!("device_krylov_basis" => k)
     DEVICE_KRYLOV_BASIS_PREFERENCE[] = k
+    _bump_config_generation!()
     return Symbol(k)
 end
 
@@ -1107,8 +1242,12 @@ must be an integer `>= 0`) or the `"strided_basis_chunk_cols"` preference via
 [`set_strided_basis_chunk_cols!`](@ref).
 """
 function strided_basis_chunk_cols()::Int
-    env = strip(get(ENV, "MPSKIT_STRIDED_BASIS_CHUNK_COLS", ""))
-    isempty(env) || return _parse_chunk_cols_setting(env, "`MPSKIT_STRIDED_BASIS_CHUNK_COLS`")
+    env = _get_cached_config(_CACHE_STRIDED_BASIS_CHUNK_COLS) do
+        raw = strip(get(ENV, "MPSKIT_STRIDED_BASIS_CHUNK_COLS", ""))
+        isempty(raw) && return -1
+        return _parse_chunk_cols_setting(raw, "`MPSKIT_STRIDED_BASIS_CHUNK_COLS`")
+    end
+    env >= 0 && return env
     cached = STRIDED_BASIS_CHUNK_COLS_PREFERENCE[]
     cached === nothing || return cached
     raw = Preferences.load_preference(
@@ -1130,6 +1269,7 @@ function set_strided_basis_chunk_cols!(chunk_cols::Integer)::Int
     val = _parse_chunk_cols_setting(chunk_cols, "strided_basis_chunk_cols")
     @set_preferences!("strided_basis_chunk_cols" => val)
     STRIDED_BASIS_CHUNK_COLS_PREFERENCE[] = val
+    _bump_config_generation!()
     return val
 end
 
@@ -1142,10 +1282,13 @@ Whether `fixedpoint` and `integrate` wrap GPU operators in `GraphCapturedOperato
 Controlled by the `MPSKIT_CUDA_GRAPH` environment variable (takes precedence) or
 [`set_graph_capture!`](@ref); defaults to `false`.
 """
-function graph_capture_enabled()::Bool
-    env = get(ENV, "MPSKIT_CUDA_GRAPH", "")
-    isempty(env) && return graph_capture[]
-    return _parse_bool_setting(env, "`MPSKIT_CUDA_GRAPH`")
+@inline function graph_capture_enabled()::Bool
+    env = _get_cached_config(_CACHE_CUDA_GRAPH) do
+        raw = get(ENV, "MPSKIT_CUDA_GRAPH", "")
+        isempty(raw) && return Int8(-1)
+        return _parse_bool_setting(raw, "`MPSKIT_CUDA_GRAPH`") ? Int8(1) : Int8(0)
+    end
+    return env >= Int8(0) ? (env != Int8(0)) : graph_capture[]
 end
 
 """
@@ -1155,6 +1298,7 @@ Toggle opt-in CUDA Graph capture inside `fixedpoint` and `integrate` for the cur
 """
 function set_graph_capture!(enabled::Bool)
     graph_capture[] = enabled
+    _bump_config_generation!()
     return enabled
 end
 
@@ -1202,10 +1346,13 @@ Return the effective operator-preparation policy (`:auto`, `:never`, or `:always
 Reads `ENV["MPSKIT_PREPARE"]` if set and non-empty (validating it), otherwise `Defaults.prepare[]`.
 See [`prepare`](@ref) and [`set_prepare!`](@ref).
 """
-function prepare_mode()::Symbol
-    env = get(ENV, "MPSKIT_PREPARE", "")
-    isempty(env) && return _parse_prepare_mode(prepare[], "`Defaults.prepare`")
-    return _parse_prepare_mode(env, "`MPSKIT_PREPARE`")
+@inline function prepare_mode()::Symbol
+    env = _get_cached_config(_CACHE_PREPARE) do
+        raw = get(ENV, "MPSKIT_PREPARE", "")
+        isempty(raw) && return :__unset__
+        return _parse_prepare_mode(raw, "`MPSKIT_PREPARE`")
+    end
+    return env === :__unset__ ? prepare[] : env
 end
 
 """
@@ -1217,6 +1364,7 @@ See [`prepare`](@ref) and [`prepare_mode`](@ref).
 function set_prepare!(mode::Union{Symbol, AbstractString})
     m = _parse_prepare_mode(mode, "prepare")
     prepare[] = m
+    _bump_config_generation!()
     return m
 end
 
@@ -1251,10 +1399,13 @@ Return the effective Krylov scratch policy (`:auto` or `:off`). Reads
 `ENV["MPSKIT_KRYLOV_SCRATCH"]` if set and non-empty (validating it), otherwise
 `Defaults.krylov_scratch[]`. See [`krylov_scratch`](@ref) and [`set_krylov_scratch!`](@ref).
 """
-function krylov_scratch_mode()::Symbol
-    env = get(ENV, "MPSKIT_KRYLOV_SCRATCH", "")
-    isempty(env) && return _parse_krylov_scratch_mode(krylov_scratch[], "`Defaults.krylov_scratch`")
-    return _parse_krylov_scratch_mode(env, "`MPSKIT_KRYLOV_SCRATCH`")
+@inline function krylov_scratch_mode()::Symbol
+    env = _get_cached_config(_CACHE_KRYLOV_SCRATCH) do
+        raw = get(ENV, "MPSKIT_KRYLOV_SCRATCH", "")
+        isempty(raw) && return :__unset__
+        return _parse_krylov_scratch_mode(raw, "`MPSKIT_KRYLOV_SCRATCH`")
+    end
+    return env === :__unset__ ? krylov_scratch[] : env
 end
 
 """
@@ -1266,6 +1417,7 @@ See [`krylov_scratch`](@ref) and [`krylov_scratch_mode`](@ref).
 function set_krylov_scratch!(mode::Union{Symbol, AbstractString})
     m = _parse_krylov_scratch_mode(mode, "krylov_scratch")
     krylov_scratch[] = m
+    _bump_config_generation!()
     return m
 end
 
@@ -1304,10 +1456,13 @@ Return the effective blockwise transfer policy (`:auto`, `:off`, or `:always`).
 Reads `ENV["MPSKIT_TRANSFER_BLOCKWISE"]` if set and non-empty, otherwise
 `Defaults.transfer_blockwise[]`.
 """
-function transfer_blockwise_mode()::Symbol
-    env = get(ENV, "MPSKIT_TRANSFER_BLOCKWISE", "")
-    isempty(env) && return _parse_transfer_blockwise_mode(transfer_blockwise[], "`Defaults.transfer_blockwise`")
-    return _parse_transfer_blockwise_mode(env, "`MPSKIT_TRANSFER_BLOCKWISE`")
+@inline function transfer_blockwise_mode()::Symbol
+    env = _get_cached_config(_CACHE_TRANSFER_BLOCKWISE) do
+        raw = get(ENV, "MPSKIT_TRANSFER_BLOCKWISE", "")
+        isempty(raw) && return :__unset__
+        return _parse_transfer_blockwise_mode(raw, "`MPSKIT_TRANSFER_BLOCKWISE`")
+    end
+    return env === :__unset__ ? transfer_blockwise[] : env
 end
 
 """
@@ -1318,6 +1473,7 @@ Set the session default blockwise transfer policy (`:auto`, `:off`, or `:always`
 function set_transfer_blockwise!(mode::Union{Symbol, AbstractString})
     m = _parse_transfer_blockwise_mode(mode, "transfer_blockwise")
     transfer_blockwise[] = m
+    _bump_config_generation!()
     return m
 end
 
@@ -1329,8 +1485,10 @@ Reads `ENV["MPSKIT_TRANSFER_CHUNKS"]` if set and non-empty, otherwise
 `Defaults.transfer_blockwise_chunks[]` (default `8`).
 """
 function transfer_chunk_count()::Int
-    env = strip(get(ENV, "MPSKIT_TRANSFER_CHUNKS", ""))
-    k = isempty(env) ? transfer_blockwise_chunks[] : parse(Int, env)
+    env = _get_cached_config(_CACHE_TRANSFER_CHUNKS) do
+        _parse_int_env_warn("MPSKIT_TRANSFER_CHUNKS", 1)
+    end
+    k = env >= 1 ? env : transfer_blockwise_chunks[]
     k >= 1 || throw(ArgumentError("invalid transfer chunk count $k, expected >= 1"))
     return k
 end
@@ -1343,6 +1501,7 @@ Set the session default target chunk count `K` for blockwise transfer applicatio
 function set_transfer_chunk_count!(k::Integer)
     k >= 1 || throw(ArgumentError("invalid transfer chunk count $k, expected >= 1"))
     transfer_blockwise_chunks[] = Int(k)
+    _bump_config_generation!()
     return transfer_blockwise_chunks[]
 end
 
@@ -1351,11 +1510,13 @@ end
 
 Minimum input tensor size (in bytes) for enabling blockwise transfer under `:auto` mode on
 device-backed storage. Reads `ENV["MPSKIT_TRANSFER_MIN_BYTES"]` if set and non-empty,
-otherwise `Defaults.transfer_blockwise_min_bytes[]` (default `16 MiB`).
+otherwise `Defaults.transfer_blockwise_min_bytes[]` (default `1 MiB`).
 """
 function transfer_min_bytes()::Int
-    env = strip(get(ENV, "MPSKIT_TRANSFER_MIN_BYTES", ""))
-    b = isempty(env) ? transfer_blockwise_min_bytes[] : parse(Int, env)
+    env = _get_cached_config(_CACHE_TRANSFER_MIN_BYTES) do
+        _parse_int_env_warn("MPSKIT_TRANSFER_MIN_BYTES", 0)
+    end
+    b = env >= 0 ? env : transfer_blockwise_min_bytes[]
     b >= 0 || throw(ArgumentError("invalid transfer min bytes $b, expected >= 0"))
     return b
 end
@@ -1368,6 +1529,7 @@ Set the session default minimum input size (in bytes) for `:auto` blockwise tran
 function set_transfer_min_bytes!(bytes::Integer)
     bytes >= 0 || throw(ArgumentError("invalid transfer min bytes $bytes, expected >= 0"))
     transfer_blockwise_min_bytes[] = Int(bytes)
+    _bump_config_generation!()
     return transfer_blockwise_min_bytes[]
 end
 
@@ -1380,12 +1542,16 @@ the fast unchunked transfer path (`≈ 8v`) and blockwise chunk counts `K ∈ {2
 otherwise `Defaults.transfer_blockwise_vram_fraction[]` (default `0.5`).
 """
 function transfer_blockwise_vram_frac()::Float64
-    raw = strip(get(ENV, "MPSKIT_TRANSFER_BLOCKWISE_VRAM_FRACTION", ""))
-    val = isempty(raw) ? transfer_blockwise_vram_fraction[] : tryparse(Float64, raw)
-    if val === nothing || isnan(val) || val < 0.0
-        throw(ArgumentError("invalid transfer_blockwise_vram_fraction=$(repr(raw)), expected non-negative Float64"))
+    env = _get_cached_config(_CACHE_TRANSFER_VRAM_FRAC) do
+        raw = strip(get(ENV, "MPSKIT_TRANSFER_BLOCKWISE_VRAM_FRACTION", ""))
+        isempty(raw) && return -1.0
+        val = tryparse(Float64, raw)
+        if val === nothing || isnan(val) || val < 0.0
+            throw(ArgumentError("invalid transfer_blockwise_vram_fraction=$(repr(raw)), expected non-negative Float64"))
+        end
+        return val
     end
-    return val
+    return env >= 0.0 ? env : transfer_blockwise_vram_fraction[]
 end
 
 """
@@ -1399,6 +1565,7 @@ function set_transfer_blockwise_vram_fraction!(frac::Real)
         throw(ArgumentError("invalid transfer_blockwise_vram_fraction=$(repr(frac)), expected non-negative Float64"))
     end
     transfer_blockwise_vram_fraction[] = val
+    _bump_config_generation!()
     return val
 end
 
@@ -1442,10 +1609,13 @@ Return the effective blockwise derivative policy (`:auto`, `:on`, or `:off`).
 Reads `ENV["MPSKIT_DERIVATIVE_BLOCKWISE"]` if set and non-empty, otherwise
 `Defaults.derivative_blockwise[]`.
 """
-function derivative_blockwise_mode()::Symbol
-    env = get(ENV, "MPSKIT_DERIVATIVE_BLOCKWISE", "")
-    isempty(env) && return _parse_derivative_blockwise_mode(derivative_blockwise[], "`Defaults.derivative_blockwise`")
-    return _parse_derivative_blockwise_mode(env, "`MPSKIT_DERIVATIVE_BLOCKWISE`")
+@inline function derivative_blockwise_mode()::Symbol
+    env = _get_cached_config(_CACHE_DERIVATIVE_BLOCKWISE) do
+        raw = get(ENV, "MPSKIT_DERIVATIVE_BLOCKWISE", "")
+        isempty(raw) && return :__unset__
+        return _parse_derivative_blockwise_mode(raw, "`MPSKIT_DERIVATIVE_BLOCKWISE`")
+    end
+    return env === :__unset__ ? derivative_blockwise[] : env
 end
 
 """
@@ -1456,6 +1626,7 @@ Set the session default blockwise derivative policy (`:auto`, `:on`, or `:off`).
 function set_derivative_blockwise!(mode::Union{Symbol, AbstractString})
     m = _parse_derivative_blockwise_mode(mode, "derivative_blockwise")
     derivative_blockwise[] = m
+    _bump_config_generation!()
     return m
 end
 
@@ -1467,8 +1638,10 @@ Reads `ENV["MPSKIT_DERIVATIVE_CHUNKS"]` if set and non-empty, otherwise
 `Defaults.derivative_blockwise_chunks[]` (default `8`).
 """
 function derivative_chunk_count()::Int
-    env = strip(get(ENV, "MPSKIT_DERIVATIVE_CHUNKS", ""))
-    k = isempty(env) ? derivative_blockwise_chunks[] : parse(Int, env)
+    env = _get_cached_config(_CACHE_DERIVATIVE_CHUNKS) do
+        _parse_int_env_warn("MPSKIT_DERIVATIVE_CHUNKS", 1)
+    end
+    k = env >= 1 ? env : derivative_blockwise_chunks[]
     k >= 1 || throw(ArgumentError("invalid derivative chunk count $k, expected >= 1"))
     return k
 end
@@ -1481,6 +1654,7 @@ Set the session default target chunk count `K` for blockwise derivative applicat
 function set_derivative_chunk_count!(k::Integer)
     k >= 1 || throw(ArgumentError("invalid derivative chunk count $k, expected >= 1"))
     derivative_blockwise_chunks[] = Int(k)
+    _bump_config_generation!()
     return derivative_blockwise_chunks[]
 end
 
@@ -1492,8 +1666,10 @@ mode on device-backed storage. Reads `ENV["MPSKIT_DERIVATIVE_MIN_BYTES"]` if set
 non-empty, otherwise `Defaults.derivative_blockwise_min_bytes[]` (default `1 MiB`).
 """
 function derivative_min_bytes()::Int
-    env = strip(get(ENV, "MPSKIT_DERIVATIVE_MIN_BYTES", ""))
-    b = isempty(env) ? derivative_blockwise_min_bytes[] : parse(Int, env)
+    env = _get_cached_config(_CACHE_DERIVATIVE_MIN_BYTES) do
+        _parse_int_env_warn("MPSKIT_DERIVATIVE_MIN_BYTES", 0)
+    end
+    b = env >= 0 ? env : derivative_blockwise_min_bytes[]
     b >= 0 || throw(ArgumentError("invalid derivative min bytes $b, expected >= 0"))
     return b
 end
@@ -1506,6 +1682,7 @@ Set the session default minimum environment size (in bytes) for `:auto` blockwis
 function set_derivative_min_bytes!(bytes::Integer)
     bytes >= 0 || throw(ArgumentError("invalid derivative min bytes $bytes, expected >= 0"))
     derivative_blockwise_min_bytes[] = Int(bytes)
+    _bump_config_generation!()
     return derivative_blockwise_min_bytes[]
 end
 
@@ -1519,13 +1696,17 @@ the unchunked derivative path and blockwise chunk counts `K ∈ {2, 4, 8, 16, 32
 `Defaults.derivative_blockwise_vram_fraction[]` (default `0.25`).
 """
 function derivative_blockwise_vram_frac()::Float64
-    raw = strip(get(ENV, "MPSKIT_DERIVATIVE_BLOCKWISE_VRAM_FRACTION", ""))
-    isempty(raw) && (raw = strip(get(ENV, "MPSKIT_DERIVATIVE_VRAM_FRACTION", "")))
-    val = isempty(raw) ? derivative_blockwise_vram_fraction[] : tryparse(Float64, raw)
-    if val === nothing || isnan(val) || val < 0.0
-        throw(ArgumentError("invalid derivative_blockwise_vram_fraction=$(repr(raw)), expected non-negative Float64"))
+    env = _get_cached_config(_CACHE_DERIVATIVE_VRAM_FRAC) do
+        raw = strip(get(ENV, "MPSKIT_DERIVATIVE_BLOCKWISE_VRAM_FRACTION", ""))
+        isempty(raw) && (raw = strip(get(ENV, "MPSKIT_DERIVATIVE_VRAM_FRACTION", "")))
+        isempty(raw) && return -1.0
+        val = tryparse(Float64, raw)
+        if val === nothing || isnan(val) || val < 0.0
+            throw(ArgumentError("invalid derivative_blockwise_vram_fraction=$(repr(raw)), expected non-negative Float64"))
+        end
+        return val
     end
-    return val
+    return env >= 0.0 ? env : derivative_blockwise_vram_fraction[]
 end
 
 """
@@ -1539,6 +1720,7 @@ function set_derivative_blockwise_vram_fraction!(frac::Real)
         throw(ArgumentError("invalid derivative_blockwise_vram_fraction=$(repr(frac)), expected non-negative Float64"))
     end
     derivative_blockwise_vram_fraction[] = val
+    _bump_config_generation!()
     return val
 end
 
@@ -1573,10 +1755,13 @@ Return the effective CPU buffer trimming policy (`:auto` or `:off`). Reads
 `ENV["MPSKIT_CPU_BUFFER_TRIM"]` if set and non-empty (validating it), otherwise
 `Defaults.cpu_buffer_trim[]`. See [`cpu_buffer_trim`](@ref) and [`set_cpu_buffer_trim!`](@ref).
 """
-function cpu_buffer_trim_mode()::Symbol
-    env = get(ENV, "MPSKIT_CPU_BUFFER_TRIM", "")
-    isempty(env) && return _parse_cpu_buffer_trim_mode(cpu_buffer_trim[], "`Defaults.cpu_buffer_trim`")
-    return _parse_cpu_buffer_trim_mode(env, "`MPSKIT_CPU_BUFFER_TRIM`")
+@inline function cpu_buffer_trim_mode()::Symbol
+    env = _get_cached_config(_CACHE_CPU_BUFFER_TRIM) do
+        raw = get(ENV, "MPSKIT_CPU_BUFFER_TRIM", "")
+        isempty(raw) && return :__unset__
+        return _parse_cpu_buffer_trim_mode(raw, "`MPSKIT_CPU_BUFFER_TRIM`")
+    end
+    return env === :__unset__ ? cpu_buffer_trim[] : env
 end
 
 """
@@ -1588,6 +1773,7 @@ See [`cpu_buffer_trim`](@ref) and [`cpu_buffer_trim_mode`](@ref).
 function set_cpu_buffer_trim!(mode::Union{Symbol, AbstractString})
     m = _parse_cpu_buffer_trim_mode(mode, "cpu_buffer_trim")
     cpu_buffer_trim[] = m
+    _bump_config_generation!()
     return m
 end
 
@@ -1623,10 +1809,13 @@ Return the effective CPU temporary-allocator policy (`:auto`, `:gc`, or `:manual
 `ENV["MPSKIT_CPU_TEMP_ALLOCATOR"]` if set and non-empty (validating it), otherwise
 `Defaults.cpu_temp_allocator[]`.
 """
-function cpu_temp_allocator_mode()::Symbol
-    env = get(ENV, "MPSKIT_CPU_TEMP_ALLOCATOR", "")
-    isempty(env) && return _parse_cpu_temp_allocator_mode(cpu_temp_allocator[], "`Defaults.cpu_temp_allocator`")
-    return _parse_cpu_temp_allocator_mode(env, "`MPSKIT_CPU_TEMP_ALLOCATOR`")
+@inline function cpu_temp_allocator_mode()::Symbol
+    env = _get_cached_config(_CACHE_CPU_TEMP_ALLOCATOR) do
+        raw = get(ENV, "MPSKIT_CPU_TEMP_ALLOCATOR", "")
+        isempty(raw) && return :__unset__
+        return _parse_cpu_temp_allocator_mode(raw, "`MPSKIT_CPU_TEMP_ALLOCATOR`")
+    end
+    return env === :__unset__ ? cpu_temp_allocator[] : env
 end
 
 """
@@ -1637,6 +1826,7 @@ Set the session default CPU temporary-allocator policy (`:auto`, `:gc`, or `:man
 function set_cpu_temp_allocator!(mode::Union{Symbol, AbstractString})
     m = _parse_cpu_temp_allocator_mode(mode, "cpu_temp_allocator")
     cpu_temp_allocator[] = m
+    _bump_config_generation!()
     return m
 end
 
@@ -1675,10 +1865,13 @@ Return the effective TensorKit weights-cache trimming policy (`:auto` or `:off`)
 `ENV["MPSKIT_TK_CACHE_TRIM"]` if set and non-empty (validating it), otherwise
 `Defaults.tk_cache_trim[]`.
 """
-function tk_cache_trim_mode()::Symbol
-    env = get(ENV, "MPSKIT_TK_CACHE_TRIM", "")
-    isempty(env) && return _parse_tk_cache_trim_mode(tk_cache_trim[], "`Defaults.tk_cache_trim`")
-    return _parse_tk_cache_trim_mode(env, "`MPSKIT_TK_CACHE_TRIM`")
+@inline function tk_cache_trim_mode()::Symbol
+    env = _get_cached_config(_CACHE_TK_CACHE_TRIM) do
+        raw = get(ENV, "MPSKIT_TK_CACHE_TRIM", "")
+        isempty(raw) && return :__unset__
+        return _parse_tk_cache_trim_mode(raw, "`MPSKIT_TK_CACHE_TRIM`")
+    end
+    return env === :__unset__ ? tk_cache_trim[] : env
 end
 
 """
@@ -1689,6 +1882,7 @@ Set the session default TensorKit weights-cache trimming policy (`:auto` or `:of
 function set_tk_cache_trim!(mode::Union{Symbol, AbstractString})
     m = _parse_tk_cache_trim_mode(mode, "tk_cache_trim")
     tk_cache_trim[] = m
+    _bump_config_generation!()
     return m
 end
 
@@ -1711,7 +1905,12 @@ Setting `0` clears the weights cache whenever it is non-empty; to disable trimmi
 set `MPSKIT_TK_CACHE_TRIM=off`.
 """
 function tk_cache_trim_threshold_bytes()::Int
-    return _read_nonneg_int_env("MPSKIT_TK_CACHE_TRIM_BYTES", tk_cache_trim_bytes[])
+    env = _get_cached_config(_CACHE_TK_CACHE_TRIM_BYTES) do
+        raw = strip(get(ENV, "MPSKIT_TK_CACHE_TRIM_BYTES", ""))
+        isempty(raw) && return -1
+        return _read_nonneg_int_env("MPSKIT_TK_CACHE_TRIM_BYTES", 0)
+    end
+    return env >= 0 ? env : tk_cache_trim_bytes[]
 end
 
 """
@@ -1722,6 +1921,7 @@ Set the session default byte threshold for bounded TensorKit weights-cache trimm
 function set_tk_cache_trim_bytes!(bytes::Integer)
     bytes >= 0 || throw(ArgumentError("invalid tk_cache_trim_bytes=$(repr(bytes)), expected non-negative Int"))
     tk_cache_trim_bytes[] = Int(bytes)
+    _bump_config_generation!()
     return tk_cache_trim_bytes[]
 end
 
@@ -1765,10 +1965,13 @@ Return the effective VUMPS tolerance schedule policy (`:auto` or `:legacy`). Rea
 `ENV["MPSKIT_VUMPS_TOL_SCHEDULE"]` if set and non-empty (validating it), otherwise
 `Defaults.vumps_tol_schedule[]`.
 """
-function vumps_tol_schedule_mode()::Symbol
-    env = get(ENV, "MPSKIT_VUMPS_TOL_SCHEDULE", "")
-    isempty(env) && return _parse_vumps_tol_schedule(vumps_tol_schedule[], "`Defaults.vumps_tol_schedule`")
-    return _parse_vumps_tol_schedule(env, "`MPSKIT_VUMPS_TOL_SCHEDULE`")
+@inline function vumps_tol_schedule_mode()::Symbol
+    env = _get_cached_config(_CACHE_VUMPS_TOL_SCHEDULE) do
+        raw = get(ENV, "MPSKIT_VUMPS_TOL_SCHEDULE", "")
+        isempty(raw) && return :__unset__
+        return _parse_vumps_tol_schedule(raw, "`MPSKIT_VUMPS_TOL_SCHEDULE`")
+    end
+    return env === :__unset__ ? vumps_tol_schedule[] : env
 end
 
 """
@@ -1779,6 +1982,7 @@ Set the session default VUMPS tolerance schedule policy (`:auto` or `:legacy`).
 function set_vumps_tol_schedule!(mode::Union{Symbol, AbstractString})
     m = _parse_vumps_tol_schedule(mode, "vumps_tol_schedule")
     vumps_tol_schedule[] = m
+    _bump_config_generation!()
     return m
 end
 
@@ -1792,7 +1996,12 @@ set and non-empty (validating it), otherwise `Defaults.tk_device_cache_trim_byte
 to disable trimming completely, set `MPSKIT_TK_CACHE_TRIM=off`.
 """
 function tk_device_cache_trim_threshold_bytes()::Int
-    return _read_nonneg_int_env("MPSKIT_TK_DEVICE_CACHE_TRIM_BYTES", tk_device_cache_trim_bytes[])
+    env = _get_cached_config(_CACHE_TK_DEVICE_CACHE_TRIM_BYTES) do
+        raw = strip(get(ENV, "MPSKIT_TK_DEVICE_CACHE_TRIM_BYTES", ""))
+        isempty(raw) && return -1
+        return _read_nonneg_int_env("MPSKIT_TK_DEVICE_CACHE_TRIM_BYTES", 0)
+    end
+    return env >= 0 ? env : tk_device_cache_trim_bytes[]
 end
 
 """
@@ -1803,6 +2012,7 @@ Set the session default byte threshold for bounded TensorKit device tree-transfo
 function set_tk_device_cache_trim_bytes!(bytes::Integer)
     bytes >= 0 || throw(ArgumentError("invalid tk_device_cache_trim_bytes=$(repr(bytes)), expected non-negative Int"))
     tk_device_cache_trim_bytes[] = Int(bytes)
+    _bump_config_generation!()
     return tk_device_cache_trim_bytes[]
 end
 
@@ -1853,9 +2063,10 @@ blocks, cuSOLVER `QRIteration()` for large blocks).
 - Controlled by `ENV["MPSKIT_EXACT_SVD_TOL"]` (parsed as a non-negative finite `Float64`;
   `0` disables automatic exact routing).
 """
-function exact_svd_tol(::Type{T} = Float64)::Float64 where {T <: Number}
-    raw = strip(get(ENV, "MPSKIT_EXACT_SVD_TOL", ""))
-    if !isempty(raw)
+@inline function exact_svd_tol(::Type{T} = Float64)::Float64 where {T <: Number}
+    env = _get_cached_config(_CACHE_EXACT_SVD_TOL) do
+        raw = strip(get(ENV, "MPSKIT_EXACT_SVD_TOL", ""))
+        isempty(raw) && return -1.0
         val = tryparse(Float64, raw)
         if val === nothing || isnan(val) || val < 0.0 || !isfinite(val)
             throw(
@@ -1866,6 +2077,7 @@ function exact_svd_tol(::Type{T} = Float64)::Float64 where {T <: Number}
         end
         return val
     end
+    env >= 0.0 && return env
     R = real(T)
     R === Float64 && return exact_svd_tol_f64
     R === Float32 && return exact_svd_tol_f32
@@ -1879,10 +2091,12 @@ Return whether per-phase memory high-water logging is enabled. Zero-allocation f
 `MPSKIT_MEMLOG` is unset and `Defaults.memlog[] === false`.
 """
 @inline function memlog_enabled()::Bool
-    if !haskey(ENV, "MPSKIT_MEMLOG")
-        return memlog[] !== false
+    env = _get_cached_config(_CACHE_MEMLOG_ENABLED) do
+        haskey(ENV, "MPSKIT_MEMLOG") || return Int8(-1)
+        return _memlog_enabled_slow(ENV["MPSKIT_MEMLOG"]) ? Int8(1) : Int8(0)
     end
-    return _memlog_enabled_slow(ENV["MPSKIT_MEMLOG"])
+    env >= Int8(0) && return env != Int8(0)
+    return memlog[] !== false
 end
 
 """
@@ -1892,11 +2106,11 @@ Return the JSON-lines output path when `MPSKIT_MEMLOG` (or `Defaults.memlog[]`) 
 file path, or `nothing` otherwise.
 """
 function memlog_path()::Union{Nothing, String}
-    if haskey(ENV, "MPSKIT_MEMLOG")
-        val = _parse_memlog_env(ENV["MPSKIT_MEMLOG"])
-        return val isa String ? val : nothing
+    env = _get_cached_config(_CACHE_MEMLOG) do
+        haskey(ENV, "MPSKIT_MEMLOG") || return nothing
+        return _parse_memlog_env(ENV["MPSKIT_MEMLOG"])
     end
-    val = memlog[]
+    val = env === nothing ? memlog[] : env
     return val isa String ? val : nothing
 end
 
@@ -1911,7 +2125,25 @@ function set_memlog!(val::Union{Bool, AbstractString})
     else
         memlog[] = _parse_memlog_env(val)
     end
+    _bump_config_generation!()
     return memlog[]
+end
+
+"""
+    reload_config!()
+
+Invalidate all cached `MPSKIT_*` runtime configuration values so subsequent calls to
+configuration accessors lazily re-read `ENV` (and clear [`envdir_fstype`](@ref) caches).
+Thread-safe. Call this after mutating `ENV["MPSKIT_*"]` at runtime (for example, inside
+`withenv` blocks in tests).
+"""
+function reload_config!()::Nothing
+    @lock _CONFIG_LOCK begin
+        _ENVDIR_FSTYPE_CACHE[] = ("", :uninit)
+        _ENVDIR_FSSUBTYPE_CACHE[] = ("", "")
+        Threads.atomic_add!(_CONFIG_GENERATION, UInt64(1))
+    end
+    return nothing
 end
 
 end

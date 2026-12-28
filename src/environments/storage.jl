@@ -797,17 +797,21 @@ How host pages of disk-backed (`MmapStorage`) environment tensors are managed fo
 - `"async"`: per-access `msync(MS_ASYNC)` + `madvise(MADV_DONTNEED)`.
 - `"off"` / `"0"` / `"false"` / `"no"`: never release pages.
 """
-function _host_env_drop_pages_mode()::Symbol
-    raw = lowercase(strip(get(ENV, "MPSKIT_HOST_ENV_DROP_PAGES", "")))
-    (isempty(raw) || raw == "auto") && return :auto
-    raw in ("sync", "1", "true", "yes", "on") && return :sync
-    raw == "async" && return :async
-    raw in ("off", "0", "false", "no") && return :off
-    throw(
-        ArgumentError(
-            "invalid `MPSKIT_HOST_ENV_DROP_PAGES` value $(repr(raw)), expected \"auto\", \"sync\", \"async\" or \"off\""
+const _CACHE_HOST_ENV_DROP_PAGES = Defaults._CachedConfig{Symbol}(:auto)
+
+@inline function _host_env_drop_pages_mode()::Symbol
+    return Defaults._get_cached_config(_CACHE_HOST_ENV_DROP_PAGES) do
+        raw = lowercase(strip(get(ENV, "MPSKIT_HOST_ENV_DROP_PAGES", "")))
+        (isempty(raw) || raw == "auto") && return :auto
+        raw in ("sync", "1", "true", "yes", "on") && return :sync
+        raw == "async" && return :async
+        raw in ("off", "0", "false", "no") && return :off
+        throw(
+            ArgumentError(
+                "invalid `MPSKIT_HOST_ENV_DROP_PAGES` value $(repr(raw)), expected \"auto\", \"sync\", \"async\" or \"off\""
+            )
         )
-    )
+    end
 end
 
 """
@@ -817,18 +821,22 @@ Fraction of host memory limit (`Defaults._host_memory_limit_bytes()`, minus pinn
 allocated as the resident page-cache budget for `HostEnvStorage` disk-backed slots under
 `MPSKIT_HOST_ENV_DROP_PAGES=auto`. Controlled by `MPSKIT_HOST_ENV_RESIDENT_FRACTION` (default `0.5`).
 """
-function _host_env_resident_fraction()::Float64
-    raw = strip(get(ENV, "MPSKIT_HOST_ENV_RESIDENT_FRACTION", ""))
-    isempty(raw) && return _HOST_ENV_DEFAULT_RESIDENT_FRACTION
-    val = tryparse(Float64, raw)
-    if val === nothing || !isfinite(val) || val < 0.0 || val > 1.0
-        throw(
-            ArgumentError(
-                "invalid `MPSKIT_HOST_ENV_RESIDENT_FRACTION` value $(repr(raw)), expected Float64 in [0.0, 1.0]"
+const _CACHE_HOST_ENV_RESIDENT_FRAC = Defaults._CachedConfig{Float64}(_HOST_ENV_DEFAULT_RESIDENT_FRACTION)
+
+@inline function _host_env_resident_fraction()::Float64
+    return Defaults._get_cached_config(_CACHE_HOST_ENV_RESIDENT_FRAC) do
+        raw = strip(get(ENV, "MPSKIT_HOST_ENV_RESIDENT_FRACTION", ""))
+        isempty(raw) && return _HOST_ENV_DEFAULT_RESIDENT_FRACTION
+        val = tryparse(Float64, raw)
+        if val === nothing || !isfinite(val) || val < 0.0 || val > 1.0
+            throw(
+                ArgumentError(
+                    "invalid `MPSKIT_HOST_ENV_RESIDENT_FRACTION` value $(repr(raw)), expected Float64 in [0.0, 1.0]"
+                )
             )
-        )
+        end
+        return val
     end
-    return val
 end
 
 @inline function _host_env_memory_limit_bytes()::Int64
@@ -2422,9 +2430,15 @@ environment slot tensors in `setslot!`/`update_slot!`. Defaults to `true` on dev
 (irrelevant on CPU, which never frees). Controlled by the `MPSKIT_ENV_EAGER_FREE` environment
 variable (takes precedence) or the `"env_eager_free"` preference.
 """
-function _env_eager_free()::Bool
-    env = get(ENV, "MPSKIT_ENV_EAGER_FREE", "")
-    isempty(env) || return Defaults._parse_bool_setting(env, "`MPSKIT_ENV_EAGER_FREE`")
+const _CACHE_ENV_EAGER_FREE = Defaults._CachedConfig{Int8}(Int8(-1))
+
+@inline function _env_eager_free()::Bool
+    env = Defaults._get_cached_config(_CACHE_ENV_EAGER_FREE) do
+        raw = get(ENV, "MPSKIT_ENV_EAGER_FREE", "")
+        isempty(raw) && return Int8(-1)
+        return Defaults._parse_bool_setting(raw, "`MPSKIT_ENV_EAGER_FREE`") ? Int8(1) : Int8(0)
+    end
+    env >= Int8(0) && return env != Int8(0)
     return Defaults.cached_preference(_ENV_EAGER_FREE_PREFERENCE, "env_eager_free", true)
 end
 
