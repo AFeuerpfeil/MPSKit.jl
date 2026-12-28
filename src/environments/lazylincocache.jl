@@ -30,9 +30,7 @@ end
 function _release_mismatched_linco!(
         envs::LazyLincoCache, below, operator::LinearCombination, above
     )
-    is_dev = _is_device_storage(TensorKit.storagetype(below)) ||
-        _is_device_storage(TensorKit.storagetype(above))
-    (is_dev || environment_storage(envs) isa DiskStorage) || return nothing
+    needs_eager_release(environment_storage(envs), below, above) || return nothing
     for (subenvs, subO) in zip(envs.envs, operator.opps)
         if subenvs isa InfiniteEnvironments && !issamespace(subenvs, below, subO, above)
             release_environments!(subenvs)

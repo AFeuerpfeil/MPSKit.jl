@@ -28,54 +28,12 @@ function compact_environments!(envs::InfiniteEnvironments; kwargs...)
     return compact!(envs.storage, tensor_slots(envs.GLs, envs.GRs); kwargs...)
 end
 
-function _free_env_tensor_dedup!(t, seen::IdDict{Any, Nothing})
-    if t isa TensorMap
-        haskey(seen, t.data) && return nothing
-        seen[t.data] = nothing
-        _free_temp_gpu_tensor!(t)
-    elseif t isa AbstractBlockTensorMap
-        for b in nonzero_values(t)
-            _free_env_tensor_dedup!(b, seen)
-        end
-    else
-        _free_temp_gpu_tensor!(t)
-    end
-    return nothing
-end
-
-function _free_env_slot_data!(GLs, GRs)
-    # Deduplicate underlying data buffers before freeing so shared backing buffers
-    # (if any) are never double-freed.
-    seen = IdDict{Any, Nothing}()
-    for Gs in (GLs, GRs)
-        data = parent(Gs)
-        try
-            for i in eachindex(data)
-                isassigned(data, i) || continue
-                _free_env_tensor_dedup!(data[i], seen)
-            end
-        finally
-            empty!(data)
-        end
-    end
-    return nothing
-end
-
 function release_environments!(envs::InfiniteEnvironments)
-    slots = tensor_slots(envs.GLs, envs.GRs)
-    _clear_host_env_dev_caches!(slots; unregister_host = true)
-    _free_env_slot_data!(envs.GLs, envs.GRs)
-    _reset_disk_storage!(envs.storage)
-    if !isnothing(envs.scratch.halves)
-        foreach(_release_allocator!, envs.scratch.halves)
-        envs.scratch.halves = nothing
-    end
-    _maybe_host_gc_trim!()
-    return nothing
+    return release_storage!(envs.storage, envs.scratch, envs.GLs, envs.GRs)
 end
 
 function memory_environments(envs::InfiniteEnvironments)
-    envs.storage isa DiskStorage || return envs
+    _is_host_mem_copy(envs.storage) || return envs
     heap(Gs) = PeriodicVector(eltype(Gs)[copy(Gs[i]) for i in eachindex(Gs)])
     return InfiniteEnvironments(heap(envs.GLs), heap(envs.GRs), MemoryStorage(), EnvironmentScratch())
 end
@@ -171,10 +129,9 @@ function recalculate!(
         timeroutput = NoTimerOutput(),
         backend::AbstractBackend = DefaultBackend(), scheduler = Defaults.scheduler[],
     )
-    is_dev = _is_device_storage(TensorKit.storagetype(below)) ||
-        _is_device_storage(TensorKit.storagetype(above))
+    is_dev = is_device(TensorKit.storagetype(below)) || is_device(TensorKit.storagetype(above))
     return _with_memlog(:recalculate; is_dev, v_bytes = Defaults.memlog_enabled() ? _memlog_v_bytes(envs, below) : Int64(0)) do
-        _recalculate_impl!(envs, below, operator, above, alg; timeroutput, backend, scheduler, is_dev)
+        _recalculate_impl!(envs, below, operator, above, alg; timeroutput, backend, scheduler)
     end
 end
 
@@ -184,7 +141,6 @@ function _recalculate_impl!(
         above::InfiniteMPS, alg;
         timeroutput = NoTimerOutput(),
         backend::AbstractBackend = DefaultBackend(), scheduler = Defaults.scheduler[],
-        is_dev::Bool = false,
     )
     alg = resolve_environment_solver(alg, below, operator, above; storage = envs.storage)
     if !issamespace(envs, below, operator, above)
@@ -203,7 +159,7 @@ function _recalculate_impl!(
     tree_point = timer_treepoint(timeroutput)
     # concurrency depends on scheduler, but each half takes its own dedicated scratch allocator
     sched_eff = _env_scheduler(envs, below, scheduler)
-    release_scratch = is_dev || !(envs.storage isa MemoryStorage)
+    release_scratch = needs_eager_release(envs.storage, below, above)
     allocators = half_allocators!(envs.scratch, below)
     try
         tforeach(1:2; scheduler = sched_eff) do half
@@ -231,10 +187,7 @@ function _recalculate_impl!(
         end
     end
     normalize!(envs, below, operator, above)
-    compact_environments!(
-        envs;
-        release_retired = envs.storage isa Union{DiskStorage, HostEnvStorage{DiskStorage}},
-    )
+    finalize_sweep!(envs.storage, envs)
 
     return envs
 end
@@ -258,32 +211,22 @@ function compute_leftenvs!(
         backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator()
     )
     local λ
-    _with_host_env_solve_scope(envs.storage) do
+    with_solve_scope(envs.storage) do
         try
             # compute eigenvector
             T = TransferMatrix(above.AL, operator, below.AL; backend, allocator)
-            is_dev = _is_device_storage(TensorKit.storagetype(below)) ||
-                _is_device_storage(TensorKit.storagetype(above))
+            is_dev = is_device(TensorKit.storagetype(below)) || is_device(TensorKit.storagetype(above))
             _check_slots_live(envs.GLs)
             GL_init = getslot(envs.storage, envs.GLs, 1, below)
             λ, GL, info = fixedpoint(flip(T), GL_init, :LM, alg, allocator)
-            # Precompute per-element non-aliasing residuals BEFORE `setslot!`:
-            # `eigsolve`/`schursolve` return `info.residual` as a `Vector` of tensors, and an eager
-            # `setslot!(::MemoryStorage)` may free `GL_init` (making post-call alias checks on `GL_init` unsafe).
-            res_to_free = _collect_non_aliasing_residuals(is_dev, info, (GL, GL_init))
-            try
-                setslot!(envs.storage, envs.GLs, 1, GL)
-            finally
-                isnothing(res_to_free) || _free_env_residual_list!(res_to_free)
-            end
+            _store_slot_with_residuals!(envs.storage, envs.GLs, 1, GL, info, (GL, GL_init), is_dev)
             # push through unitcell
             for i in 2:length(operator)
                 Tᵢ = TransferMatrix(above.AL[i - 1], operator[i - 1], below.AL[i - 1]; backend, allocator)
                 update_slot!(envs.storage, envs.GLs, i, flip(Tᵢ), getslot(envs.storage, envs.GLs, i - 1, below))
             end
         finally
-            envs.storage isa HostEnvStorage &&
-                _clear_host_env_dev_caches!(tensor_slots(envs.GLs))
+            trim_cache!(envs.storage, tensor_slots(envs.GLs))
         end
     end
     return λ, envs
@@ -296,32 +239,24 @@ function compute_rightenvs!(
         backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator()
     )
     local λ
-    _with_host_env_solve_scope(envs.storage) do
+    with_solve_scope(envs.storage) do
         try
             # compute eigenvector
             T = TransferMatrix(above.AR, operator, below.AR; backend, allocator)
-            is_dev = _is_device_storage(TensorKit.storagetype(below)) ||
-                _is_device_storage(TensorKit.storagetype(above))
+            is_dev = is_device(TensorKit.storagetype(below)) || is_device(TensorKit.storagetype(above))
             _check_slots_live(envs.GRs)
             GR_init = getslot(envs.storage, envs.GRs, lastindex(envs.GRs), below)
             λ, GR, info = fixedpoint(T, GR_init, :LM, alg, allocator)
-            # Precompute per-element non-aliasing residuals BEFORE `setslot!`:
-            # `eigsolve`/`schursolve` return `info.residual` as a `Vector` of tensors, and an eager
-            # `setslot!(::MemoryStorage)` may free `GR_init` (making post-call alias checks on `GR_init` unsafe).
-            res_to_free = _collect_non_aliasing_residuals(is_dev, info, (GR, GR_init))
-            try
-                setslot!(envs.storage, envs.GRs, lastindex(envs.GRs), GR)
-            finally
-                isnothing(res_to_free) || _free_env_residual_list!(res_to_free)
-            end
+            _store_slot_with_residuals!(
+                envs.storage, envs.GRs, lastindex(envs.GRs), GR, info, (GR, GR_init), is_dev
+            )
             # push through unitcell
             for i in reverse(1:(length(operator) - 1))
                 Tᵢ = TransferMatrix(above.AR[i + 1], operator[i + 1], below.AR[i + 1]; backend, allocator)
                 update_slot!(envs.storage, envs.GRs, i, Tᵢ, getslot(envs.storage, envs.GRs, i + 1, below))
             end
         finally
-            envs.storage isa HostEnvStorage &&
-                _clear_host_env_dev_caches!(tensor_slots(envs.GRs))
+            trim_cache!(envs.storage, tensor_slots(envs.GRs))
         end
     end
     return λ, envs
@@ -343,11 +278,11 @@ function TensorKit.normalize!(
     for i in 1:length(operator)
         GR = getslot(envs.storage, envs.GRs, i, below)
         normalize!(GR)
-        envs.storage isa HostEnvStorage && setslot!(envs.storage, envs.GRs, i, GR)
+        set_slot_block!(envs.storage, envs.GRs, i, 0, GR)
         λ = dot(below.C[i], C_projection(i, below, operator, above, envs))
         GL = getslot(envs.storage, envs.GLs, i + 1, below)
         scale!(GL, inv(λ))
-        envs.storage isa HostEnvStorage && setslot!(envs.storage, envs.GLs, i + 1, GL)
+        set_slot_block!(envs.storage, envs.GLs, i + 1, 0, GL)
     end
     return envs
 end
@@ -406,74 +341,6 @@ function _diagonal_entries(operator::InfiniteMPOHamiltonian, i::Int)
     return map(identity, diag), λ
 end
 
-function _collect_non_aliasing_residuals(is_dev::Bool, info, protected::Tuple)
-    is_dev || return nothing
-    (isnothing(info) || !hasproperty(info, :residual)) && return nothing
-    res = info.residual
-    isnothing(res) && return nothing
-    out = Any[]
-    if res isa AbstractVector && !(res isa AbstractArray{<:Number})
-        for r in res
-            isnothing(r) && continue
-            _collect_unprotected_tensors!(out, r, protected)
-        end
-    else
-        _collect_unprotected_tensors!(out, res, protected)
-    end
-    return isempty(out) ? nothing : out
-end
-
-function _collect_unprotected_tensors!(out::Vector{Any}, t, protected::Tuple)
-    isnothing(t) && return out
-    t = _unwrap_alias_tensor(t)
-    if t isa AbstractBlockTensorMap
-        for b in nonzero_values(t)
-            _collect_unprotected_tensors!(out, b, protected)
-        end
-    elseif t isa AbstractVector && !(t isa AbstractArray{<:Number})
-        for e in t
-            _collect_unprotected_tensors!(out, e, protected)
-        end
-    elseif !_any_aliases_data(t, protected)
-        push!(out, t)
-    end
-    return out
-end
-
-function _free_env_residual_list!(items::Vector{Any})
-    seen = IdDict{Any, Nothing}()
-    for t in items
-        _free_env_tensor_dedup!(t, seen)
-    end
-    return nothing
-end
-
-@inline function _free_env_solver_temps!(x, convhist, prev, target)
-    _free_non_aliasing_gpu_tensor!(x, prev, target)
-    res = (!isnothing(convhist) && hasproperty(convhist, :residual)) ? convhist.residual : nothing
-    _free_non_aliasing_gpu_tensor!(res, x, prev, target)
-    return nothing
-end
-
-# Safety guard for `_free_temp_gpu_tensor!` on `prev`/`x`/`res` in `compute_leftenvs!`/`compute_rightenvs!`:
-# - On CPU, `_free_temp_gpu_tensor!` is a no-op.
-# - On GPU, `with_scratch_copy` copies `GL1_init[i]` / `GRend_init[i]` into an owned `prev` and
-#   frees `prev` only if `prev !== t`.
-# - `x` and `convhist.residual` are freed only when their data does not alias `prev` or `target`.
-# - Note: `KrylovKit.StridedBasis` allocates its `(n, krylovdim + 1)` buffer once per solve
-#   inside `allocate_basis`. Because `InfiniteMPOHamiltonian` levels are solved with a single
-#   `linsolve_scratch` call per level (levels often have different MPO virtual bond spaces, e.g.
-#   `[1, D, 1]`), and `KrylovKit` does not expose a reusable-buffer `allocate_basis` hook yet,
-#   buffer reuse across sites/levels is left to the KrylovKit release-hook follow-up
-#   (`kk-k2-release-hook`). At very large `χ, D`, opt out with `MPSKIT_DEVICE_KRYLOV_BASIS=orthonormal`
-#   or explicit `basis = KrylovKit.OrthonormalBasisSpec()` if one contiguous `(K + 1)v` allocation
-#   causes pool fragmentation.
-
-# Internal toggle (default `true`): evict non-essential `HostEnvStorage` GPU cache slots
-# (`val2`, `pf_val`, and `val1` after taking an owned RHS copy) before `linsolve_scratch` in
-# `compute_leftenvs!`/`compute_rightenvs!` to reduce peak VRAM during infinite-env GMRES (−2v..−3v).
-const _E1_TRIM_HOST_ENV_CACHE = Ref{Bool}(true)
-
 function _solve_env_level!(
         storage::EnvironmentStorage, slots, site::Int, level::Int, G_site,
         T, prev, alg, a₀, a₁, level_allocator, is_dev::Bool
@@ -482,41 +349,9 @@ function _solve_env_level!(
     # downstream memory-aware selectors (e.g. blockwise transfer) can account for it.
     basis_reserve = (is_dev && hasproperty(alg, :basis) && alg.basis isa KrylovKit.OrthonormalBasisSpec) ?
         _krylov_basis_reserved_bytes(alg, _memlog_tensor_bytes(prev)) : Int64(0)
-    return _with_host_env_solve_scope(storage) do
-        if is_dev && storage isa HostEnvStorage && _E1_TRIM_HOST_ENV_CACHE[]
-            # Evict the other cached site (`val2`) and 1-step prefetch (`pf_val`) before taking
-            # an owned device copy of level `level`, then evict `G_site` (`val1`) so `_DevSlotCache`
-            # holds zero GPU buffers during `linsolve_scratch` (−2v..−3v).
-            _trim_host_env_dev_cache!(slots; keep = site)
-            rhs = copy(G_site[level])
-            _trim_host_env_dev_cache!(slots; keep = nothing)
-            x = nothing
-            convhist = nothing
-            try
-                x, convhist = _with_krylov_basis_reservation(basis_reserve) do
-                    linsolve_scratch(T, rhs, prev, alg, a₀, a₁, level_allocator)
-                end
-                _set_slot_block!(storage, slots, site, level, x)
-                return convhist
-            finally
-                if !isnothing(x) || !isnothing(convhist)
-                    res = (!isnothing(convhist) && hasproperty(convhist, :residual)) ?
-                        convhist.residual : nothing
-                    _free_non_aliasing_gpu_tensor!((x, res), prev, rhs)
-                end
-                _free_non_aliasing_gpu_tensor!(rhs, prev)
-            end
-        else
-            x, convhist = _with_krylov_basis_reservation(basis_reserve) do
-                linsolve_scratch(T, G_site[level], prev, alg, a₀, a₁, level_allocator)
-            end
-            try
-                copy!(G_site[level], x)
-            finally
-                is_dev && _free_env_solver_temps!(x, convhist, prev, G_site[level])
-            end
-            storage isa HostEnvStorage && _set_slot_block!(storage, slots, site, level, G_site[level])
-            return convhist
+    return with_solve_scope(storage, slots, site, level, G_site, prev, is_dev) do rhs
+        _with_krylov_basis_reservation(basis_reserve) do
+            linsolve_scratch(T, rhs, prev, alg, a₀, a₁, level_allocator)
         end
     end
 end
@@ -539,7 +374,7 @@ function _left_cyclethrough_delta!(
     backend = backend isa DefaultBackend ? _with_cached_cutensor(backend, above.AL[1]) : backend
     K = CartesianIndex(index, 1, 1, index)
     haskey(H[1], K) || return GL
-    _with_host_env_solve_scope(storage) do
+    with_solve_scope(storage) do
         src1 = getslot(storage, GL, 1, above)
         Δ = copy(src1[index])
         try
@@ -556,8 +391,7 @@ function _left_cyclethrough_delta!(
                             backend, allocator
                         )
                         add!(dst_full[index], Δ_next)
-                        storage isa HostEnvStorage &&
-                            _set_slot_block!(storage, GL, site + 1, index, dst_full[index])
+                        set_slot_block!(storage, GL, site + 1, index, dst_full[index])
                     catch
                         is_dev && _free_temp_gpu_tensor!(Δ_next)
                         rethrow()
@@ -570,8 +404,7 @@ function _left_cyclethrough_delta!(
                         dst_full[index], Δ, O, above.AL[site], below.AL[site], c, One();
                         backend, allocator
                     )
-                    storage isa HostEnvStorage &&
-                        _set_slot_block!(storage, GL, site + 1, index, dst_full[index])
+                    set_slot_block!(storage, GL, site + 1, index, dst_full[index])
                     break
                 end
             end
@@ -593,7 +426,7 @@ function _right_cyclethrough_delta!(
     backend = backend isa DefaultBackend ? _with_cached_cutensor(backend, above.AR[1]) : backend
     K = CartesianIndex(index, 1, 1, index)
     haskey(H[L], K) || return GR
-    _with_host_env_solve_scope(storage) do
+    with_solve_scope(storage) do
         srcL = getslot(storage, GR, L, above)
         Δ = copy(srcL[index])
         try
@@ -610,8 +443,7 @@ function _right_cyclethrough_delta!(
                             backend, allocator
                         )
                         add!(dst_full[index], Δ_next)
-                        storage isa HostEnvStorage &&
-                            _set_slot_block!(storage, GR, site - 1, index, dst_full[index])
+                        set_slot_block!(storage, GR, site - 1, index, dst_full[index])
                     catch
                         is_dev && _free_temp_gpu_tensor!(Δ_next)
                         rethrow()
@@ -624,8 +456,7 @@ function _right_cyclethrough_delta!(
                         dst_full[index], Δ, O, above.AR[site], below.AR[site], c, One();
                         backend, allocator
                     )
-                    storage isa HostEnvStorage &&
-                        _set_slot_block!(storage, GR, site - 1, index, dst_full[index])
+                    set_slot_block!(storage, GR, site - 1, index, dst_full[index])
                     break
                 end
             end
@@ -658,11 +489,10 @@ function compute_leftenvs!(
     # fill_data!(leftutil, one)
     # @plansor backend = backend allocator = allocator GL[1][1][-1 -2; -3] = ρ_left[-1; -3] * leftutil[-2]
 
-    _with_host_env_solve_scope(envs.storage) do
+    with_solve_scope(envs.storage) do
         try
             (L > 1) && left_cyclethrough!(1, GLs, below, operator, above; backend, allocator, storage = envs.storage)
-            is_dev = _is_device_storage(TensorKit.storagetype(below)) ||
-                _is_device_storage(TensorKit.storagetype(above))
+            is_dev = is_device(TensorKit.storagetype(below)) || is_device(TensorKit.storagetype(above))
 
             for i in 2:vsize
                 GL1_init = getslot(envs.storage, GLs, 1, below)
@@ -671,7 +501,7 @@ function compute_leftenvs!(
                     DefaultAllocator() : allocator
                 with_scratch_copy(GL1_init[i], level_allocator) do prev
                     zerovector!(GL1_init[i])
-                    envs.storage isa HostEnvStorage && _zero_slot_block!(envs.storage, GLs, 1, i, GL1_init)
+                    zero_slot_block!(envs.storage, GLs, 1, i, GL1_init)
                     left_cyclethrough!(i, GLs, below, operator, above; backend, allocator = level_allocator, storage = envs.storage)
                     GL1 = getslot(envs.storage, GLs, 1, below)
 
@@ -693,7 +523,7 @@ function compute_leftenvs!(
                             GL_s = getslot(envs.storage, GLs, site, above)
                             @plansor backend = backend allocator = level_allocator GL_s[i][-1 -2; -3] -= GL_s[i][1 -2; 2] *
                                 r_LL(above, site - 1)[2; 1] * l_LL(above, site)[-1; -3]
-                            envs.storage isa HostEnvStorage && _set_slot_block!(envs.storage, GLs, site, i, GL_s[i])
+                            set_slot_block!(envs.storage, GLs, site, i, GL_s[i])
                         end
 
                     else
@@ -714,8 +544,7 @@ function compute_leftenvs!(
                 end
             end
         finally
-            envs.storage isa HostEnvStorage &&
-                _clear_host_env_dev_caches!(tensor_slots(GLs))
+            trim_cache!(envs.storage, tensor_slots(GLs))
         end
     end
 
@@ -732,7 +561,7 @@ function left_cyclethrough!(
     # accumulated in place into the existing destination block, visiting only the nonzero
     # MPO entries and without materializing identities or slices of the environments
     backend = backend isa DefaultBackend ? _with_cached_cutensor(backend, above.AL[1]) : backend
-    _with_host_env_solve_scope(storage) do
+    with_solve_scope(storage) do
         for site in eachindex(GL)
             W = H[site]
             src = getslot(storage, GL, site, above)
@@ -754,9 +583,9 @@ function left_cyclethrough!(
             if length(GL) == 1
                 copy!(src[index], dst)
                 _free_temp_gpu_tensor!(dst)
-                storage isa HostEnvStorage && _set_slot_block!(storage, GL, site + 1, index, src[index])
-            elseif storage isa HostEnvStorage
-                _set_slot_block!(storage, GL, site + 1, index, dst_full[index])
+                set_slot_block!(storage, GL, site + 1, index, src[index])
+            else
+                set_slot_block!(storage, GL, site + 1, index, dst_full[index])
             end
         end
     end
@@ -785,11 +614,10 @@ function compute_rightenvs!(
     # fill_data!(rightutil, one)
     # @plansor backend = backend allocator = allocator GR[end][end][-1 -2; -3] = r_RR(state)[-1; -3] * rightutil[-2]
 
-    _with_host_env_solve_scope(envs.storage) do
+    with_solve_scope(envs.storage) do
         try
             (L > 1) && right_cyclethrough!(vsize, GRs, below, operator, above; backend, allocator, storage = envs.storage) # populate other sites
-            is_dev = _is_device_storage(TensorKit.storagetype(below)) ||
-                _is_device_storage(TensorKit.storagetype(above))
+            is_dev = is_device(TensorKit.storagetype(below)) || is_device(TensorKit.storagetype(above))
 
             for i in (vsize - 1):-1:1
                 GRend_init = getslot(envs.storage, GRs, lastindex(GRs), below)
@@ -798,8 +626,7 @@ function compute_rightenvs!(
                     DefaultAllocator() : allocator
                 with_scratch_copy(GRend_init[i], level_allocator) do prev
                     zerovector!(GRend_init[i])
-                    envs.storage isa HostEnvStorage &&
-                        _zero_slot_block!(envs.storage, GRs, lastindex(GRs), i, GRend_init)
+                    zero_slot_block!(envs.storage, GRs, lastindex(GRs), i, GRend_init)
                     right_cyclethrough!(i, GRs, below, operator, above; backend, allocator = level_allocator, storage = envs.storage)
                     GRend = getslot(envs.storage, GRs, lastindex(GRs), below)
 
@@ -822,7 +649,7 @@ function compute_rightenvs!(
                             GR_s = getslot(envs.storage, GRs, site, above)
                             @plansor backend = backend allocator = level_allocator GR_s[i][-1 -2; -3] -= GR_s[i][1 -2; 2] *
                                 l_RR(above, site + 1)[2; 1] * r_RR(above, site)[-1; -3]
-                            envs.storage isa HostEnvStorage && _set_slot_block!(envs.storage, GRs, site, i, GR_s[i])
+                            set_slot_block!(envs.storage, GRs, site, i, GR_s[i])
                         end
                     else
                         if !isemptylevel(operator, i)
@@ -843,8 +670,7 @@ function compute_rightenvs!(
                 end
             end
         finally
-            envs.storage isa HostEnvStorage &&
-                _clear_host_env_dev_caches!(tensor_slots(GRs))
+            trim_cache!(envs.storage, tensor_slots(GRs))
         end
     end
 
@@ -860,7 +686,7 @@ function right_cyclethrough!(
     # GR[site - 1][index] = ∑_{j ≥ index} T(AR, H[site][index, 1, 1, j], AR) * GR[site][j],
     # accumulated in place (see `left_cyclethrough!`)
     backend = backend isa DefaultBackend ? _with_cached_cutensor(backend, above.AR[1]) : backend
-    _with_host_env_solve_scope(storage) do
+    with_solve_scope(storage) do
         for site in reverse(eachindex(GR))
             W = operator[site]
             src = getslot(storage, GR, site, above)
@@ -881,9 +707,9 @@ function right_cyclethrough!(
             if length(GR) == 1
                 copy!(src[index], dst)
                 _free_temp_gpu_tensor!(dst)
-                storage isa HostEnvStorage && _set_slot_block!(storage, GR, site - 1, index, src[index])
-            elseif storage isa HostEnvStorage
-                _set_slot_block!(storage, GR, site - 1, index, dst_full[index])
+                set_slot_block!(storage, GR, site - 1, index, src[index])
+            else
+                set_slot_block!(storage, GR, site - 1, index, dst_full[index])
             end
         end
     end

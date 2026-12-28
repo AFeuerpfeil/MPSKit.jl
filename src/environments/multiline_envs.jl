@@ -32,15 +32,14 @@ function _recalculate_multiline!(
         throw(ArgumentError("Incompatible sizes"))
     # Release any mismatched rows before allocating new tensors on device/disk storage so
     # old and new environments never coexist across rows (M12 / audit 842aaba1).
-    is_dev = _is_device_storage(TensorKit.storagetype(below)) ||
-        _is_device_storage(TensorKit.storagetype(above))
-    if is_dev || environment_storage(envs) isa DiskStorage
+    if needs_eager_release(environment_storage(envs), below, above)
         for row in 1:rows
             if !issamespace(envs[row], below[row + 1], operator[row], above[row])
                 release_environments!(envs[row])
             end
         end
     end
+    is_dev = is_device(TensorKit.storagetype(below)) || is_device(TensorKit.storagetype(above))
     sched_eff = is_dev ? SerialScheduler() :
         _env_scheduler(envs, below, get(kwargs, :scheduler, Defaults.scheduler[]))
     tforeach(1:rows; scheduler = sched_eff) do row

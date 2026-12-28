@@ -128,10 +128,7 @@ function right_qp_environments(
     solver = exci isa InfiniteQP ?
         resolve_environment_solver(alg, exci, H, exci; storage = envs.storage) : nothing
     compute_rightenvs!(envs, exci, H, exci, solver; backend, allocator)
-    compact_environments!(
-        envs;
-        release_retired = envs.storage isa Union{DiskStorage, HostEnvStorage{DiskStorage}},
-    )
+    finalize_sweep!(envs.storage, envs)
     return envs
 end
 
@@ -150,8 +147,8 @@ function left_qp_sweep(
     GBL, step = _left_sweep(exci, H, lenvs, solver, GBL₀; backend, allocator)
     isnothing(left) && return GBL, step
     (; slots, storage) = left
-    stored_step(GBL, pos) = _setslot_free_old!(storage, slots, pos + 1, step(GBL, pos))
-    return _setslot_free_old!(storage, slots, 1, GBL), stored_step
+    stored_step(GBL, pos) = commit_slot!(storage, slots, pos + 1, step(GBL, pos))
+    return commit_slot!(storage, slots, 1, GBL), stored_step
 end
 
 _half_allocator(exci, ::Nothing, half) = default_allocator(exci.left_gs, SerialScheduler())
@@ -176,10 +173,7 @@ function environments(
         end
         return nothing
     end
-    compact_environments!(
-        envs;
-        release_retired = envs.storage isa Union{DiskStorage, HostEnvStorage{DiskStorage}},
-    )
+    finalize_sweep!(envs.storage, envs)
 
     return envs
 end
@@ -189,7 +183,7 @@ function regularize_GBL!(GBL, exci::InfiniteQP, ids, pos::Int; allocator = Defau
     (istrivial(exci) && !isempty(ids)) || return GBL
     ρ_left = l_RL(exci.left_gs, pos + 1)
     ρ_right = r_RL(exci.left_gs, pos)
-    reg_alloc = _has_device_storage(GBL) ? allocator : DefaultAllocator()
+    reg_alloc = is_device(GBL) ? allocator : DefaultAllocator()
     for i in ids
         regularize!(GBL[i], ρ_right, ρ_left; allocator = reg_alloc)
     end
@@ -199,7 +193,7 @@ function regularize_GBR!(GBR, exci::InfiniteQP, ids, pos::Int; allocator = Defau
     (istrivial(exci) && !isempty(ids)) || return GBR
     ρ_left = l_LR(exci.left_gs, pos)
     ρ_right = r_LR(exci.left_gs, pos - 1)
-    reg_alloc = _has_device_storage(GBR) ? allocator : DefaultAllocator()
+    reg_alloc = is_device(GBR) ? allocator : DefaultAllocator()
     for i in ids
         regularize!(GBR[i], ρ_left, ρ_right; allocator = reg_alloc)
     end
@@ -215,23 +209,6 @@ end
     return nothing
 end
 
-# Store `x` in `slots[idx]` and free `x` when the storage copied/staged it instead of storing `x`
-# (and it does not alias `stored` or `keep`). For `MemoryStorage`, `slots[idx]` becomes `x` itself,
-# so the *previous* slot tensor (when non-aliasing with `stored` and `keep`) is freed instead.
-function _setslot_free_old!(storage::EnvironmentStorage, slots, idx, x; free_x::Bool = true, keep = nothing)
-    old = storage isa MemoryStorage ? (@inbounds slots[idx]) : nothing
-    stored = setslot!(storage, slots, idx, x)
-    if storage isa MemoryStorage
-        if !isnothing(old)
-            _free_non_aliasing_gpu_tensor!(old, stored, keep)
-        end
-    elseif free_x
-        _free_non_aliasing_gpu_tensor!(x, stored, keep)
-    end
-    return stored
-end
-
-# Shared canonical QP transfer steps (propagating env with β=Zero() + kicked-bond source with β=One())
 function _qp_alloc_out(ref, V, T_out)
     M = TensorKit.similarstoragetype(storagetype(ref), T_out)
     return _transfer_tensortype(V, M)(undef, V)
@@ -303,53 +280,6 @@ function _qp_transfer_right(GBR, GR, O, A_prop, B, Ab, α; backend, allocator)
     end
 end
 
-function _update_qp_right_slot!(
-        storage::HostEnvStorage, slots, dst_idx, GBR, GR, O, A_prop, B, Ab, α;
-        backend, allocator
-    )
-    if _is_device_storage(TensorKit.storagetype(GBR))
-        return _update_qp_right_dev_slot!(
-            storage, slots, dst_idx, GBR, GR, O, A_prop, B, Ab, α; backend, allocator
-        )
-    end
-    _invalidate_host_env_dev_slot!(slots, dst_idx)
-    return _update_qp_right_slot!(
-        storage.backing, slots, dst_idx, GBR, GR, O, A_prop, B, Ab, α; backend, allocator
-    )
-end
-function _update_qp_right_slot!(
-        storage::EnvironmentStorage, slots, dst_idx, GBR, GR, O, A_prop, B, Ab, α;
-        backend, allocator
-    )
-    if (storage isa DiskStorage || storage isa MemoryStorage) && GBR isa Union{TensorMap, BlockTensorMap}
-        V = _transfer_right_space(space(GBR), O, A_prop, Ab)
-        if !isnothing(V) && _transfer_right_space(space(GR), O, B, Ab) == V
-            T_out = promote_type(
-                _transfer_scalartype(GBR, O, A_prop, Ab),
-                _transfer_scalartype(GR, O, B, Ab),
-                typeof(α),
-            )
-            y = slots[dst_idx]
-            if y !== GBR && space(y) == V && promote_type(scalartype(y), T_out) === scalartype(y)
-                transfer_right!(y, GBR, O, A_prop, Ab, α, Zero(); backend, allocator)
-                transfer_right!(y, GR, O, B, Ab, α, One(); backend, allocator)
-                return y
-            end
-            if storage isa DiskStorage
-                TT = _transfer_tensortype(V, TensorKit.similarstoragetype(storagetype(GBR), T_out))
-                if space(y) != V && TT <: eltype(slots) && TensorKit.storagetype(TT) <: Vector && isbitstype(T_out)
-                    y′ = allocate_tensor(storage, TT, V)
-                    transfer_right!(y′, GBR, O, A_prop, Ab, α, Zero(); backend, allocator)
-                    transfer_right!(y′, GR, O, B, Ab, α, One(); backend, allocator)
-                    return (slots[dst_idx] = y′)
-                end
-            end
-        end
-    end
-    GBR′ = _qp_transfer_right(GBR, GR, O, A_prop, B, Ab, α; backend, allocator)
-    return _setslot_free_old!(storage, slots, dst_idx, GBR′; keep = GBR)
-end
-
 function _with_qp_site(f::F, exci::QP, pos::Int, backend, allocator) where {F}
     cp_b = allocator_checkpoint!(allocator)
     B = _qp_getindex(exci, pos, backend, allocator)
@@ -358,24 +288,6 @@ function _with_qp_site(f::F, exci::QP, pos::Int, backend, allocator) where {F}
     finally
         allocator isa BufferAllocator && TensorOperations.tensorfree!(B, allocator)
         allocator_reset!(allocator, cp_b)
-    end
-end
-
-# Precondition for `HostEnvStorage`: `dst` returned by `getslot` is cache-resident and
-# `setslot!` writes through without racing concurrent threads (GPU sweeps run serially via
-# `_excitation_scheduler`).
-function _add_to_slot!(storage::EnvironmentStorage, slots, idx, delta)
-    dst = getslot(storage, slots, idx, delta)
-    if promote_type(scalartype(dst), scalartype(delta)) === scalartype(dst)
-        _add_tensor!(dst, delta, One())
-        return storage isa HostEnvStorage ? setslot!(storage, slots, idx, dst) : dst
-    end
-    sum_t = dst + delta
-    return try
-        _setslot_free_old!(storage, slots, idx, sum_t; keep = delta)
-    catch
-        _free_non_aliasing_gpu_tensor!(sum_t, dst, delta)
-        rethrow()
     end
 end
 
@@ -457,14 +369,14 @@ function compute_rightenvs!(
     for pos in length(exci):-1:1
         GR = rightenv(renvs, pos, exci.right_gs; backend = backend_eff, allocator)
         GBR = _with_qp_site(exci, pos, backend_eff, allocator) do B
-            _update_qp_right_slot!(
-                envs.storage, rBs, pos - 1, getslot(envs.storage, rBs, pos, exci), GR, H[pos], AL[pos], B, AR[pos], phase;
+            update_slot!(
+                envs.storage, rBs, pos - 1, getslot(envs.storage, rBs, pos, exci), GR, H[pos], AL[pos], B, AR[pos], phase, Val(:qp_right);
                 backend = backend_eff, allocator
             )
         end
         if istrivial(exci) && !isempty(ids)
             regularize_GBR!(GBR, exci, ids, pos; allocator)
-            envs.storage isa HostEnvStorage && setslot!(envs.storage, rBs, pos - 1, GBR)
+            set_slot_block!(envs.storage, rBs, pos - 1, 0, GBR)
         end
     end
 
@@ -511,7 +423,7 @@ function compute_rightenvs!(
             end
             try
                 regularize_GBR!(rB_next, exci, ids, i; allocator)
-                _add_to_slot!(envs.storage, rBs, i - 1, rB_next)
+                add_to_slot!(envs.storage, rBs, i - 1, rB_next)
             catch
                 _free_non_aliasing_gpu_tensor!(rB_next)
                 rethrow()
@@ -560,10 +472,7 @@ function environments(
     end
 
     compute_rightenvs!(envs, exci, H, above, alg; backend, allocator)
-    compact_environments!(
-        envs;
-        release_retired = envs.storage isa Union{DiskStorage, HostEnvStorage{DiskStorage}},
-    )
+    finalize_sweep!(envs.storage, envs)
 
     return envs
 end
@@ -595,8 +504,8 @@ function compute_rightenvs!(
     for pos in length(exci):-1:2
         GR = rightenv(renvs, pos, exci.right_gs; backend = backend_eff, allocator)
         _with_qp_site(exci, pos, backend_eff, allocator) do B
-            _update_qp_right_slot!(
-                envs.storage, rBs, pos - 1, getslot(envs.storage, rBs, pos, exci), GR, H[pos], AL[pos], B, AR[pos], One();
+            update_slot!(
+                envs.storage, rBs, pos - 1, getslot(envs.storage, rBs, pos, exci), GR, H[pos], AL[pos], B, AR[pos], One(), Val(:qp_right);
                 backend = backend_eff, allocator
             )
         end
@@ -626,10 +535,7 @@ function environments(
         end
         return nothing
     end
-    compact_environments!(
-        envs;
-        release_retired = envs.storage isa Union{DiskStorage, HostEnvStorage{DiskStorage}},
-    )
+    finalize_sweep!(envs.storage, envs)
 
     return envs
 end
@@ -674,7 +580,7 @@ function _left_sweep(
         rvec = nothing
         try
             if istrivial(exci)
-                if _has_device_storage(left_gs.C[0])
+                if is_device(left_gs.C[0])
                     @plansor backend = backend_eff allocator = allocator r_reg[-1 -2; -3] :=
                         rightenv(lenvs, 0, left_gs)[-1 -2; 1] * conj(left_gs.C[0][-3; 1])
                     @plansor backend = backend_eff allocator = allocator l_reg[-1 -2; -3] :=
@@ -736,8 +642,8 @@ function compute_rightenvs!(
         GR = rightenv(renvs, col, right_gs; backend = backend_eff, allocator)
         α = regularization[col] * cis(exci.momentum)
         _with_qp_site(exci, col, backend_eff, allocator) do B
-            _update_qp_right_slot!(
-                envs.storage, GBR, col - 1, getslot(envs.storage, GBR, col, exci), GR, O[col], left_gs.AL[col], B, right_gs.AR[col], α;
+            update_slot!(
+                envs.storage, GBR, col - 1, getslot(envs.storage, GBR, col, exci), GR, O[col], left_gs.AL[col], B, right_gs.AR[col], α, Val(:qp_right);
                 backend = backend_eff, allocator
             )
         end
@@ -751,7 +657,7 @@ function compute_rightenvs!(
     GBRₙ = nothing
     try
         if istrivial(exci)
-            if _has_device_storage(right_gs.C[0])
+            if is_device(right_gs.C[0])
                 @plansor backend = backend_eff allocator = allocator r_reg[-1 -2; -3] :=
                     rightenv(renvs, 0, right_gs)[1 -2; -3] * right_gs.C[0][-1; 1]
                 @plansor backend = backend_eff allocator = allocator l_reg[-1 -2; -3] :=
@@ -821,7 +727,7 @@ function compute_rightenvs!(
                 end
             end
             try
-                _add_to_slot!(envs.storage, GBR, col - 1, right_next)
+                add_to_slot!(envs.storage, GBR, col - 1, right_next)
             catch
                 _free_non_aliasing_gpu_tensor!(right_next)
                 rethrow()

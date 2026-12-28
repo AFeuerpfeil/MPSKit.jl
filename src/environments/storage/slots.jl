@@ -48,7 +48,7 @@ end
 # so GPU never holds concurrent scratch allocators, Krylov bases, and GMRES temporaries across
 # both halves at once (changebonds audit 842aaba1).
 @inline function _env_scheduler(envs, state, scheduler)
-    return _is_device_storage(TensorKit.storagetype(state)) ? SerialScheduler() : scheduler
+    return is_device(TensorKit.storagetype(state)) ? SerialScheduler() : scheduler
 end
 
 # Release mmap buffers held by a `DiskStorage` (used by `release_environments!`).
@@ -141,7 +141,7 @@ similar_instorage(storage::HostEnvStorage, t) =
 @inline getslot(::HostEnvStorage, slots, i, ::Nothing) = @inbounds slots[i]
 @inline function getslot(storage::HostEnvStorage, slots, i, like)
     A = TensorKit.storagetype(like)
-    _is_device_storage(A) || return @inbounds slots[i]
+    is_device(A) || return @inbounds slots[i]
     DT = _like_tensortype(eltype(slots), A)
     return _get_dev_slot(storage, slots, i, DT)
 end
@@ -151,7 +151,7 @@ end
     zerovector!(@inbounds slots[idx])
 function _zero_slot!(storage::HostEnvStorage, slots, idx, like = nothing)
     zerovector!(@inbounds slots[idx])
-    if !isnothing(like) && _is_device_storage(TensorKit.storagetype(like))
+    if !isnothing(like) && is_device(TensorKit.storagetype(like))
         DT = _like_tensortype(eltype(slots), TensorKit.storagetype(like))
         return _zero_dev_slot!(storage, slots, idx, DT)
     end
@@ -221,7 +221,7 @@ the tensor that is already there when the spaces match. For `HostEnvStorage` on 
 through to host `slots[i]` and updates the staged device cache.
 """
 function setslot!(::MemoryStorage, slots, i, x; free_old::Bool = true)
-    if _is_device_storage(TensorKit.storagetype(x)) && free_old && _env_eager_free()
+    if is_device(TensorKit.storagetype(x)) && free_old && _env_eager_free()
         has_old = _slot_assigned(slots, i)
         old = has_old ? @inbounds(slots[i]) : nothing
         slots[i] = x
@@ -244,7 +244,7 @@ function setslot!(storage::DiskStorage, slots, i, x)
     return slots[i]
 end
 function setslot!(storage::HostEnvStorage, slots, i, x)
-    if _is_device_storage(TensorKit.storagetype(x))
+    if is_device(TensorKit.storagetype(x))
         return _set_dev_slot!(storage, slots, i, x)
     end
     _invalidate_host_env_dev_slot!(slots, i)
@@ -278,7 +278,7 @@ tensor may be freed (or overwritten in place), callers must not use it afterward
 writes into the existing tensor when possible.
 """
 function update_slot!(::MemoryStorage, slots, i, T, x; free_old::Bool = true)
-    if _is_device_storage(TensorKit.storagetype(x)) && free_old && _env_eager_free()
+    if is_device(TensorKit.storagetype(x)) && free_old && _env_eager_free()
         has_old = _slot_assigned(slots, i)
         if has_old
             y = @inbounds slots[i]
@@ -315,7 +315,7 @@ function update_slot!(storage::DiskStorage, slots, i, T, x)
     return setslot!(storage, slots, i, T(x))
 end
 function update_slot!(storage::HostEnvStorage, slots, i, T, x)
-    if _is_device_storage(TensorKit.storagetype(x))
+    if is_device(TensorKit.storagetype(x))
         return _update_dev_slot!(storage, slots, i, T, x)
     end
     _invalidate_host_env_dev_slot!(slots, i)

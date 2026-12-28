@@ -69,7 +69,7 @@ environment_halves(::EnvironmentStorage, operator, ::Type{G}, N) where {G} =
 # On device-backed `MemoryStorage`, do not cache full-chain prepared AC/AC2 halves (which can
 # consume 2-4x the environment VRAM), matching `DiskStorage` and `HostEnvStorage`.
 environment_halves(::MemoryStorage, operator, ::Type{G}, N) where {G} =
-    _is_device_storage(TensorKit.storagetype(G)) ? nothing : environment_halves(operator, G, N)
+    is_device(TensorKit.storagetype(G)) ? nothing : environment_halves(operator, G, N)
 environment_halves(::DiskStorage, operator, ::Type{G}, N) where {G} = nothing
 environment_halves(::HostEnvStorage, operator, ::Type{G}, N) where {G} = nothing
 
@@ -177,7 +177,7 @@ compact_environments!(envs::FiniteEnvironments; kwargs...) =
 
 function release_environments!(envs::FiniteEnvironments)
     slots = tensor_slots(envs.GLs, envs.GRs)
-    _clear_host_env_dev_caches!(slots; unregister_host = true)
+    trim_cache!(envs.storage, slots; unregister_host = true)
     # Drop halves before freeing `GLs`/`GRs` so alias checks against `lsources`/`rsources`
     # never inspect already-freed environment tensors.
     if !isnothing(envs.halves)
@@ -189,23 +189,7 @@ function release_environments!(envs::FiniteEnvironments)
         end
         hasproperty(envs.halves, :pairs) && fill!(envs.halves.pairs, nothing)
     end
-    seen = IdDict{Any, Nothing}()
-    for Gs in (envs.GLs, envs.GRs)
-        try
-            for i in eachindex(Gs)
-                isassigned(Gs, i) || continue
-                _free_non_aliasing_gpu_tensor_dedup!(Gs[i], (), seen)
-            end
-        finally
-            empty!(Gs)
-        end
-    end
-    _reset_disk_storage!(envs.storage)
-    if !isnothing(envs.scratch.halves)
-        foreach(_release_allocator!, envs.scratch.halves)
-        envs.scratch.halves = nothing
-    end
-    _maybe_host_gc_trim!()
+    release_storage!(envs.storage, envs.scratch, envs.GLs, envs.GRs)
     return nothing
 end
 
@@ -341,8 +325,7 @@ function rightenv(
 
     if !isnothing(a)
         owns_alloc = isnothing(allocator)
-        is_dev = _is_device_storage(TensorKit.storagetype(state))
-        release_scratch = owns_alloc && (is_dev || !(ca.storage isa MemoryStorage))
+        release_scratch = owns_alloc && needs_eager_release(ca.storage, state)
         allocator_eff = owns_alloc ? half_allocators!(ca.scratch, state)[2] : allocator
         try
             #we need to recalculate
@@ -350,21 +333,14 @@ function rightenv(
                 above = isnothing(ca.above) ? state.AR[j] : ca.above.AR[j]
                 T = TransferMatrix(above, ca.operator[j], state.AR[j]; backend, allocator = allocator_eff)
                 invalidate_righthalves!(ca.halves, j - 1) # `GRs[j]` is `rightenv(ca, j - 1)`
-                if ca.storage isa MemoryStorage && is_dev
-                    free_old = !_slot_assigned(ca.GRs, j) || let old_slot = ca.GRs[j]
-                        !_aliases_any_slot(ca.GLs, old_slot) &&
-                            !_halves_alias_tensor(ca.halves, old_slot)
-                    end
-                    update_slot!(ca.storage, ca.GRs, j, T, getslot(ca.storage, ca.GRs, j + 1, state); free_old)
-                else
-                    update_slot!(ca.storage, ca.GRs, j, T, getslot(ca.storage, ca.GRs, j + 1, state))
-                end
+                update_slot!(
+                    ca.storage, ca.GRs, j, T, getslot(ca.storage, ca.GRs, j + 1, state), Val(:env);
+                    other_slots = ca.GLs, halves = ca.halves
+                )
                 ca.rdependencies[j] = state.AR[j]
             end
         finally
-            if release_scratch
-                _release_allocator!(allocator_eff)
-            end
+            release_scratch && _release_allocator!(allocator_eff)
         end
     end
 
@@ -395,8 +371,7 @@ function leftenv(
 
     if !isnothing(a)
         owns_alloc = isnothing(allocator)
-        is_dev = _is_device_storage(TensorKit.storagetype(state))
-        release_scratch = owns_alloc && (is_dev || !(ca.storage isa MemoryStorage))
+        release_scratch = owns_alloc && needs_eager_release(ca.storage, state)
         allocator_eff = owns_alloc ? half_allocators!(ca.scratch, state)[1] : allocator
         try
             #we need to recalculate
@@ -404,21 +379,14 @@ function leftenv(
                 above = isnothing(ca.above) ? state.AL[j] : ca.above.AL[j]
                 T = TransferMatrix(above, ca.operator[j], state.AL[j]; backend, allocator = allocator_eff)
                 invalidate_lefthalves!(ca.halves, j + 1)
-                if ca.storage isa MemoryStorage && is_dev
-                    free_old = !_slot_assigned(ca.GLs, j + 1) || let old_slot = ca.GLs[j + 1]
-                        !_aliases_any_slot(ca.GRs, old_slot) &&
-                            !_halves_alias_tensor(ca.halves, old_slot)
-                    end
-                    update_slot!(ca.storage, ca.GLs, j + 1, flip(T), getslot(ca.storage, ca.GLs, j, state); free_old)
-                else
-                    update_slot!(ca.storage, ca.GLs, j + 1, flip(T), getslot(ca.storage, ca.GLs, j, state))
-                end
+                update_slot!(
+                    ca.storage, ca.GLs, j + 1, flip(T), getslot(ca.storage, ca.GLs, j, state), Val(:env);
+                    other_slots = ca.GRs, halves = ca.halves
+                )
                 ca.ldependencies[j] = state.AL[j]
             end
         finally
-            if release_scratch
-                _release_allocator!(allocator_eff)
-            end
+            release_scratch && _release_allocator!(allocator_eff)
         end
     end
 
