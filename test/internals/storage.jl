@@ -684,7 +684,7 @@ if MPSKit.REFCOUNTED_MMAP
                 t1 = randn!(allocate_tensor(st, TT, ℂ^16 ← ℂ^16))
                 slots = [t1]
                 MPSKit._host_env_lru_reset!()
-                withenv("MPSKIT_HOST_ENV_DROP_PAGES" => "auto") do
+                withenv_config("MPSKIT_HOST_ENV_DROP_PAGES" => "auto") do
                     @test MPSKit._host_env_touch_slot!(slots, 1, t1) > 0
                     @test MPSKit._host_env_lru_stats().resident_slots == 1
                     # No overflow, no outside tensors, no fragmentation -> compaction skipped

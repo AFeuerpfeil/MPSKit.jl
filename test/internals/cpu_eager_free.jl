@@ -80,14 +80,14 @@ end
 
         # B2: When :auto and below threshold (default 256 MiB), idle buffer is retained for reuse
         Defaults.set_cpu_buffer_trim!(:auto)
-        withenv("MPSKIT_CPU_BUFFER_TRIM_BYTES" => nothing) do
+        _withenv_config("MPSKIT_CPU_BUFFER_TRIM_BYTES" => nothing) do
             _release_allocator!(buf)
             @test length(buf) >= (1 << 20)
             @test buf.max_offset == (1 << 20)
         end
 
         # Explicit force=true or lowering threshold trims backing buffer to 0 and resets max_offset
-        withenv("MPSKIT_CPU_BUFFER_TRIM_BYTES" => "0") do
+        _withenv_config("MPSKIT_CPU_BUFFER_TRIM_BYTES" => "0") do
             _release_allocator!(buf)
             @test length(buf) == 0
             @test buf.max_offset == 0
@@ -102,7 +102,7 @@ end
         # Non-empty (active) allocator is never resized even when above threshold or forced
         resize!(buf, 4096)
         buf.offset = 128
-        withenv("MPSKIT_CPU_BUFFER_TRIM_BYTES" => "0") do
+        _withenv_config("MPSKIT_CPU_BUFFER_TRIM_BYTES" => "0") do
             _release_allocator!(buf; force = true)
             @test length(buf) == 4096
         end
@@ -113,14 +113,14 @@ end
         # B2: effective trim & growth thresholds scale with host RAM / cgroup limit:
         # min(env_or_default, limit ÷ 50)
         gib = Int64(1024)^3
-        withenv("MPSKIT_CPU_BUFFER_TRIM_BYTES" => nothing) do
+        _withenv_config("MPSKIT_CPU_BUFFER_TRIM_BYTES" => nothing) do
             @test MPSKit._cpu_buffer_trim_threshold_bytes(2 * gib) == (2 * gib) ÷ 50
             @test MPSKit._cpu_buffer_trim_threshold_bytes(64 * gib) == 256 * 1024 * 1024
         end
-        withenv("MPSKIT_CPU_BUFFER_TRIM_BYTES" => string(10 * gib)) do
+        _withenv_config("MPSKIT_CPU_BUFFER_TRIM_BYTES" => string(10 * gib)) do
             @test MPSKit._cpu_buffer_trim_threshold_bytes(4 * gib) == (4 * gib) ÷ 50
         end
-        withenv("MPSKIT_HOST_MALLOC_TRIM_GROWTH_BYTES" => nothing) do
+        _withenv_config("MPSKIT_HOST_MALLOC_TRIM_GROWTH_BYTES" => nothing) do
             @test MPSKit._host_malloc_trim_growth_bytes(2 * gib) == (2 * gib) ÷ 50
             @test MPSKit._host_malloc_trim_growth_bytes(64 * gib) == Int64(256 * 1024 * 1024)
         end
@@ -130,7 +130,7 @@ end
         # B2: _maybe_host_gc_trim! is gated on RSS growth / pressure (returns false on steady RSS)
         if Sys.islinux()
             MPSKit._HOST_TRIM_LAST_RSS[] = Int64(0)
-            withenv("MPSKIT_HOST_MALLOC_TRIM_GROWTH_BYTES" => string(Int64(1024)^4)) do
+            _withenv_config("MPSKIT_HOST_MALLOC_TRIM_GROWTH_BYTES" => string(Int64(1024)^4)) do
                 @test MPSKit._maybe_host_gc_trim!() === false
                 @test MPSKit._maybe_host_gc_trim!() === false
             end
@@ -212,13 +212,13 @@ end
     old_trim = Defaults.cpu_buffer_trim[]
     try
         Defaults.set_cpu_buffer_trim!(:auto)
-        withenv("MPSKIT_CPU_BUFFER_TRIM_BYTES" => "0") do
+        _withenv_config("MPSKIT_CPU_BUFFER_TRIM_BYTES" => "0") do
             recalculate!(envs, ψ, H, ψ)
             @test !isnothing(envs.scratch.halves)
             @test all(a -> !(a isa BufferAllocator) || (length(a) == 0 && a.max_offset == 0), envs.scratch.halves)
         end
         prev_halves = envs.scratch.halves
-        withenv("MPSKIT_CPU_BUFFER_TRIM_BYTES" => nothing) do
+        _withenv_config("MPSKIT_CPU_BUFFER_TRIM_BYTES" => nothing) do
             recalculate!(envs, ψ, H, ψ)
             @test envs.scratch.halves === prev_halves
             @test any(a -> a isa BufferAllocator && length(a) > 0, envs.scratch.halves)

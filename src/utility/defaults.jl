@@ -797,6 +797,13 @@ Effective storage-driven Krylov basis mode: `:auto` (default), `:on`, `:off`, or
 Controlled by `MPSKIT_KRYLOV_BASIS_STORAGE` (takes precedence) or the `"krylov_basis_storage"`
 preference via [`set_krylov_basis_storage!`](@ref).
 """
+@noinline function _load_krylov_basis_storage_preference()::Symbol
+    raw = Preferences.load_preference(@__MODULE__, "krylov_basis_storage", "auto")
+    mode = _parse_krylov_basis_storage_setting(raw, "preference `krylov_basis_storage`")
+    KRYLOV_BASIS_STORAGE_PREFERENCE[] = mode
+    return mode
+end
+
 @inline function krylov_basis_storage_mode()::Symbol
     env = _get_cached_config(_CACHE_KRYLOV_BASIS_STORAGE) do
         raw = get(ENV, "MPSKIT_KRYLOV_BASIS_STORAGE", "")
@@ -805,11 +812,8 @@ preference via [`set_krylov_basis_storage!`](@ref).
     end
     env === :__unset__ || return env
     cached = KRYLOV_BASIS_STORAGE_PREFERENCE[]
-    cached === nothing || return cached
-    raw = Preferences.load_preference(@__MODULE__, "krylov_basis_storage", "auto")
-    mode = _parse_krylov_basis_storage_setting(raw, "preference `krylov_basis_storage`")
-    KRYLOV_BASIS_STORAGE_PREFERENCE[] = mode
-    return mode
+    cached === nothing && return _load_krylov_basis_storage_preference()
+    return cached
 end
 
 """

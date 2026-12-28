@@ -103,6 +103,9 @@ const _HOST_TRIM_RSS_PROBE_MIN_ALLOC_BYTES = 1 << 20
 const _HOST_TRIM_LAST_RSS = Threads.Atomic{Int64}(Int64(0))
 const _HOST_TRIM_MEM_LIMIT_CACHE = Threads.Atomic{Int64}(Int64(0))
 
+const _CACHE_CPU_BUFFER_TRIM_BYTES = Defaults._CachedConfig{Int}(_HOST_TRIM_DEFAULT_ALLOC_BYTES)
+const _CACHE_HOST_MALLOC_TRIM_GROWTH_BYTES = Defaults._CachedConfig{Int64}(_HOST_TRIM_DEFAULT_RSS_GROWTH_BYTES)
+
 @inline function _cached_host_memory_limit_bytes()::Int64
     lim = _HOST_TRIM_MEM_LIMIT_CACHE[]
     lim > 0 && return lim
@@ -114,15 +117,14 @@ end
 @inline function _cpu_buffer_trim_threshold_bytes(
         limit::Int64 = _cached_host_memory_limit_bytes(),
     )::Int
-    raw = strip(get(ENV, "MPSKIT_CPU_BUFFER_TRIM_BYTES", ""))
-    base = if isempty(raw)
-        _HOST_TRIM_DEFAULT_ALLOC_BYTES
-    else
+    base = Defaults._get_cached_config(_CACHE_CPU_BUFFER_TRIM_BYTES) do
+        raw = strip(get(ENV, "MPSKIT_CPU_BUFFER_TRIM_BYTES", ""))
+        isempty(raw) && return _HOST_TRIM_DEFAULT_ALLOC_BYTES
         val = tryparse(Int, raw)
         if val === nothing || val < 0
             throw(ArgumentError("invalid `MPSKIT_CPU_BUFFER_TRIM_BYTES` value $(repr(raw)), expected non-negative Int"))
         end
-        val
+        return val
     end
     if limit > 0
         cap = Int(min(Int64(typemax(Int)), limit ÷ _HOST_TRIM_RAM_FRACTION_DIVISOR))
@@ -134,15 +136,14 @@ end
 @inline function _host_malloc_trim_growth_bytes(
         limit::Int64 = _cached_host_memory_limit_bytes(),
     )::Int64
-    raw = strip(get(ENV, "MPSKIT_HOST_MALLOC_TRIM_GROWTH_BYTES", ""))
-    base = if isempty(raw)
-        _HOST_TRIM_DEFAULT_RSS_GROWTH_BYTES
-    else
+    base = Defaults._get_cached_config(_CACHE_HOST_MALLOC_TRIM_GROWTH_BYTES) do
+        raw = strip(get(ENV, "MPSKIT_HOST_MALLOC_TRIM_GROWTH_BYTES", ""))
+        isempty(raw) && return _HOST_TRIM_DEFAULT_RSS_GROWTH_BYTES
         val = tryparse(Int64, raw)
         if val === nothing || val < 0
             throw(ArgumentError("invalid `MPSKIT_HOST_MALLOC_TRIM_GROWTH_BYTES` value $(repr(raw)), expected non-negative Int64"))
         end
-        val
+        return val
     end
     if limit > 0
         cap = limit ÷ _HOST_TRIM_RAM_FRACTION_DIVISOR
