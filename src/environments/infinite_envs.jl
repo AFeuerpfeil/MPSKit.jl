@@ -160,7 +160,7 @@ function _recalculate_impl!(
     # concurrency depends on scheduler, but each half takes its own dedicated scratch allocator
     sched_eff = _env_scheduler(envs, below, scheduler)
     release_scratch = needs_eager_release(envs.storage, below, above)
-    allocators = half_allocators!(envs.scratch, below)
+    allocators = half_allocators!(envs.scratch, below, envs.storage)
     try
         tforeach(1:2; scheduler = sched_eff) do half
             allocator = allocators[half]

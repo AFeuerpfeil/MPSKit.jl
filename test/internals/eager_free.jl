@@ -22,6 +22,15 @@ struct _CpuOpaqueWrapper{T}
     inner::T
 end
 
+struct _ThrowingPreparedOp
+    err::Exception
+end
+struct _CustomCleanupError <: Exception end
+struct _DummyDeviceCleanupError <: Exception end
+struct _CleanupErrorBackend <: MPSKit.AbstractDeviceBackend end
+MPSKit.device_is_device_error(::_CleanupErrorBackend, ::_DummyDeviceCleanupError)::Bool = true
+MPSKit._free_prepared!(op::_ThrowingPreparedOp, ::Bool, keep...) = throw(op.err)
+
 @testset "CPU Eager Free (M9) — alias, ambiguity & multi-env VUMPS" begin
     @testset "Zero method ambiguities on eager-free helpers" begin
         ambs = Test.detect_ambiguities(MPSKit)
@@ -89,6 +98,47 @@ end
         @test MPSKit._cleanup_prepared!(Hac, envs2, ψ2.AC[:, 1], ψ2.AC[:, 1], true) === nothing
         ac2 = MPSKit.AC2(ψ2, 1)
         @test MPSKit._cleanup_prepared!(Hac2, envs2, ac2, ac2, true) === nothing
+
+        # #9: _cleanup_prepared! rethrows InterruptException, OOM, device errors, and errors
+        # under _with_test_hooks / JULIA_DEBUG, while warning once for other unexpected errors.
+        H1 = transverse_field_ising(; g = 1.1)
+        ψ1 = InfiniteMPS(ℂ^2, ℂ^4)
+        envs1 = environments(ψ1, H1, ψ1; storage = MemoryStorage())
+        @test_throws InterruptException MPSKit._cleanup_prepared!(
+            _ThrowingPreparedOp(InterruptException()), envs1, ψ1.AC[1], ψ1.AC[1], true
+        )
+        @test_throws OutOfMemoryError MPSKit._cleanup_prepared!(
+            _ThrowingPreparedOp(OutOfMemoryError()), envs1, ψ1.AC[1], ψ1.AC[1], true
+        )
+        prev_backend = MPSKit.active_device_backend()
+        try
+            MPSKit._register_device_backend!(_CleanupErrorBackend(); force = true)
+            @test_throws _DummyDeviceCleanupError MPSKit._cleanup_prepared!(
+                _ThrowingPreparedOp(_DummyDeviceCleanupError()), envs1, ψ1.AC[1], ψ1.AC[1], true
+            )
+        finally
+            MPSKit._register_device_backend!(prev_backend; force = true)
+        end
+        @test_throws _CustomCleanupError MPSKit.Defaults._with_test_hooks() do
+            MPSKit._cleanup_prepared!(
+                _ThrowingPreparedOp(_CustomCleanupError()), envs1, ψ1.AC[1], ψ1.AC[1], true
+            )
+        end
+        withenv("JULIA_DEBUG" => "MPSKit") do
+            @test_throws _CustomCleanupError MPSKit._cleanup_prepared!(
+                _ThrowingPreparedOp(_CustomCleanupError()), envs1, ψ1.AC[1], ψ1.AC[1], true
+            )
+        end
+        withenv("JULIA_DEBUG" => nothing) do
+            @lock MPSKit._CLEANUP_PREPARED_WARN_LOCK delete!(MPSKit._CLEANUP_PREPARED_WARNED, _CustomCleanupError)
+            @test (@test_logs (:warn, r"Failed to eagerly free prepared derivative operator") MPSKit._cleanup_prepared!(
+                _ThrowingPreparedOp(_CustomCleanupError()), envs1, ψ1.AC[1], ψ1.AC[1], true
+            )) === nothing
+            # Second occurrence of the same exception type does not re-warn
+            @test (@test_logs MPSKit._cleanup_prepared!(
+                _ThrowingPreparedOp(_CustomCleanupError()), envs1, ψ1.AC[1], ψ1.AC[1], true
+            )) === nothing
+        end
 
         ψ_1, e_1, _ = leading_boundary(ψ2, O2, IDMRG(; maxiter = 2, tol = 1e-4, verbosity = 0, prepare = :auto))
         @test isfinite(abs(leading_eigenvalue(ψ_1, O2, e_1)))

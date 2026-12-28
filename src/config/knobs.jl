@@ -78,6 +78,7 @@ const _DEFAULT_PREPARE_RAM_FRACTION = 0.25
 const _DEFAULT_TK_CACHE_TRIM_BYTES = 256 * 1024 * 1024
 const _DEFAULT_TK_DEVICE_CACHE_TRIM_BYTES = 256 * 1024 * 1024
 const _DEFAULT_CPU_BUFFER_TRIM_BYTES = 256 * 1024 * 1024
+const _DEFAULT_CPU_BUFFER_TRIM_GLOBAL_BYTES = Int64(1024) * 1024 * 1024
 const _DEFAULT_HOST_MALLOC_TRIM_GROWTH_BYTES = Int64(256 * 1024 * 1024)
 const _DEFAULT_CUTENSOR_CACHE_BYTES = 256 * 1024 * 1024
 const _DEFAULT_HOST_ENV_RESIDENT_FRACTION = 0.5
@@ -430,6 +431,16 @@ const KNOBS = KnobSpec[
         hot = true,
         category = :memory,
         doc = "Byte threshold (capped at `limit ÷ 50`) above which idle CPU `BufferAllocator` buffers are trimmed under `MPSKIT_CPU_BUFFER_TRIM=auto`.",
+    ),
+    KnobSpec(;
+        name = :cpu_buffer_trim_global_bytes,
+        env = "MPSKIT_CPU_BUFFER_TRIM_GLOBAL_BYTES",
+        type = Int64,
+        default = _DEFAULT_CPU_BUFFER_TRIM_GLOBAL_BYTES,
+        parser = :int,
+        hot = true,
+        category = :memory,
+        doc = "Process-wide retained idle byte budget (capped at `limit ÷ 20`, i.e. 5% of host/cgroup RAM) across all CPU `BufferAllocator` shells under `MPSKIT_CPU_BUFFER_TRIM=auto`; excess allocators are trimmed on release.",
     ),
     KnobSpec(;
         name = :cpu_temp_allocator,

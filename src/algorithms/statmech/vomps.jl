@@ -65,7 +65,8 @@ struct VOMPSState{S, O, E, A}
 end
 
 function leading_boundary(
-        ψ::InfiniteMultilineMPS, O::InfiniteMultilineMPO, alg::Union{VOMPS, VUMPS},
+        ψ::InfiniteMultilineMPS, O::InfiniteMultilineMPO,
+        alg::Union{VOMPS, AbstractVUMPS},
         envs...
     )
     return dominant_eigsolve(O, ψ, alg, envs...; which = :LM)

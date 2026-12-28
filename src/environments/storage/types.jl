@@ -385,3 +385,15 @@ function half_allocators!(s::EnvironmentScratch, state)
     end
     return s.halves
 end
+function half_allocators!(s::EnvironmentScratch, state, storage::EnvironmentStorage)
+    if isnothing(s.halves)
+        a1 = default_allocator(state, SerialScheduler())
+        a2 = default_allocator(state, SerialScheduler())
+        if !_allows_scratch_retention(storage)
+            _mark_allocator_no_retain!(a1)
+            _mark_allocator_no_retain!(a2)
+        end
+        s.halves = (a1, a2)
+    end
+    return s.halves
+end

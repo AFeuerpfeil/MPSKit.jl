@@ -31,7 +31,7 @@ export leftenv, rightenv
 export find_groundstate, find_groundstate!
 export leading_boundary
 export approximate, approximate!
-export VUMPS, VOMPS, DMRG, DMRG2, IDMRG, IDMRG2, GradientGrassmann
+export VUMPS, AcceleratedVUMPS, ToleranceSchedule, VOMPS, DMRG, DMRG2, IDMRG, IDMRG2, GradientGrassmann
 export excitations
 export FiniteExcited, QuasiparticleAnsatz, ChepigaAnsatz, ChepigaAnsatz2
 export time_evolve, timestep, timestep!, make_time_mpo
@@ -71,6 +71,7 @@ using Compat: @compat
 @compat public AbstractDeviceBackend, HostBackend, device_backend, active_device_backend, is_device
 @compat public device_free!, device_reclaim!, device_reclaim_caches!, device_reclaim_pool!, device_free_bytes, device_sync!, is_capturing
 @compat public reload_config!, with_config, MemLog
+@compat public VUMPSStagnation
 
 # Imports
 # -------
@@ -251,8 +252,8 @@ include("algorithms/timestep/clusterexpansion.jl")
 include("algorithms/timestep/integrators.jl")
 include("algorithms/timestep/time_evolve.jl")
 
-include("algorithms/groundstate/vumps_accel.jl")
 include("algorithms/groundstate/vumps.jl")
+include("algorithms/groundstate/vumps_accel.jl")
 include("algorithms/groundstate/idmrg.jl")
 include("algorithms/groundstate/dmrg.jl")
 include("algorithms/groundstate/gradient_grassmann.jl")

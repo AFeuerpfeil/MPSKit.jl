@@ -36,16 +36,92 @@ default_allocator(x, scheduler::Scheduler) = default_allocator(storagetype(x), s
 # `Memory` only exists from Julia 1.11, and `BufferAllocator`'s own storage follows suit, so the
 # host-storage test is taken from TensorOperations rather than hardcoded
 const HostStorage = @static isdefined(Core, :Memory) ? Union{Array, Memory} : Array
+# Host byte-buffer storage used by CPU `TensorOperations.BufferAllocator`.
+const _HostByteBuffer = @static isdefined(Core, :Memory) ?
+    Union{Memory{UInt8}, Vector{UInt8}} : Vector{UInt8}
 
-# Weak registry of MPSKit-owned host `BufferAllocator`s for E2 MEMLOG `host_breakdown`.
+# Per-allocator accounting for process-wide idle CPU `BufferAllocator` retention budget.
+# Each tracked allocator holds an atomic `retained` byte count so `_HOST_RETAINED_BYTES` stays
+# exact across repeated `_release_allocator!` calls, buffer resizes, and GC finalization (without
+# acquiring locks or allocating inside finalizers).
+const _HOST_RETAINED_BYTES = Threads.Atomic{Int64}(Int64(0))
+
+mutable struct _HostAllocAcct
+    const retained::Threads.Atomic{Int64}
+    no_retain::Bool
+end
+_HostAllocAcct(; no_retain::Bool = false) =
+    _HostAllocAcct(Threads.Atomic{Int64}(Int64(0)), no_retain)
+
+struct _HostAllocFinalizer
+    acct::_HostAllocAcct
+end
+function (f::_HostAllocFinalizer)(_)
+    prev = Threads.atomic_xchg!(f.acct.retained, Int64(0))
+    prev > 0 && Threads.atomic_sub!(_HOST_RETAINED_BYTES, prev)
+    return nothing
+end
+
+# Weak registry of MPSKit-owned host `BufferAllocator`s for E2 MEMLOG `host_breakdown`
+# and process-wide retained-bytes accounting.
 const _TRACKED_HOST_ALLOC_LOCK = ReentrantLock()
-const _TRACKED_HOST_ALLOCATORS = WeakKeyDict{Any, Nothing}()
+const _TRACKED_HOST_ALLOCATORS = WeakKeyDict{Any, _HostAllocAcct}()
 
-function _track_host_buffer_allocator(alloc)
+@inline _retained_host_buffer_bytes()::Int64 = max(Int64(0), _HOST_RETAINED_BYTES[])
+
+function _ensure_tracked_host_allocator(alloc; no_retain::Bool = false)::_HostAllocAcct
     @lock _TRACKED_HOST_ALLOC_LOCK begin
-        _TRACKED_HOST_ALLOCATORS[alloc] = nothing
+        existing = get(_TRACKED_HOST_ALLOCATORS, alloc, nothing)
+        if existing !== nothing
+            no_retain && (existing.no_retain = true)
+            return existing
+        end
+        acct = _HostAllocAcct(; no_retain)
+        _TRACKED_HOST_ALLOCATORS[alloc] = acct
+        finalizer(_HostAllocFinalizer(acct), alloc)
+        return acct
     end
+end
+
+@inline function _lookup_host_alloc_acct(alloc)::Union{Nothing, _HostAllocAcct}
+    @lock _TRACKED_HOST_ALLOC_LOCK begin
+        return get(_TRACKED_HOST_ALLOCATORS, alloc, nothing)
+    end
+end
+
+function _track_host_buffer_allocator(alloc::A)::A where {A}
+    _ensure_tracked_host_allocator(alloc)
     return alloc
+end
+
+@inline _mark_allocator_no_retain!(alloc) = alloc
+function _mark_allocator_no_retain!(alloc::BufferAllocator{<:_HostByteBuffer})
+    _ensure_tracked_host_allocator(alloc; no_retain = true)
+    return alloc
+end
+
+@inline function _unaccount_retained_bytes!(acct::_HostAllocAcct)::Nothing
+    prev = Threads.atomic_xchg!(acct.retained, Int64(0))
+    prev > 0 && Threads.atomic_sub!(_HOST_RETAINED_BYTES, prev)
+    return nothing
+end
+
+@inline function _try_reserve_retained_bytes!(
+        acct::_HostAllocAcct, nb::Int64, budget::Int64
+    )::Bool
+    while true
+        prev = acct.retained[]
+        delta = nb - prev
+        cur = _HOST_RETAINED_BYTES[]
+        next = cur + delta
+        next > budget && return false
+        delta == Int64(0) && return true
+        next_clamped = max(Int64(0), next)
+        if Threads.atomic_cas!(_HOST_RETAINED_BYTES, cur, next_clamped) == cur
+            acct.retained[] = nb
+            return true
+        end
+    end
 end
 
 function _tracked_host_buffer_allocator_bytes()::Int64
@@ -64,14 +140,16 @@ end
 # Controlled by `MPSKIT_HOST_MALLOC_TRIM` (`auto` [default, enabled on Linux], `off`/`0`/`false`).
 const _CACHE_HOST_MALLOC_TRIM = Defaults._CachedConfig{Bool}(true)
 
+@noinline function _read_host_malloc_trim_env()::Bool
+    raw = lowercase(strip(get(ENV, "MPSKIT_HOST_MALLOC_TRIM", "")))
+    (isempty(raw) || raw == "auto" || raw in ("1", "true", "yes", "on")) && return true
+    raw in ("0", "false", "no", "off") && return false
+    return true
+end
+
 @inline function _host_malloc_trim_enabled()::Bool
     @static if Sys.islinux()
-        return Defaults._get_cached_config(_CACHE_HOST_MALLOC_TRIM) do
-            raw = lowercase(strip(get(ENV, "MPSKIT_HOST_MALLOC_TRIM", "")))
-            (isempty(raw) || raw == "auto" || raw in ("1", "true", "yes", "on")) && return true
-            raw in ("0", "false", "no", "off") && return false
-            return true
-        end
+        return Defaults._get_cached_config(_read_host_malloc_trim_env, _CACHE_HOST_MALLOC_TRIM)
     else
         return false
     end
@@ -93,39 +171,174 @@ end
 # Gating thresholds for automatic CPU buffer trimming and Linux `GC.gc(false)` + `malloc_trim(0)`.
 # Avoids trimming `BufferAllocator` scratch buffers and invoking GC/`malloc_trim` on every solver
 # iteration while still protecting against runaway RSS growth and memory pressure.
-# Effective threshold is `min(env_or_default, limit ÷ 50)` (2% of cgroup/SLURM/host RAM limit) so
-# small containers and laptops stay OOM-safe while large machines retain up to 256 MiB for speed.
+# Effective per-allocator threshold is `min(env_or_default, limit ÷ 50)` (2% of cgroup/SLURM/host
+# RAM limit) and process-wide retained budget is `min(env_or_default, limit ÷ 20)` (5% of limit,
+# default 1 GiB) so many concurrent environments (e.g. `LazySum`) stay OOM-safe.
 const _HOST_TRIM_DEFAULT_ALLOC_BYTES = 256 * 1024 * 1024
+const _HOST_TRIM_DEFAULT_GLOBAL_BYTES = Int64(1024) * 1024 * 1024
 const _HOST_TRIM_DEFAULT_RSS_GROWTH_BYTES = Int64(256 * 1024 * 1024)
 const _HOST_TRIM_RAM_FRACTION_DIVISOR = Int64(50)
+const _HOST_TRIM_GLOBAL_RAM_FRACTION_DIVISOR = Int64(20)
 const _HOST_TRIM_RSS_PRESSURE_FRACTION = 0.70
 const _HOST_TRIM_RSS_PROBE_MIN_ALLOC_BYTES = 1 << 20
+const _HOST_TRIM_RSS_PROBE_INTERVAL_NS = UInt64(250_000_000) # 250 ms
 const _HOST_TRIM_LAST_RSS = Threads.Atomic{Int64}(Int64(0))
 const _HOST_TRIM_MEM_LIMIT_CACHE = Threads.Atomic{Int64}(Int64(0))
+const _HOST_TRIM_MEM_LIMIT_GEN = Threads.Atomic{UInt64}(UInt64(0))
+const _HOST_TRIM_RSS_CACHE_BYTES = Threads.Atomic{Int64}(Int64(0))
+const _HOST_TRIM_RSS_CACHE_NS = Threads.Atomic{UInt64}(UInt64(0))
+const _HOST_TRIM_RSS_CACHE_GEN = Threads.Atomic{UInt64}(UInt64(0))
+const _TK_WEIGHTS_TRIM_CHECK_NS = Threads.Atomic{UInt64}(UInt64(0))
+const _TK_WEIGHTS_TRIM_CHECK_GEN = Threads.Atomic{UInt64}(UInt64(0))
+
+const _PROC_STATUS_BUF_LOCK = ReentrantLock()
+const _PROC_STATUS_BUF = Vector{UInt8}(undef, 4096)
+const _PROC_SELF_STATUS_PATH = "/proc/self/status"
 
 const _CACHE_CPU_BUFFER_TRIM_BYTES = Defaults._CachedConfig{Int}(_HOST_TRIM_DEFAULT_ALLOC_BYTES)
+const _CACHE_CPU_BUFFER_TRIM_GLOBAL_BYTES = Defaults._CachedConfig{Int64}(_HOST_TRIM_DEFAULT_GLOBAL_BYTES)
 const _CACHE_HOST_MALLOC_TRIM_GROWTH_BYTES = Defaults._CachedConfig{Int64}(_HOST_TRIM_DEFAULT_RSS_GROWTH_BYTES)
 
-@inline function _cached_host_memory_limit_bytes()::Int64
-    lim = _HOST_TRIM_MEM_LIMIT_CACHE[]
-    lim > 0 && return lim
+function _reset_host_trim_caches!()::Nothing
+    _HOST_TRIM_MEM_LIMIT_CACHE[] = Int64(0)
+    _HOST_TRIM_MEM_LIMIT_GEN[] = UInt64(0)
+    _HOST_TRIM_RSS_CACHE_NS[] = UInt64(0)
+    _HOST_TRIM_RSS_CACHE_BYTES[] = Int64(0)
+    _HOST_TRIM_RSS_CACHE_GEN[] = UInt64(0)
+    _TK_WEIGHTS_TRIM_CHECK_NS[] = UInt64(0)
+    _TK_WEIGHTS_TRIM_CHECK_GEN[] = UInt64(0)
+    return nothing
+end
+
+@noinline function _refresh_host_memory_limit_bytes!(gen::UInt64)::Int64
     lim = Defaults._host_memory_limit_bytes()
-    lim > 0 && (_HOST_TRIM_MEM_LIMIT_CACHE[] = lim)
+    if lim > 0
+        _HOST_TRIM_MEM_LIMIT_CACHE[] = lim
+        _HOST_TRIM_MEM_LIMIT_GEN[] = gen
+    end
     return lim
+end
+
+@inline function _cached_host_memory_limit_bytes()::Int64
+    gen = Defaults._CONFIG_GENERATION[]
+    if _HOST_TRIM_MEM_LIMIT_GEN[] == gen
+        lim = _HOST_TRIM_MEM_LIMIT_CACHE[]
+        lim > 0 && return lim
+    end
+    return _refresh_host_memory_limit_bytes!(gen)
+end
+
+# Zero-allocation byte parser for `VmRSS:` in Linux `/proc/self/status`.
+function _parse_vmrss_kb(buf::Vector{UInt8}, n::Int)::Int64
+    i = 1
+    @inbounds while i + 5 <= n
+        if buf[i] == UInt8('V') && buf[i + 1] == UInt8('m') && buf[i + 2] == UInt8('R') &&
+                buf[i + 3] == UInt8('S') && buf[i + 4] == UInt8('S') && buf[i + 5] == UInt8(':')
+            j = i + 6
+            while j <= n && (buf[j] == UInt8(' ') || buf[j] == UInt8('\t'))
+                j += 1
+            end
+            kb = Int64(0)
+            has_digit = false
+            while j <= n
+                b = buf[j]
+                if UInt8('0') <= b <= UInt8('9')
+                    kb = kb * Int64(10) + Int64(b - UInt8('0'))
+                    has_digit = true
+                    j += 1
+                else
+                    return has_digit ? kb : Int64(-1)
+                end
+            end
+            # Reached end of read chunk before delimiter; wait for full token.
+            return Int64(-1)
+        end
+        while i <= n && buf[i] != UInt8('\n')
+            i += 1
+        end
+        i += 1
+    end
+    return Int64(-1)
+end
+
+function _read_self_rss_bytes_fast()::Int64
+    @static if Sys.islinux()
+        buf = _PROC_STATUS_BUF
+        n = @lock _PROC_STATUS_BUF_LOCK begin
+            fd = ccall(:open, Cint, (Cstring, Cint), _PROC_SELF_STATUS_PATH, Cint(0))
+            fd < 0 && return Int64(0)
+            total = 0
+            kb = Int64(-1)
+            try
+                while total < length(buf)
+                    nr = GC.@preserve buf ccall(
+                        :read, Cssize_t, (Cint, Ptr{UInt8}, Csize_t),
+                        fd, pointer(buf, total + 1), Csize_t(length(buf) - total),
+                    )
+                    nr <= 0 && break
+                    total += Int(nr)
+                    kb = _parse_vmrss_kb(buf, total)
+                    kb >= 0 && break
+                end
+            finally
+                ccall(:close, Cint, (Cint,), fd)
+            end
+            kb >= 0 && return kb * Int64(1024)
+            total
+        end
+        return n >= length(buf) ? Defaults._self_rss_bytes() : Int64(0)
+    else
+        return Int64(0)
+    end
+end
+
+@noinline function _refresh_self_rss_bytes!(now::UInt64, gen::UInt64)::Int64
+    rss = _read_self_rss_bytes_fast()
+    _HOST_TRIM_RSS_CACHE_BYTES[] = rss
+    _HOST_TRIM_RSS_CACHE_GEN[] = gen
+    _HOST_TRIM_RSS_CACHE_NS[] = now == UInt64(0) ? UInt64(1) : now
+    return rss
+end
+
+@inline function _cached_self_rss_bytes(; force::Bool = false)::Int64
+    @static if Sys.islinux()
+        now = time_ns()
+        gen = Defaults._CONFIG_GENERATION[]
+        if !force
+            last_ns = _HOST_TRIM_RSS_CACHE_NS[]
+            if last_ns != UInt64(0) && _HOST_TRIM_RSS_CACHE_GEN[] == gen &&
+                    (now - last_ns) < _HOST_TRIM_RSS_PROBE_INTERVAL_NS
+                return _HOST_TRIM_RSS_CACHE_BYTES[]
+            end
+        end
+        return _refresh_self_rss_bytes!(now, gen)
+    else
+        return Int64(0)
+    end
+end
+
+@noinline function _parse_cpu_buffer_trim_bytes_override(ov)::Int
+    val = Int(ov)
+    val >= 0 || throw(ArgumentError("invalid `cpu_buffer_trim_bytes` value $(repr(ov)), expected non-negative Int"))
+    return val
+end
+
+@noinline function _read_cpu_buffer_trim_bytes_env()::Int
+    raw = strip(get(ENV, "MPSKIT_CPU_BUFFER_TRIM_BYTES", ""))
+    isempty(raw) && return _HOST_TRIM_DEFAULT_ALLOC_BYTES
+    parsed = tryparse(Int, raw)
+    if parsed === nothing || parsed < 0
+        throw(ArgumentError("invalid `MPSKIT_CPU_BUFFER_TRIM_BYTES` value $(repr(raw)), expected non-negative Int"))
+    end
+    return parsed
 end
 
 @inline function _cpu_buffer_trim_threshold_bytes(
         limit::Int64 = _cached_host_memory_limit_bytes(),
     )::Int
-    base = Defaults._get_cached_config(_CACHE_CPU_BUFFER_TRIM_BYTES) do
-        raw = strip(get(ENV, "MPSKIT_CPU_BUFFER_TRIM_BYTES", ""))
-        isempty(raw) && return _HOST_TRIM_DEFAULT_ALLOC_BYTES
-        val = tryparse(Int, raw)
-        if val === nothing || val < 0
-            throw(ArgumentError("invalid `MPSKIT_CPU_BUFFER_TRIM_BYTES` value $(repr(raw)), expected non-negative Int"))
-        end
-        return val
-    end
+    ov = Defaults._current_config_override(:cpu_buffer_trim_bytes)
+    base = ov !== nothing ? _parse_cpu_buffer_trim_bytes_override(ov) :
+        Defaults._get_cached_config(_read_cpu_buffer_trim_bytes_env, _CACHE_CPU_BUFFER_TRIM_BYTES)
     if limit > 0
         cap = Int(min(Int64(typemax(Int)), limit ÷ _HOST_TRIM_RAM_FRACTION_DIVISOR))
         return min(base, cap)
@@ -133,18 +346,53 @@ end
     return base
 end
 
+@noinline function _parse_cpu_buffer_trim_global_bytes_override(ov)::Int64
+    val = Int64(ov)
+    val >= 0 || throw(ArgumentError("invalid `cpu_buffer_trim_global_bytes` value $(repr(ov)), expected non-negative Int64"))
+    return val
+end
+
+@noinline function _read_cpu_buffer_trim_global_bytes_env()::Int64
+    raw = strip(get(ENV, "MPSKIT_CPU_BUFFER_TRIM_GLOBAL_BYTES", ""))
+    isempty(raw) && return _HOST_TRIM_DEFAULT_GLOBAL_BYTES
+    parsed = tryparse(Int64, raw)
+    if parsed === nothing || parsed < 0
+        throw(ArgumentError("invalid `MPSKIT_CPU_BUFFER_TRIM_GLOBAL_BYTES` value $(repr(raw)), expected non-negative Int64"))
+    end
+    return parsed
+end
+
+@inline function _cpu_buffer_global_trim_budget_bytes(
+        limit::Int64 = _cached_host_memory_limit_bytes(),
+    )::Int64
+    ov = Defaults._current_config_override(:cpu_buffer_trim_global_bytes)
+    base = ov !== nothing ? _parse_cpu_buffer_trim_global_bytes_override(ov) :
+        Defaults._get_cached_config(
+            _read_cpu_buffer_trim_global_bytes_env, _CACHE_CPU_BUFFER_TRIM_GLOBAL_BYTES
+        )
+    if limit > 0
+        cap = limit ÷ _HOST_TRIM_GLOBAL_RAM_FRACTION_DIVISOR
+        return min(base, cap)
+    end
+    return base
+end
+
+@noinline function _read_host_malloc_trim_growth_bytes_env()::Int64
+    raw = strip(get(ENV, "MPSKIT_HOST_MALLOC_TRIM_GROWTH_BYTES", ""))
+    isempty(raw) && return _HOST_TRIM_DEFAULT_RSS_GROWTH_BYTES
+    parsed = tryparse(Int64, raw)
+    if parsed === nothing || parsed < 0
+        throw(ArgumentError("invalid `MPSKIT_HOST_MALLOC_TRIM_GROWTH_BYTES` value $(repr(raw)), expected non-negative Int64"))
+    end
+    return parsed
+end
+
 @inline function _host_malloc_trim_growth_bytes(
         limit::Int64 = _cached_host_memory_limit_bytes(),
     )::Int64
-    base = Defaults._get_cached_config(_CACHE_HOST_MALLOC_TRIM_GROWTH_BYTES) do
-        raw = strip(get(ENV, "MPSKIT_HOST_MALLOC_TRIM_GROWTH_BYTES", ""))
-        isempty(raw) && return _HOST_TRIM_DEFAULT_RSS_GROWTH_BYTES
-        val = tryparse(Int64, raw)
-        if val === nothing || val < 0
-            throw(ArgumentError("invalid `MPSKIT_HOST_MALLOC_TRIM_GROWTH_BYTES` value $(repr(raw)), expected non-negative Int64"))
-        end
-        return val
-    end
+    base = Defaults._get_cached_config(
+        _read_host_malloc_trim_growth_bytes_env, _CACHE_HOST_MALLOC_TRIM_GROWTH_BYTES
+    )
     if limit > 0
         cap = limit ÷ _HOST_TRIM_RAM_FRACTION_DIVISOR
         return min(base, cap)
@@ -153,7 +401,7 @@ end
 end
 
 @inline function _host_rss_under_pressure(
-        rss::Int64 = Defaults._self_rss_bytes(),
+        rss::Int64 = _cached_self_rss_bytes(),
         limit::Int64 = _cached_host_memory_limit_bytes(),
     )::Bool
     rss <= 0 && return false
@@ -169,7 +417,7 @@ end
     @static if Sys.islinux()
         _host_malloc_trim_enabled() || return false
         if !force
-            rss = Defaults._self_rss_bytes()
+            rss = _cached_self_rss_bytes()
             growth = _host_malloc_trim_growth_bytes()
             if growth > 0 && !_host_rss_under_pressure(rss)
                 last = _HOST_TRIM_LAST_RSS[]
@@ -186,7 +434,7 @@ end
         end
         GC.gc(false)
         trimmed = _host_malloc_trim!()
-        _HOST_TRIM_LAST_RSS[] = Defaults._self_rss_bytes()
+        _HOST_TRIM_LAST_RSS[] = _cached_self_rss_bytes(; force = true)
         return trimmed
     else
         return false
@@ -202,31 +450,64 @@ if Defaults.buffering
 end
 default_allocator(::Type, ::Scheduler) = DefaultAllocator()
 
-# Host byte-buffer storage used by CPU `TensorOperations.BufferAllocator`.
-const _HostByteBuffer = @static isdefined(Core, :Memory) ?
-    Union{Memory{UInt8}, Vector{UInt8}} : Vector{UInt8}
-
 # Device-storage execution traits and cleanup hooks (delegated via `device_interface.jl`).
 @inline _excitation_scheduler(x, scheduler) =
     is_device(device_backend(storagetype(x))) ? SerialScheduler() : scheduler
-@inline _release_allocator!(alloc) = nothing
+@inline _release_allocator!(alloc; force::Bool = false) = nothing
+@inline _release_allocator_force!(alloc::BufferAllocator{<:_HostByteBuffer}) =
+    _release_allocator!(alloc; force = true)
+@inline _release_allocator_force!(alloc) = _release_allocator!(alloc)
+@inline function _maybe_trim_tk_weights_cache_throttled!(; force::Bool = false)::Nothing
+    now = time_ns()
+    gen = Defaults._CONFIG_GENERATION[]
+    if !force
+        last_ns = _TK_WEIGHTS_TRIM_CHECK_NS[]
+        if last_ns != UInt64(0) && _TK_WEIGHTS_TRIM_CHECK_GEN[] == gen &&
+                (now - last_ns) < _HOST_TRIM_RSS_PROBE_INTERVAL_NS
+            return nothing
+        end
+    end
+    _TK_WEIGHTS_TRIM_CHECK_GEN[] = gen
+    _TK_WEIGHTS_TRIM_CHECK_NS[] = now == UInt64(0) ? UInt64(1) : now
+    return _maybe_trim_tk_weights_cache!()
+end
+
 function _release_allocator!(alloc::BufferAllocator{<:_HostByteBuffer}; force::Bool = false)
     isempty(alloc) || return nothing
-    if Defaults.cpu_buffer_trim_mode() === :auto
+    should_trim = false
+    if force || Defaults.cpu_buffer_trim_mode() === :auto
+        acct = _lookup_host_alloc_acct(alloc)
         nb = length(alloc.buffer)
         if nb > 0
-            thresh = _cpu_buffer_trim_threshold_bytes()
-            should_trim = force || (nb > thresh) ||
-                (nb >= _HOST_TRIM_RSS_PROBE_MIN_ALLOC_BYTES && _host_rss_under_pressure())
+            no_retain = acct !== nothing && acct.no_retain
+            should_trim = force || no_retain
+            if !should_trim
+                thresh = _cpu_buffer_trim_threshold_bytes()
+                should_trim = (nb > thresh) ||
+                    (nb >= _HOST_TRIM_RSS_PROBE_MIN_ALLOC_BYTES && _host_rss_under_pressure())
+            end
+            if !should_trim
+                budget = _cpu_buffer_global_trim_budget_bytes()
+                if Int64(nb) > budget
+                    should_trim = true
+                else
+                    acct_eff = acct === nothing ? _ensure_tracked_host_allocator(alloc) : acct
+                    if !_try_reserve_retained_bytes!(acct_eff, Int64(nb), budget)
+                        should_trim = true
+                    end
+                end
+            end
             if should_trim
+                acct !== nothing && _unaccount_retained_bytes!(acct)
                 resize!(alloc, 0)
                 alloc.max_offset = 0
             end
         else
+            acct !== nothing && _unaccount_retained_bytes!(acct)
             alloc.max_offset = 0
         end
     end
-    _maybe_trim_tk_weights_cache!()
+    _maybe_trim_tk_weights_cache_throttled!(; force = force || should_trim)
     return nothing
 end
 @inline _free_temp_gpu_tensor!(x) = device_free!(x)

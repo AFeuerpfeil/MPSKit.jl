@@ -57,6 +57,17 @@ end
 # sharing the same `Managed` allocation without throwing.
 @inline MPSKit._buffer_dataids(x::CuArray) = Base.dataids(x.data)
 
+# Fallback for non-owned/view/host objects passed to `CUDABackend` (e.g. `SubArray` views
+# or `nothing`): `CUDABackend` explicitly implements `device_free!` for owned CUDA buffers
+# below and leaves borrowed views / non-CUDA values untouched.
+@inline MPSKit.device_free!(::CUDABackend, x)::Nothing = nothing
+function MPSKit.device_free!(::CUDABackend, x::CuArray)::Nothing
+    !isempty(x) && x.offset == 0 && x.maxsize <= length(x) * sizeof(eltype(x)) && _safe_unsafe_free!(x)
+    return nothing
+end
+function MPSKit.device_free!(::CUDABackend, t::TensorKit.AdjointTensorMap)::Nothing
+    return MPSKit.device_free!(CUDABackend(), parent(t))
+end
 function MPSKit.device_free!(::CUDABackend, t::TensorMap{<:Any, <:Any, <:Any, <:Any, <:CuVector})::Nothing
     # Never free a derived/offset view (e.g. StridedBasis column backed by a shared CuMatrix
     # allocation): `unsafe_free!` would release the entire shared `Managed` buffer!
@@ -72,6 +83,12 @@ end
 function MPSKit.device_free!(::CUDABackend, t::SparseBlockTensorMap{<:TensorMap{<:Any, <:Any, <:Any, <:Any, <:CuVector}})::Nothing
     for b in nonzero_values(t)
         !isempty(b.data) && !_is_derived_cu_vec(b.data) && _safe_unsafe_free!(b.data)
+    end
+    return nothing
+end
+function MPSKit.device_free!(::CUDABackend, t::MPSKit.AbstractBlockTensorMap)::Nothing
+    for b in nonzero_values(t)
+        MPSKit.device_free!(CUDABackend(), b)
     end
     return nothing
 end
@@ -253,6 +270,8 @@ end
     reclaim_gpu_caches!(; include_pinned)
 @inline MPSKit.device_reclaim_pool!(::CUDABackend)::Nothing = _cuda_reclaim_pool!()
 @inline MPSKit.is_capturing(::CUDABackend)::Bool = _is_cuda_stream_capturing()
+@inline MPSKit.device_is_device_error(::CUDABackend, err)::Bool =
+    err isa CUDA.CuError || err isa CUDA.OutOfGPUMemoryError
 @inline function MPSKit.device_sync!(::CUDABackend)::Nothing
     CUDA.functional() && !_is_cuda_stream_capturing() && CUDA.synchronize()
     return nothing

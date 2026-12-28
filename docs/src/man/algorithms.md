@@ -67,7 +67,29 @@ Since VUMPS is a single-site algorithm, it cannot alter the bond dimension.
 
 ```@docs; canonical=false
 VUMPS
+AcceleratedVUMPS
+ToleranceSchedule
+VUMPSStagnation
 ```
+
+#### Accelerated defaults and the upstream preset
+
+By default in this fork, calling `VUMPS(; kwargs...)` returns an [`AcceleratedVUMPS`](@ref)
+wrapper around a plain [`VUMPS`](@ref) core, resolving [`ToleranceSchedule`](@ref)
+(`MPSKIT_VUMPS_TOL_SCHEDULE`), [`VUMPSStagnation`](@ref) (`MPSKIT_VUMPS_STAGNATION`), and
+operator preparation (`MPSKIT_PREPARE`) at construction time with automatic stagnation
+escalation to [`GradientGrassmann`](@ref) (`LBFGS(4)`).
+
+To obtain a plain, unaccelerated upstream [`VUMPS`](@ref) struct (fixed subproblem tolerance
+schedule, no stagnation escalation, parallel site updates), pass `preset = :upstream`:
+
+```julia
+alg = VUMPS(; tol = 1.0e-10, maxiter = 200, verbosity = 2, preset = :upstream)
+```
+
+or call the positional constructor `VUMPS(tol, maxiter, miniter, verbosity, alg_gauge, alg_eigsolve, alg_environments, finalize, backend)`.
+You can also wrap an explicit [`VUMPS`](@ref) instance in `AcceleratedVUMPS(alg; ...)` to opt into
+specific acceleration settings.
 
 ### Gradient descent
 
