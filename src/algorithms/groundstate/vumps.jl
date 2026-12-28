@@ -450,6 +450,9 @@ end
     end
 end
 
+@inline _vumps_result_ref(x::AbstractTensorMap) = Ref{typeof(x)}()
+@inline _vumps_result_ref(::Any) = Ref{Any}()
+
 function _vumps_parallel_ac_c(
         site, mps, operator, envs, AC₀, C₀, which, alg_eigsolve,
         timeroutput, backend, allocator, c_alloc, prepare, scheduler,
@@ -458,10 +461,11 @@ function _vumps_parallel_ac_c(
     # the two solves run concurrently, so they cannot share a (non-thread-safe) buffer
     tree_point = timer_treepoint(timeroutput)
     sub_timeroutputs = (subtimer(timeroutput), subtimer(timeroutput))
-    # Use `Ref{Any}()` rather than `Ref{typeof(AC₀)}()`: on `MultilineMPS`, `AC₀` is a `SubArray`
-    # column view (`eachcol(mps.AC)`), whereas `fixedpoint` returns a materialized `Vector{TensorMap}`.
-    ac_ref = Ref{Any}()
-    c_ref = Ref{Any}()
+    # Use concrete `Ref{typeof(AC₀)}` / `Ref{typeof(C₀)}` on `InfiniteMPS` (`AbstractTensorMap`)
+    # so `_vumps_regauge_finish` is statically typed; fall back to `Ref{Any}()` on `MultilineMPS`,
+    # where `AC₀`/`C₀` is a `SubArray` column view and `fixedpoint` returns a materialized vector.
+    ac_ref = _vumps_result_ref(AC₀)
+    c_ref = _vumps_result_ref(C₀)
     try
         tforeach(1:2; scheduler) do i
             if i == 1
