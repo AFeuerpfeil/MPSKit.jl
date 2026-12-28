@@ -12,12 +12,15 @@ Modes:
             Project.toml to match `pins.toml` (preserves unrelated local `{path = ...}`
             entries and all other sections/formatting).
   --strip   Emit an upstream-clean copy of a Project.toml with `[sources]` removed
-            to stdout (or to `--out=PATH` / `-o PATH`).
+            and fork-only `[compat]` lower bounds relaxed to General-registry-available
+            versions (pass `--no-relax-compat` to keep `[compat]` untouched) to stdout
+            (or to `--out=PATH` / `-o PATH`).
 
 Options:
-  --pins=PATH   Path to `pins.toml` (default: `<repo_root>/pins.toml`).
-  --out=PATH    Output path for `--strip` (default: stdout).
-  --help, -h    Print this usage message.
+  --pins=PATH        Path to `pins.toml` (default: `<repo_root>/pins.toml`).
+  --out=PATH         Output path for `--strip` (default: stdout).
+  --no-relax-compat  Keep `[compat]` entries unchanged during `--strip`.
+  --help, -h         Print this usage message.
 
 Default targets (when no Project.toml paths are given):
   - `--check` / `--apply`: `<repo_root>/Project.toml`, `<repo_root>/test/Project.toml`
@@ -104,6 +107,37 @@ function strip_sources_text(text::AbstractString)
     else
         return b * "\n\n" * a
     end
+end
+
+# General-registry-available [compat] baselines for upstream-clean `--strip` output.
+# Fork `[sources]` pin newer unreleased commits (e.g. KrylovKit 0.10.7 ahead of General <= 0.10.4).
+# Match upstream MPSKit.jl's registered lower bounds so `--strip` stays resolvable against General.
+const UPSTREAM_COMPAT_RELAX = Dict{String, String}(
+    "KrylovKit" => "0.10",
+    "BlockTensorKit" => "0.3.19",
+    "TensorKit" => "0.17.1",
+)
+
+function relax_compat_text(text::AbstractString, compat_overrides::AbstractDict = UPSTREAM_COMPAT_RELAX)
+    lines = split(text, '\n'; keepempty = true)
+    compat_idx = findfirst(l -> strip(l) == "[compat]", lines)
+    compat_idx === nothing && return String(text)
+    end_idx = length(lines) + 1
+    for i in (compat_idx + 1):length(lines)
+        s = strip(lines[i])
+        if startswith(s, "[") && endswith(s, "]")
+            end_idx = i
+            break
+        end
+    end
+    for i in (compat_idx + 1):(end_idx - 1)
+        m = match(r"^([A-Za-z0-9_]+)\s*=\s*\"([^\"]*)\"", lines[i])
+        m === nothing && continue
+        pkg = String(m.captures[1])
+        haskey(compat_overrides, pkg) || continue
+        lines[i] = "$(pkg) = $(repr(String(compat_overrides[pkg])))"
+    end
+    return join(lines, '\n')
 end
 
 """
@@ -227,6 +261,7 @@ function parse_cli(args::Vector{String})
     mode = nothing
     pins_path = DEFAULT_PINS_PATH
     out_path = nothing
+    relax_compat = true
     targets = String[]
     i = 1
     while i <= length(args)
@@ -236,7 +271,9 @@ function parse_cli(args::Vector{String})
             mode = Symbol(a[3:end])
         elseif a in ("--help", "-h")
             println(@doc(@__MODULE__))
-            return (mode = :help, pins_path = pins_path, out_path = out_path, targets = targets)
+            return (mode = :help, pins_path = pins_path, out_path = out_path, relax_compat = relax_compat, targets = targets)
+        elseif a == "--no-relax-compat"
+            relax_compat = false
         elseif startswith(a, "--pins=")
             pins_path = split(a, '='; limit = 2)[2]
         elseif a == "--pins"
@@ -267,7 +304,7 @@ function parse_cli(args::Vector{String})
             ]
         end
     end
-    return (mode = mode, pins_path = pins_path, out_path = out_path, targets = targets)
+    return (mode = mode, pins_path = pins_path, out_path = out_path, relax_compat = relax_compat, targets = targets)
 end
 
 function main(args::Vector{String} = ARGS)
@@ -277,6 +314,9 @@ function main(args::Vector{String} = ARGS)
     if opts.mode === :strip
         length(opts.targets) == 1 || error("--strip accepts a single Project.toml path")
         stripped = strip_sources_text(read(opts.targets[1], String))
+        if opts.relax_compat
+            stripped = relax_compat_text(stripped)
+        end
         if opts.out_path === nothing
             print(stdout, stripped)
         else

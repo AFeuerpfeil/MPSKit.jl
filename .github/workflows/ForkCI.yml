@@ -47,8 +47,16 @@ jobs:
         env:
           JULIA_NUM_THREADS: 2
         run: |
+          # Julia 1.10 ignores `[sources]`, and Project.toml pins fork deps
+          # (e.g. KrylovKit 0.10.7 via `[sources]`, ahead of General's <= 0.10.4).
+          # On 1.10, explicitly `Pkg.add` the fork URLs/revs from pins.toml first.
           julia --project=test -e '
-            using Pkg
+            using Pkg, TOML
+            if VERSION < v"1.11"
+              pins = TOML.parsefile("pins.toml")["pins"]
+              specs = [PackageSpec(name = k, url = v["url"], rev = v["rev"]) for (k, v) in pins]
+              Pkg.add(specs)
+            end
             Pkg.develop(PackageSpec(path = pwd()))
             Pkg.instantiate()
           '

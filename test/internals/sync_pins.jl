@@ -22,6 +22,7 @@ Base.include(_SYNC_PINS_MOD, joinpath(_REPO_ROOT, "scripts", "sync_pins.jl"))
     @test rc == 0
 
     # 2. --strip produces valid upstream-clean Project.toml without [sources]
+    #    and relaxes fork-only [compat] bounds to General-registry-available versions
     mktempdir() do tmp
         out_path = joinpath(tmp, "Project.clean.toml")
         rc_strip = _SYNC_PINS_MOD.main(["--strip", "--out=$out_path", joinpath(repo_root, "Project.toml")])
@@ -32,6 +33,18 @@ Base.include(_SYNC_PINS_MOD, joinpath(_REPO_ROOT, "scripts", "sync_pins.jl"))
         @test parsed["name"] == "MPSKit"
         @test haskey(parsed, "deps")
         @test haskey(parsed, "compat")
+        @test parsed["compat"]["KrylovKit"] == "0.10"
+        @test parsed["compat"]["BlockTensorKit"] == "0.3.19"
+        @test parsed["compat"]["TensorKit"] == "0.17.1"
+
+        # --no-relax-compat preserves the original [compat] bounds
+        raw_out = joinpath(tmp, "Project.norelax.toml")
+        rc_norelax = _SYNC_PINS_MOD.main(["--strip", "--no-relax-compat", "--out=$raw_out", joinpath(repo_root, "Project.toml")])
+        @test rc_norelax == 0
+        parsed_raw = TOML.parsefile(raw_out)
+        orig = TOML.parsefile(joinpath(repo_root, "Project.toml"))
+        @test !haskey(parsed_raw, "sources")
+        @test parsed_raw["compat"]["KrylovKit"] == orig["compat"]["KrylovKit"]
     end
 
     # 3. --check detects drift and --apply repairs it while preserving local path entries
