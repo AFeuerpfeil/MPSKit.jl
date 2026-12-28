@@ -52,13 +52,8 @@ function changebonds(
     state1, envs1 = changebonds(state, H, alg.alg1, envs; envs_policy = p1)
     p2 = envs_policy === :build ?
         (envs1 isa LazyLincoCache ? :build : :reuse_inplace) : envs_policy
-    return try
-        state2, envs2 = changebonds(state1, H, alg.alg2, envs1; envs_policy = p2)
-        envs1 !== envs && envs1 !== envs2 && _release_changebonds_envs!(envs1)
-        state2, envs2
-    catch
-        envs1 !== envs && _release_changebonds_envs!(envs1)
-        rethrow()
+    return _with_owned_envs(envs1, envs1 !== envs) do e1
+        changebonds(state1, H, alg.alg2, e1; envs_policy = p2)
     end
 end
 function changebonds(
@@ -73,13 +68,8 @@ function changebonds(
     tmp_envs = algorithm_environments(state, H, state)
     inner_policy = envs_policy === :build ?
         (tmp_envs isa LazyLincoCache ? :build : :reuse_inplace) : envs_policy
-    return try
-        new_state, envs′ = changebonds!(copy(state), H, alg, tmp_envs; envs_policy = inner_policy)
-        envs′ !== tmp_envs && _release_changebonds_envs!(tmp_envs)
-        new_state, envs′
-    catch
-        _release_changebonds_envs!(tmp_envs)
-        rethrow()
+    return _with_owned_envs(tmp_envs) do e
+        changebonds!(copy(state), H, alg, e; envs_policy = inner_policy)
     end
 end
 
@@ -92,24 +82,14 @@ function changebonds!(
         if !_changebonds_uses_envs(alg.alg2)
             state1, envs1 = changebonds(state, H, alg.alg1, envs; envs_policy = :none)
             _assign_mps_tensors!(state, state1)
-            return try
-                state2, envs2 = changebonds!(state, H, alg.alg2, envs1; envs_policy = :build)
-                envs1 !== envs && envs1 !== envs2 && _release_changebonds_envs!(envs1)
-                state2, envs2
-            catch
-                envs1 !== envs && _release_changebonds_envs!(envs1)
-                rethrow()
+            return _with_owned_envs(envs1, envs1 !== envs) do e1
+                changebonds!(state, H, alg.alg2, e1; envs_policy = :build)
             end
         end
         state, envs1 = changebonds!(state, H, alg.alg1, envs; envs_policy = :build)
         p2 = envs1 isa LazyLincoCache ? :build : :reuse_inplace
-        return try
-            state2, envs2 = changebonds!(state, H, alg.alg2, envs1; envs_policy = p2)
-            envs1 !== envs && envs1 !== envs2 && _release_changebonds_envs!(envs1)
-            state2, envs2
-        catch
-            envs1 !== envs && _release_changebonds_envs!(envs1)
-            rethrow()
+        return _with_owned_envs(envs1, envs1 !== envs) do e1
+            changebonds!(state, H, alg.alg2, e1; envs_policy = p2)
         end
     end
     p1 = _changebonds_uses_envs(alg.alg2) ? :reuse_inplace : :none

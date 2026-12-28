@@ -370,10 +370,8 @@ function contract_mpo_expval(
             tmp[-1 -2; -3] ≔ GL[-1 2; 3] * AC[3 7; 5] * GR[5 8; -3] * O[2 -2; 7 8]
         end
         tmp_t = tmp isa AbstractBlockTensorMap ? only(tmp) : tmp
-        return try
+        return with_temp_tensors(tmp; protect = (AC, GL, O, GR, ACbar)) do
             _inner_tensor(ACbar, tmp_t)
-        finally
-            _free_non_aliasing_gpu_tensor!(tmp, AC, GL, O, GR, ACbar)
         end
     end
     return @plansor backend = backend_eff allocator = allocator GL[1 2; 3] * AC[3 7; 5] * GR[5 8; 6] * O[2 4; 7 8] * conj(ACbar[1 4; 6])

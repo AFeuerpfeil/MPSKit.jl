@@ -130,24 +130,11 @@ function changebond!(
     )
     left = ψ.AC[site]
     right = ψ.AR[site + 1]
-    AL = nothing
-    C_al = nothing
-    ARtt = nothing
-    Ω = nothing
-    Q = nothing
-    R_q = nothing
-    GL = nothing
-    Y = nothing
-    Y_tail = nothing
-    ar_re = nothing
-    nal_pad = nothing
-    nar_cat = nothing
-    nal = nothing
-    nc = nothing
-    nar = nothing
-    try
+    return with_temp_scope(_is_device_storage(TensorKit.storagetype(ψ))) do ts
+        _keep!(ts, left); _keep!(ts, right)
         AL, C_al, _ = left_gauge(left)        # local left-isometric form
-        ARtt = _transpose_tail(right)   # AR is already right-isometric
+        _track!(ts, AL); _track!(ts, C_al)
+        ARtt = _track!(ts, _transpose_tail(right))   # AR is already right-isometric
 
         # nothing to add when either complement is empty or they share no sectors
         compL = fuse(codomain(AL)) ⊖ only(domain(AL))
@@ -158,40 +145,37 @@ function changebond!(
         # random sketch of the left complement, folded into the left environment
         Vℓ, Vk = sketch_space(comp, alg)
         (dim(Vℓ) == 0 || dim(Vk) == 0) && return ψ
-        Ω = randisometry(storagetype(left), codomain(AL) ← Vℓ)
+        Ω = _track!(ts, randisometry(storagetype(left), codomain(AL) ← Vℓ))
         Q, R_q = qr_compact!(project_complement!(Ω, AL))
-        GL = leftenv(envs, site, ψ; alg.backend, allocator) *
-            TransferMatrix(left, H[site], Q; alg.backend, allocator)
+        _track!(ts, Q); _track!(ts, R_q)
+        GL = _track!(ts, leftenv(envs, site, ψ; alg.backend, allocator) *
+            TransferMatrix(left, H[site], Q; alg.backend, allocator))
         Hac = MPO_AC_Hamiltonian(
             GL, H[site + 1], rightenv(envs, site + 1, ψ; alg.backend, allocator), alg.backend, allocator
         )
-        Y = Hac * right
+        Y = _track!(ts, Hac * right)
 
         # orthonormalize the sketched right complement, dropping zero/near-zero singular values and
         # truncating away the oversampling padding
-        Y_tail = _transpose_tail(Y)
+        Y_tail = _track!(ts, _transpose_tail(Y))
         B = project_complement_right!(Y_tail, ARtt)
-        ar_re = _sketched_orth(B, Vℓ, Vk, alg, :right)
+        ar_re = _track!(ts, _sketched_orth(B, Vℓ, Vk, alg, :right))
         isnothing(ar_re) && return ψ
 
         # optimal vectors at site+1
         # embed `left` into the enlarged domain (zero weight in the new directions), leaving the state
         # unchanged
         nal_space = codomain(left) ← (only(domain(left)) ⊕ space(ar_re, 1))
-        nal_pad = absorb!(zerovector!(similar(left, nal_space)), left)
+        nal_pad = _track!(ts, absorb!(zerovector!(similar(left, nal_space)), left))
         nal, nc, _ = left_gauge(nal_pad)
-        nar_cat = catcodomain(ARtt, ar_re)
-        nar = _transpose_front(nar_cat)
+        _keep!(ts, nal); _keep!(ts, nc)
+        nar_cat = _track!(ts, catcodomain(ARtt, ar_re))
+        nar = _keep!(ts, _transpose_front(nar_cat))
 
         normalize && normalize!(nc)
         ψ.AC[site] = (nal, nc)
         ψ.AC[site + 1] = (nc, nar)
         return ψ
-    finally
-        _free_temps_gpu!(
-            (nar_cat, nal_pad, ar_re, Y_tail, Y, GL, R_q, Q, Ω, ARtt, C_al, AL),
-            (left, right, nal, nc, nar)
-        )
     end
 end
 function changebond!(
@@ -200,26 +184,11 @@ function changebond!(
     )
     left = ψ.AL[site - 1]
     right = ψ.AC[site]
-    rt_cp = nothing
-    L_ar = nothing
-    ARtt = nothing
-    Ω_raw = nothing
-    Q_proj = nothing
-    L_q = nothing
-    Qr_o = nothing
-    Qr = nothing
-    GR = nothing
-    Y = nothing
-    Q = nothing
-    right_tail = nothing
-    nc_pad = nothing
-    nc = nothing
-    Qr2 = nothing
-    Qr2_front = nothing
-    AL_exp = nothing
-    try
-        rt_cp = _transpose_tail(right; copy = true)
+    return with_temp_scope(_is_device_storage(TensorKit.storagetype(ψ))) do ts
+        _keep!(ts, left); _keep!(ts, right)
+        rt_cp = _track!(ts, _transpose_tail(right; copy = true))
         L_ar, ARtt = right_orth!(rt_cp; trunc = notrunc())  # local right-isometric form
+        _track!(ts, L_ar); _track!(ts, ARtt)
 
         # nothing to add when either complement is empty or they share no sectors
         compL = fuse(codomain(left)) ⊖ only(domain(left))
@@ -230,42 +199,39 @@ function changebond!(
         # random sketch of the right complement, folded into the right environment
         Vℓ, Vk = sketch_space(comp, alg)
         (dim(Vℓ) == 0 || dim(Vk) == 0) && return ψ
-        Ω_raw = randisometry(storagetype(right), domain(ARtt) ← Vℓ)
-        Q_proj = project_complement_right!(adjoint(Ω_raw), ARtt)
+        Ω_raw = _track!(ts, randisometry(storagetype(right), domain(ARtt) ← Vℓ))
+        Q_proj = _track!(ts, project_complement_right!(adjoint(Ω_raw), ARtt))
         L_q, Qr_o = lq_compact!(Q_proj)
-        Qr = _transpose_front(Qr_o)
-        GR = TransferMatrix(right, H[site], Qr; alg.backend, allocator) *
-            rightenv(envs, site, ψ; alg.backend, allocator)
+        _track!(ts, L_q); _track!(ts, Qr_o)
+        Qr = _track!(ts, _transpose_front(Qr_o))
+        GR = _track!(ts, TransferMatrix(right, H[site], Qr; alg.backend, allocator) *
+            rightenv(envs, site, ψ; alg.backend, allocator))
         Hac = MPO_AC_Hamiltonian(
             leftenv(envs, site - 1, ψ; alg.backend, allocator), H[site - 1], GR, alg.backend, allocator
         )
-        Y = Hac * left
+        Y = _track!(ts, Hac * left)
 
         # orthonormalize the sketched left complement, dropping zero/near-zero singular values and
         # truncating away the oversampling padding
         B = project_complement!(Y, left)
-        Q = _sketched_orth(B, Vℓ, Vk, alg, :left)
+        Q = _track!(ts, _sketched_orth(B, Vℓ, Vk, alg, :left))
         isnothing(Q) && return ψ
 
         # optimal vectors at site-1
-        right_tail = _transpose_tail(right)
+        right_tail = _track!(ts, _transpose_tail(right))
         # embed `_transpose_tail(right)` into the enlarged codomain (zero weight in the new
         # directions), leaving the state unchanged
         nc_space = (codomain(right_tail)[1] ⊕ _lastspace(Q)') ← domain(right_tail)
-        nc_pad = absorb!(zerovector!(similar(right_tail, nc_space)), right_tail)
+        nc_pad = _track!(ts, absorb!(zerovector!(similar(right_tail, nc_space)), right_tail))
         nc, Qr2 = lq_compact!(nc_pad)
-        Qr2_front = _transpose_front(Qr2)
-        AL_exp = catdomain(left, Q)
+        _keep!(ts, nc); _track!(ts, Qr2)
+        Qr2_front = _keep!(ts, _transpose_front(Qr2))
+        AL_exp = _keep!(ts, catdomain(left, Q))
 
         normalize && normalize!(nc)
         ψ.AC[site] = (nc, Qr2_front)
         ψ.AC[site - 1] = (AL_exp, nc)
         return ψ
-    finally
-        _free_temps_gpu!(
-            (Qr2, nc_pad, right_tail, Q, Y, GR, Qr, Qr_o, L_q, Q_proj, Ω_raw, ARtt, L_ar, rt_cp),
-            (left, right, nc, Qr2_front, AL_exp)
-        )
     end
 end
 
@@ -289,167 +255,114 @@ end
 function _sketch_left_2site(i::Int, ψ::InfiniteMPS, H::InfiniteMPOHamiltonian, alg::SketchedExpand, envs, allocator)
     AL_src = ψ.AL[i]
     right = ψ.AR[i + 1]
-    AL = nothing
-    C_al = nothing
-    rt_cp = nothing
-    L_ar = nothing
-    ARtt = nothing
-    Ω_raw = nothing
-    Q_proj = nothing
-    Qr_o = nothing
-    L_q = nothing
-    Qr = nothing
-    GR = nothing
-    Y = nothing
-    res = nothing
-    try
+    return with_temp_scope(_is_device_storage(TensorKit.storagetype(ψ))) do ts
+        _keep!(ts, AL_src); _keep!(ts, right)
         AL, C_al, _ = left_gauge(AL_src)
-        rt_cp = _transpose_tail(right; copy = true)
+        _track!(ts, AL); _track!(ts, C_al)
+        rt_cp = _track!(ts, _transpose_tail(right; copy = true))
         L_ar, ARtt = right_orth!(rt_cp; trunc = notrunc())
+        _track!(ts, L_ar); _track!(ts, ARtt)
         compL = fuse(codomain(AL)) ⊖ only(domain(AL))
         compR = fuse(domain(ARtt)) ⊖ only(codomain(ARtt))
         V_avail = infimum(compL, compR)
         dim(V_avail) == 0 && return nothing
         Vℓ, Vk = sketch_space(V_avail, alg)
         (dim(Vℓ) == 0 || dim(Vk) == 0) && return nothing
-        Ω_raw = randisometry(storagetype(right), domain(ARtt) ← Vℓ)
-        Q_proj = project_complement_right!(adjoint(Ω_raw), ARtt)
+        Ω_raw = _track!(ts, randisometry(storagetype(right), domain(ARtt) ← Vℓ))
+        Q_proj = _track!(ts, project_complement_right!(adjoint(Ω_raw), ARtt))
         L_q, Qr_o = lq_compact!(Q_proj)
-        Qr = _transpose_front(Qr_o)
-        GR = TransferMatrix(right, H[i + 1], Qr; alg.backend, allocator) * rightenv(envs, i + 1, ψ)
+        _track!(ts, L_q); _track!(ts, Qr_o)
+        Qr = _track!(ts, _transpose_front(Qr_o))
+        GR = _track!(ts, TransferMatrix(right, H[i + 1], Qr; alg.backend, allocator) * rightenv(envs, i + 1, ψ))
         Hac = MPO_AC_Hamiltonian(leftenv(envs, i, ψ), H[i], GR, alg.backend, allocator)
-        Y = Hac * AL_src
+        Y = _track!(ts, Hac * AL_src)
         B = project_complement!(Y, AL)
-        res = _sketched_orth(B, Vℓ, Vk, alg, :left)
-        return res
-    finally
-        _free_temps_gpu!(
-            (Y, GR, Qr, Qr_o, L_q, Q_proj, Ω_raw, ARtt, L_ar, rt_cp, C_al, AL),
-            (res, AL_src, right)
-        )
+        return _keep!(ts, _sketched_orth(B, Vℓ, Vk, alg, :left))
     end
 end
 
 function _sketch_right_2site(i::Int, ψ::InfiniteMPS, H::InfiniteMPOHamiltonian, alg::SketchedExpand, envs, allocator)
     left = ψ.AL[i - 1]
     AR_src = ψ.AR[i]
-    AL = nothing
-    C_al = nothing
-    rt_cp = nothing
-    L_ar = nothing
-    ARtt = nothing
-    Ω = nothing
-    Q = nothing
-    R_q = nothing
-    GL = nothing
-    Y = nothing
-    Y_tail = nothing
-    res = nothing
-    try
+    return with_temp_scope(_is_device_storage(TensorKit.storagetype(ψ))) do ts
+        _keep!(ts, left); _keep!(ts, AR_src)
         AL, C_al, _ = left_gauge(left)
-        rt_cp = _transpose_tail(AR_src; copy = true)
+        _track!(ts, AL); _track!(ts, C_al)
+        rt_cp = _track!(ts, _transpose_tail(AR_src; copy = true))
         L_ar, ARtt = right_orth!(rt_cp; trunc = notrunc())
+        _track!(ts, L_ar); _track!(ts, ARtt)
         compL = fuse(codomain(AL)) ⊖ only(domain(AL))
         compR = fuse(domain(ARtt)) ⊖ only(codomain(ARtt))
         V_avail = infimum(compL, compR)
         dim(V_avail) == 0 && return nothing
         Vℓ, Vk = sketch_space(V_avail, alg)
         (dim(Vℓ) == 0 || dim(Vk) == 0) && return nothing
-        Ω = randisometry(storagetype(left), codomain(AL) ← Vℓ)
+        Ω = _track!(ts, randisometry(storagetype(left), codomain(AL) ← Vℓ))
         Q, R_q = qr_compact!(project_complement!(Ω, AL))
-        GL = leftenv(envs, i - 1, ψ) * TransferMatrix(left, H[i - 1], Q; alg.backend, allocator)
+        _track!(ts, Q); _track!(ts, R_q)
+        GL = _track!(ts, leftenv(envs, i - 1, ψ) * TransferMatrix(left, H[i - 1], Q; alg.backend, allocator))
         Hac = MPO_AC_Hamiltonian(GL, H[i], rightenv(envs, i, ψ), alg.backend, allocator)
-        Y = Hac * AR_src
-        Y_tail = _transpose_tail(Y)
+        Y = _track!(ts, Hac * AR_src)
+        Y_tail = _track!(ts, _transpose_tail(Y))
         B = project_complement_right!(Y_tail, ARtt)
-        res = _sketched_orth(B, Vℓ, Vk, alg, :right)
-        return res
-    finally
-        _free_temps_gpu!(
-            (Y_tail, Y, GL, R_q, Q, Ω, ARtt, L_ar, rt_cp, C_al, AL),
-            (res, left, AR_src)
-        )
+        return _keep!(ts, _sketched_orth(B, Vℓ, Vk, alg, :right))
     end
 end
 
 function _sketch_left_3s(i::Int, ψ::InfiniteMPS, H::InfiniteMPOHamiltonian, alg::SketchedExpand, envs, allocator)
     AL_src = ψ.AL[i]
-    AL = nothing
-    C_al = nothing
-    combiner_raw = nothing
-    Ω = nothing
-    Y0 = nothing
-    Y = nothing
-    res = nothing
-    try
+    return with_temp_scope(_is_device_storage(TensorKit.storagetype(ψ))) do ts
+        _keep!(ts, AL_src)
         AL, C_al, _ = left_gauge(AL_src)
+        _track!(ts, AL); _track!(ts, C_al)
         compL = fuse(codomain(AL)) ⊖ only(domain(AL))
         dim(compL) == 0 && return nothing
         T = promote_type(scalartype(ψ), scalartype(H[i]))
         S = TensorKit.similarstoragetype(storagetype(AL_src), T)
-        combiner_raw = _get_combiner(S, right_virtualspace(AL_src), right_virtualspace(H[i]))
+        combiner_raw = _track!(ts, _get_combiner(S, right_virtualspace(AL_src), right_virtualspace(H[i])))
         combiner = combiner_raw'
         Vpert = only(only(domain(combiner)))
         V_avail = infimum(compL, Vpert)
         dim(V_avail) == 0 && return nothing
         Vℓ, Vk = sketch_space(V_avail, alg)
         (dim(Vℓ) == 0 || dim(Vk) == 0) && return nothing
-        Ω = randisometry(S, Vpert ← Vℓ)
+        Ω = _track!(ts, randisometry(S, Vpert ← Vℓ))
         mpo_ac = MPO_AC_Hamiltonian(leftenv(envs, i, ψ), H[i], combiner, alg.backend, allocator)
-        Y0 = mpo_ac * AL_src
-        Y = Y0 * Ω
-        _free_non_aliasing_gpu_tensor!(Y0, Y, AL_src)
-        Y0 = nothing
+        Y0 = _track!(ts, mpo_ac * AL_src)
+        Y = _track!(ts, Y0 * Ω)
+        _free_now!(ts, Y0)
         B = project_complement!(Y, AL)
-        res = _sketched_orth(B, Vℓ, Vk, alg, :left)
-        return res
-    finally
-        _free_temps_gpu!((Y, Y0, Ω, combiner_raw, C_al, AL), (res, AL_src))
+        return _keep!(ts, _sketched_orth(B, Vℓ, Vk, alg, :left))
     end
 end
 
 function _sketch_right_3s(i::Int, ψ::InfiniteMPS, H::InfiniteMPOHamiltonian, alg::SketchedExpand, envs, allocator)
     AR_src = ψ.AR[i]
-    rt_cp = nothing
-    L_ar = nothing
-    ARtt = nothing
-    combiner = nothing
-    combiner_t = nothing
-    Ω_raw = nothing
-    Y_raw = nothing
-    Y_full = nothing
-    Y = nothing
-    res = nothing
-    try
-        rt_cp = _transpose_tail(AR_src; copy = true)
+    return with_temp_scope(_is_device_storage(TensorKit.storagetype(ψ))) do ts
+        _keep!(ts, AR_src)
+        rt_cp = _track!(ts, _transpose_tail(AR_src; copy = true))
         L_ar, ARtt = right_orth!(rt_cp; trunc = notrunc())
+        _track!(ts, L_ar); _track!(ts, ARtt)
         compR = fuse(domain(ARtt)) ⊖ only(codomain(ARtt))
         dim(compR) == 0 && return nothing
         T = promote_type(scalartype(ψ), scalartype(H[i]))
         S = TensorKit.similarstoragetype(storagetype(AR_src), T)
-        combiner = _get_combiner(S, left_virtualspace(AR_src), left_virtualspace(H[i]))
+        combiner = _track!(ts, _get_combiner(S, left_virtualspace(AR_src), left_virtualspace(H[i])))
         Vpert = only(only(codomain(combiner)))
         V_avail = infimum(compR, Vpert)
         dim(V_avail) == 0 && return nothing
         Vℓ, Vk = sketch_space(V_avail, alg)
         (dim(Vℓ) == 0 || dim(Vk) == 0) && return nothing
-        Ω_raw = randisometry(S, Vpert ← Vℓ)
-        combiner_t = _transpose_front(combiner)
+        Ω_raw = _track!(ts, randisometry(S, Vpert ← Vℓ))
+        combiner_t = _track!(ts, _transpose_front(combiner))
         mpo_ac = MPO_AC_Hamiltonian(combiner_t, H[i], rightenv(envs, i, ψ), alg.backend, allocator)
-        Y_raw = mpo_ac * AR_src
-        Y_full = _transpose_tail(Y_raw)
-        Y = adjoint(Ω_raw) * Y_full
-        _free_temps_gpu!((Y_full, Y_raw), (Y, AR_src))
-        Y_full = nothing
-        Y_raw = nothing
+        Y_raw = _track!(ts, mpo_ac * AR_src)
+        Y_full = _track!(ts, _transpose_tail(Y_raw))
+        Y = _track!(ts, adjoint(Ω_raw) * Y_full)
+        _free_now!(ts, Y_full)
+        _free_now!(ts, Y_raw)
         B = project_complement_right!(Y, ARtt)
-        res = _sketched_orth(B, Vℓ, Vk, alg, :right)
-        return res
-    finally
-        _free_temps_gpu!(
-            (Y, Y_full, Y_raw, Ω_raw, combiner_t, combiner, ARtt, L_ar, rt_cp),
-            (res, AR_src)
-        )
+        return _keep!(ts, _sketched_orth(B, Vℓ, Vk, alg, :right))
     end
 end
 
@@ -484,14 +397,11 @@ function changebonds(
     _validate_envs_policy(envs_policy)
     tmp_envs = environments(ψ, H, ψ; storage = MemoryStorage(), alg.backend)
     inner_policy = envs_policy === :build ? :reuse_inplace : envs_policy
-    return try
+    return _with_owned_envs(tmp_envs) do e
         _sketched_expand!(
-            copy(ψ), H, alg, tmp_envs;
+            copy(ψ), H, alg, e;
             envs_policy = inner_policy, invalidate_on_none = true, kwargs...
         )
-    catch
-        _release_changebonds_envs!(tmp_envs)
-        rethrow()
     end
 end
 
@@ -508,14 +418,11 @@ function changebonds(
     end
     work_envs = _clone_envs_for_sweep(envs)
     inner_policy = envs_policy === :none ? :none : :reuse_inplace
-    return try
+    return _with_owned_envs(work_envs) do e
         _sketched_expand!(
-            copy(ψ), H, alg, work_envs;
+            copy(ψ), H, alg, e;
             envs_policy = inner_policy, invalidate_on_none = true, kwargs...
         )
-    catch
-        _release_changebonds_envs!(work_envs)
-        rethrow()
     end
 end
 
@@ -525,11 +432,8 @@ function changebonds!(
     )
     _validate_envs_policy(envs_policy)
     tmp_envs = environments(ψ, H, ψ; storage = MemoryStorage(), alg.backend)
-    return try
-        _sketched_expand!(ψ, H, alg, tmp_envs; envs_policy, invalidate_on_none = true, kwargs...)
-    catch
-        _release_changebonds_envs!(tmp_envs)
-        rethrow()
+    return _with_owned_envs(tmp_envs) do e
+        _sketched_expand!(ψ, H, alg, e; envs_policy, invalidate_on_none = true, kwargs...)
     end
 end
 
@@ -540,11 +444,8 @@ function changebonds!(
     _validate_envs_policy(envs_policy)
     if envs_policy === :build
         work_envs = _clone_envs_for_sweep(envs)
-        return try
-            _sketched_expand!(ψ, H, alg, work_envs; envs_policy = :reuse_inplace, invalidate_on_none = true, kwargs...)
-        catch
-            _release_changebonds_envs!(work_envs)
-            rethrow()
+        return _with_owned_envs(work_envs) do e
+            _sketched_expand!(ψ, H, alg, e; envs_policy = :reuse_inplace, invalidate_on_none = true, kwargs...)
         end
     end
     return _sketched_expand!(ψ, H, alg, envs; envs_policy, invalidate_on_none = true, kwargs...)

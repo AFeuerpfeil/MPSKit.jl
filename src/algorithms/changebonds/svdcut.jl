@@ -130,39 +130,26 @@ function changebonds(ψ::InfiniteMPS, alg::SvdCut)
     newψ = nothing
     try
         for i in 1:length(ψ)
-            U = nothing
-            S_new = nothing
-            Vᴴ = nothing
-            old_left = nothing
-            old_right = nothing
-            old_right_t = nothing
-            new_left = nothing
-            new_right = nothing
-            prod_right = nothing
-            try
+            with_temp_scope(_is_device_storage(TensorKit.storagetype(ψ))) do ts
+                _keep!(ts, ψ.C[1]); _keep!(ts, ψ.C[i])
                 U, S_new, Vᴴ = svd_trunc(ψ.C[i]; trunc = alg.trunc, alg = _resolve_svd_alg(alg.alg_svd, ψ.C[i], alg.trunc))
+                _track!(ts, U); _track!(ts, Vᴴ)
                 old_ncr = ncr
                 was_owned = owns_ncr
                 ncr = S_new
                 owns_ncr = true
+                _keep!(ts, ncr)
                 was_owned && _free_non_aliasing_gpu_tensor!(old_ncr, ψ.C[1], ncr)
 
-                old_left = copied[i]
-                new_left = old_left * U
+                old_left = _track!(ts, copied[i])
+                new_left = _keep!(ts, old_left * U)
                 copied[i] = new_left
 
-                old_right = copied[i + 1]
-                old_right_t = _transpose_tail(old_right)
-                prod_right = U' * old_right_t
-                new_right = _transpose_front(prod_right)
+                old_right = _track!(ts, copied[i + 1])
+                old_right_t = _track!(ts, _transpose_tail(old_right))
+                prod_right = _track!(ts, U' * old_right_t)
+                new_right = _keep!(ts, _transpose_front(prod_right))
                 copied[i + 1] = new_right
-            finally
-                keep_l = copied[i]
-                keep_r = copied[i + 1]
-                _free_temps_gpu!(
-                    (prod_right, old_right_t, old_right, old_left, Vᴴ, U),
-                    (keep_l, keep_r, ncr, ψ.C[1], ψ.C[i])
-                )
             end
         end
 

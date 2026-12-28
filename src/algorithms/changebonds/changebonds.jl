@@ -165,6 +165,11 @@ function _collect_assigned_mps_tensors!(out::Vector{Any}, ψ::MultilineMPS)
     return out
 end
 
+@inline function _keep!(s::_TempScope, ψ::Union{InfiniteMPS, MultilineMPS})
+    _collect_assigned_mps_tensors!(s.protected, ψ)
+    return ψ
+end
+
 function _free_assigned_tensor_array!(arr, protected::Tuple, seen::IdDict{Any, Nothing})
     for i in eachindex(arr)
         isassigned(arr, i) || continue
@@ -225,6 +230,20 @@ end
 
 # Environment release, cache clearing, and policy dispatch helpers.
 @inline _release_changebonds_envs!(envs) = release_environments!(envs)
+
+@inline function _with_owned_envs(f::F, envs, owned::Bool = true) where {F}
+    owned || return f(envs)
+    try
+        res = f(envs)
+        if res isa Tuple && length(res) >= 2 && res[2] !== envs
+            _release_changebonds_envs!(envs)
+        end
+        return res
+    catch
+        _release_changebonds_envs!(envs)
+        rethrow()
+    end
+end
 
 _clear_env_dev_caches!(envs) = nothing
 function _clear_env_dev_caches!(envs::InfiniteEnvironments)
@@ -295,8 +314,7 @@ function _finish_changebonds_envs(
         backend = nothing, invalidate_on_none::Bool = false
     )
     _validate_envs_policy(envs_policy)
-    is_dev = _is_device_storage(TensorKit.storagetype(newψ))
-    return _with_memlog(:changebonds_envs; is_dev, v_bytes = Defaults.memlog_enabled() ? _memlog_v_bytes(envs, newψ) : Int64(0)) do
+    return @phase :changebonds_envs state=newψ envs=envs begin
         out_envs = if envs_policy === :none
             if isnothing(envs)
                 nothing
@@ -327,7 +345,7 @@ function _finish_changebonds_envs(
         end
         _maybe_auto_reclaim!(newψ)
         _maybe_host_gc_trim!()
-        return out_envs
+        out_envs
     end
 end
 
@@ -337,58 +355,46 @@ _changebonds_uses_envs(::Algorithm) = true
 
 _expand(ψ, AL′, AR′) = _expand!(copy(ψ), AL′, AR′)
 function _expand!(ψ::InfiniteMPS, AL′::PeriodicVector, AR′::PeriodicVector)
+    is_dev = _is_device_storage(TensorKit.storagetype(ψ))
     for i in 1:length(ψ)
-        old_AL = ψ.AL[i]
-        old_AR = ψ.AR[i + 1]
-        old_C = ψ.C[i]
-        al_cat = nothing
-        al′ = nothing
-        al_pad = nothing
-        ar_tail = nothing
-        ar_cat = nothing
-        ar′ = nothing
-        c1 = nothing
-        new_AL = nothing
-        new_AR = nothing
-        new_C = nothing
-        try
+        with_temp_scope(is_dev) do ts
+            old_AL = _keep!(ts, ψ.AL[i])
+            old_AR = _keep!(ts, ψ.AR[i + 1])
+            old_C = _keep!(ts, ψ.C[i])
+            _keep!(ts, AL′[i])
+            _keep!(ts, AR′[i + 1])
+
             # update AL: add vectors, make room for new vectors:
             # AL -> [AL expansion; 0 0]
-            al_cat = catdomain(old_AL, AL′[i])
-            al′ = _transpose_tail(al_cat)
+            al_cat = _track!(ts, catdomain(old_AL, AL′[i]))
+            al′ = _track!(ts, _transpose_tail(al_cat))
             al_space = (codomain(al′)[1] ⊕ _lastspace(AL′[i - 1])') ← domain(al′)
-            al_pad = absorb!(zerovector!(similar(al′, al_space)), al′)
-            new_AL = _transpose_front(al_pad)
+            al_pad = _track!(ts, absorb!(zerovector!(similar(al′, al_space)), al′))
+            new_AL = _keep!(ts, _transpose_front(al_pad))
             ψ.AL[i] = new_AL
-            _free_temps_gpu!((al_pad, al′, al_cat), (new_AL, old_AL, AL′[i]))
-            al_pad = nothing
-            al′ = nothing
-            al_cat = nothing
+            _free_now!(ts, al_pad)
+            _free_now!(ts, al′)
+            _free_now!(ts, al_cat)
 
             # update AR: add vectors, make room for new vectors:
             # AR -> [AR 0; expansion 0]
-            ar_tail = _transpose_tail(old_AR)
-            ar_cat = catcodomain(ar_tail, AR′[i + 1])
-            ar′ = _transpose_front(ar_cat)
+            ar_tail = _track!(ts, _transpose_tail(old_AR))
+            ar_cat = _track!(ts, catcodomain(ar_tail, AR′[i + 1]))
+            ar′ = _track!(ts, _transpose_front(ar_cat))
             ar_space = codomain(ar′) ← (domain(ar′)[1] ⊕ _firstspace(AR′[i + 2]))
-            new_AR = absorb!(zerovector!(similar(ar′, ar_space)), ar′)
+            new_AR = _keep!(ts, absorb!(zerovector!(similar(ar′, ar_space)), ar′))
             ψ.AR[i + 1] = new_AR
 
             # update C: add vectors, make room for new vectors:
             # C -> [C 0; 0 expansion]
             c_dom = codomain(old_C) ← (domain(old_C)[1] ⊕ _firstspace(AR′[i + 1]))
-            c1 = absorb!(zerovector!(similar(old_C, c_dom)), old_C)
+            c1 = _track!(ts, absorb!(zerovector!(similar(old_C, c_dom)), old_C))
             c_cod = (codomain(c1)[1] ⊕ _lastspace(AL′[i])') ← domain(c1)
-            new_C = absorb!(zerovector!(similar(c1, c_cod)), c1)
+            new_C = _keep!(ts, absorb!(zerovector!(similar(c1, c_cod)), c1))
             ψ.C[i] = new_C
 
             # update AC: recalculate
             ψ.AC[i] = new_AL * new_C
-        finally
-            _free_temps_gpu!(
-                (al_pad, c1, ar′, ar_cat, ar_tail, al′, al_cat),
-                (old_AL, old_AR, old_C, AL′[i], AR′[i + 1], new_AL, new_AR, new_C)
-            )
         end
     end
     return normalize!(ψ)
