@@ -208,9 +208,94 @@ function _dominant_eigsolve(operator, mps, alg::VUMPS, envs; which, envs_fresh::
     end
 end
 
+# Isolate the cold-path L-BFGS stagnation escalation behind a non-specialized `invokelatest`
+# barrier so Julia's type inference does not eagerly pull `GradientGrassmann` + `OptimKit`
+# into every `VUMPS` / `leading_boundary` specialization (especially `MultilineMPS`, where
+# `_supports_lbfgs_handoff` is runtime `false`).
+@noinline function _vumps_lbfgs_handoff_barrier(
+        @nospecialize(mps), @nospecialize(operator), @nospecialize(envs),
+        @nospecialize(alg), stag_cfg, iter, ϵ, @nospecialize(scratch), stage
+    )
+    return Base.invokelatest(
+        _vumps_lbfgs_handoff, mps, operator, envs, alg, stag_cfg, iter, ϵ, scratch, stage
+    )
+end
+
+# Outlined so `with_verbosity`'s closure does not capture and rebind `mps`, `envs`, and `ϵ`
+# into `Core.Box` (`Any`) slots — which otherwise floods Julia 1.13's `append_edges!` with
+# multi-entry backedges and stalls inference for >30 min on `MultilineMPS`.
+@noinline function _vumps_run_loop(
+        it, alg::VUMPS, log, timeroutput, scratch,
+        stag_cfg::VUMPSStagnation, initial_stage::Symbol,
+        tracker::_VUMPSStagnationTracker,
+        can_sequential::Bool, can_lbfgs::Bool,
+        mps0, operator, envs0, ϵ0,
+    )
+    @log_initialization loginit!(log, ϵ0, vumps_objective(mps0, operator, envs0))
+
+    while true
+        next = iterate(it, it.state)
+        isnothing(next) && break
+        (cur_mps, cur_envs, cur_ϵ), _ = next
+        if cur_ϵ ≤ alg.tol && it.iter ≥ alg.miniter
+            @info TimerReport(timeroutput) _group = :mpskit_timing
+            @log_convergence logfinish!(log, it.iter, cur_ϵ, vumps_objective(cur_mps, operator, cur_envs))
+            if tracker.stage !== initial_stage
+                return cur_mps, cur_envs, AlgorithmInfo(;
+                    converged = true, galerkin = cur_ϵ, numiter = it.iter,
+                    stagnated = true, stagnation_stage = tracker.stage,
+                )
+            end
+            return cur_mps, cur_envs, AlgorithmInfo(; converged = true, galerkin = cur_ϵ, numiter = it.iter)
+        end
+        if it.iter ≥ alg.maxiter
+            @info TimerReport(timeroutput) _group = :mpskit_timing
+            @log_nonconvergence logcancel!(log, it.iter, cur_ϵ, vumps_objective(cur_mps, operator, cur_envs))
+            if tracker.stage !== initial_stage
+                return cur_mps, cur_envs, AlgorithmInfo(;
+                    converged = false, galerkin = cur_ϵ, numiter = it.iter,
+                    stagnated = true, stagnation_stage = tracker.stage,
+                )
+            end
+            return cur_mps, cur_envs, AlgorithmInfo(; converged = false, galerkin = cur_ϵ, numiter = it.iter)
+        end
+        if stag_cfg.enabled && _vumps_observe_error!(tracker, stag_cfg, it.iter, cur_ϵ)
+            if tracker.stage === :parallel && can_sequential
+                @log_iteration logiter!(log, it.iter, cur_ϵ, vumps_objective(cur_mps, operator, cur_envs))
+                alg.verbosity >= 2 && @info "VUMPS stagnation detected at iter $(it.iter) (galerkin = $(round(cur_ϵ; sigdigits = 3))); switching from parallel to sequential site updates" _group = :mpskit_convergence
+                st = it.state
+                it.state = VUMPSState(
+                    st.mps, st.operator, st.envs, st.iter, st.ϵ, st.which,
+                    st.timeroutput, st.scratch, true
+                )
+                _vumps_reset_tracker!(tracker, cur_ϵ, :sequential, it.iter)
+                continue
+            elseif can_lbfgs && it.iter ≥ alg.miniter
+                @info TimerReport(timeroutput) _group = :mpskit_timing
+                return _vumps_lbfgs_handoff_barrier(
+                    cur_mps, operator, cur_envs, alg, stag_cfg, it.iter, Float64(cur_ϵ), scratch, tracker.stage
+                )
+            end
+        end
+        @log_iteration logiter!(log, it.iter, cur_ϵ, vumps_objective(cur_mps, operator, cur_envs))
+    end
+
+    # this should never be reached
+    return it.state.mps, it.state.envs, it.state.ϵ
+end
+
 function _dominant_eigsolve_impl(operator, mps, alg::VUMPS, envs; which, envs_fresh::Bool = false)
     log = IterLog(alg)
-    timeroutput = alg.verbosity > 3 ? TimerOutput("VUMPS") : NoTimerOutput()
+    # Function barrier over `timeroutput` so `VUMPSState` / `IterativeSolver` do not carry a
+    # `Union{TimerOutput, NoTimerOutput}` type parameter through the solver loop.
+    if alg.verbosity > 3
+        return _dominant_eigsolve_typed(operator, mps, alg, envs, log, TimerOutput("VUMPS"), which, envs_fresh)
+    else
+        return _dominant_eigsolve_typed(operator, mps, alg, envs, log, NoTimerOutput(), which, envs_fresh)
+    end
+end
+
+function _dominant_eigsolve_typed(operator, mps, alg::VUMPS, envs, log, timeroutput, which, envs_fresh::Bool)
     iter = 0
 
     mps = copy(mps)
@@ -272,61 +357,14 @@ function _dominant_eigsolve_impl(operator, mps, alg::VUMPS, envs; which, envs_fr
     can_sequential = stag_cfg.enable_sequential && !alg.sequential && length(eachsite(mps)) > 1
     can_lbfgs = stag_cfg.enable_lbfgs && _supports_lbfgs_handoff(mps, operator, which)
 
-    result = with_verbosity(; alg.verbosity) do
-        @log_initialization loginit!(log, ϵ, vumps_objective(mps, operator, envs))
-
-        while true
-            next = iterate(it, it.state)
-            isnothing(next) && break
-            (mps, envs, ϵ), _ = next
-            if ϵ ≤ alg.tol && it.iter ≥ alg.miniter
-                @info TimerReport(timeroutput) _group = :mpskit_timing
-                @log_convergence logfinish!(log, it.iter, ϵ, vumps_objective(mps, operator, envs))
-                if tracker.stage !== initial_stage
-                    return mps, envs, AlgorithmInfo(;
-                        converged = true, galerkin = ϵ, numiter = it.iter,
-                        stagnated = true, stagnation_stage = tracker.stage,
-                    )
-                end
-                return mps, envs, AlgorithmInfo(; converged = true, galerkin = ϵ, numiter = it.iter)
-            end
-            if it.iter ≥ alg.maxiter
-                @info TimerReport(timeroutput) _group = :mpskit_timing
-                @log_nonconvergence logcancel!(log, it.iter, ϵ, vumps_objective(mps, operator, envs))
-                if tracker.stage !== initial_stage
-                    return mps, envs, AlgorithmInfo(;
-                        converged = false, galerkin = ϵ, numiter = it.iter,
-                        stagnated = true, stagnation_stage = tracker.stage,
-                    )
-                end
-                return mps, envs, AlgorithmInfo(; converged = false, galerkin = ϵ, numiter = it.iter)
-            end
-            if stag_cfg.enabled && _vumps_observe_error!(tracker, stag_cfg, it.iter, ϵ)
-                if tracker.stage === :parallel && can_sequential
-                    @log_iteration logiter!(log, it.iter, ϵ, vumps_objective(mps, operator, envs))
-                    alg.verbosity >= 2 && @info "VUMPS stagnation detected at iter $(it.iter) (galerkin = $(round(ϵ; sigdigits = 3))); switching from parallel to sequential site updates" _group = :mpskit_convergence
-                    st = it.state
-                    it.state = VUMPSState(
-                        st.mps, st.operator, st.envs, st.iter, st.ϵ, st.which,
-                        st.timeroutput, st.scratch, true
-                    )
-                    _vumps_reset_tracker!(tracker, ϵ, :sequential, it.iter)
-                    continue
-                elseif can_lbfgs && it.iter ≥ alg.miniter
-                    @info TimerReport(timeroutput) _group = :mpskit_timing
-                    return _vumps_lbfgs_handoff(
-                        mps, operator, envs, alg, stag_cfg, it.iter, Float64(ϵ), scratch, tracker.stage
-                    )
-                end
-            end
-            @log_iteration logiter!(log, it.iter, ϵ, vumps_objective(mps, operator, envs))
-        end
-
-        # this should never be reached
-        return it.state.mps, it.state.envs, it.state.ϵ
+    return with_verbosity(; alg.verbosity) do
+        _vumps_run_loop(
+            it, alg, log, timeroutput, scratch,
+            stag_cfg, initial_stage, tracker,
+            can_sequential, can_lbfgs,
+            mps, operator, envs, ϵ,
+        )
     end
-
-    return result
 end
 
 function Base.iterate(it::IterativeSolver{<:VUMPS}, state::VUMPSState)
@@ -476,75 +514,81 @@ end
     return nothing
 end
 
-function _localupdate_vumps_step!(
-        site, mps, operator, envs, AC₀, C₀;
-        alg_orth = Defaults.alg_orth(),
-        alg_eigsolve = Defaults.eigsolver, which,
-        timeroutput = NoTimerOutput(),
-        backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator(),
-        c_allocator = allocator, parallel::Bool = true, scheduler = Defaults.scheduler[],
-        prepare::Union{Bool, Symbol} = Defaults.prepare_mode(),
-        iter::Int = -1,
+@noinline function _vumps_ac_step(
+        site, mps, operator, envs, AC₀, which, alg_eigsolve,
+        timeroutput, backend, allocator, prepare, parallel::Bool,
+        iter::Int, is_dev::Bool, v_b::Int64,
     )
-    is_dev = _is_device_tensor(AC₀) || _is_device_tensor(C₀)
-    v_b = Defaults.memlog_enabled() ? _memlog_v_bytes(envs, mps) : Int64(0)
-    function AC_step(timeroutput, allocator)
-        return @timeit timeroutput "AC_eigsolve" _with_memlog(:vumps_ac; iter, site, is_dev, v_bytes = v_b) do
-            Hac = AC_hamiltonian(site, mps, operator, mps, envs; prepare, backend, allocator)
-            local AC_out = nothing
-            try
-                _, AC_out = fixedpoint(Hac, AC₀, which, alg_eigsolve, allocator)
-                return AC_out
-            finally
-                _vumps_cleanup_prepared!(Hac, envs, AC₀, AC_out, is_dev)
-                if is_dev && !parallel
-                    _clear_env_dev_caches!(envs)
-                end
-            end
-        end
-    end
-    function C_step(timeroutput, allocator)
-        return @timeit timeroutput "C_eigsolve" _with_memlog(:vumps_c; iter, site, is_dev, v_bytes = v_b) do
-            Hc = C_hamiltonian(site, mps, operator, mps, envs; prepare, backend, allocator)
-            local C_out = nothing
-            try
-                _, C_out = fixedpoint(Hc, C₀, which, alg_eigsolve, allocator)
-                return C_out
-            finally
-                _vumps_cleanup_prepared!(Hc, envs, C₀, C_out, is_dev)
-                if is_dev && !parallel
-                    _clear_env_dev_caches!(envs)
-                end
-            end
-        end
-    end
-
-    if parallel
-        # the two solves run concurrently, so they cannot share a (non-thread-safe) buffer
-        tree_point = timer_treepoint(timeroutput)
-        sub_timeroutputs = (subtimer(timeroutput), subtimer(timeroutput))
-        ac_ref = Ref{typeof(AC₀)}()
-        c_ref = Ref{typeof(C₀)}()
-        # a shared allocator is only safe if it is stateless
-        c_alloc = c_allocator === allocator ? default_allocator(mps, scheduler) : c_allocator
+    return @timeit timeroutput "AC_eigsolve" _with_memlog(:vumps_ac; iter, site, is_dev, v_bytes = v_b) do
+        Hac = AC_hamiltonian(site, mps, operator, mps, envs; prepare, backend, allocator)
+        local AC_out = nothing
         try
-            tforeach(1:2; scheduler) do i
-                if i == 1
-                    ac_ref[] = AC_step(sub_timeroutputs[1], allocator)
-                else
-                    c_ref[] = C_step(sub_timeroutputs[2], c_alloc)
-                end
-                return nothing
-            end
+            _, AC_out = fixedpoint(Hac, AC₀, which, alg_eigsolve, allocator)
+            return AC_out
         finally
-            is_dev && _clear_env_dev_caches!(envs)
+            _vumps_cleanup_prepared!(Hac, envs, AC₀, AC_out, is_dev)
+            if is_dev && !parallel
+                _clear_env_dev_caches!(envs)
+            end
         end
-        foreach(sub -> merge_subtimer!(timeroutput, sub; tree_point), sub_timeroutputs)
-        AC, C = ac_ref[], c_ref[]
-    else
-        AC = AC_step(timeroutput, allocator)
-        C = C_step(timeroutput, c_allocator)
     end
+end
+
+@noinline function _vumps_c_step(
+        site, mps, operator, envs, C₀, which, alg_eigsolve,
+        timeroutput, backend, allocator, prepare, parallel::Bool,
+        iter::Int, is_dev::Bool, v_b::Int64,
+    )
+    return @timeit timeroutput "C_eigsolve" _with_memlog(:vumps_c; iter, site, is_dev, v_bytes = v_b) do
+        Hc = C_hamiltonian(site, mps, operator, mps, envs; prepare, backend, allocator)
+        local C_out = nothing
+        try
+            _, C_out = fixedpoint(Hc, C₀, which, alg_eigsolve, allocator)
+            return C_out
+        finally
+            _vumps_cleanup_prepared!(Hc, envs, C₀, C_out, is_dev)
+            if is_dev && !parallel
+                _clear_env_dev_caches!(envs)
+            end
+        end
+    end
+end
+
+function _vumps_parallel_ac_c(
+        site, mps, operator, envs, AC₀, C₀, which, alg_eigsolve,
+        timeroutput, backend, allocator, c_alloc, prepare, scheduler,
+        iter::Int, is_dev::Bool, v_b::Int64,
+    )
+    # the two solves run concurrently, so they cannot share a (non-thread-safe) buffer
+    tree_point = timer_treepoint(timeroutput)
+    sub_timeroutputs = (subtimer(timeroutput), subtimer(timeroutput))
+    # Use `Ref{Any}()` rather than `Ref{typeof(AC₀)}()`: on `MultilineMPS`, `AC₀` is a `SubArray`
+    # column view (`eachcol(mps.AC)`), whereas `fixedpoint` returns a materialized `Vector{TensorMap}`.
+    ac_ref = Ref{Any}()
+    c_ref = Ref{Any}()
+    try
+        tforeach(1:2; scheduler) do i
+            if i == 1
+                ac_ref[] = _vumps_ac_step(
+                    site, mps, operator, envs, AC₀, which, alg_eigsolve,
+                    sub_timeroutputs[1], backend, allocator, prepare, true, iter, is_dev, v_b,
+                )
+            else
+                c_ref[] = _vumps_c_step(
+                    site, mps, operator, envs, C₀, which, alg_eigsolve,
+                    sub_timeroutputs[2], backend, c_alloc, prepare, true, iter, is_dev, v_b,
+                )
+            end
+            return nothing
+        end
+    finally
+        is_dev && _clear_env_dev_caches!(envs)
+    end
+    foreach(sub -> merge_subtimer!(timeroutput, sub; tree_point), sub_timeroutputs)
+    return ac_ref[], c_ref[]
+end
+
+function _vumps_regauge_finish(AC, C, AC₀, C₀, alg_orth)
     if !_is_device_tensor(C)
         return regauge!(AC, C; alg = alg_orth)
     end
@@ -565,6 +609,39 @@ function _localupdate_vumps_step!(
             @warn "Failed to eagerly free VUMPS local-update tensors" exception = (err, catch_backtrace()) _group = :mpskit_warning
         end
     end
+end
+
+function _localupdate_vumps_step!(
+        site, mps, operator, envs, AC₀, C₀;
+        alg_orth = Defaults.alg_orth(),
+        alg_eigsolve = Defaults.eigsolver, which,
+        timeroutput = NoTimerOutput(),
+        backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator(),
+        c_allocator = allocator, parallel::Bool = true, scheduler = Defaults.scheduler[],
+        prepare::Union{Bool, Symbol} = Defaults.prepare_mode(),
+        iter::Int = -1,
+    )
+    is_dev = _is_device_tensor(AC₀) || _is_device_tensor(C₀)
+    v_b = Defaults.memlog_enabled() ? _memlog_v_bytes(envs, mps) : Int64(0)
+    if parallel
+        # a shared allocator is only safe if it is stateless
+        c_alloc = c_allocator === allocator ? default_allocator(mps, scheduler) : c_allocator
+        AC, C = _vumps_parallel_ac_c(
+            site, mps, operator, envs, AC₀, C₀, which, alg_eigsolve,
+            timeroutput, backend, allocator, c_alloc, prepare, scheduler,
+            iter, is_dev, v_b,
+        )
+    else
+        AC = _vumps_ac_step(
+            site, mps, operator, envs, AC₀, which, alg_eigsolve,
+            timeroutput, backend, allocator, prepare, false, iter, is_dev, v_b,
+        )
+        C = _vumps_c_step(
+            site, mps, operator, envs, C₀, which, alg_eigsolve,
+            timeroutput, backend, c_allocator, prepare, false, iter, is_dev, v_b,
+        )
+    end
+    return _vumps_regauge_finish(AC, C, AC₀, C₀, alg_orth)
 end
 
 function gauge_step!(it::IterativeSolver{<:VUMPS}, state, ACs::AbstractVector)
