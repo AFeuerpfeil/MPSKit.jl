@@ -69,6 +69,27 @@ end
         # Float32 respects default_tol_min(Float32)
         f32_min = MPSKit.Defaults.default_tol_min(ComplexF32)
         @test MPSKit._vumps_gauge_tol_floor(1.0f-4, ComplexF32) ≈ f32_min
+
+        # ToleranceSchedule resolved at construction time (no global Defaults reads in step functions)
+        MPSKit.Defaults.set_vumps_tol_schedule!(:auto)
+        alg_auto = VUMPS(; verbosity = 0)
+        alg_leg_kw = VUMPS(; verbosity = 0, tol_schedule = :legacy)
+        alg_leg_alias = VUMPS(; verbosity = 0, vumps_tol_schedule = :legacy)
+        @test alg_auto isa AcceleratedVUMPS
+        @test alg_auto.tol_schedule.enabled === true
+        @test alg_auto.tol_schedule.skip_initial_recalculate === true
+        @test alg_leg_kw.tol_schedule.enabled === false
+        @test alg_leg_kw.tol_schedule.skip_initial_recalculate === false
+        @test alg_leg_alias.tol_schedule.enabled === false
+        @test_throws ArgumentError VUMPS(; tol_schedule = :auto, vumps_tol_schedule = :bogus)
+        @test_throws ArgumentError VUMPS(; tol_schedule = :legacy, vumps_tol_schedule = :auto)
+
+        # Mutating Defaults after construction does not affect an already-constructed algorithm
+        MPSKit.Defaults.set_vumps_tol_schedule!(:legacy)
+        @test alg_auto.tol_schedule.enabled === true
+        @test MPSKit._vumps_eigs_tol_floor(alg_auto, 1.0e-1, ComplexF64) == 1.0e-4
+        @test MPSKit._vumps_eigs_tol_floor(alg_leg_kw, 1.0e-1, ComplexF64) == 0.0
+        @test MPSKit._vumps_eigs_tol_floor(VUMPS(; preset = :upstream), 1.0e-1, ComplexF64) == 0.0
     finally
         MPSKit.Defaults.vumps_tol_schedule[] = old
     end

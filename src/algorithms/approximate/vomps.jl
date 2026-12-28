@@ -1,6 +1,7 @@
 Base.@deprecate(
     approximate(
-        ψ::MultilineMPS, toapprox::Tuple{<:MultilineMPO, <:MultilineMPS}, alg::VUMPS, envs...;
+        ψ::MultilineMPS, toapprox::Tuple{<:MultilineMPO, <:MultilineMPS},
+        alg::AbstractVUMPS, envs...;
         kwargs...
     ),
     approximate(

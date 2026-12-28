@@ -8,6 +8,7 @@ using .TestSetup
 using Test
 using MPSKit
 using MPSKit: VUMPSStagnation, resolve_vumps_stagnation,
+    ToleranceSchedule, resolve_tolerance_schedule,
     _VUMPSStagnationTracker, _vumps_observe_error!, _vumps_reset_tracker!,
     vumps_lbfgs_memory_bytes
 using TensorKit
@@ -51,10 +52,44 @@ const _fast_tests = @isdefined(fast_tests) ? fast_tests : false
     @test_throws ArgumentError VUMPS(; stagnation = :invalid)
 
     alg_off = VUMPS(; stagnation = :off)
+    @test alg_off isa AcceleratedVUMPS
     @test alg_off.stagnation.enabled === false
     alg_custom = VUMPS(; stagnation = VUMPSStagnation(; window = 4, lbfgs_m = 5))
+    @test alg_custom isa AcceleratedVUMPS
     @test alg_custom.stagnation.window == 4
     @test alg_custom.stagnation.lbfgs_m == 5
+
+    @test fieldnames(VUMPS) == (
+        :tol, :maxiter, :miniter, :verbosity, :alg_gauge,
+        :alg_eigsolve, :alg_environments, :finalize, :backend,
+    )
+    @test VUMPS() isa AcceleratedVUMPS
+    alg_up = VUMPS(; preset = :upstream, tol = 1.0e-6, maxiter = 15, verbosity = 0)
+    @test alg_up isa VUMPS
+    alg_pos = VUMPS(
+        1.0e-6, 15, 1, 0, MPSKit.Defaults.alg_gauge(), MPSKit.Defaults.alg_eigsolve(),
+        MPSKit.Defaults.alg_environments(), MPSKit.Defaults._finalize, MPSKit.Defaults.backend(),
+    )
+    @test alg_pos isa VUMPS
+    @test_throws ArgumentError VUMPS(; preset = :upstream, stagnation = :off)
+    @test_throws ArgumentError VUMPS(; preset = :upstream, sequential = true)
+    @test_throws ArgumentError VUMPS(; preset = :upstream, tol_schedule = :legacy)
+    @test_throws ArgumentError VUMPS(; preset = :upstream, vumps_tol_schedule = :legacy)
+    @test_throws ArgumentError VUMPS(; preset = :bogus)
+
+    alg_patched = MPSKit.setproperties(VUMPS(; tol = 1.0e-6, miniter = 2); tol = 1.0e-4, miniter = 3)
+    @test alg_patched isa AcceleratedVUMPS
+    @test alg_patched.tol == 1.0e-4
+    @test alg_patched.miniter == 3
+    @test_throws ArgumentError MPSKit.setproperties(VUMPS(; tol = 1.0e-6); maxiter = 2, miniter = 3)
+
+    # Plain upstream VUMPS executes without stagnation escalation
+    H_up = force_planar(transverse_field_ising(; g = 4.0))
+    ψ_up0 = InfiniteMPS(ℙ^2, ℙ^6)
+    ψ_up, envs_up, info_up = find_groundstate(copy(ψ_up0), H_up, alg_up)
+    @test info_up.converged
+    @test !haskey(info_up, :stagnated)
+    @test isfinite(real(expectation_value(ψ_up, H_up, envs_up)))
 end
 
 @testset "Tracker detection logic" begin
