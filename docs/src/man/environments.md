@@ -203,6 +203,38 @@ rather than a RAM-backed `tmpfs` or a network filesystem (such as Ceph/NFS). Not
 mmap page-cache pages still count towards process RSS (`VmRSS` / cgroup file cache) until
 reclaimed by the kernel under memory pressure.
 
+### Reading host RSS with disk-backed slots
+
+Disk-backed slots are `MAP_SHARED` file mappings. Pages that were read or written stay resident as
+**file-backed page cache** and show up in `VmRSS`, `/usr/bin/time -v` "Maximum resident set size" and
+the RSS high-water mark, although the kernel can drop clean pages (and write back dirty ones) under
+memory pressure. A large RSS with disk-backed slots is therefore mostly reclaimable cache, not a leak.
+
+To see the split, set `MPSKIT_MEMLOG=1 MPSKIT_MEMLOG_HOST_BREAKDOWN=1` and read the
+`MEMLOG host_breakdown` records:
+
+- `host_anon_bytes` (anonymous heap, pinned buffers, Krylov bases): memory that is not reclaimable;
+  this is the number to budget for.
+- `host_file_rss_bytes` (file-backed resident pages): reclaimable page cache. With disk-backed slots it
+  roughly equals `host_slot_disk_resident_bytes`, the resident part of the `host_slot_disk_bytes` slot
+  files.
+- `pinned_pool_bytes`, `registered_host_bytes`, `krylov_basis_host_bytes`, `prepared_op_host_bytes`,
+  and `malloc_*`: the main contributors to the anonymous part.
+
+To cap the resident cache:
+
+- Run under a cgroup memory limit (e.g. SLURM `--mem`). `Defaults._host_memory_limit_bytes()` reads the
+  limit, and under `MPSKIT_HOST_ENV_DROP_PAGES=auto` (the default) MPSKit keeps a resident budget of
+  `MPSKIT_HOST_ENV_RESIDENT_FRACTION` (default `0.5`) of that limit, minus pinned staging buffers.
+  Least-recently-used slots beyond the budget are released with `MADV_DONTNEED` (`MADV_PAGEOUT` if usage
+  is still over budget, `msync(MS_SYNC)` only above 90% of `memory.max`). Slots that are read in the
+  current sweep are never dropped. The kernel also reclaims cache by itself at the cgroup limit.
+- When `envdir` is on a network or FUSE file system (Ceph, NFS, Lustre, ...), `auto` does not issue
+  `MADV_DONTNEED` unless the cgroup is near its limit, because every re-read of a dropped page would
+  cost a network or FUSE round trip. `MPSKIT_HOST_ENV_DROP_PAGES=off` never releases pages (the kernel
+  still reclaims at the cgroup limit). `sync` and `async` release pages on every access and are only
+  suitable on a node-local disk.
+
 ## Device `MemoryStorage` slot lifetime
 
 On device-backed states (e.g. `CuArray`), [`MPSKit.MemoryStorage`](@ref) adopts the same tensor
