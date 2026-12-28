@@ -110,7 +110,7 @@ function _pp_run_case(tag::String; D::Int, chi::Int, n_mid_blocks::Int = 1)
 
     ψ_gpu = Adapt.adapt(CuArray, ψ_cpu)
     H_gpu = Adapt.adapt(CuArray, H_cpu)
-    envs_gpu = Adapt.adapt(CuArray, envs_cpu)
+    envs_gpu = environments(ψ_gpu, H_gpu, ψ_gpu; krylovdim = 8, storage = MPSKit.MemoryStorage())
     alloc = MPSKit.default_allocator(ψ_gpu, MPSKit.SerialScheduler())
 
     # Warmup + parity
@@ -200,10 +200,9 @@ end
 
     if isdefined(MPSKit, :_should_prepare_device)
         ψ_c, H_c = _pp_make_sumspace_u1(; D = 64, chi = 128, L = 2, n_mid_blocks = 1)
-        envs_c = environments(ψ_c, H_c, ψ_c; krylovdim = 8)
         ψ_g = Adapt.adapt(CuArray, ψ_c)
         H_g = Adapt.adapt(CuArray, H_c)
-        envs_g = Adapt.adapt(CuArray, envs_c)
+        envs_g = environments(ψ_g, H_g, ψ_g; krylovdim = 8, storage = MPSKit.MemoryStorage())
         alloc_g = MPSKit.default_allocator(ψ_g, MPSKit.SerialScheduler())
         y_skip = nothing
         withenv_config("MPSKIT_PREPARE_VRAM_FRACTION" => "0") do

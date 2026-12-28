@@ -1043,18 +1043,33 @@ if MPSKit.REFCOUNTED_MMAP
         envs_disk = environments(ψ, H, ψ; storage = DiskStorage())
         envs_mem = environments(ψ, H, ψ; storage = MemoryStorage())
 
-        # Scratch is lazily created on MemoryStorage and dropped on DiskStorage after recalculation
+        # Scratch shells are lazily created and kept for reuse (B4), while backing buffers are
+        # released on DiskStorage after recalculation when trimming is enabled (B2).
         @test isnothing(envs_disk.scratch.halves)
-        for i in 1:L
-            @test MPSKit.leftenv(envs_disk, i, ψ) ≈ MPSKit.leftenv(envs_mem, i, ψ)
+        retained_bytes(envs) = isnothing(envs.scratch.halves) ? 0 :
+            sum(a -> a isa MPSKit.BufferAllocator ? length(a) : 0, envs.scratch.halves)
+        withenv_config("MPSKIT_CPU_BUFFER_TRIM_BYTES" => "0") do
+            for i in 1:L
+                @test MPSKit.leftenv(envs_disk, i, ψ) ≈ MPSKit.leftenv(envs_mem, i, ψ)
+            end
+            @test !isnothing(envs_disk.scratch.halves)
+            @test retained_bytes(envs_disk) == 0
+            @test all(
+                a -> !(a isa MPSKit.BufferAllocator) || (length(a) == 0 && a.max_offset == 0),
+                envs_disk.scratch.halves,
+            )
+            @test !isnothing(envs_mem.scratch.halves)
+            for i in L:-1:1
+                @test MPSKit.rightenv(envs_disk, i, ψ) ≈ MPSKit.rightenv(envs_mem, i, ψ)
+            end
+            @test !isnothing(envs_disk.scratch.halves)
+            @test retained_bytes(envs_disk) == 0
+            @test all(
+                a -> !(a isa MPSKit.BufferAllocator) || (length(a) == 0 && a.max_offset == 0),
+                envs_disk.scratch.halves,
+            )
+            @test !isnothing(envs_mem.scratch.halves)
         end
-        @test isnothing(envs_disk.scratch.halves)
-        @test !isnothing(envs_mem.scratch.halves)
-        for i in L:-1:1
-            @test MPSKit.rightenv(envs_disk, i, ψ) ≈ MPSKit.rightenv(envs_mem, i, ψ)
-        end
-        @test isnothing(envs_disk.scratch.halves)
-        @test !isnothing(envs_mem.scratch.halves)
         # All blocks already live inside DiskStorage buffers before any compaction
         all_blocks = [b for v in (envs_disk.GLs, envs_disk.GRs) for t in v for b in _blocks(t)]
         @test !any(b -> onheap(envs_disk.storage, b), all_blocks)
