@@ -60,10 +60,14 @@ function C_hamiltonian(
     do_prepare || return H_C
     M = TensorKit.storagetype(GL)
     is_dev = _is_device_storage(M)
-    if !force_prepare && !_should_prepare_bytes(_estimated_prepared_env_bytes(H_C), M)
-        return H_C
+    if !force_prepare
+        verdict = _should_prepare_fast_check(_fast_c_prepare_upper_bytes(GL, GR), M, is_dev)
+        verdict < 0 && return H_C
+        if verdict == 0 && !_should_prepare_bytes(_estimated_prepared_env_bytes(H_C), M)
+            return H_C
+        end
     end
-    return _try_prepare_operator(:jordan_c, () -> prepare_operator!!(H_C), () -> H_C, is_dev)
+    return _try_prepare_op(:jordan_c, H_C, is_dev)
 end
 
 function JordanMPO_C_Hamiltonian(

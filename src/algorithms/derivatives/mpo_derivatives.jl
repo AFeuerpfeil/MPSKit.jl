@@ -57,10 +57,17 @@ function C_hamiltonian(
     GL = leftenv(envs, site + 1, below; backend, allocator)
     GR = rightenv(envs, site, below; backend, allocator)
     H_C = MPO_C_Hamiltonian(GL, GR, backend, allocator)
-    prepared = do_prepare && (force_prepare || _should_prepare(H_C))
-    prepared || return H_C
-    is_dev = _is_device_storage(TensorKit.storagetype(H_C.leftenv))
-    return _try_prepare_operator(:mpo_c, () -> prepare_operator!!(H_C), () -> H_C, is_dev)
+    do_prepare || return H_C
+    M = TensorKit.storagetype(H_C.leftenv)
+    is_dev = _is_device_storage(M)
+    if !force_prepare
+        verdict = _should_prepare_fast_check(_fast_c_prepare_upper_bytes(GL, GR), M, is_dev)
+        verdict < 0 && return H_C
+        if verdict == 0 && !_should_prepare_bytes(_estimated_prepared_env_bytes(H_C), M)
+            return H_C
+        end
+    end
+    return _try_prepare_op(:mpo_c, H_C, is_dev)
 end
 function AC_hamiltonian(
         site::Int, below, operator, above, envs; prepare::Union{Bool, Symbol} = Defaults.prepare_mode(),
@@ -70,31 +77,63 @@ function AC_hamiltonian(
     O = isnothing(operator) ? nothing : operator[site]
     GL = leftenv(envs, site, below; backend, allocator)
     GR = rightenv(envs, site, below; backend, allocator)
-    H_AC = MPO_AC_Hamiltonian(GL, O, GR, backend, allocator)
-    is_dev = _is_device_storage(TensorKit.storagetype(H_AC.leftenv))
+    M = TensorKit.storagetype(GL)
+    is_dev = _is_device_storage(M)
     use_halves = do_prepare && operator isa Union{FiniteMPO, InfiniteMPO} && has_halves(envs)
-    prepared = do_prepare && (force_prepare || _should_prepare(H_AC))
+    if use_halves && !_tier_log_enabled()
+        allow = if force_prepare
+            true
+        else
+            frac = is_dev ? _prepare_vram_fraction() : _prepare_ram_fraction()
+            if frac == 0.0
+                false
+            elseif isinf(frac) || _halves_cached(Val(1), site, envs, GL, GR)
+                true
+            else
+                free_f = _prepare_free_bytes(M, is_dev)
+                if _should_prepare_with_free(_fast_ac_prepare_upper_bytes(GL, O, GR), frac, free_f)
+                    true
+                else
+                    est = _estimated_prepared_env_bytes(MPO_AC_Hamiltonian(GL, O, GR, backend, allocator))
+                    _should_prepare_with_free(est, frac, free_f)
+                end
+            end
+        end
+        if allow
+            H_h = _try_hamiltonian_from_halves(:mpo_ac, Val(1), site, below, envs, backend, allocator, is_dev)
+            isnothing(H_h) || return H_h
+        end
+        return MPO_AC_Hamiltonian(GL, O, GR, backend, allocator)
+    end
+    H_AC = MPO_AC_Hamiltonian(GL, O, GR, backend, allocator)
     if _tier_log_enabled()
+        est = _estimated_prepared_env_bytes(H_AC)
+        prepared = do_prepare && (force_prepare || _should_prepare_bytes(est, M))
         reason = !do_prepare ? :disabled : (force_prepare ? :forced : (prepared ? :within_budget : :budget))
         _log_tier_decision(
             :prepare_decision, (:mpo_ac, prepared, reason, is_dev),
             "Operator prepare decision";
             op = :mpo_ac, prepared, reason,
-            est_bytes = _estimated_prepared_env_bytes(H_AC),
+            est_bytes = est,
             fraction = is_dev ? _prepare_vram_fraction() : _prepare_ram_fraction(),
             is_device = is_dev,
         )
+    else
+        prepared = if !do_prepare
+            false
+        elseif force_prepare
+            true
+        else
+            verdict = _should_prepare_fast_check(_fast_ac_prepare_upper_bytes(GL, O, GR), M, is_dev)
+            verdict > 0 || (verdict == 0 && _should_prepare_bytes(_estimated_prepared_env_bytes(H_AC), M))
+        end
     end
     prepared || return H_AC
     if use_halves
-        return _try_prepare_operator(
-            :mpo_ac,
-            () -> hamiltonian_from_halves(Val(1), site, below, envs, backend, allocator),
-            () -> H_AC,
-            is_dev,
-        )
+        H_h = _try_hamiltonian_from_halves(:mpo_ac, Val(1), site, below, envs, backend, allocator, is_dev)
+        return isnothing(H_h) ? H_AC : H_h
     end
-    return _try_prepare_operator(:mpo_ac, () -> prepare_operator!!(H_AC), () -> H_AC, is_dev)
+    return _try_prepare_op(:mpo_ac, H_AC, is_dev)
 end
 function AC2_hamiltonian(
         site::Int, below, operator, above, envs; prepare::Union{Bool, Symbol} = Defaults.prepare_mode(),
@@ -104,31 +143,63 @@ function AC2_hamiltonian(
     O1, O2 = isnothing(operator) ? (nothing, nothing) : (operator[site], operator[site + 1])
     GL = leftenv(envs, site, below; backend, allocator)
     GR = rightenv(envs, site + 1, below; backend, allocator)
-    H_AC2 = MPO_AC2_Hamiltonian(GL, O1, O2, GR, backend, allocator)
-    is_dev = _is_device_storage(TensorKit.storagetype(H_AC2.leftenv))
+    M = TensorKit.storagetype(GL)
+    is_dev = _is_device_storage(M)
     use_halves = do_prepare && operator isa Union{FiniteMPO, InfiniteMPO} && has_halves(envs)
-    prepared = do_prepare && (force_prepare || _should_prepare(H_AC2))
+    if use_halves && !_tier_log_enabled()
+        allow = if force_prepare
+            true
+        else
+            frac = is_dev ? _prepare_vram_fraction() : _prepare_ram_fraction()
+            if frac == 0.0
+                false
+            elseif isinf(frac) || _halves_cached(Val(2), site, envs, GL, GR)
+                true
+            else
+                free_f = _prepare_free_bytes(M, is_dev)
+                if _should_prepare_with_free(_fast_ac2_prepare_upper_bytes(GL, O1, O2, GR), frac, free_f)
+                    true
+                else
+                    est = _estimated_prepared_env_bytes(MPO_AC2_Hamiltonian(GL, O1, O2, GR, backend, allocator))
+                    _should_prepare_with_free(est, frac, free_f)
+                end
+            end
+        end
+        if allow
+            H_h = _try_hamiltonian_from_halves(:mpo_ac2, Val(2), site, below, envs, backend, allocator, is_dev)
+            isnothing(H_h) || return H_h
+        end
+        return MPO_AC2_Hamiltonian(GL, O1, O2, GR, backend, allocator)
+    end
+    H_AC2 = MPO_AC2_Hamiltonian(GL, O1, O2, GR, backend, allocator)
     if _tier_log_enabled()
+        est = _estimated_prepared_env_bytes(H_AC2)
+        prepared = do_prepare && (force_prepare || _should_prepare_bytes(est, M))
         reason = !do_prepare ? :disabled : (force_prepare ? :forced : (prepared ? :within_budget : :budget))
         _log_tier_decision(
             :prepare_decision, (:mpo_ac2, prepared, reason, is_dev),
             "Operator prepare decision";
             op = :mpo_ac2, prepared, reason,
-            est_bytes = _estimated_prepared_env_bytes(H_AC2),
+            est_bytes = est,
             fraction = is_dev ? _prepare_vram_fraction() : _prepare_ram_fraction(),
             is_device = is_dev,
         )
+    else
+        prepared = if !do_prepare
+            false
+        elseif force_prepare
+            true
+        else
+            verdict = _should_prepare_fast_check(_fast_ac2_prepare_upper_bytes(GL, O1, O2, GR), M, is_dev)
+            verdict > 0 || (verdict == 0 && _should_prepare_bytes(_estimated_prepared_env_bytes(H_AC2), M))
+        end
     end
     prepared || return H_AC2
     if use_halves
-        return _try_prepare_operator(
-            :mpo_ac2,
-            () -> hamiltonian_from_halves(Val(2), site, below, envs, backend, allocator),
-            () -> H_AC2,
-            is_dev,
-        )
+        H_h = _try_hamiltonian_from_halves(:mpo_ac2, Val(2), site, below, envs, backend, allocator, is_dev)
+        return isnothing(H_h) ? H_AC2 : H_h
     end
-    return _try_prepare_operator(:mpo_ac2, () -> prepare_operator!!(H_AC2), () -> H_AC2, is_dev)
+    return _try_prepare_op(:mpo_ac2, H_AC2, is_dev)
 end
 
 # Properties
@@ -509,6 +580,36 @@ function _try_prepare_operator(op_tag::Symbol, f_prepare::F1, f_fallback::F2, is
     end
 end
 
+function _try_prepare_op(op_tag::Symbol, H, is_dev::Bool)
+    hook = _PREPARE_OOM_HOOK[]
+    try
+        isnothing(hook) || hook(op_tag)
+        return prepare_operator!!(H)
+    catch err
+        if _is_prepare_oom_error(err) && _prepare_oom_reclaim!()
+            _log_prepare_oom_once(op_tag, is_dev, err)
+            return H
+        end
+        rethrow()
+    end
+end
+
+function _try_hamiltonian_from_halves(
+        op_tag::Symbol, n::Val{N}, site::Int, below, envs, backend, allocator, is_dev::Bool
+    ) where {N}
+    hook = _PREPARE_OOM_HOOK[]
+    try
+        isnothing(hook) || hook(op_tag)
+        return hamiltonian_from_halves(n, site, below, envs, backend, allocator)
+    catch err
+        if _is_prepare_oom_error(err) && _prepare_oom_reclaim!()
+            _log_prepare_oom_once(op_tag, is_dev, err)
+            return nothing
+        end
+        rethrow()
+    end
+end
+
 function _prepare_fraction(envkey::String, default::Float64)::Float64
     raw = get(ENV, envkey, "")
     isempty(raw) && return default
@@ -622,15 +723,16 @@ end
     return max(2 * L_bytes + gl_bytes, L_bytes + R_copy)
 end
 @inline function _estimated_prepared_env_bytes(H::MPO_AC2_Hamiltonian)::Int
-    # Step 1 (`prepare_operator_left`): peaks at `2 * L_bytes + |GL|`, leaves `L_bytes` live.
-    # Step 2 (`prepare_operator_right`): peaks at `2 * R_bytes + |GR|` while `L_bytes` is live.
+    # Step 1 (`prepare_operator_left`): peaks at `2 * L_bytes`, leaves `L_bytes` live.
+    # Step 2 (`prepare_operator_right`): peaks at `2 * R_bytes` while `L_bytes` is live.
+    # Include both input env bulk sizes (`|GL| + |GR|`) for contraction scratch / alignment.
     O1, O2 = H.operators
     (O1 isa AbstractTensorMap && O2 isa AbstractTensorMap) || return 0
     L_bytes = _estimated_prepared_left_bytes(H.leftenv, O1)
     R_bytes = _estimated_prepared_right_bytes(H.rightenv, O2)
     gl_bytes = _tensor_storage_bytes(H.leftenv)
     gr_bytes = _tensor_storage_bytes(H.rightenv)
-    return max(2 * L_bytes + gl_bytes, L_bytes + 2 * R_bytes + gr_bytes)
+    return max(2 * L_bytes, L_bytes + 2 * R_bytes) + gl_bytes + gr_bytes
 end
 @inline function _estimated_prepared_env_bytes(H::MPO_C_Hamiltonian)::Int
     H.leftenv isa MPSTensor || return 0
@@ -642,11 +744,114 @@ end
 @inline _estimated_prepared_env_bytes(::PrecomputedDerivative)::Int = 0
 @inline _estimated_prepared_env_bytes(::Missing)::Int = 0
 
-@inline function _should_prepare_with_free(est::Int, frac::Float64, free_bytes::Union{Nothing, Float64})::Bool
+# Zero-allocation, overflow-free `Float64` upper bounds on transient prepare bytes (ignoring
+# symmetry block-sparsity and internal Jordan sparsity). Because `dim(Hom(V, W)) <= dim(V)*dim(W)`
+# for all fusion categories, `exact <= upper` always holds; if `upper` fits in the budget we skip
+# constructing `ProductSpace`s or slicing `JordanMPOTensor` blocks.
+@inline function _fast_c_prepare_upper_bytes(GL, GR)::Float64
+    (GL isa MPSTensor && GR isa MPSTensor) || return 0.0
+    sz_l = Float64(sizeof(scalartype(GL)))
+    sz_r = Float64(sizeof(scalartype(GR)))
+    L_max = Float64(dim(codomain(GL)[1])) * Float64(dim(codomain(GL)[2])) * Float64(dim(domain(GL)[1])) * sz_l
+    R_max = Float64(dim(codomain(GR)[1])) * Float64(dim(codomain(GR)[2])) * Float64(dim(domain(GR)[1])) * sz_r
+    return max(2.0 * L_max, L_max + R_max)
+end
+@inline function _fast_ac_prepare_upper_bytes(GL, O, GR)::Float64
+    (GL isa AbstractTensorMap && O isa AbstractTensorMap && GR isa AbstractTensorMap) || return 0.0
+    sz = Float64(sizeof(promote_type(scalartype(GL), scalartype(O), scalartype(GR))))
+    d_l = Float64(dim(codomain(GL)[1])) * Float64(dim(domain(GL)[1]))
+    d_r = Float64(dim(codomain(GR)[1])) * Float64(dim(domain(GR)[1]))
+    d_p = Float64(dim(codomain(O)[2])) * Float64(dim(domain(O)[1]))
+    D_in = Float64(dim(codomain(O)[1]))
+    D_out = Float64(dim(domain(O)[2]))
+    L_max = d_l * d_p * D_out * sz
+    GL_max = d_l * D_in * sz
+    GR_max = d_r * D_out * sz
+    perm_max = d_r * d_p * sz
+    return max(2.0 * L_max + GL_max, L_max + GR_max) + perm_max
+end
+@inline function _fast_ac2_prepare_upper_bytes(GL, O1, O2, GR)::Float64
+    (
+        GL isa AbstractTensorMap && O1 isa AbstractTensorMap &&
+        O2 isa AbstractTensorMap && GR isa AbstractTensorMap
+    ) || return 0.0
+    sz = Float64(sizeof(promote_type(scalartype(GL), scalartype(O1), scalartype(O2), scalartype(GR))))
+    d_l = Float64(dim(codomain(GL)[1])) * Float64(dim(domain(GL)[1]))
+    d_r = Float64(dim(codomain(GR)[1])) * Float64(dim(domain(GR)[1]))
+    d_p1 = Float64(dim(codomain(O1)[2])) * Float64(dim(domain(O1)[1]))
+    d_p2 = Float64(dim(codomain(O2)[2])) * Float64(dim(domain(O2)[1]))
+    D1_in = Float64(dim(codomain(O1)[1]))
+    D_mid = Float64(dim(domain(O1)[2]))
+    D2_out = Float64(dim(domain(O2)[2]))
+    L_max = d_l * d_p1 * D_mid * sz
+    R_max = d_r * d_p2 * D_mid * sz
+    GL_max = d_l * D1_in * sz
+    GR_max = d_r * D2_out * sz
+    perm_max = (d_r + d_l) * d_p1 * d_p2 * sz
+    return max(2.0 * L_max, L_max + 2.0 * R_max) + GL_max + GR_max + perm_max
+end
+
+@inline function _halves_cached(n::Val{N}, site::Int, envs::FiniteEnvironments, GL, GR)::Bool where {N}
+    has_halves(envs) || return false
+    halves = halfstorage(envs, n)
+    return halves.lsources[site] === GL && halves.rsources[site + N - 1] === GR
+end
+@inline _halves_cached(::Val, ::Int, envs, GL, GR)::Bool = false
+
+# Cache the process's static host memory limit (cgroup/SLURM/total) per PID so host-side budget
+# checks on finite CPU sweeps do not re-open `/sys/fs/cgroup` on every site.
+const _PREPARE_HOST_LIMIT_BYTES = Ref{Int64}(-1)
+const _PREPARE_HOST_LIMIT_PID = Ref{UInt32}(0)
+@inline function _prepare_host_limit_bytes()::Int64
+    pid = UInt32(Libc.getpid())
+    lim = _PREPARE_HOST_LIMIT_BYTES[]
+    if lim >= 0 && _PREPARE_HOST_LIMIT_PID[] == pid
+        return lim
+    end
+    return _refresh_prepare_host_limit_bytes(pid)
+end
+@noinline function _refresh_prepare_host_limit_bytes(pid::UInt32)::Int64
+    lim = Defaults._host_memory_limit_bytes()
+    _PREPARE_HOST_LIMIT_BYTES[] = lim
+    _PREPARE_HOST_LIMIT_PID[] = pid
+    return lim
+end
+@inline function _prepare_host_available_bytes()::Union{Nothing, Float64}
+    try
+        free = Int64(Sys.free_memory())
+        lim = _prepare_host_limit_bytes()
+        lim >= Int64(Sys.total_memory()) && return Float64(free)
+        used = Defaults._cgroup_memory_usage_bytes()
+        if isnothing(used)
+            used = Defaults._self_rss_bytes()
+        end
+        return Float64(max(Int64(0), min(free, lim - used)))
+    catch
+        return nothing
+    end
+end
+@inline function _prepare_free_bytes(::Type{M}, is_dev::Bool)::Union{Nothing, Float64} where {M}
+    if is_dev
+        fb = _device_free_vram_bytes(M)
+        return isnothing(fb) ? nothing : Float64(fb)
+    end
+    return _prepare_host_available_bytes()
+end
+
+@inline function _should_prepare_with_free(est::Real, frac::Float64, free_bytes::Union{Nothing, Float64})::Bool
     frac == 0.0 && return false
     isinf(frac) && return true
-    isnothing(free_bytes) && return est <= _UNKNOWN_MEM_PREPARE_LIMIT_BYTES
+    isnothing(free_bytes) && return Float64(est) <= Float64(_UNKNOWN_MEM_PREPARE_LIMIT_BYTES)
     return Float64(est) <= frac * free_bytes
+end
+
+# Returns `-1` (definitely skip), `1` (definitely allow), or `0` (compute exact estimate).
+@inline function _should_prepare_fast_check(fast_upper::Float64, ::Type{M}, is_dev::Bool)::Int8 where {M}
+    frac = is_dev ? _prepare_vram_fraction() : _prepare_ram_fraction()
+    frac == 0.0 && return Int8(-1)
+    isinf(frac) && return Int8(1)
+    free_f = _prepare_free_bytes(M, is_dev)
+    return _should_prepare_with_free(fast_upper, frac, free_f) ? Int8(1) : Int8(0)
 end
 
 @inline function _should_prepare_device_bytes(est::Int, ::Type{M})::Bool where {M}
@@ -658,13 +863,7 @@ end
 end
 
 @inline function _should_prepare_host_bytes(est::Int)::Bool
-    frac = _prepare_ram_fraction()
-    free_f = try
-        Float64(Defaults._host_available_memory_bytes())
-    catch
-        nothing
-    end
-    return _should_prepare_with_free(est, frac, free_f)
+    return _should_prepare_with_free(est, _prepare_ram_fraction(), _prepare_host_available_bytes())
 end
 
 @inline function _should_prepare_bytes(est::Int, ::Type{M})::Bool where {M}

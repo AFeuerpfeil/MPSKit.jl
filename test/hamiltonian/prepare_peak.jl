@@ -257,6 +257,12 @@ end
     # Jordan estimator includes _C_perm / _CA_perm / _AB_perm
     @test _estimated_prepared_env_bytes(Hac_u) >= est_ac
     @test _estimated_prepared_env_bytes(Hac2_u) >= est_ac2
+    # Fast overflow-free upper bounds dominate exact estimates
+    @test MPSKit._fast_ac_prepare_upper_bytes(leftenv(envs, 1, ψ), H[1], rightenv(envs, 1, ψ)) >=
+        _estimated_prepared_env_bytes(Hac_u)
+    @test MPSKit._fast_ac2_prepare_upper_bytes(leftenv(envs, 1, ψ), H[1], H[2], rightenv(envs, 2, ψ)) >=
+        _estimated_prepared_env_bytes(Hac2_u)
+    @test MPSKit._fast_c_prepare_upper_bytes(leftenv(envs, 2, ψ), rightenv(envs, 1, ψ)) >= est_c
     if !ismissing(Hac_u.C)
         @test _estimated_prepared_env_bytes(Hac_u) == est_ac + MPSKit._tensor_storage_bytes(Hac_u.C)
     end

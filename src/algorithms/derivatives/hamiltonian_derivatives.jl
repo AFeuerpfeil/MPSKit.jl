@@ -126,38 +126,57 @@ function AC_hamiltonian(
     if do_prepare && has_halves(envs)
         M = TensorKit.storagetype(GL)
         is_dev = _is_device_storage(M)
-        est = force_prepare ? 0 : _estimated_jordan_ac_prepare_bytes(GL, W, GR)
-        if force_prepare || _should_prepare_bytes(est, M)
-            if _tier_log_enabled()
-                reason = force_prepare ? :forced : :within_budget
-                _log_tier_decision(
-                    :prepare_decision, (:jordan_ac, true, reason, is_dev),
-                    "Operator prepare decision";
-                    op = :jordan_ac, prepared = true, reason,
-                    est_bytes = est,
-                    fraction = is_dev ? _prepare_vram_fraction() : _prepare_ram_fraction(),
-                    is_device = is_dev,
+        if !_tier_log_enabled()
+            allow = if force_prepare
+                true
+            else
+                frac = is_dev ? _prepare_vram_fraction() : _prepare_ram_fraction()
+                if frac == 0.0
+                    false
+                elseif isinf(frac) || _halves_cached(Val(1), site, envs, GL, GR)
+                    true
+                else
+                    free_f = _prepare_free_bytes(M, is_dev)
+                    _should_prepare_with_free(_fast_ac_prepare_upper_bytes(GL, W, GR), frac, free_f) ||
+                        _should_prepare_with_free(_estimated_jordan_ac_prepare_bytes(GL, W, GR), frac, free_f)
+                end
+            end
+            if allow
+                H_h = _try_hamiltonian_from_halves(:jordan_ac, Val(1), site, below, envs, backend, allocator, is_dev)
+                isnothing(H_h) || return H_h
+                return JordanMPO_AC_Hamiltonian(
+                    GL, W, GR; samestate = below === above, fold = false, prepermute = false, backend, allocator
                 )
             end
-            return _try_prepare_operator(
-                :jordan_ac,
-                () -> hamiltonian_from_halves(Val(1), site, below, envs, backend, allocator),
-                () -> JordanMPO_AC_Hamiltonian(
-                    GL, W, GR; samestate = below === above, fold = false, prepermute = false, backend, allocator
-                ),
-                is_dev,
+            return JordanMPO_AC_Hamiltonian(
+                GL, W, GR; samestate = below === above, fold = true, prepermute = false, backend, allocator
             )
         end
-        if _tier_log_enabled()
+        est = force_prepare ? 0 : _estimated_jordan_ac_prepare_bytes(GL, W, GR)
+        if force_prepare || _should_prepare_bytes(est, M)
+            reason = force_prepare ? :forced : :within_budget
             _log_tier_decision(
-                :prepare_decision, (:jordan_ac, false, :budget, is_dev),
+                :prepare_decision, (:jordan_ac, true, reason, is_dev),
                 "Operator prepare decision";
-                op = :jordan_ac, prepared = false, reason = :budget,
+                op = :jordan_ac, prepared = true, reason,
                 est_bytes = est,
                 fraction = is_dev ? _prepare_vram_fraction() : _prepare_ram_fraction(),
                 is_device = is_dev,
             )
+            H_h = _try_hamiltonian_from_halves(:jordan_ac, Val(1), site, below, envs, backend, allocator, is_dev)
+            isnothing(H_h) || return H_h
+            return JordanMPO_AC_Hamiltonian(
+                GL, W, GR; samestate = below === above, fold = false, prepermute = false, backend, allocator
+            )
         end
+        _log_tier_decision(
+            :prepare_decision, (:jordan_ac, false, :budget, is_dev),
+            "Operator prepare decision";
+            op = :jordan_ac, prepared = false, reason = :budget,
+            est_bytes = est,
+            fraction = is_dev ? _prepare_vram_fraction() : _prepare_ram_fraction(),
+            is_device = is_dev,
+        )
         return JordanMPO_AC_Hamiltonian(
             GL, W, GR; samestate = below === above, fold = true, prepermute = false, backend, allocator
         )
@@ -419,38 +438,57 @@ function AC2_hamiltonian(
     if do_prepare && has_halves(envs)
         M = TensorKit.storagetype(GL)
         is_dev = _is_device_storage(M)
-        est = force_prepare ? 0 : _estimated_jordan_ac2_prepare_bytes(GL, W1, W2, GR)
-        if force_prepare || _should_prepare_bytes(est, M)
-            if _tier_log_enabled()
-                reason = force_prepare ? :forced : :within_budget
-                _log_tier_decision(
-                    :prepare_decision, (:jordan_ac2, true, reason, is_dev),
-                    "Operator prepare decision";
-                    op = :jordan_ac2, prepared = true, reason,
-                    est_bytes = est,
-                    fraction = is_dev ? _prepare_vram_fraction() : _prepare_ram_fraction(),
-                    is_device = is_dev,
+        if !_tier_log_enabled()
+            allow = if force_prepare
+                true
+            else
+                frac = is_dev ? _prepare_vram_fraction() : _prepare_ram_fraction()
+                if frac == 0.0
+                    false
+                elseif isinf(frac) || _halves_cached(Val(2), site, envs, GL, GR)
+                    true
+                else
+                    free_f = _prepare_free_bytes(M, is_dev)
+                    _should_prepare_with_free(_fast_ac2_prepare_upper_bytes(GL, W1, W2, GR), frac, free_f) ||
+                        _should_prepare_with_free(_estimated_jordan_ac2_prepare_bytes(GL, W1, W2, GR), frac, free_f)
+                end
+            end
+            if allow
+                H_h = _try_hamiltonian_from_halves(:jordan_ac2, Val(2), site, below, envs, backend, allocator, is_dev)
+                isnothing(H_h) || return H_h
+                return JordanMPO_AC2_Hamiltonian(
+                    GL, W1, W2, GR; samestate = below === above, fold = false, prepermute = false, backend, allocator
                 )
             end
-            return _try_prepare_operator(
-                :jordan_ac2,
-                () -> hamiltonian_from_halves(Val(2), site, below, envs, backend, allocator),
-                () -> JordanMPO_AC2_Hamiltonian(
-                    GL, W1, W2, GR; samestate = below === above, fold = false, prepermute = false, backend, allocator
-                ),
-                is_dev,
+            return JordanMPO_AC2_Hamiltonian(
+                GL, W1, W2, GR; samestate = below === above, fold = true, prepermute = false, backend, allocator
             )
         end
-        if _tier_log_enabled()
+        est = force_prepare ? 0 : _estimated_jordan_ac2_prepare_bytes(GL, W1, W2, GR)
+        if force_prepare || _should_prepare_bytes(est, M)
+            reason = force_prepare ? :forced : :within_budget
             _log_tier_decision(
-                :prepare_decision, (:jordan_ac2, false, :budget, is_dev),
+                :prepare_decision, (:jordan_ac2, true, reason, is_dev),
                 "Operator prepare decision";
-                op = :jordan_ac2, prepared = false, reason = :budget,
+                op = :jordan_ac2, prepared = true, reason,
                 est_bytes = est,
                 fraction = is_dev ? _prepare_vram_fraction() : _prepare_ram_fraction(),
                 is_device = is_dev,
             )
+            H_h = _try_hamiltonian_from_halves(:jordan_ac2, Val(2), site, below, envs, backend, allocator, is_dev)
+            isnothing(H_h) || return H_h
+            return JordanMPO_AC2_Hamiltonian(
+                GL, W1, W2, GR; samestate = below === above, fold = false, prepermute = false, backend, allocator
+            )
         end
+        _log_tier_decision(
+            :prepare_decision, (:jordan_ac2, false, :budget, is_dev),
+            "Operator prepare decision";
+            op = :jordan_ac2, prepared = false, reason = :budget,
+            est_bytes = est,
+            fraction = is_dev ? _prepare_vram_fraction() : _prepare_ram_fraction(),
+            is_device = is_dev,
+        )
         return JordanMPO_AC2_Hamiltonian(
             GL, W1, W2, GR; samestate = below === above, fold = true, prepermute = false, backend, allocator
         )
