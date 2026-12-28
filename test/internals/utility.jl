@@ -24,10 +24,9 @@ using VectorInterface: One, Zero, scale!
 using Random
 
 function _ref_mul_front!(C, A, B, α, β)
-    Ablocks = blocks(A)
     for ((f₁, f₂), c) in subblocks(C)
         u = first(f₁.uncoupled)
-        a = Ablocks[u]
+        a = block(A, u)
         if isempty(a) || !haskey(TensorKit.subblockstructure(space(B)), (f₁, f₂))
             scale!(c, β)
             continue
@@ -124,7 +123,7 @@ end
         A = randn(rng, ComplexF64, V_out ← V_in)
         B = randn(rng, ComplexF64, V_in ⊗ U1Space(0 => 1) ← U1Space(0 => 2, 1 => 2, -1 => 2))
         C_init = randn(rng, ComplexF64, V_out ⊗ U1Space(0 => 1) ← U1Space(0 => 2, 1 => 2, -1 => 2))
-        @test isempty(blocks(A)[U1Irrep(-1)])
+        @test isempty(block(A, U1Irrep(-1)))
         @test any(p -> first(first(p.first).uncoupled) == U1Irrep(-1) && !isempty(p.second), subblocks(C_init))
         C_ref = _ref_mul_front!(copy(C_init), A, B, 1.5, 0.5)
         C = copy(C_init)
@@ -215,7 +214,7 @@ end
         V3 = U1Space(0 => 1, 1 => 1)
         A = randn(rng, ComplexF64, V1 ← V2_in ⊗ V3)
         B = randn(rng, ComplexF64, V2_in ← V2_out)
-        @test isempty(blocks(B)[U1Irrep(-1)])
+        @test isempty(block(B, U1Irrep(-1)))
         @tensor C_ref[-1; -2 -3] := A[-1; 1 -3] * B[1; -2]
         C_init = randn(rng, ComplexF64, V1 ← V2_out ⊗ V3)
         @test any(p -> first(last(p.first).uncoupled) == U1Irrep(-1) && !isempty(p.second), subblocks(C_init))
