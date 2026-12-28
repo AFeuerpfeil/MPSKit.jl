@@ -102,28 +102,46 @@ Norm of the change of a bond tensor. If the bond space changed, both tensors are
 their common subspace, i.e. after restricting them with `isometry(V, infimum(V_old, V_new))`.
 For vectors of bond tensors, such as a column of a multiline MPS, the changes are summed.
 """
+@inline function _release_subview!(v, base)
+    if v isa SubArray
+        p = parent(v)
+        p !== base && TensorKit.release_blockview!(p)
+    elseif v !== base
+        TensorKit.release_blockview!(v)
+    end
+    return nothing
+end
+
 function bond_change(C_old::AbstractTensorMap, C_new::AbstractTensorMap)
     V_old, V_new = _firstspace(C_old), _firstspace(C_new)
     V_old == V_new && return norm(C_new - C_old)
     # the isometry onto a subspace selects the leading rows and columns of every block
     V = infimum(V_old, V_new)
     ϵ² = zero(real(scalartype(C_new)))
-    rel_old = TensorKit._blockview_releasable(C_old)
-    rel_new = TensorKit._blockview_releasable(C_new)
+    rel_old = TensorKit.blockview_releasable(C_old)
+    rel_new = TensorKit.blockview_releasable(C_new)
     for c in sectors(V)
         d = dim(V, c)
-        b_old_full = TensorKit._blockview(C_old, c)
+        b_old_full = TensorKit.blockview(C_old, c)
         try
-            b_new_full = TensorKit._blockview(C_new, c)
+            b_new_full = TensorKit.blockview(C_new, c)
             try
                 b_old = view(b_old_full, 1:d, 1:d)
-                b_new = view(b_new_full, 1:d, 1:d)
-                ϵ² += dim(c) * norm(b_new - b_old)^2
+                try
+                    b_new = view(b_new_full, 1:d, 1:d)
+                    try
+                        ϵ² += dim(c) * norm(b_new - b_old)^2
+                    finally
+                        rel_new && _release_subview!(b_new, b_new_full)
+                    end
+                finally
+                    rel_old && _release_subview!(b_old, b_old_full)
+                end
             finally
-                rel_new && TensorKit._release_blockview!(b_new_full)
+                rel_new && TensorKit.release_blockview!(b_new_full)
             end
         finally
-            rel_old && TensorKit._release_blockview!(b_old_full)
+            rel_old && TensorKit.release_blockview!(b_old_full)
         end
     end
     return sqrt(ϵ²)

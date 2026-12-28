@@ -43,11 +43,11 @@ struct _BwGemmTile
     n0::Int32
 end
 
-struct _BwGemmPlan
+struct _BwGemmPlan{P <: TensorKit.AbstractGemmPlan}
     descs32::Union{Nothing, CuVector{GemmBlockDesc}}
     tiles32::Union{Nothing, CuVector{_BwGemmTile}}
     ntiles32::Int
-    cu_plan::_GemmPlan  # remaining large/batched/zero-k blocks via `TensorKitCUDAExt`
+    cu_plan::P  # remaining large/batched/zero-k blocks via `TensorKitCUDAExt`
 end
 
 function _free_bw_gemm_plan!(p::_BwGemmPlan)::Nothing
@@ -86,7 +86,7 @@ function _build_bw_gemm_plan(host_descs::Vector{GemmBlockDesc}, ::Type{T}, ctx::
         (nothing, nothing)
     else
         _alloc_on_helper_stream(ctx) do
-            (_TK_CUDA._upload_uncached(g32_h), _TK_CUDA._upload_uncached(tiles_h))
+            (TensorKit.upload_uncached(CuVector, g32_h), TensorKit.upload_uncached(CuVector, tiles_h))
         end
     end
     cu_plan = _build_gemm_plan(rest_h, ctx)
@@ -208,8 +208,8 @@ end
     )::Nothing where {T <: _GEMM_SUPPORTED_T, TA, TB}
     if p.ntiles32 > 0
         GC.@preserve p begin
-            d_dev = _TK_CUDA._raw_device_vec(p.descs32)
-            t_dev = _TK_CUDA._raw_device_vec(p.tiles32)
+            d_dev = TensorKit.raw_device_vec(p.descs32)
+            t_dev = TensorKit.raw_device_vec(p.tiles32)
             if iszero(β)
                 CUDA.@cuda threads = (16, 16) blocks = p.ntiles32 _bw_grouped_gemm_32x32_kernel!(
                     dataC, dataA, dataB, d_dev, t_dev, α, β, Val(true), Val(TA), Val(TB),
@@ -427,8 +427,8 @@ end
     zero_β = iszero(β)
     unit_α = (α == one(T))
     GC.@preserve plan begin
-        d_dev = _TK_CUDA._raw_device_vec(plan.descs)
-        t_dev = _TK_CUDA._raw_device_vec(plan.tiles)
+        d_dev = TensorKit.raw_device_vec(plan.descs)
+        t_dev = TensorKit.raw_device_vec(plan.tiles)
         if unit_α && zero_β
             CUDA.@cuda threads = (32, 8) blocks = plan.nblocks _bw_perm3_kernel!(
                 dst, src, d_dev, t_dev, α, β, Val(true), Val(true),
@@ -456,7 +456,7 @@ end
     plan.nblocks == 0 && return nothing
     GC.@preserve plan begin
         CUDA.@cuda threads = (32, 8) blocks = plan.nblocks _bw_perm4_kernel!(
-            dst, src, _TK_CUDA._raw_device_vec(plan.descs), _TK_CUDA._raw_device_vec(plan.tiles),
+            dst, src, TensorKit.raw_device_vec(plan.descs), TensorKit.raw_device_vec(plan.tiles),
         )
     end
     return nothing
@@ -571,7 +571,7 @@ end
 function _upload_perm_plan(descs::Vector{D}, warps::Vector{Int32})::_BwPermPlan{D} where {D}
     tiles = _build_perm_tiles(warps)
     isempty(tiles) && return _empty_perm_plan(D)
-    return _BwPermPlan{D}(_TK_CUDA._upload_uncached(descs), _TK_CUDA._upload_uncached(tiles), length(tiles))
+    return _BwPermPlan{D}(TensorKit.upload_uncached(CuVector, descs), TensorKit.upload_uncached(CuVector, tiles), length(tiles))
 end
 
 function _build_block_gemm_descs(
@@ -764,23 +764,23 @@ function _plan_balanced_sector_slices(
     return chunks
 end
 
-struct _BwChunkPlan
+struct _BwChunkPlan{P <: TensorKit.AbstractGemmPlan}
     perm_in::_BwPermPlan{_BwPerm3Desc}   # unused on :left; `v -> v_C_p` on :right
     perm_M::_BwPermPlan{_BwPerm3Desc}    # per-chunk `A_C -> A_C_p` (:left, into off_b2) or `Ab_C -> Ab_C_p` (:right, into off_b1)
-    gemm1::_BwGemmPlan
+    gemm1::_BwGemmPlan{P}
     perm1::_BwPermPlan{_BwPerm4Desc}
-    gemm2::_BwGemmPlan
+    gemm2::_BwGemmPlan{P}
     perm2::_BwPermPlan{_BwPerm4Desc}
-    gemm3::_BwGemmPlan
+    gemm3::_BwGemmPlan{P}
     perm_out::_BwPermPlan{_BwPerm3Desc}  # `y_p_C -> y` on :left; unused on :right
 end
 
-mutable struct _BwTransferPlan
+mutable struct _BwTransferPlan{C}
     ctx::CUDA.CuContext
     supported::Bool
     scratch_len::Int64
     pre_O::_BwPermPlan{_BwPerm4Desc}
-    chunks::Vector{_BwChunkPlan}
+    chunks::Vector{C}
     in_flight::Int
     pinned_for_graph::Bool
     pinned_streams::Union{Nothing, Vector{Tuple{UInt64, WeakRef}}}
@@ -831,7 +831,7 @@ end
 function _unpin_bw_plan_stream_locked!(p::_BwTransferPlan, sid::UInt64, stream::Union{Nothing, CUDA.CuStream} = nothing)::Nothing
     (p.pinned_for_graph && p.pinned_streams !== nothing) || return nothing
     ws = p.pinned_streams
-    filter!(pair -> _TK_CUDA._is_stream_entry_live_other(pair[1], pair[2], sid, stream), ws)
+    filter!(pair -> TensorKit.is_stream_entry_live_other(pair[1], pair[2], sid, stream), ws)
     if isempty(ws)
         p.pinned_for_graph = false
         p.pinned_streams = nothing
@@ -944,7 +944,7 @@ end
 
 _unsupported_bw_plan(ctx::CUDA.CuContext) = _BwTransferPlan(
     ctx, false, Int64(0), _empty_perm_plan(_BwPerm4Desc),
-    _BwChunkPlan[], 0, false, nothing, UInt64(0),
+    _BwChunkPlan{TensorKit.AbstractGemmPlan}[], 0, false, nothing, UInt64(0),
 )
 
 function _build_bw_transfer_plan(
@@ -1142,11 +1142,10 @@ function _build_bw_transfer_plan(
         end
         (pO, pp)
     end
-    ch_plans = Vector{_BwChunkPlan}(undef, length(chunk_specs))
-    for i in eachindex(chunk_specs)
+    ch_plans = map(eachindex(chunk_specs)) do i
         spec = chunk_specs[i]
         pi, pm, p1, p2, po = perm_plans[i]
-        ch_plans[i] = _BwChunkPlan(
+        _BwChunkPlan(
             pi,
             pm,
             _build_bw_gemm_plan(spec[3], T, ctx),

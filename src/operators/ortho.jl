@@ -334,31 +334,47 @@ function _split_unit(V::SumSpace, unit, ::Type{A}) where {A}
     Π₁ = TT(undef, unit ← X)
     Π₂ = TT(undef, rest ← X)
     if _is_device_storage(A)
+        rel1 = TensorKit.blockview_releasable(Π₁)
         zerovector!(Π₁)
         if dim(unit) > 0 && blockdim(X, c₀) > 0
-            b₁ = TensorKit._blockview(Π₁, c₀)
+            b₁ = TensorKit.blockview(Π₁, c₀)
             try
-                fill!(view(b₁, 1:1, 1:1), one(T))
+                v₁ = view(b₁, 1:1, 1:1)
+                try
+                    fill!(v₁, one(T))
+                finally
+                    rel1 && _release_subview!(v₁, b₁)
+                end
             finally
-                TensorKit._blockview_releasable(Π₁) && TensorKit._release_blockview!(b₁)
+                rel1 && TensorKit.release_blockview!(b₁)
             end
         end
+        rel2 = TensorKit.blockview_releasable(Π₂)
         zerovector!(Π₂)
-        TensorKit._foreachblock(Π₂) do c, (b,)
+        TensorKit.foreachblockview(Π₂) do c, (b,)
             m = size(b, 1)
             m == 0 && return nothing
             sub = c == c₀ ? view(b, 1:m, 2:(m + 1)) : b
-            fill!(view(sub, LinearAlgebra.diagind(sub)), one(T))
+            try
+                dv = view(sub, LinearAlgebra.diagind(sub))
+                try
+                    fill!(dv, one(T))
+                finally
+                    rel2 && _release_subview!(dv, sub)
+                end
+            finally
+                rel2 && _release_subview!(sub, b)
+            end
             return nothing
         end
     else
-        b₁ = TensorKit._blockview(Π₁, c₀)
+        b₁ = TensorKit.blockview(Π₁, c₀)
         try
             copyto!(b₁, [one(T) zeros(T, 1, blockdim(X, c₀) - 1)])
         finally
-            TensorKit._blockview_releasable(Π₁) && TensorKit._release_blockview!(b₁)
+            TensorKit.blockview_releasable(Π₁) && TensorKit.release_blockview!(b₁)
         end
-        TensorKit._foreachblock(Π₂) do c, (b,)
+        TensorKit.foreachblockview(Π₂) do c, (b,)
             Id = Matrix{T}(LinearAlgebra.I, size(b, 1), size(b, 1))
             copyto!(b, c == c₀ ? [zeros(T, size(b, 1)) Id] : Id)
         end
@@ -392,47 +408,62 @@ function _split_unit_left_qr(Q::TensorMap, R::TensorMap, unit, unit_dom, d::Real
     rest_dom = dom ⊖ unit_dom
 
     Q_rest = similar(Q, codomain(Q) ← rest)
-    rel_q = TensorKit._blockview_releasable(Q)
-    TensorKit._foreachblock(Q_rest) do c, (dst,)
-        src = TensorKit._blockview(Q, c)
+    rel_q = TensorKit.blockview_releasable(Q)
+    TensorKit.foreachblockview(Q_rest) do c, (dst,)
+        src = TensorKit.blockview(Q, c)
         try
             if c == c₀
-                copyto!(dst, view(src, :, 2:size(src, 2)))
+                v = view(src, :, 2:size(src, 2))
+                try
+                    copyto!(dst, v)
+                finally
+                    rel_q && _release_subview!(v, src)
+                end
             else
                 copyto!(dst, src)
             end
         finally
-            rel_q && TensorKit._release_blockview!(src)
+            rel_q && TensorKit.release_blockview!(src)
         end
         return nothing
     end
 
     t = similar(R, unit ← rest_dom)
-    rel_r = TensorKit._blockview_releasable(R)
-    TensorKit._foreachblock(t) do c, (dst,)
-        src = TensorKit._blockview(R, c)
+    rel_r = TensorKit.blockview_releasable(R)
+    TensorKit.foreachblockview(t) do c, (dst,)
+        src = TensorKit.blockview(R, c)
         try
-            copyto!(dst, view(src, 1:1, 2:size(src, 2)))
+            v = view(src, 1:1, 2:size(src, 2))
+            try
+                copyto!(dst, v)
+            finally
+                rel_r && _release_subview!(v, src)
+            end
         finally
-            rel_r && TensorKit._release_blockview!(src)
+            rel_r && TensorKit.release_blockview!(src)
         end
         return nothing
     end
     scale!(t, inv(d))
 
     R_rest = similar(R, rest ← rest_dom)
-    TensorKit._foreachblock(R_rest) do c, (dst,)
-        src = TensorKit._blockview(R, c)
+    TensorKit.foreachblockview(R_rest) do c, (dst,)
+        src = TensorKit.blockview(R, c)
         try
             r0 = c == c₀ ? 2 : 1
             k0 = c == c_dom ? 2 : 1
             if r0 == 1 && k0 == 1
                 copyto!(dst, src)
             else
-                copyto!(dst, view(src, r0:size(src, 1), k0:size(src, 2)))
+                v = view(src, r0:size(src, 1), k0:size(src, 2))
+                try
+                    copyto!(dst, v)
+                finally
+                    rel_r && _release_subview!(v, src)
+                end
             end
         finally
-            rel_r && TensorKit._release_blockview!(src)
+            rel_r && TensorKit.release_blockview!(src)
         end
         return nothing
     end
@@ -449,47 +480,62 @@ function _split_unit_right_lq(R::TensorMap, Q::TensorMap, unit, unit_cod, d::Rea
     rest_cod = cod ⊖ unit_cod
 
     Q_rest = similar(Q, rest ← domain(Q))
-    rel_q = TensorKit._blockview_releasable(Q)
-    TensorKit._foreachblock(Q_rest) do c, (dst,)
-        src = TensorKit._blockview(Q, c)
+    rel_q = TensorKit.blockview_releasable(Q)
+    TensorKit.foreachblockview(Q_rest) do c, (dst,)
+        src = TensorKit.blockview(Q, c)
         try
             if c == c₀
-                copyto!(dst, view(src, 2:size(src, 1), :))
+                v = view(src, 2:size(src, 1), :)
+                try
+                    copyto!(dst, v)
+                finally
+                    rel_q && _release_subview!(v, src)
+                end
             else
                 copyto!(dst, src)
             end
         finally
-            rel_q && TensorKit._release_blockview!(src)
+            rel_q && TensorKit.release_blockview!(src)
         end
         return nothing
     end
 
     t = similar(R, rest_cod ← unit)
-    rel_r = TensorKit._blockview_releasable(R)
-    TensorKit._foreachblock(t) do c, (dst,)
-        src = TensorKit._blockview(R, c)
+    rel_r = TensorKit.blockview_releasable(R)
+    TensorKit.foreachblockview(t) do c, (dst,)
+        src = TensorKit.blockview(R, c)
         try
-            copyto!(dst, view(src, 2:size(src, 1), 1:1))
+            v = view(src, 2:size(src, 1), 1:1)
+            try
+                copyto!(dst, v)
+            finally
+                rel_r && _release_subview!(v, src)
+            end
         finally
-            rel_r && TensorKit._release_blockview!(src)
+            rel_r && TensorKit.release_blockview!(src)
         end
         return nothing
     end
     scale!(t, inv(d))
 
     R_rest = similar(R, rest_cod ← rest)
-    TensorKit._foreachblock(R_rest) do c, (dst,)
-        src = TensorKit._blockview(R, c)
+    TensorKit.foreachblockview(R_rest) do c, (dst,)
+        src = TensorKit.blockview(R, c)
         try
             r0 = c == c_cod ? 2 : 1
             k0 = c == c₀ ? 2 : 1
             if r0 == 1 && k0 == 1
                 copyto!(dst, src)
             else
-                copyto!(dst, view(src, r0:size(src, 1), k0:size(src, 2)))
+                v = view(src, r0:size(src, 1), k0:size(src, 2))
+                try
+                    copyto!(dst, v)
+                finally
+                    rel_r && _release_subview!(v, src)
+                end
             end
         finally
-            rel_r && TensorKit._release_blockview!(src)
+            rel_r && TensorKit.release_blockview!(src)
         end
         return nothing
     end

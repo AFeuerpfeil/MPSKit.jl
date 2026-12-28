@@ -93,38 +93,6 @@ function _cuda_capture(f::Function, cap_stream::CUDA.CuStream, mode)
     end
 end
 
-# When `TensorKit` is baked into a custom sysimage (without `CUDA`), Julia's
-# precompilation subprocess clears `Base.EXT_DORMITORY` (`base/loading.jl`) while
-# leaving `TensorKit` already loaded in `Base.loaded_modules` — so `using CUDA, TensorKit`
-# inside a precompile worker does not re-insert `TensorKit`'s extension triggers.
-# Falling back to `Base.require` by extension `PkgId` (using `Base.uuid5` /
-# `Base.locate_package`, matching `Base.get_extension` internals) loads `TensorKitCUDAExt`
-# cleanly when its cache exists (under `--compiled-modules=strict` with a sysimage,
-# `TensorKitCUDAExt` must be precompiled before `MPSKitCUDAExt`).
-const _TK_CUDA = let ext = Base.get_extension(TensorKit, :TensorKitCUDAExt)
-    if ext === nothing
-        tk_id = Base.PkgId(TensorKit)
-        if tk_id.uuid !== nothing
-            ext_id = Base.PkgId(Base.uuid5(tk_id.uuid, "TensorKitCUDAExt"), "TensorKitCUDAExt")
-            if Base.locate_package(ext_id) !== nothing
-                ext = Base.require(ext_id)
-            end
-        end
-    end
-    ext
-end
-if _TK_CUDA === nothing ||
-        !isdefined(_TK_CUDA, :_build_gemm_plan) ||
-        !isdefined(_TK_CUDA, :_release_gemm_plan!) ||
-        !isdefined(TensorKit, :_reclaim_gpu_gemm_caches!) ||
-        !isdefined(TensorKit, :_unpin_gpu_gemm_stream!)
-    error(
-        "MPSKitCUDAExt requires AFeuerpfeil/TensorKit.jl with CUDA grouped-GEMM support in TensorKitCUDAExt " *
-            "(expected TensorKitCUDAExt._build_gemm_plan, _release_gemm_plan!, " *
-            "TensorKit._reclaim_gpu_gemm_caches!, and _unpin_gpu_gemm_stream!)."
-    )
-end
-
 const _CuDenseTensor{T, S, N₁, N₂} = TensorMap{T, S, N₁, N₂, <:CuVector{T}}
 const _CuAdjDenseTensor{T, S, N₁, N₂} = TensorKit.AdjointTensorMap{T, S, N₁, N₂, <:_CuDenseTensor}
 const _CuGemmTensor = Union{_CuDenseTensor, _CuAdjDenseTensor}
@@ -132,46 +100,47 @@ const _CuGemmTensor = Union{_CuDenseTensor, _CuAdjDenseTensor}
 @inline _cu_data(t::_CuDenseTensor) = t.data
 @inline _cu_data(t::_CuAdjDenseTensor) = parent(t).data
 
-# Shared grouped-GEMM types, constants, caches & stream-safe CUDA helpers from TensorKitCUDAExt
+# Shared grouped-GEMM types & adapter forwarders targeting TensorKit's documented internal CUDA adapter API
 # (single unified cache across TensorKit and MPSKit; `_is_entry_pinned` stays local so
 # `mpskit_cutensor_cache.jl` can define `_is_entry_pinned(::_CuTensorPlanEntry)` without conflict).
-const _GEMM_SUPPORTED_T = _TK_CUDA._GEMM_SUPPORTED_T
-const GemmBlockDesc = _TK_CUDA.GemmBlockDesc
-const _GemmPlan = _TK_CUDA._GemmPlan
+const _GEMM_SUPPORTED_T = TensorKit.GemmSupportedEltype
+const GemmBlockDesc = TensorKit.GemmBlockDesc
+const _GemmPlan = TensorKit.AbstractGemmPlan
 
-const _GRAPH_PINNED_REFS = _TK_CUDA._GRAPH_PINNED_REFS
-const _next_gemm_tick_locked! = _TK_CUDA._next_gemm_tick_locked!
-const _find_unpinned_key = _TK_CUDA._find_unpinned_key
-
-const _cuda_ctx = _TK_CUDA._cuda_ctx
-const _gemm_ctx_id = _TK_CUDA._gemm_ctx_id
-const _cuda_ctx_id = _TK_CUDA._cuda_ctx_id
-const _cuda_ctx_isvalid = _TK_CUDA._cuda_ctx_isvalid
-const _is_gemm_capturing = _TK_CUDA._is_gemm_capturing
-const _gemm_stream_id = _TK_CUDA._gemm_stream_id
-const _cuda_stream_id = _TK_CUDA._cuda_stream_id
-const _gemm_device_id = _TK_CUDA._gemm_device_id
-const _with_gemm_dev = _TK_CUDA._with_gemm_dev
-const _gemm_scalar = _TK_CUDA._gemm_scalar
-const _raw_cu_ptr = _TK_CUDA._raw_cu_ptr
-const _drain_retired_streams! = _TK_CUDA._drain_retired_streams!
-const _is_stream_live = _TK_CUDA._is_stream_live
-const _alloc_on_helper_stream = _TK_CUDA._alloc_on_helper_stream
-const _ensure_gemm_scalars_seeded! = _TK_CUDA._ensure_gemm_scalars_seeded!
-const _gemm_scalar_ref = _TK_CUDA._gemm_scalar_ref
-const _get_ptr_scratch = _TK_CUDA._get_ptr_scratch
-const _lookup_gemm_plan = _TK_CUDA._lookup_gemm_plan
-const _cache_gemm_plan! = _TK_CUDA._cache_gemm_plan!
-const _release_gemm_plan! = _TK_CUDA._release_gemm_plan!
-const _build_gemm_plan = _TK_CUDA._build_gemm_plan
-const _execute_gemm_plan! = _TK_CUDA._execute_gemm_plan!
-const _get_dense_mul_plan = _TK_CUDA._get_dense_mul_plan
-const _cu_buffers_overlap = _TK_CUDA._cu_buffers_overlap
-const _with_valid_ctx = _TK_CUDA._with_valid_ctx
-const _collect_valid_ctxs! = _TK_CUDA._collect_valid_ctxs!
-const _sync_context! = _TK_CUDA._sync_context!
-const _safe_unsafe_free! = _TK_CUDA._safe_unsafe_free!
-const _free_gemm_plan! = _TK_CUDA._free_gemm_plan!
+@inline _cuda_ctx() = CUDA.context()
+@inline _gemm_ctx_id(ctx) = TensorKit.gemm_ctx_id(ctx)
+@inline _cuda_ctx_id() = TensorKit.gemm_ctx_id(CUDA.context())
+@inline _cuda_ctx_isvalid(ctx) = TensorKit.cuda_ctx_isvalid(ctx)
+@inline _is_gemm_capturing() = CUDA.CUDACore.is_capturing(CUDA.stream())
+@inline _is_gemm_capturing(st) = TensorKit.is_gemm_capturing(st)
+@inline _gemm_stream_id(st) = TensorKit.gemm_stream_id(st)
+@inline _cuda_stream_id() = TensorKit.gemm_stream_id(CUDA.stream())
+@inline _gemm_device_id(data) = TensorKit.gemm_device_id(data)
+@inline _with_gemm_dev(f, dev_or_data) = TensorKit.with_gemm_dev(f, dev_or_data)
+@inline _with_gemm_dev(f, did::Int) = TensorKit.with_gemm_dev(f, CUDA.CuDevice(did))
+@inline _gemm_scalar(::Type{T}, x) where {T} = TensorKit.gemm_scalar(T, x)
+@inline _raw_cu_ptr(x) = TensorKit.raw_cu_ptr(x)
+@inline _drain_retired_streams!() = TensorKit.drain_retired_streams!()
+@inline _is_stream_live(wr) = TensorKit.is_stream_live(wr)
+@inline _alloc_on_helper_stream(f, ctx = _cuda_ctx()) = TensorKit.alloc_on_helper_stream(f, ctx)
+@inline _ensure_gemm_scalars_seeded!(ctx, ::Type{T}) where {T} = TensorKit.ensure_gemm_scalars_seeded!(ctx, T)
+@inline _gemm_scalar_ref(ctx, ::Type{T}, val) where {T} = TensorKit.gemm_scalar_ref(ctx, T, val)
+@inline _get_ptr_scratch(ctx, nl::Int; lease::Bool = false) = TensorKit.get_ptr_scratch(ctx, nl; lease)
+@inline _lookup_gemm_plan(key, st, capturing::Bool = false, sid::UInt64 = UInt64(0); lease::Bool = false) =
+    TensorKit.lookup_gemm_plan(key, st, capturing, sid; lease)
+@inline _cache_gemm_plan!(key, plan; lease::Bool = false) = TensorKit.cache_gemm_plan!(key, plan; lease)
+@inline _release_gemm_plan!(plan) = TensorKit.release_gemm_plan!(plan)
+@inline _build_gemm_plan(descs, ctx) = TensorKit.build_gemm_plan(descs, ctx)
+@inline _execute_gemm_plan!(plan, dataC, dataA, dataB, α, β, transA::Bool, transB::Bool) =
+    TensorKit.execute_gemm_plan!(plan, dataC, dataA, dataB, α, β, transA, transB)
+@inline _get_dense_mul_plan(bsA, bsB, bsC, adjA::Bool, adjB::Bool, ::Type{T}, ctx; lease::Bool = false) where {T} =
+    TensorKit.get_dense_mul_plan(bsA, bsB, bsC, adjA, adjB, T, ctx; lease)
+@inline _cu_buffers_overlap(a, b) = TensorKit.cu_buffers_overlap(a, b)
+@inline _with_valid_ctx(f, ctx) = TensorKit.with_valid_ctx(f, ctx)
+@inline _collect_valid_ctxs!(ctxs, entries) = TensorKit.collect_valid_ctxs!(ctxs, entries)
+@inline _sync_context!(ctx) = TensorKit.sync_context!(ctx)
+@inline _safe_unsafe_free!(v) = TensorKit.safe_unsafe_free!(v)
+@inline _free_gemm_plan!(plan) = TensorKit.free_gemm_plan!(plan)
 
 include("mpskit_cutensor_cache.jl")
 include("mpskit_cutensor_backend.jl")

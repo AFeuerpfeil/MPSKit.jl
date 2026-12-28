@@ -27,16 +27,34 @@ end
     return nothing
 end
 
+struct _FrontGemmPlan{P <: TensorKit.AbstractGemmPlan}
+    plan::P
+    supported::Bool
+end
+
+@inline function Base.getproperty(p::_FrontGemmPlan, name::Symbol)
+    if name === :plan || name === :supported
+        return getfield(p, name)
+    end
+    return getproperty(getfield(p, :plan), name)
+end
+
+@inline _release_gemm_plan!(p::_FrontGemmPlan) = _release_gemm_plan!(getfield(p, :plan))
+
 function _get_mul_front_plan(
         WA, WB, WC, transA::Bool, ::Type{T}, ctx::CUDA.CuContext;
         lease::Bool = false,
-    )::_GemmPlan where {T}
-    key = (:front, WA, WB, WC, transA, T, _gemm_ctx_id(ctx))
+    )::_FrontGemmPlan where {T}
+    cid = _gemm_ctx_id(ctx)
+    key = (:front, WA, WB, WC, transA, T, cid)
+    unsup_key = (:front_unsup, WA, WB, WC, transA, T, cid)
     st = CUDA.stream()
     capturing = _is_gemm_capturing()
     sid = _gemm_stream_id(st)
     hit = _lookup_gemm_plan(key, st, capturing, sid; lease)
-    hit !== nothing && return hit
+    hit !== nothing && return _FrontGemmPlan(hit, true)
+    hit_unsup = _lookup_gemm_plan(unsup_key, st, capturing, sid; lease)
+    hit_unsup !== nothing && return _FrontGemmPlan(hit_unsup, false)
     capturing && throw(
         ErrorException("MPSKit: GEMM mul_front plan cache miss during CUDA stream capture (warm up outside capture first)")
     )
@@ -72,10 +90,11 @@ function _get_mul_front_plan(
             end
         end
     end
-    plan = _build_gemm_plan(descs, ctx; supported)
+    plan = _build_gemm_plan(supported ? descs : GemmBlockDesc[], ctx)
     supported && T <: _GEMM_SUPPORTED_T && _ensure_gemm_scalars_seeded!(ctx, T)
     _drain_retired_streams!()
-    return _cache_gemm_plan!(key, plan; lease)
+    cached = _cache_gemm_plan!(supported ? key : unsup_key, plan; lease)
+    return _FrontGemmPlan(cached, supported)
 end
 
 function _gpu_mul!(

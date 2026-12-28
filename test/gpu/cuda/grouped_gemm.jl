@@ -53,9 +53,9 @@ end
         Aqua.test_piracies(MPSKit)
         tk_ext = Base.get_extension(TensorKit, :TensorKitCUDAExt)
         @test tk_ext !== nothing
-        @test ext._TK_CUDA._TK_GEMM_CACHE === tk_ext._TK_GEMM_CACHE
-        @test ext._TK_CUDA._TK_GEMM_PTR_SCRATCH === tk_ext._TK_GEMM_PTR_SCRATCH
-        @test ext._TK_CUDA._TK_GEMM_SCALAR_REFS === tk_ext._TK_GEMM_SCALAR_REFS
+        @test !isdefined(ext, :_TK_CUDA)
+        @test ext._GemmPlan === TensorKit.AbstractGemmPlan
+        @test ext.GemmBlockDesc === TensorKit.GemmBlockDesc
     end
 
     @testset "_gpu_mul! & _block_mul! parity (Trivial / U1 / SU2, F32/C32/F64/C64, Adj, k==0, NaN β=0)" begin
@@ -88,7 +88,7 @@ end
                 dC_mul = _gg_to_gpu(hC0)
                 mul!(dC_mul, dA, dB, α, β_nz)
                 @test norm(_gg_to_host(dC_mul) - ref) <= tol * max(norm(ref), 1.0)
-                @test !isempty(ext._TK_CUDA._TK_GEMM_CACHE)
+                @test !isempty(tk_ext._TK_GEMM_CACHE)
 
                 hA_t, hB_t = _gg_rand_tm(rng, T, V2 ← V1), _gg_rand_tm(rng, T, V3 ← V2)
                 dA_t, dB_t = _gg_to_gpu(hA_t), _gg_to_gpu(hB_t)
@@ -233,7 +233,7 @@ end
             hCu_ref = copy(hCu_sc)
             TensorOperations.tensorcontract!(dCu_sc, dAu_sc, ((1, 2), (3, 4)), false, dBu_sc, ((1, 2), (3, 4)), false, ((1, 2), (3, 4)), α_sc, β_sc, bk)
             TensorOperations.tensorcontract!(hCu_ref, hAu_sc, ((1, 2), (3, 4)), false, hBu_sc, ((1, 2), (3, 4)), false, ((1, 2), (3, 4)), α_sc, β_sc)
-            @test !isempty(ext._TK_CUDA._TK_GEMM_CACHE)
+            @test !isempty(tk_ext._TK_GEMM_CACHE)
             @test norm(_gg_to_host(dCu_sc) - hCu_ref) <= 1.0e-4 * max(norm(hCu_ref), 1.0)
         end
 
@@ -425,6 +425,7 @@ end
     end
 
     @testset "Stream-independent _GemmPlan, signed-zero/-1 capture, capture miss & graph pin regressions" begin
+        tk_ext = Base.get_extension(TensorKit, :TensorKitCUDAExt)
         ctx = ext._cuda_ctx()
         cid = ext._gemm_ctx_id(ctx)
         bk = MPSKit.cached_cutensor_backend()
@@ -450,9 +451,9 @@ end
         @test p1 === p2 && p1.max_dim > 64
         ps1 = CUDA.stream!(() -> ext._get_ptr_scratch(ctx, 1), s1)
         ps2 = CUDA.stream!(() -> ext._get_ptr_scratch(ctx, 1), s2)
-        @test ps1 !== ps2 && ps1.ptrA !== ps2.ptrA && length(ext._TK_CUDA._TK_GEMM_PTR_SCRATCH) == 2
+        @test ps1 !== ps2 && ps1.ptrA !== ps2.ptrA && length(tk_ext._TK_GEMM_PTR_SCRATCH) == 2
         for v0 in (zero(ComplexF32), one(ComplexF32), convert(ComplexF32, -1))
-            @test haskey(ext._TK_CUDA._TK_GEMM_SCALAR_REFS, (cid, ComplexF32, v0))
+            @test haskey(tk_ext._TK_GEMM_SCALAR_REFS, (cid, ComplexF32, v0))
         end
         @test ext._gemm_scalar_ref(ctx, ComplexF32, -one(ComplexF32)) === ext._gemm_scalar_ref(ctx, ComplexF32, ComplexF32(-1))
         @test ext._gemm_scalar_ref(ctx, ComplexF32, ComplexF32(-0.0f0, -0.0f0)) === ext._gemm_scalar_ref(ctx, ComplexF32, zero(ComplexF32))
@@ -470,17 +471,17 @@ end
         end
         CUDA.synchronize(cap_s)
         α_fresh = 0.314159f0
-        @test !haskey(ext._TK_CUDA._TK_GEMM_SCALAR_REFS, (cid, Float32, α_fresh))
+        @test !haskey(tk_ext._TK_GEMM_SCALAR_REFS, (cid, Float32, α_fresh))
         @test_throws ErrorException _gg_capture(cap_s) do
             ext._gpu_mul!(dC80, dA80, dB80, α_fresh, 0.0f0)
         end
-        @test !haskey(ext._TK_CUDA._TK_GEMM_SCALAR_REFS, (cid, Float32, α_fresh))
+        @test !haskey(tk_ext._TK_GEMM_SCALAR_REFS, (cid, Float32, α_fresh))
         # Also verify _mat_mul! throws on capture miss with fresh scalar
         M80a, M80b, M80c = CUDA.randn(Float32, 8, 8), CUDA.randn(Float32, 8, 8), CUDA.zeros(Float32, 8, 8)
         @test_throws ErrorException _gg_capture(cap_s) do
             MPSKit._mat_mul!(M80c, M80a, M80b, α_fresh, 0.0f0, bk)
         end
-        @test !haskey(ext._TK_CUDA._TK_GEMM_SCALAR_REFS, (cid, Float32, α_fresh))
+        @test !haskey(tk_ext._TK_GEMM_SCALAR_REFS, (cid, Float32, α_fresh))
         # Post-miss non-captured call succeeds cleanly
         dC80_post = _gg_to_gpu(hC80)
         ext._gpu_mul!(dC80_post, dA80, dB80, α_fresh, 0.0f0)
@@ -547,7 +548,7 @@ end
                 if check_cut && _GG_HAS_CUTENSOR
                     @test !isempty(gp.plan_backend.cache.plans)
                 else
-                    @test !isempty(ext._TK_CUDA._TK_GEMM_CACHE)
+                    @test !isempty(tk_ext._TK_GEMM_CACHE)
                 end
                 @test maximum(abs, Array(gp(ac2p).data) .- y_ref_p) < 1.0f-4
                 @test maximum(abs, Array(gp(ac2p_alt).data) .- y_alt_p) < 1.0f-4
@@ -557,13 +558,14 @@ end
             end
             # Deterministic unpin in release!(gp): immediate reclaim empties GEMM caches WITHOUT GC!
             ext.reclaim_gpu_caches!()
-            @test isempty(ext._TK_CUDA._TK_GEMM_CACHE)
-            @test isempty(ext._TK_CUDA._TK_GEMM_PTR_SCRATCH)
-            @test isempty(ext._TK_CUDA._TK_GEMM_SCALAR_REFS)
+            @test isempty(tk_ext._TK_GEMM_CACHE)
+            @test isempty(tk_ext._TK_GEMM_PTR_SCRATCH)
+            @test isempty(tk_ext._TK_GEMM_SCALAR_REFS)
         end
     end
 
     @testset "Cross-stream UAF, unique_id reuse, cuBLAS TLS guard & sid==0 sentinel regressions" begin
+        tk_ext = Base.get_extension(TensorKit, :TensorKitCUDAExt)
         ctx = ext._cuda_ctx()
         cid = ext._gemm_ctx_id(ctx)
         _gg_capture(f, s) = ext._cuda_capture(f, s, CUDA.STREAM_CAPTURE_MODE_RELAXED)
@@ -646,7 +648,7 @@ end
         dC_cb = _gg_to_gpu(copy(hC_u))
         ext._gpu_mul!(dC_cb, dA_u, dB_u, 1.0f0, 0.0f0)
         CUDA.synchronize()
-        @test !isempty(ext._TK_CUDA._TK_GEMM_CACHE)
+        @test !isempty(tk_ext._TK_GEMM_CACHE)
         had_before, had_after = fetch(@async begin
             b0 = haskey(task_local_storage(), :CUBLAS)
             ext.reclaim_gpu_caches!()
@@ -654,7 +656,7 @@ end
             (b0, b1)
         end)
         @test !had_before && !had_after
-        @test isempty(ext._TK_CUDA._TK_GEMM_CACHE)
+        @test isempty(tk_ext._TK_GEMM_CACHE)
 
         # (d) Two unwarmed small-block capture streams, resized _GRAPH_PINNED_REFS, and dead-stream sid==0 safety
         ext.reclaim_gpu_caches!(; include_pinned = true)
@@ -662,7 +664,7 @@ end
         dA_sm, dB_sm, dC_sm = _gg_to_gpu(_gg_rand_tm(rng, Float32, W_sm)), _gg_to_gpu(_gg_rand_tm(rng, Float32, W_sm)), _gg_to_gpu(_gg_rand_tm(rng, Float32, W_sm))
         ext._gpu_mul!(dC_sm, dA_sm, dB_sm, 1.0f0, 0.0f0)
         CUDA.synchronize()
-        plan_sm = first(values(ext._TK_CUDA._TK_GEMM_CACHE))
+        plan_sm = first(values(tk_ext._TK_GEMM_CACHE))
         @test plan_sm.max_dim <= 64
 
         sa = CUDA.CuStream(; flags = CUDA.STREAM_NON_BLOCKING)
@@ -680,12 +682,12 @@ end
         GC.gc()
         ext.reclaim_gpu_caches!()
         GC.@preserve sb begin
-            @test length(ext._TK_CUDA._TK_GEMM_CACHE) == 1 && plan_sm.pinned_for_graph
+            @test length(tk_ext._TK_GEMM_CACHE) == 1 && plan_sm.pinned_for_graph
             finalize(gb)
             ext._unpin_mpskit_graph_stream!(sb)
             @test !plan_sm.pinned_for_graph && plan_sm.pinned_streams === nothing
             ext.reclaim_gpu_caches!()
-            @test isempty(ext._TK_CUDA._TK_GEMM_CACHE)
+            @test isempty(tk_ext._TK_GEMM_CACHE)
         end
 
         # Resized pinned scratch in _GRAPH_PINNED_REFS freed cleanly once stream dies
@@ -698,12 +700,12 @@ end
         finalize(g_sp)
         old_ptrs = (ps_small.ptrA, ps_small.ptrB, ps_small.ptrC)
         CUDA.stream!(() -> ext._get_ptr_scratch(ctx, 128), sp)
-        @test !isempty(ext._GRAPH_PINNED_REFS) && !old_ptrs[1].data.freed
+        @test !isempty(tk_ext._GRAPH_PINNED_REFS) && !old_ptrs[1].data.freed
         finalize(sp)
         sp = nothing
         GC.gc()
         ext.reclaim_gpu_caches!()
-        @test isempty(ext._GRAPH_PINNED_REFS)
+        @test isempty(tk_ext._GRAPH_PINNED_REFS)
         @test old_ptrs[1].data.freed && old_ptrs[2].data.freed && old_ptrs[3].data.freed
 
         # Dead stream unpin does NOT throw CUDA_ERROR_INVALID_HANDLE and does NOT unpin live streams (sid==0 safe!)
@@ -721,28 +723,29 @@ end
         @test !CUDA.CUDACore.isvalid(s_dead_u)
         ext.reclaim_gpu_caches!()
         ext._unpin_mpskit_graph_stream!(s_dead_u)
-        @test !isempty(ext._TK_CUDA._TK_GEMM_CACHE) && first(values(ext._TK_CUDA._TK_GEMM_CACHE)).pinned_for_graph
+        @test !isempty(tk_ext._TK_GEMM_CACHE) && first(values(tk_ext._TK_GEMM_CACHE)).pinned_for_graph
         finalize(g_live_pin)
         ext._unpin_mpskit_graph_stream!(s_live_pin)
-        @test !first(values(ext._TK_CUDA._TK_GEMM_CACHE)).pinned_for_graph
+        @test !first(values(tk_ext._TK_GEMM_CACHE)).pinned_for_graph
         ext.reclaim_gpu_caches!(; include_pinned = true)
 
         # Raised GEMM plan cache cap & strict LRU eviction (never evict recently warmed entries)
-        @test ext._TK_CUDA._TK_GEMM_CACHE_CAP == 4096
+        @test tk_ext._TK_GEMM_CACHE_CAP == 4096
         p_old = ext._build_gemm_plan(ext.GemmBlockDesc[], ctx)
         p_mid = ext._build_gemm_plan(ext.GemmBlockDesc[], ctx)
         p_new = ext._build_gemm_plan(ext.GemmBlockDesc[], ctx)
         ext._cache_gemm_plan!(:lru_test_old, p_old)
         ext._cache_gemm_plan!(:lru_test_mid, p_mid)
         ext._cache_gemm_plan!(:lru_test_new, p_new)
-        lock(ext._TK_CUDA._TK_GEMM_LOCK) do
-            p_old.last_used = ext._next_gemm_tick_locked!()
-            @test ext._find_unpinned_key(ext._TK_CUDA._TK_GEMM_CACHE) === :lru_test_mid
+        lock(tk_ext._TK_GEMM_LOCK) do
+            p_old.last_used = tk_ext._next_gemm_tick_locked!()
+            @test tk_ext._find_unpinned_key(tk_ext._TK_GEMM_CACHE) === :lru_test_mid
         end
         ext.reclaim_gpu_caches!(; include_pinned = true)
     end
 
     @testset "Direct cublasGemmEx singles dispatch & coalesced TA/TB tile kernel" begin
+        tk_ext = Base.get_extension(TensorKit, :TensorKitCUDAExt)
         ctx = ext._cuda_ctx()
         cid = ext._gemm_ctx_id(ctx)
         _gg_capture(f, s) = ext._cuda_capture(f, s, CUDA.STREAM_CAPTURE_MODE_RELAXED)
@@ -807,8 +810,9 @@ end
         @test p_route.small_descs !== nothing && p_route.zero_descs === nothing
         @test p_route.max_dim == 100
         ext._free_gemm_plan!(p_route)
-        p_unsup = ext._build_gemm_plan(first(_layout(route_shapes, false, false)), ctx; supported = false)
+        p_unsup = ext._FrontGemmPlan(ext._build_gemm_plan(ext.GemmBlockDesc[], ctx), false)
         @test !p_unsup.supported && isempty(p_unsup.singles) && isempty(p_unsup.buckets)
+        ext._free_gemm_plan!(p_unsup.plan)
 
         # 2. Singles-only plan: parity for all dtypes / transposes / β (NaN-overwrite at β == 0), no ptr scratch.
         singles_shapes = [(96, 80, 72), (70, 90, 100), (70, 90, 100)]
@@ -818,7 +822,7 @@ end
         for T in (Float32, ComplexF32, Float64, ComplexF64), (tA, tB) in TF, β in (zero(T), _beta(T))
             @test _check_plan(rng, T, singles_shapes, tA, tB, _alpha(T), β; pad = 5)
         end
-        @test isempty(ext._TK_CUDA._TK_GEMM_PTR_SCRATCH)
+        @test isempty(tk_ext._TK_GEMM_PTR_SCRATCH)
 
         # Singles-only CUDA graph capture on a fresh stream: needs scalars only, never pointer scratch.
         for (tA, tB) in ((false, false), (true, true))
@@ -830,12 +834,12 @@ end
             s_c = CUDA.CuStream(; flags = CUDA.STREAM_NON_BLOCKING)
             CUDA.stream!(() -> ext._execute_gemm_plan!(plan_c, dC, dA, dB, αc, βc, tA, tB), s_c)
             CUDA.synchronize(s_c)
-            @test !haskey(ext._TK_CUDA._TK_GEMM_PTR_SCRATCH, (cid, ext._gemm_stream_id(s_c)))
+            @test !haskey(tk_ext._TK_GEMM_PTR_SCRATCH, (cid, ext._gemm_stream_id(s_c)))
             g_c = _gg_capture(s_c) do
                 ext._execute_gemm_plan!(plan_c, dC, dA, dB, αc, βc, tA, tB)
             end
             @test !isnothing(g_c)
-            @test !haskey(ext._TK_CUDA._TK_GEMM_PTR_SCRATCH, (cid, ext._gemm_stream_id(s_c)))
+            @test !haskey(tk_ext._TK_GEMM_PTR_SCRATCH, (cid, ext._gemm_stream_id(s_c)))
             copyto!(dC, hC)
             exec_c = CUDA.instantiate(g_c)
             CUDA.launch(exec_c, CUDA.stream())
@@ -849,11 +853,11 @@ end
             ext._unpin_mpskit_graph_stream!(s_c)
             # Singles-only scalar capture miss still throws cleanly (scalars fetched before any launch).
             α_miss = ComplexF32(0.271828f0, 0.1f0)
-            @test !haskey(ext._TK_CUDA._TK_GEMM_SCALAR_REFS, (cid, ComplexF32, α_miss))
+            @test !haskey(tk_ext._TK_GEMM_SCALAR_REFS, (cid, ComplexF32, α_miss))
             @test_throws ErrorException _gg_capture(s_c) do
                 ext._execute_gemm_plan!(plan_c, dC, dA, dB, α_miss, βc, tA, tB)
             end
-            @test !haskey(ext._TK_CUDA._TK_GEMM_SCALAR_REFS, (cid, ComplexF32, α_miss))
+            @test !haskey(tk_ext._TK_GEMM_SCALAR_REFS, (cid, ComplexF32, α_miss))
             ext._unpin_mpskit_graph_stream!(s_c)
             ext._free_gemm_plan!(plan_c)
         end
@@ -875,15 +879,15 @@ end
         ext._execute_gemm_plan!(plan_m, dC, dA, dB, αm, βm, true, false)  # warm scalars on default stream
         CUDA.synchronize()
         s_m = CUDA.CuStream(; flags = CUDA.STREAM_NON_BLOCKING)
-        @test !haskey(ext._TK_CUDA._TK_GEMM_PTR_SCRATCH, (cid, ext._gemm_stream_id(s_m)))
+        @test !haskey(tk_ext._TK_GEMM_PTR_SCRATCH, (cid, ext._gemm_stream_id(s_m)))
         @test_throws ErrorException _gg_capture(s_m) do
             ext._execute_gemm_plan!(plan_m, dC, dA, dB, αm, βm, true, false)
         end
-        @test !haskey(ext._TK_CUDA._TK_GEMM_PTR_SCRATCH, (cid, ext._gemm_stream_id(s_m)))
+        @test !haskey(tk_ext._TK_GEMM_PTR_SCRATCH, (cid, ext._gemm_stream_id(s_m)))
         ext._unpin_mpskit_graph_stream!(s_m)
         CUDA.stream!(() -> ext._execute_gemm_plan!(plan_m, dC, dA, dB, αm, βm, true, false), s_m)
         CUDA.synchronize(s_m)
-        @test haskey(ext._TK_CUDA._TK_GEMM_PTR_SCRATCH, (cid, ext._gemm_stream_id(s_m)))
+        @test haskey(tk_ext._TK_GEMM_PTR_SCRATCH, (cid, ext._gemm_stream_id(s_m)))
         g_m = _gg_capture(s_m) do
             ext._execute_gemm_plan!(plan_m, dC, dA, dB, αm, βm, true, false)
         end
