@@ -39,12 +39,16 @@ function _rebind(
     )
 end
 
+@inline function _estimated_prepared_env_bytes(H::JordanMPO_C_Hamiltonian)::Int
+    return ismissing(H.A) ? 0 : _estimated_prepared_env_bytes(H.A)
+end
+
 function C_hamiltonian(
         site::Int, below::_HAM_MPS_TYPES, operator::MPOHamiltonian, above::_HAM_MPS_TYPES, envs;
         prepare::Union{Bool, Symbol} = Defaults.prepare_mode(),
         backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator()
     )
-    do_prepare, _ = _resolve_prepare_flag(prepare)
+    do_prepare, force_prepare = _resolve_prepare_flag(prepare)
     GL = leftenv(envs, site + 1, below; backend, allocator)
     GR = rightenv(envs, site, below; backend, allocator)
     H_C = if GL isa AbstractBlockTensorMap && GR isa AbstractBlockTensorMap &&
@@ -53,7 +57,13 @@ function C_hamiltonian(
     else
         MPO_C_Hamiltonian(GL, GR, backend, allocator)
     end
-    return do_prepare ? prepare_operator!!(H_C) : H_C
+    do_prepare || return H_C
+    M = TensorKit.storagetype(GL)
+    is_dev = _is_device_storage(M)
+    if !force_prepare && !_should_prepare_bytes(_estimated_prepared_env_bytes(H_C), M)
+        return H_C
+    end
+    return _try_prepare_operator(:jordan_c, () -> prepare_operator!!(H_C), () -> H_C, is_dev)
 end
 
 function JordanMPO_C_Hamiltonian(

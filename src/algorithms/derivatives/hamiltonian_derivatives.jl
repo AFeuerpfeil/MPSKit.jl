@@ -87,26 +87,93 @@ function _rebind(
     )
 end
 
+@inline function _estimated_prepared_env_bytes(H::JordanMPO_AC_Hamiltonian)::Int
+    bulk = ismissing(H.A) ? 0 : _estimated_prepared_env_bytes(H.A)
+    perm = (!ismissing(H.C) && ismissing(H._C_perm) && BraidingStyle(sectortype(H.C)) isa Bosonic) ?
+        _tensor_storage_bytes(H.C) : 0
+    return bulk + perm
+end
+
+function _estimated_jordan_ac_prepare_bytes(GL, W::JordanMPOTensor, GR)::Int
+    WA = W.A
+    bulk = if nonzero_length(WA) > 0
+        _estimated_prepared_env_bytes(
+            MPO_AC_Hamiltonian(GL[2:(end - 1)], WA, GR[2:(end - 1)], DefaultBackend(), DefaultAllocator())
+        )
+    else
+        0
+    end
+    perm = 0
+    if nonzero_length(W.C) > 0 && BraidingStyle(sectortype(GR)) isa Bosonic
+        TC = TensorOperations.promote_contract(scalartype(W), scalartype(GR))
+        S = TensorKit.check_spacetype(W, GR)
+        Vc = (_collapse_sumspace(codomain(W)[2]) ⊗ _collapse_sumspace(domain(GR)[1])) ←
+            (_collapse_sumspace(domain(W)[1]) ⊗ _collapse_sumspace(codomain(GR)[1]))
+        perm = Int(dim(Vc)) * sizeof(TC)
+    end
+    return bulk + perm
+end
+
 function AC_hamiltonian(
         site::Int, below::_HAM_MPS_TYPES, operator::MPOHamiltonian, above::_HAM_MPS_TYPES, envs;
         prepare::Union{Bool, Symbol} = Defaults.prepare_mode(),
         backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator()
     )
     do_prepare, force_prepare = _resolve_prepare_flag(prepare)
-    do_prepare && has_halves(envs) &&
-        return hamiltonian_from_halves(Val(1), site, below, envs, backend, allocator)
     GL = leftenv(envs, site, below; backend, allocator)
     GR = rightenv(envs, site, below; backend, allocator)
     W = operator[site]
-    H_AC = JordanMPO_AC_Hamiltonian(GL, W, GR; samestate = below === above, fold = do_prepare, backend, allocator)
+    if do_prepare && has_halves(envs)
+        M = TensorKit.storagetype(GL)
+        is_dev = _is_device_storage(M)
+        est = force_prepare ? 0 : _estimated_jordan_ac_prepare_bytes(GL, W, GR)
+        if force_prepare || _should_prepare_bytes(est, M)
+            if _tier_log_enabled()
+                reason = force_prepare ? :forced : :within_budget
+                _log_tier_decision(
+                    :prepare_decision, (:jordan_ac, true, reason, is_dev),
+                    "Operator prepare decision";
+                    op = :jordan_ac, prepared = true, reason,
+                    est_bytes = est,
+                    fraction = is_dev ? _prepare_vram_fraction() : _prepare_ram_fraction(),
+                    is_device = is_dev,
+                )
+            end
+            return _try_prepare_operator(
+                :jordan_ac,
+                () -> hamiltonian_from_halves(Val(1), site, below, envs, backend, allocator),
+                () -> JordanMPO_AC_Hamiltonian(
+                    GL, W, GR; samestate = below === above, fold = false, prepermute = false, backend, allocator
+                ),
+                is_dev,
+            )
+        end
+        if _tier_log_enabled()
+            _log_tier_decision(
+                :prepare_decision, (:jordan_ac, false, :budget, is_dev),
+                "Operator prepare decision";
+                op = :jordan_ac, prepared = false, reason = :budget,
+                est_bytes = est,
+                fraction = is_dev ? _prepare_vram_fraction() : _prepare_ram_fraction(),
+                is_device = is_dev,
+            )
+        end
+        return JordanMPO_AC_Hamiltonian(
+            GL, W, GR; samestate = below === above, fold = true, prepermute = false, backend, allocator
+        )
+    end
+    H_AC = JordanMPO_AC_Hamiltonian(
+        GL, W, GR; samestate = below === above, fold = do_prepare, prepermute = false, backend, allocator
+    )
     return do_prepare ? _prepare_jordan_ac(H_AC, force_prepare) : H_AC
 end
 
 function _prepare_jordan_ac(H::JordanMPO_AC_Hamiltonian{O1, O2, O3}, force_prepare::Bool = false) where {O1, O2, O3}
-    if !force_prepare && !ismissing(H.A) && !_should_prepare(H.A)
+    M = TensorKit.storagetype(O1)
+    is_dev = _is_device_storage(M)
+    est = _estimated_prepared_env_bytes(H)
+    if !force_prepare && !_should_prepare_bytes(est, M)
         if _tier_log_enabled()
-            is_dev = _is_device_storage(TensorKit.storagetype(H.A.leftenv))
-            est = _estimated_prepared_env_bytes(H.A)
             frac = is_dev ? _prepare_vram_fraction() : _prepare_ram_fraction()
             _log_tier_decision(
                 :prepare_decision, (:jordan_ac, false, :budget, is_dev),
@@ -115,16 +182,11 @@ function _prepare_jordan_ac(H::JordanMPO_AC_Hamiltonian{O1, O2, O3}, force_prepa
                 est_bytes = est, fraction = frac, is_device = is_dev,
             )
         end
-        # Skip materializing the ~d²v prepared continuing bulk environment when it exceeds
-        # the device VRAM / host RAM budget; keep the folded boundary terms and pre-permuted `C`.
-        C_perm = ismissing(H._C_perm) ? _prepermute_jordan(H.C, ((3, 4), (1, 2)), H.backend, H.allocator) : H._C_perm
-        return JordanMPO_AC_Hamiltonian{O1, O2, O3, typeof(H.backend), typeof(H.allocator)}(
-            H.D, H.I, H.E, H.C, H.B, H.A, H.GL_I, H.GR_E, C_perm, H.backend, H.allocator
-        )
+        # Skip materializing both the prepared continuing bulk environment and `_C_perm`
+        # when the combined transient estimate exceeds the VRAM / RAM budget.
+        return H
     end
-    if _tier_log_enabled() && !ismissing(H.A)
-        is_dev = _is_device_storage(TensorKit.storagetype(H.A.leftenv))
-        est = _estimated_prepared_env_bytes(H.A)
+    if _tier_log_enabled()
         frac = is_dev ? _prepare_vram_fraction() : _prepare_ram_fraction()
         reason = force_prepare ? :forced : :within_budget
         _log_tier_decision(
@@ -134,35 +196,43 @@ function _prepare_jordan_ac(H::JordanMPO_AC_Hamiltonian{O1, O2, O3}, force_prepa
             est_bytes = est, fraction = frac, is_device = is_dev,
         )
     end
-    return prepare_operator!!(H)
+    return _try_prepare_operator(:jordan_ac, () -> prepare_operator!!(H), () -> H, is_dev)
 end
 
 """
-    JordanMPO_AC_Hamiltonian(GL, W, GR; samestate = true, fold = true, backend, allocator)
+    JordanMPO_AC_Hamiltonian(GL, W, GR; samestate = true, fold = true, prepermute = fold, backend, allocator)
 
 Construct the single-site derivative from its environments. If `samestate`, the bra and ket
 are the same state, whose not-started left and finished right environments are identities.
 If `fold`, the smaller terms are folded into the larger ones, which only pays off for an operator
-that is applied repeatedly.
+that is applied repeatedly. If `prepermute`, `_C_perm` is materialized eagerly.
 """
 function JordanMPO_AC_Hamiltonian(
         GL::MPSTensor, W::JordanMPOTensor, GR::MPSTensor; samestate::Bool = true, fold::Bool = true,
+        prepermute::Bool = fold,
         backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator()
     )
     WA = W.A
     A = MPO_AC_Hamiltonian(GL[2:(end - 1)], WA, GR[2:(end - 1)], backend, allocator)
     L = jordan_hamiltonian_left(Val(1), GL, W, samestate, fold, backend, allocator)
-    R = jordan_hamiltonian_right(Val(1), GR, W, samestate, fold, backend, allocator)
+    R = jordan_hamiltonian_right(Val(1), GR, W, samestate, fold, backend, allocator; prepermute)
     # specialization for nearest neighbours
     return assemble_operator_halves(L, R, nonzero_length(WA) == 0 ? missing : A, typeof(A), backend, allocator)
 end
 
 function prepare_operator!!(H::JordanMPO_AC_Hamiltonian{O1, O2, O3}) where {O1, O2, O3}
     A = ismissing(H.A) ? missing : prepare_operator!!(H.A)
-    C_perm = ismissing(H._C_perm) ? _prepermute_jordan(H.C, ((3, 4), (1, 2)), H.backend, H.allocator) : H._C_perm
-    return JordanMPO_AC_Hamiltonian{O1, O2, prepared_operator_type(O3), typeof(H.backend), typeof(H.allocator)}(
-        H.D, H.I, H.E, H.C, H.B, A, H.GL_I, H.GR_E, C_perm, H.backend, H.allocator
-    )
+    try
+        C_perm = ismissing(H._C_perm) ? _prepermute_jordan(H.C, ((3, 4), (1, 2)), H.backend, H.allocator) : H._C_perm
+        return JordanMPO_AC_Hamiltonian{O1, O2, prepared_operator_type(O3), typeof(H.backend), typeof(H.allocator)}(
+            H.D, H.I, H.E, H.C, H.B, A, H.GL_I, H.GR_E, C_perm, H.backend, H.allocator
+        )
+    catch
+        if !ismissing(A) && A !== H.A && A isa PrecomputedDerivative
+            _free_prepared_precomputed!(A, true, H.A.leftenv, H.A.rightenv)
+        end
+        rethrow()
+    end
 end
 
 @inline function _free_jordan_boundary_tmp!(t, allocator)
@@ -293,26 +363,110 @@ function _rebind(
     )
 end
 
+@inline function _estimated_prepared_env_bytes(H::JordanMPO_AC2_Hamiltonian)::Int
+    bulk = ismissing(H.AA) ? 0 : _estimated_prepared_env_bytes(H.AA)
+    perm_ca = (!ismissing(H.CA) && ismissing(H._CA_perm) && BraidingStyle(sectortype(H.CA)) isa Bosonic) ?
+        _tensor_storage_bytes(H.CA) : 0
+    perm_ab = (!ismissing(H.AB) && ismissing(H._AB_perm) && BraidingStyle(sectortype(H.AB)) isa Bosonic) ?
+        _tensor_storage_bytes(H.AB) : 0
+    return bulk + perm_ca + perm_ab
+end
+
+function _estimated_jordan_ac2_prepare_bytes(GL, W1::JordanMPOTensor, W2::JordanMPOTensor, GR)::Int
+    A1, B2, C1, A2 = W1.A, W2.B, W1.C, W2.A
+    rows, mids, cols = _connected_channels(A1, A2)
+    bulk = if !isempty(mids)
+        _estimated_prepared_env_bytes(
+            MPO_AC2_Hamiltonian(
+                GL[2:(end - 1)][rows],
+                A1[rows, 1:1, 1:1, mids],
+                A2[mids, 1:1, 1:1, cols],
+                GR[2:(end - 1)][cols],
+                DefaultBackend(), DefaultAllocator(),
+            )
+        )
+    else
+        0
+    end
+    perm = 0
+    if BraidingStyle(sectortype(GL)) isa Bosonic
+        S = TensorKit.check_spacetype(GL, W1)
+        if nonzero_length(C1) > 0 && nonzero_length(A2) > 0
+            TC = TensorOperations.promote_contract(scalartype(W1), scalartype(GR))
+            Vca = (_collapse_sumspace(codomain(W1)[2]) ⊗ _collapse_sumspace(codomain(W2)[2]) ⊗ _collapse_sumspace(domain(GR)[1])) ←
+                (_collapse_sumspace(domain(W1)[1]) ⊗ _collapse_sumspace(domain(W2)[1]) ⊗ _collapse_sumspace(codomain(GR)[1]))
+            perm += Int(dim(Vca)) * sizeof(TC)
+        end
+        if nonzero_length(A1) > 0 && nonzero_length(B2) > 0
+            TC = TensorOperations.promote_contract(scalartype(GL), scalartype(W1))
+            Vab = (_collapse_sumspace(codomain(GL)[1]) ⊗ _collapse_sumspace(codomain(W1)[2]) ⊗ _collapse_sumspace(codomain(W2)[2])) ←
+                (_collapse_sumspace(domain(GL)[1]) ⊗ _collapse_sumspace(domain(W1)[1]) ⊗ _collapse_sumspace(domain(W2)[1]))
+            perm += Int(dim(Vab)) * sizeof(TC)
+        end
+    end
+    return bulk + perm
+end
+
 function AC2_hamiltonian(
         site::Int, below::_HAM_MPS_TYPES, operator::MPOHamiltonian, above::_HAM_MPS_TYPES, envs;
         prepare::Union{Bool, Symbol} = Defaults.prepare_mode(),
         backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator()
     )
     do_prepare, force_prepare = _resolve_prepare_flag(prepare)
-    do_prepare && has_halves(envs) &&
-        return hamiltonian_from_halves(Val(2), site, below, envs, backend, allocator)
     GL = leftenv(envs, site, below; backend, allocator)
     GR = rightenv(envs, site + 1, below; backend, allocator)
     W1, W2 = operator[site], operator[site + 1]
-    H_AC2 = JordanMPO_AC2_Hamiltonian(GL, W1, W2, GR; samestate = below === above, fold = do_prepare, backend, allocator)
+    if do_prepare && has_halves(envs)
+        M = TensorKit.storagetype(GL)
+        is_dev = _is_device_storage(M)
+        est = force_prepare ? 0 : _estimated_jordan_ac2_prepare_bytes(GL, W1, W2, GR)
+        if force_prepare || _should_prepare_bytes(est, M)
+            if _tier_log_enabled()
+                reason = force_prepare ? :forced : :within_budget
+                _log_tier_decision(
+                    :prepare_decision, (:jordan_ac2, true, reason, is_dev),
+                    "Operator prepare decision";
+                    op = :jordan_ac2, prepared = true, reason,
+                    est_bytes = est,
+                    fraction = is_dev ? _prepare_vram_fraction() : _prepare_ram_fraction(),
+                    is_device = is_dev,
+                )
+            end
+            return _try_prepare_operator(
+                :jordan_ac2,
+                () -> hamiltonian_from_halves(Val(2), site, below, envs, backend, allocator),
+                () -> JordanMPO_AC2_Hamiltonian(
+                    GL, W1, W2, GR; samestate = below === above, fold = false, prepermute = false, backend, allocator
+                ),
+                is_dev,
+            )
+        end
+        if _tier_log_enabled()
+            _log_tier_decision(
+                :prepare_decision, (:jordan_ac2, false, :budget, is_dev),
+                "Operator prepare decision";
+                op = :jordan_ac2, prepared = false, reason = :budget,
+                est_bytes = est,
+                fraction = is_dev ? _prepare_vram_fraction() : _prepare_ram_fraction(),
+                is_device = is_dev,
+            )
+        end
+        return JordanMPO_AC2_Hamiltonian(
+            GL, W1, W2, GR; samestate = below === above, fold = true, prepermute = false, backend, allocator
+        )
+    end
+    H_AC2 = JordanMPO_AC2_Hamiltonian(
+        GL, W1, W2, GR; samestate = below === above, fold = do_prepare, prepermute = false, backend, allocator
+    )
     return do_prepare ? _prepare_jordan_ac2(H_AC2, force_prepare) : H_AC2
 end
 
 function _prepare_jordan_ac2(H::JordanMPO_AC2_Hamiltonian{O1, O2, O3, O4}, force_prepare::Bool = false) where {O1, O2, O3, O4}
-    if !force_prepare && !ismissing(H.AA) && !_should_prepare(H.AA)
+    M = TensorKit.storagetype(O1)
+    is_dev = _is_device_storage(M)
+    est = _estimated_prepared_env_bytes(H)
+    if !force_prepare && !_should_prepare_bytes(est, M)
         if _tier_log_enabled()
-            is_dev = _is_device_storage(TensorKit.storagetype(H.AA.leftenv))
-            est = _estimated_prepared_env_bytes(H.AA)
             frac = is_dev ? _prepare_vram_fraction() : _prepare_ram_fraction()
             _log_tier_decision(
                 :prepare_decision, (:jordan_ac2, false, :budget, is_dev),
@@ -321,16 +475,11 @@ function _prepare_jordan_ac2(H::JordanMPO_AC2_Hamiltonian{O1, O2, O3, O4}, force
                 est_bytes = est, fraction = frac, is_device = is_dev,
             )
         end
-        CA_perm = ismissing(H._CA_perm) ? _prepermute_jordan(H.CA, ((4, 6, 5), (1, 3, 2)), H.backend, H.allocator) : H._CA_perm
-        AB_perm = ismissing(H._AB_perm) ? _prepermute_jordan(H.AB, ((4, 5, 6), (1, 2, 3)), H.backend, H.allocator) : H._AB_perm
-        return JordanMPO_AC2_Hamiltonian{O1, O2, O3, O4, typeof(H.backend), typeof(H.allocator)}(
-            H.II, H.IC, H.ID, H.CB, H.CA, H.AB, H.AA, H.BE, H.DE, H.EE, H.GL_I, H.GR_E,
-            CA_perm, AB_perm, H.backend, H.allocator
-        )
+        # Skip materializing both the prepared continuing bulk environment and `_CA_perm`/`_AB_perm`
+        # when the combined transient estimate exceeds the VRAM / RAM budget.
+        return H
     end
-    if _tier_log_enabled() && !ismissing(H.AA)
-        is_dev = _is_device_storage(TensorKit.storagetype(H.AA.leftenv))
-        est = _estimated_prepared_env_bytes(H.AA)
+    if _tier_log_enabled()
         frac = is_dev ? _prepare_vram_fraction() : _prepare_ram_fraction()
         reason = force_prepare ? :forced : :within_budget
         _log_tier_decision(
@@ -340,7 +489,7 @@ function _prepare_jordan_ac2(H::JordanMPO_AC2_Hamiltonian{O1, O2, O3, O4}, force
             est_bytes = est, fraction = frac, is_device = is_dev,
         )
     end
-    return prepare_operator!!(H)
+    return _try_prepare_operator(:jordan_ac2, () -> prepare_operator!!(H), () -> H, is_dev)
 end
 
 for f in (:C_hamiltonian, :AC_hamiltonian, :AC2_hamiltonian)
@@ -398,6 +547,7 @@ end
 
 function JordanMPO_AC2_Hamiltonian(
         GL::MPSTensor, W1::JordanMPOTensor, W2::JordanMPOTensor, GR::MPSTensor; samestate::Bool = true, fold::Bool = true,
+        prepermute::Bool = fold,
         backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator()
     )
     pair = JordanPairData(W1, W2, storagetype(GL))
@@ -406,20 +556,80 @@ function JordanMPO_AC2_Hamiltonian(
     GL2, GR2 = GL[2:(end - 1)], GR[2:(end - 1)]
     O4 = typeof(MPO_AC2_Hamiltonian(GL2, pair.A1, pair.A2, GR2, backend, allocator))
     AA = isempty(mids) ? missing : MPO_AC2_Hamiltonian(GL2[rows], pair.A1, pair.A2, GR2[cols], backend, allocator)
-    L = jordan_hamiltonian_left(Val(2), GL, pair, samestate, fold, backend, allocator)
-    R = jordan_hamiltonian_right(Val(2), GR, pair, samestate, fold, backend, allocator)
+    L = jordan_hamiltonian_left(Val(2), GL, pair, samestate, fold, backend, allocator; prepermute)
+    R = jordan_hamiltonian_right(Val(2), GR, pair, samestate, fold, backend, allocator; prepermute)
     return assemble_operator_halves(L, R, AA, O4, backend, allocator)
 end
 
 function prepare_operator!!(H::JordanMPO_AC2_Hamiltonian{O1, O2, O3, O4}) where {O1, O2, O3, O4}
     AA = ismissing(H.AA) ? missing : prepare_operator!!(H.AA)
-    CA_perm = ismissing(H._CA_perm) ? _prepermute_jordan(H.CA, ((4, 6, 5), (1, 3, 2)), H.backend, H.allocator) : H._CA_perm
-    AB_perm = ismissing(H._AB_perm) ? _prepermute_jordan(H.AB, ((4, 5, 6), (1, 2, 3)), H.backend, H.allocator) : H._AB_perm
-    return JordanMPO_AC2_Hamiltonian{O1, O2, O3, prepared_operator_type(O4), typeof(H.backend), typeof(H.allocator)}(
-        H.II, H.IC, H.ID, H.CB, H.CA, H.AB, AA, H.BE, H.DE, H.EE, H.GL_I, H.GR_E,
-        CA_perm, AB_perm, H.backend, H.allocator
-    )
+    CA_perm = missing
+    AB_perm = missing
+    created_ca = false
+    created_ab = false
+    try
+        if ismissing(H._CA_perm)
+            CA_perm = _prepermute_jordan(H.CA, ((4, 6, 5), (1, 3, 2)), H.backend, H.allocator)
+            created_ca = !ismissing(CA_perm)
+        else
+            CA_perm = H._CA_perm
+        end
+        if ismissing(H._AB_perm)
+            AB_perm = _prepermute_jordan(H.AB, ((4, 5, 6), (1, 2, 3)), H.backend, H.allocator)
+            created_ab = !ismissing(AB_perm)
+        else
+            AB_perm = H._AB_perm
+        end
+        return JordanMPO_AC2_Hamiltonian{O1, O2, O3, prepared_operator_type(O4), typeof(H.backend), typeof(H.allocator)}(
+            H.II, H.IC, H.ID, H.CB, H.CA, H.AB, AA, H.BE, H.DE, H.EE, H.GL_I, H.GR_E,
+            CA_perm, AB_perm, H.backend, H.allocator
+        )
+    catch
+        if !ismissing(AA) && AA !== H.AA && AA isa PrecomputedDerivative
+            _free_prepared_precomputed!(AA, true, H.AA.leftenv, H.AA.rightenv)
+        end
+        if created_ca && _is_device_tensor(CA_perm)
+            _free_gpu_if_unaliased!(CA_perm, H.CA)
+        end
+        if created_ab && _is_device_tensor(AB_perm)
+            _free_gpu_if_unaliased!(AB_perm, H.AB)
+        end
+        rethrow()
+    end
 end
+
+# Release exclusively owned device tensors built for a one-shot `JordanMPO_AC2_Hamiltonian`
+# (`CA`, `AB`, `IC`, `BE`, `_CA_perm`, `_AB_perm`, and the prepared bulk `PrecomputedAC2Derivative` `AA`).
+# Never frees `ID`/`DE`/`CB` (owned by the MPO / `JordanPairData`), `II`/`EE`/`GL_I`/`GR_E`
+# (slices of `envs`), or anything aliasing `keep...`.
+# WARNING: Never call `_free_prepared!` on a `JordanMPO_AC2_Hamiltonian` assembled from
+# cached `FiniteEnvironments` prepared halves (`PreparedHalves`). No-op on CPU.
+function _free_prepared!(H::JordanMPO_AC2_Hamiltonian, free_lr::Bool, keep...)
+    protected = (H.II, H.ID, H.CB, H.DE, H.EE, H.GL_I, H.GR_E, keep...)
+    if !ismissing(H.AA) && H.AA isa PrecomputedDerivative
+        _free_prepared_precomputed!(H.AA, free_lr, protected...)
+    end
+    if !ismissing(H._CA_perm) && _is_device_tensor(H._CA_perm)
+        _free_gpu_if_unaliased!(H._CA_perm, H.CA, H.AB, protected...)
+    end
+    if !ismissing(H._AB_perm) && _is_device_tensor(H._AB_perm)
+        _free_gpu_if_unaliased!(H._AB_perm, H.AB, H.CA, protected...)
+    end
+    if !ismissing(H.CA) && _is_device_tensor(H.CA)
+        _free_gpu_if_unaliased!(H.CA, H.AB, protected...)
+    end
+    if !ismissing(H.AB) && _is_device_tensor(H.AB)
+        _free_gpu_if_unaliased!(H.AB, protected...)
+    end
+    if !ismissing(H.IC) && _is_device_tensor(H.IC)
+        _free_gpu_if_unaliased!(H.IC, H.BE, protected...)
+    end
+    if !ismissing(H.BE) && _is_device_tensor(H.BE)
+        _free_gpu_if_unaliased!(H.BE, protected...)
+    end
+    return nothing
+end
+_free_prepared!(H::JordanMPO_AC2_Hamiltonian, keep...) = _free_prepared!(H, false, keep...)
 
 # Actions
 # -------
@@ -968,7 +1178,10 @@ function jordan_hamiltonian_left(::Val{1}, GL, W::JordanMPOTensor, samestate::Bo
     end
     return JordanMPO_AC_Hamiltonian{O1, O2, Missing}(D, missing, E, missing, B, missing, GL_I, missing; prepermute = false)
 end
-function jordan_hamiltonian_right(::Val{1}, GR, W::JordanMPOTensor, samestate::Bool, fold::Bool, backend, allocator)
+function jordan_hamiltonian_right(
+        ::Val{1}, GR, W::JordanMPOTensor, samestate::Bool, fold::Bool, backend, allocator;
+        prepermute::Bool = fold,
+    )
     O1, O2, _ = _jordan_types(GR)
     GR_E = samestate ? missing : transpose(removeunit(GR[end], 2))
     I = size(W, 4) > 1 ? removeunit(GR[1], 2) : missing
@@ -979,7 +1192,7 @@ function jordan_hamiltonian_right(::Val{1}, GR, W::JordanMPOTensor, samestate::B
     end
     return JordanMPO_AC_Hamiltonian{O1, O2, Missing}(
         missing, I, missing, C, missing, missing, missing, GR_E;
-        prepermute = fold, prepermute_backend = backend, prepermute_allocator = allocator,
+        prepermute, prepermute_backend = backend, prepermute_allocator = allocator,
     )
 end
 
@@ -1029,7 +1242,10 @@ function _fold_jordan_ac2_right_ca!(CA, GR_E, CB, IC, ID, II, backend, allocator
     return CA
 end
 
-function jordan_hamiltonian_left(::Val{2}, GL, pair::JordanPairData, samestate::Bool, fold::Bool, backend, allocator)
+function jordan_hamiltonian_left(
+        ::Val{2}, GL, pair::JordanPairData, samestate::Bool, fold::Bool, backend, allocator;
+        prepermute::Bool = fold,
+    )
     O1, O2, O3 = _jordan_types(GL)
     W = pair.W1
     GL_I = samestate ? missing : removeunit(GL[1], 2)
@@ -1059,10 +1275,13 @@ function jordan_hamiltonian_left(::Val{2}, GL, pair::JordanPairData, samestate::
     end
     return JordanMPO_AC2_Hamiltonian{O1, O2, O3, Missing}(
         missing, missing, missing, CB, missing, AB, missing, BE, DE, EE, GL_I, missing;
-        prepermute = fold, prepermute_backend = backend, prepermute_allocator = allocator,
+        prepermute, prepermute_backend = backend, prepermute_allocator = allocator,
     )
 end
-function jordan_hamiltonian_right(::Val{2}, GR, pair::JordanPairData, samestate::Bool, fold::Bool, backend, allocator)
+function jordan_hamiltonian_right(
+        ::Val{2}, GR, pair::JordanPairData, samestate::Bool, fold::Bool, backend, allocator;
+        prepermute::Bool = fold,
+    )
     O1, O2, O3 = _jordan_types(GR)
     W = pair.W2
     GR_E = samestate ? missing : transpose(removeunit(GR[end], 2))
@@ -1090,7 +1309,7 @@ function jordan_hamiltonian_right(::Val{2}, GR, pair::JordanPairData, samestate:
     end
     return JordanMPO_AC2_Hamiltonian{O1, O2, O3, Missing}(
         II, IC, ID, missing, CA, missing, missing, missing, missing, missing, missing, GR_E;
-        prepermute = fold, prepermute_backend = backend, prepermute_allocator = allocator,
+        prepermute, prepermute_backend = backend, prepermute_allocator = allocator,
     )
 end
 
