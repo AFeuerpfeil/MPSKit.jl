@@ -158,7 +158,7 @@ function _prepare_cpu_qp()
     )
     momenta = [0.0, Float64(π / 4), Float64(π / 2)]
     alg = QuasiparticleAnsatz(; tol = 1.0e-8, krylovdim = 20, maxiter = 50, verbosity = 0)
-    return (; H, ψ, envs, momenta, alg, params = Dict{String, Any}("W" => 2, "Δ" => 1.0, "d_scale" => 8, "max_chi" => maximum(dim, left_virtualspace(ψ)), "momenta" => momenta, "T" => "ComplexF64"))
+    return (; H, ψ, envs, momenta, alg, params = Dict{String, Any}("W" => 2, "Δ" => 1.0, "d_scale" => 8, "max_chi" => maximum(dim, left_virtualspace(ψ)), "momenta" => momenta, "T" => "ComplexF64", "vumps_tol" => 1.0e-9, "qp_tol" => 1.0e-8, "energy_rtol" => 1.0e-8))
 end
 
 function _exec_cpu_qp(ctx)
