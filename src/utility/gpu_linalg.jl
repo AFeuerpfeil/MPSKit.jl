@@ -471,18 +471,27 @@ end
             _record_reclaim_pins!(el, delta)
         end
     elseif x isa AbstractVector
-        for el in x
-            _record_reclaim_pins!(el, delta)
+        for i in eachindex(x)
+            isassigned(x, i) && _record_reclaim_pins!(@inbounds(x[i]), delta)
         end
     elseif x isa TensorKit.AdjointTensorMap
         _record_reclaim_pins!(parent(x), delta)
+    elseif x isa DerivativeOperator
+        for fn in (:leftenv, :rightenv, :operators, :I, :E, :D, :C, :B, :A, :GL_I, :GR_E,
+                   :_C_perm, :II, :IC, :ID, :CB, :CA, :AB, :AA, :BE, :DE, :EE,
+                   :_CA_perm, :_AB_perm)
+            hasproperty(x, fn) || continue
+            v = getproperty(x, fn)
+            ismissing(v) || _record_reclaim_pins!(v, delta)
+        end
+    elseif hasproperty(x, :GLs) && hasproperty(x, :GRs)
+        _record_reclaim_pins!(getproperty(x, :GLs), delta)
+        _record_reclaim_pins!(getproperty(x, :GRs), delta)
+    elseif hasproperty(x, :tensors) && hasproperty(x, :scalars)
+        _record_reclaim_pins!(getproperty(x, :tensors), delta)
     elseif hasproperty(x, :leftenv) && hasproperty(x, :rightenv)
         _record_reclaim_pins!(getproperty(x, :leftenv), delta)
         _record_reclaim_pins!(getproperty(x, :rightenv), delta)
-        hasproperty(x, :operators) && _record_reclaim_pins!(getproperty(x, :operators), delta)
-    elseif hasproperty(x, :left) && hasproperty(x, :right)
-        _record_reclaim_pins!(getproperty(x, :left), delta)
-        _record_reclaim_pins!(getproperty(x, :right), delta)
     end
     return nothing
 end

@@ -605,7 +605,7 @@ function _try_hamiltonian_from_halves(
         isnothing(hook) || hook(op_tag)
         return hamiltonian_from_halves(n, site, below, envs, backend, allocator)
     catch err
-        if _is_prepare_oom_error(err) && _prepare_oom_reclaim!((below, envs))
+        if _is_prepare_oom_error(err) && _prepare_oom_reclaim!((envs,))
             _log_prepare_oom_once(op_tag, is_dev, err)
             return nothing
         end

@@ -176,11 +176,13 @@ function _clear_dev_slot_cache!(
     (has_gpu || has_pin) || return nothing
     _cuda_ctx_isvalid(c.ctx) || return nothing
     _with_valid_ctx(c.ctx) do
-        isnothing(v1) || MPSKit._free_temp_gpu_tensor!(v1)
-        if !isnothing(v2) && v2 !== v1
+        if !isnothing(v1) && !MPSKit._is_tensor_reclaim_pinned(v1)
+            MPSKit._free_temp_gpu_tensor!(v1)
+        end
+        if !isnothing(v2) && v2 !== v1 && !MPSKit._is_tensor_reclaim_pinned(v2)
             MPSKit._free_temp_gpu_tensor!(v2)
         end
-        if !isnothing(pv) && pv !== v1 && pv !== v2
+        if !isnothing(pv) && pv !== v1 && pv !== v2 && !MPSKit._is_tensor_reclaim_pinned(pv)
             MPSKit._free_temp_gpu_tensor!(pv)
         end
         isnothing(pp) || _free_pinned_buf!(pp)
@@ -453,7 +455,9 @@ function _trim_host_env_dev_cache_ext!(slots; keep = nothing)::Nothing
     end
     if !isnothing(to_free)
         for (ctx, v) in to_free
-            _cuda_ctx_isvalid(ctx) && _with_valid_ctx(() -> MPSKit._free_temp_gpu_tensor!(v), ctx)
+            if _cuda_ctx_isvalid(ctx) && !MPSKit._is_tensor_reclaim_pinned(v)
+                _with_valid_ctx(() -> MPSKit._free_temp_gpu_tensor!(v), ctx)
+            end
         end
     end
     return nothing
