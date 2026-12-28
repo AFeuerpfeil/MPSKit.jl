@@ -3,7 +3,7 @@
 
 [pins.BlockTensorKit]
 url = "https://github.com/AFeuerpfeil/BlockTensorKit.jl"
-rev = "a181db8920dea31c08a0f946b62f338c426b8e65"
+rev = "6f323552cdbeb856200169ab907b5df83c878c23"
 
 [pins.KrylovKit]
 url = "https://github.com/AFeuerpfeil/KrylovKit.jl"

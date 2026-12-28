@@ -27,7 +27,7 @@ VectorInterface = "409d34a3-91d5-4945-b6ec-7529ddf182d8"
 cuTENSOR = "011b41b2-24ef-40a8-b3eb-fa098493e9e1"
 
 [sources]
-BlockTensorKit = {url = "https://github.com/AFeuerpfeil/BlockTensorKit.jl", rev = "a181db8920dea31c08a0f946b62f338c426b8e65"}
+BlockTensorKit = {url = "https://github.com/AFeuerpfeil/BlockTensorKit.jl", rev = "6f323552cdbeb856200169ab907b5df83c878c23"}
 KrylovKit = {url = "https://github.com/AFeuerpfeil/KrylovKit.jl", rev = "01baa5f49c84407651c68fa0a289d033d2f09565"}
 TensorKit = {url = "https://github.com/AFeuerpfeil/TensorKit.jl", rev = "e0f0196e55e16b2e46e6fd341949e138d14368d9"}
 MPSKit = {path = ".."}
