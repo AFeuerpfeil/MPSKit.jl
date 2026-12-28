@@ -35,28 +35,15 @@ function _pack_gram_pad_kernel!(dst, src, d_b::Int32, d_pad::Int32, bidx::Int32)
     end
     sync_threads()
     pad_val = convert(eltype(dst), @inbounds sh[1])
-    tot = Int(d_pad) * Int(d_pad)
-    idx = tid
-    while idx <= tot
-        i = (idx - 1) % Int(d_pad) + 1
-        j = (idx - 1) ÷ Int(d_pad) + 1
-        @inbounds dst[i, j, bidx] = (i <= Int(d_b) && j <= Int(d_b)) ? src[i, j] : (i == j ? pad_val : zero(eltype(dst)))
-        idx += Int(blockDim().x)
-    end
-    return nothing
-end
-
-function _gather_vec_kernel!(dst, src, cols, d1::Int32, d2::Int32, d_pad::Int32, bidx::Int32, ::Val{ADJ}, ::Val{CONTIG}) where {ADJ, CONTIG}
-    idx = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
-    idx > d1 * d2 && return nothing
-    i = (idx - Int32(1)) % d1 + Int32(1)
-    j = (idx - Int32(1)) ÷ d1 + Int32(1)
-    @inbounds if ADJ
-        col = CONTIG ? (d_pad - i + Int32(1)) : cols[i]
-        dst[i, j] = conj(src[j, col, bidx])
-    else
-        col = CONTIG ? (d_pad - j + Int32(1)) : cols[j]
-        dst[i, j] = src[i, col, bidx]
+    tot32 = d_pad * d_pad
+    idx32 = Int32(tid)
+    bdim32 = Int32(blockDim().x)
+    while idx32 <= tot32
+        p32 = idx32 - Int32(1)
+        i = p32 % d_pad + Int32(1)
+        j = p32 ÷ d_pad + Int32(1)
+        @inbounds dst[i, j, bidx] = (i <= d_b && j <= d_b) ? src[i, j] : (i == j ? pad_val : zero(eltype(dst)))
+        idx32 += bdim32
     end
     return nothing
 end
@@ -515,10 +502,13 @@ function _MAK.svd_trunc!(t::TensorMap{T, S, N₁, N₂, <:CuVector{T}}, out, alg
                     # if a second escalation pass occurs so previously escalated F64 buffers stay valid.
                     f64_sc === nothing && (f64_sc = _checkout_svd_f64_scratch(_memory_type(t.data)))
                     for i in escalate_f64_gram
-                        d = descs[i]; c = sectors[i]; rs = s_struct[c]
+                        d = descs[i]; c = sectors[i]; rs = s_struct[c]; smax = h_S[first(rs)]
+                        atol_rel = (isfinite(min_atol) && smax > zero(Tr)) ? (min_atol / Float64(smax)) : Inf
+                        eff_rel_tol = min(min_rtol, atol_rel)
+                        block_strict = strict_exact || eff_rel_tol <= strict_exact_thr
                         A_c = TensorKit._blockview(t, c)
                         res = try
-                            _exact_fallback_block!(A_c, d, cpu_fb_thresh, salg.promote_f64, f64_sc)
+                            _exact_fallback_block!(A_c, d, cpu_fb_thresh, salg.promote_f64, f64_sc, block_strict)
                         finally
                             TensorKit._blockview_releasable(t) && TensorKit._release_blockview!(A_c)
                         end

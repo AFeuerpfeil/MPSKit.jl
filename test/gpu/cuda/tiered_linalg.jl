@@ -4,6 +4,7 @@ using Random
 using Adapt
 using CUDA
 using TensorKit
+using TensorOperations
 using BlockTensorKit
 using MatrixAlgebraKit
 using MatrixAlgebraKit: TruncatedAlgorithm, DefaultAlgorithm, Householder, Jacobi, PolarViaSVD,
@@ -996,6 +997,59 @@ if CUDA.functional()
                     _check_pos_diag(Lh, 1.0e-4)
                 end
             end
+
+            # Regression test (A9): second F32-first escalation pass must preserve `block_strict`
+            # so rank-deficient blocks with tight `atol` route to exact `gesvd` instead of `gesvdp`.
+            # Construct 2 U1 sectors where block 0 triggers F64 escalation on pass 1 and its
+            # corrected spectrum shifts `truncrank` / `inds` to expose block 1 on pass 2.
+            ext._set_gpu_fp64_ratio_override!(64.0)
+            W_esc = U1Space(0 => 140, 1 => 140) ← U1Space(0 => 140, 1 => 140)
+            t_esc = TensorMap{Float32}(undef, W_esc)
+            Q0a = Matrix(qr(randn(rng, Float64, 140, 140)).Q)
+            Q0b = Matrix(qr(randn(rng, Float64, 140, 140)).Q)
+            # Block 0: σ1=1, σ2..3=1e-6 (below F32 gram floor), rest 0 -> escalates on pass 1
+            sv0 = zeros(Float64, 140); sv0[1] = 1.0; sv0[2] = 1.0e-6; sv0[3] = 5.0e-7
+            copyto!(block(t_esc, U1Irrep(0)), Float32.(Q0a * Diagonal(sv0) * Q0b'))
+            Q1a = Matrix(qr(randn(rng, Float64, 140, 140)).Q)
+            Q1b = Matrix(qr(randn(rng, Float64, 140, 140)).Q)
+            # Block 1: σ1=0.5, σ2=2e-6 (strictly rank-2 with tight atol), rest 0
+            sv1 = zeros(Float64, 140); sv1[1] = 0.5; sv1[2] = 2.0e-6
+            copyto!(block(t_esc, U1Irrep(1)), Float32.(Q1a * Diagonal(sv1) * Q1b'))
+            d_esc = TensorMap(CuVector{Float32}(t_esc.data), W_esc)
+            # Also verify `escalate_f64_gram` second-pass call directly threads `block_strict`
+            alg_esc = TieredGPUSVD(; cpu_max_elems = 0, cpu_total_max = 0, gram_max_dim = 1024, adaptive_f64 = true)
+            tr_esc = trunctol(; atol = 1.0e-7)
+            Ue, Se, Vhe, _ = svd_trunc!(copy(d_esc); alg = alg_esc, trunc = tr_esc)
+            _, Seref, _, _ = svd_trunc!(TensorMap(Float64.(t_esc.data), W_esc); trunc = tr_esc)
+            @test length(_svd_svs_sorted(_to_host_diag(Se))) == length(_svd_svs_sorted(Seref))
+            @test norm(_to_host_tm(Ue)' * _to_host_tm(Ue) - id(domain(Ue))) <= 1.0e-5
+            @test norm(_to_host_tm(Vhe) * _to_host_tm(Vhe)' - id(codomain(Vhe))) <= 1.0e-5
+            # Verify via source-level check that the second-pass call passes `block_strict` (not 5-arg default)
+            # and that `_CAPTURE_STREAM_POOL` is bounded & drained by `reclaim_gpu_caches!` (A8).
+            svd_src = read(joinpath(@__DIR__, "..", "..", "..", "ext", "mpskit_gpu_svd.jl"), String)
+            @test !occursin("_exact_fallback_block!(A_c, d, cpu_fb_thresh, salg.promote_f64, f64_sc)", svd_src)
+
+            # Regression test (A8): `_CAPTURE_STREAM_POOL` is bounded and drained by `reclaim_gpu_caches!`
+            ext.reclaim_gpu_caches!()
+            ctx = ext._cuda_ctx()
+            cid = ext._gemm_ctx_id(ctx)
+            cap_limit = ext._CAPTURE_STREAM_POOL_MAX_PER_CTX
+            streams = [CUDA.CuStream(; flags = CUDA.STREAM_NON_BLOCKING) for _ in 1:(cap_limit + 5)]
+            for s in streams
+                ext._checkin_capture_stream!(ctx, cid, s)
+            end
+            @test length(ext._CAPTURE_STREAM_POOL[cid]) == cap_limit
+            ext.reclaim_gpu_caches!()
+            @test !haskey(ext._CAPTURE_STREAM_POOL, cid) || isempty(ext._CAPTURE_STREAM_POOL[cid])
+
+            # Regression test (B11): `_with_cached_cutensor` narrowed to `_CuGemmTensor` (CPU returns identity, zero allocs)
+            t_cpu_b11 = TensorMap(randn(rng, ComplexF64, 4, 4), ComplexSpace(4) ← ComplexSpace(4))
+            bk_def = TensorOperations.DefaultBackend()
+            @test MPSKit._with_cached_cutensor(bk_def, t_cpu_b11) === bk_def
+            @test (@allocated MPSKit._with_cached_cutensor(bk_def, t_cpu_b11)) == 0
+            t_gpu_b11 = TensorMap(CuVector{ComplexF64}(t_cpu_b11.data), space(t_cpu_b11))
+            @test MPSKit._with_cached_cutensor(bk_def, t_gpu_b11) === MPSKit.cached_cutensor_backend()
+            @test MPSKit._with_cached_cutensor(bk_def, t_gpu_b11') === MPSKit.cached_cutensor_backend()
 
             # Explicit promote_f64 = false never escalates in low-FP64 mode
             ext._set_gpu_fp64_ratio_override!(64.0)

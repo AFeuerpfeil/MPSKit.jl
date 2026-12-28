@@ -266,13 +266,7 @@ function _reclaim_svd_f64_scratch!()::Nothing
     return nothing
 end
 
-function _cast_mat_kernel!(dst, src, m::Int32, n::Int32)
-    idx = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
-    idx > m * n && return nothing
-    i, j = (idx - Int32(1)) % m + Int32(1), (idx - Int32(1)) ÷ m + Int32(1)
-    @inbounds dst[i, j] = convert(eltype(dst), src[i, j]); return nothing
-end
-
+# `_cast_mat_kernel!` lives in `mpskit_gpu_kernels.jl` (shared with `mpskit_gpu_qr.jl`).
 function _cast_adjoint_kernel!(dst, src, m::Int32, n::Int32)
     idx = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
     idx > m * n && return nothing
@@ -382,15 +376,17 @@ function _pad_gram_diag_kernel!(G_arr, db::Int32, d_pad::Int32, bidx::Int32)
     end
     sync_threads()
     pad_val = @inbounds sh[1]
-    tot = Int(d_pad) * Int(d_pad)
-    idx = tid
-    while idx <= tot
-        i = (idx - 1) % Int(d_pad) + 1
-        j = (idx - 1) ÷ Int(d_pad) + 1
-        if i > Int(db) || j > Int(db)
+    tot32 = d_pad * d_pad
+    idx32 = Int32(tid)
+    bdim32 = Int32(blockDim().x)
+    while idx32 <= tot32
+        p32 = idx32 - Int32(1)
+        i = p32 % d_pad + Int32(1)
+        j = p32 ÷ d_pad + Int32(1)
+        if i > db || j > db
             @inbounds G_arr[i, j, bidx] = (i == j) ? convert(eltype(G_arr), pad_val) : zero(eltype(G_arr))
         end
-        idx += Int(blockDim().x)
+        idx32 += bdim32
     end
     return nothing
 end

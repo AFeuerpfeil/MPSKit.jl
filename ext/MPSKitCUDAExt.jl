@@ -228,6 +228,7 @@ end
 include("mpskit_krylov_vec.jl")
 include("mpskit_host_staged_basis.jl")
 include("mpskit_gpu_hw_probe.jl")
+include("mpskit_gpu_kernels.jl")
 include("mpskit_gpu_qr.jl")
 include("mpskit_gpu_svd_f64.jl")
 include("mpskit_gpu_svd.jl")
@@ -253,6 +254,7 @@ end
 function reclaim_gpu_caches!(; include_pinned::Bool = false)::Nothing
     _reclaim_idle_gpu_caches!(; include_pinned)
     _reclaim_capture_events!()
+    _reclaim_capture_streams!()
     _reclaim_host_env_dev_caches!()
     return nothing
 end
@@ -417,6 +419,7 @@ end
 
 # Keep capture CuStreams alive in a per-context pool so CUDA.jl's pool_free finalizers
 # for CuRefValue / temporary GPU allocations made on cap_stream never target a destroyed stream.
+const _CAPTURE_STREAM_POOL_MAX_PER_CTX = 16
 const _CAPTURE_STREAM_POOL = Dict{UInt, Vector{CUDA.CuStream}}()
 const _CAPTURE_STREAM_LOCK = ReentrantLock()
 const _CAPTURE_EVENT_POOL = Dict{UInt, Vector{CUDA.CuEvent}}()
@@ -465,7 +468,18 @@ end
 function _checkout_capture_stream(ctx_id::UInt)
     s = @lock _CAPTURE_STREAM_LOCK begin
         stack = get(_CAPTURE_STREAM_POOL, ctx_id, nothing)
-        (!isnothing(stack) && !isempty(stack)) ? pop!(stack) : nothing
+        picked = nothing
+        if !isnothing(stack)
+            while !isempty(stack)
+                cand = pop!(stack)
+                if _cuda_ctx_isvalid(cand.ctx) && _gemm_ctx_id(cand.ctx) == ctx_id
+                    picked = cand
+                    break
+                end
+            end
+            isempty(stack) && delete!(_CAPTURE_STREAM_POOL, ctx_id)
+        end
+        picked
     end
     return isnothing(s) ? CUDA.CuStream(; flags = CUDA.STREAM_NON_BLOCKING) : s
 end
@@ -476,12 +490,18 @@ function _checkin_capture_stream!(ctx::CUDA.CuContext, ctx_id::UInt, s::Union{No
         @lock _CAPTURE_STREAM_LOCK delete!(_CAPTURE_STREAM_POOL, ctx_id)
         return nothing
     end
+    (_cuda_ctx_isvalid(s.ctx) && _gemm_ctx_id(s.ctx) == ctx_id) || return nothing
     @lock _CAPTURE_STREAM_LOCK begin
         stack = get!(_CAPTURE_STREAM_POOL, ctx_id) do
             CUDA.CuStream[]
         end
-        push!(stack, s)
+        length(stack) < _CAPTURE_STREAM_POOL_MAX_PER_CTX && push!(stack, s)
     end
+    return nothing
+end
+
+function _reclaim_capture_streams!()::Nothing
+    @lock _CAPTURE_STREAM_LOCK empty!(_CAPTURE_STREAM_POOL)
     return nothing
 end
 

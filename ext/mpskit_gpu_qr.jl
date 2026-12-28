@@ -331,15 +331,8 @@ function _reclaim_qr_scratch!()::Nothing
     return nothing
 end
 
-# Triangular-zeroing, triangular-cast, & fused Cholesky status/condition kernels (zero scalar indexing)
-function _tri_zero_kernel!(A, m::Int32, n::Int32, ::Val{UPPER}) where {UPPER}
-    idx = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
-    idx > m * n && return nothing
-    i, j = (idx - Int32(1)) % m + Int32(1), (idx - Int32(1)) ÷ m + Int32(1)
-    (UPPER ? (i > j) : (i < j)) && (@inbounds A[i, j] = zero(eltype(A)))
-    return nothing
-end
-
+# Triangular-cast & fused Cholesky status/condition kernels (zero scalar indexing;
+# `_tri_zero_kernel!` and `_tri_inplace!` live in `mpskit_gpu_kernels.jl`).
 function _tri_cast_kernel!(dst, src, m::Int32, n::Int32, ::Val{UPPER}) where {UPPER}
     idx = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
     idx > m * n && return nothing
@@ -376,23 +369,45 @@ function _chol_check_kernel!(stats, G, info_buf, k::Int32, ::Val{UPPER}) where {
             end
             idx += bdim
         end
-        tot = kn * kn
-        p = tid - 1
-        while p < tot
-            j = (p ÷ kn) + 1
-            i = (p % kn) + 1
-            if (UPPER ? (i < j) : (i > j))
-                @inbounds val = G[i, j]
-                vr = Float64(real(val))
-                vi = Float64(imag(val))
-                a2 = vr * vr + vi * vi
-                if !isfinite(a2)
-                    local_ok = Int32(0)
-                else
-                    local_off += a2
+        if Int64(k) * Int64(k) <= Int64(typemax(Int32)) - Int64(bdim)
+            tot32 = k * k
+            p32 = Int32(tid - 1)
+            bdim32 = Int32(bdim)
+            while p32 < tot32
+                j = (p32 ÷ k) + Int32(1)
+                i = (p32 % k) + Int32(1)
+                if (UPPER ? (i < j) : (i > j))
+                    @inbounds val = G[i, j]
+                    vr = Float64(real(val))
+                    vi = Float64(imag(val))
+                    a2 = vr * vr + vi * vi
+                    if !isfinite(a2)
+                        local_ok = Int32(0)
+                    else
+                        local_off += a2
+                    end
                 end
+                p32 += bdim32
             end
-            p += bdim
+        else
+            tot = kn * kn
+            p = tid - 1
+            while p < tot
+                j = (p ÷ kn) + 1
+                i = (p % kn) + 1
+                if (UPPER ? (i < j) : (i > j))
+                    @inbounds val = G[i, j]
+                    vr = Float64(real(val))
+                    vi = Float64(imag(val))
+                    a2 = vr * vr + vi * vi
+                    if !isfinite(a2)
+                        local_ok = Int32(0)
+                    else
+                        local_off += a2
+                    end
+                end
+                p += bdim
+            end
         end
     end
     @inbounds sh_min[tid] = local_min
@@ -430,13 +445,6 @@ function _chol_check_kernel!(stats, G, info_buf, k::Int32, ::Val{UPPER}) where {
         end
     end
     return nothing
-end
-
-function _tri_inplace!(A::StridedCuMatrix, ::Val{UPPER}) where {UPPER}
-    m, n = size(A); tot = m * n
-    tot == 0 && return A
-    @cuda threads = 256 blocks = cld(tot, 256) _tri_zero_kernel!(A, Int32(m), Int32(n), Val(UPPER))
-    return A
 end
 
 for (bname, fname, elty) in (
