@@ -226,7 +226,10 @@ end
 @inline _total_pinned_pool_bytes()::Int64 = max(Int64(0), _PINNED_ALLOC_BYTES[])
 
 include("mpskit_krylov_vec.jl")
-include("mpskit_host_staged_basis.jl")
+include("host_basis/flat_traits.jl")
+include("host_basis/basis.jl")
+include("host_basis/primitives.jl")
+include("host_basis/kernels.jl")
 include("mpskit_gpu_hw_probe.jl")
 include("mpskit_gpu_kernels.jl")
 include("mpskit_gpu_qr.jl")
