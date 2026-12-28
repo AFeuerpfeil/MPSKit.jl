@@ -222,5 +222,43 @@ end
         MPSKit._free_prepared!(H_prep, false, envs_g.GLs, envs_g.GRs)
         @test isfinite(norm(Adapt.adapt(Array, envs_g.GRs[1])))
         @test isfinite(norm(Adapt.adapt(Array, envs_g.GLs[1])))
+
+        # Perms skipped on VRAM budget skip
+        withenv("MPSKIT_PREPARE_VRAM_FRACTION" => "0") do
+            H_skip2 = MPSKit.AC2_hamiltonian(1, ψ_g, H_g, ψ_g, envs_g; prepare = :auto, allocator = alloc_g)
+            @test !(H_skip2.AA isa MPSKit.PrecomputedDerivative)
+            @test ismissing(H_skip2._CA_perm) && ismissing(H_skip2._AB_perm)
+            MPSKit._free_prepared!(H_skip2, true, envs_g.GLs, envs_g.GRs)
+        end
+
+        # Forced CUDA.OutOfGPUMemoryError fallback on GPU
+        MPSKit._reset_decision_log!()
+        old_hook = MPSKit._PREPARE_OOM_HOOK[]
+        try
+            MPSKit._PREPARE_OOM_HOOK[] = _ -> throw(CUDA.OutOfGPUMemoryError(UInt64(1024)))
+            H_oom = MPSKit.AC2_hamiltonian(1, ψ_g, H_g, ψ_g, envs_g; prepare = :auto, allocator = alloc_g)
+            @test !(H_oom.AA isa MPSKit.PrecomputedDerivative)
+            @test ismissing(H_oom._CA_perm) && ismissing(H_oom._AB_perm)
+            ac2_g = MPSKit.AC2(ψ_g, 1)
+            @test isfinite(real(norm(H_oom(ac2_g))))
+            MPSKit._free_prepared!(H_oom, true, envs_g.GLs, envs_g.GRs)
+        finally
+            MPSKit._PREPARE_OOM_HOOK[] = old_hook
+            MPSKit._reset_decision_log!()
+        end
+
+        # _free_prepared!(::JordanMPO_AC2_Hamiltonian, true, ...) reclaims GPU VRAM
+        GC.gc(true); MPSKit.reclaim_gpu_caches!(); CUDA.reclaim(); CUDA.synchronize()
+        base_f = _pp_get_pool_curr()
+        H2_prep = MPSKit.AC2_hamiltonian(1, ψ_g, H_g, ψ_g, envs_g; prepare = :always, allocator = alloc_g)
+        CUDA.synchronize()
+        live_f = _pp_get_pool_curr() - base_f
+        MPSKit._free_prepared!(H2_prep, true, envs_g.GLs, envs_g.GRs)
+        CUDA.synchronize()
+        after_f = _pp_get_pool_curr() - base_f
+        @test live_f > 0
+        @test after_f < live_f * 0.25
+        @test isfinite(norm(Adapt.adapt(Array, envs_g.GRs[1])))
+        @test isfinite(norm(Adapt.adapt(Array, envs_g.GLs[1])))
     end
 end

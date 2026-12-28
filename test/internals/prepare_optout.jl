@@ -117,6 +117,37 @@ end
     Hac2_auto = MPSKit.AC2_hamiltonian(2, ψ_fin, H_fin, ψ_fin, envs_fin; prepare = :auto)
     ac2 = MPSKit.AC2(ψ_fin, 2)
     @test Hac2_never(ac2) ≈ Hac2_auto(ac2) atol = 1e-12
+
+    # Finite CPU PreparedHalves must also obey MPSKIT_PREPARE_RAM_FRACTION=0 budget gating
+    envs_fin2 = environments(ψ_fin, H_fin, ψ_fin; storage = MPSKit.MemoryStorage())
+    @test MPSKit.has_halves(envs_fin2)
+    withenv("MPSKIT_PREPARE_RAM_FRACTION" => "0") do
+        Hac_fin_skip = MPSKit.AC_hamiltonian(2, ψ_fin, H_fin, ψ_fin, envs_fin2; prepare = :auto)
+        Hac2_fin_skip = MPSKit.AC2_hamiltonian(2, ψ_fin, H_fin, ψ_fin, envs_fin2; prepare = :auto)
+        @test ismissing(Hac_fin_skip._C_perm)
+        @test ismissing(Hac2_fin_skip._CA_perm) && ismissing(Hac2_fin_skip._AB_perm)
+        @test all(isnothing, envs_fin2.halves.AC.left)
+        @test all(isnothing, envs_fin2.halves.AC.right)
+        @test all(isnothing, envs_fin2.halves.AC2.left)
+        @test all(isnothing, envs_fin2.halves.AC2.right)
+        @test Hac2_fin_skip(ac2) ≈ Hac2_auto(ac2) atol = 1e-12
+    end
+
+    # Finite CPU PreparedHalves OOM fallback leaves envs.halves unpopulated and returns valid op
+    envs_fin3 = environments(ψ_fin, H_fin, ψ_fin; storage = MPSKit.MemoryStorage())
+    MPSKit._reset_decision_log!()
+    old_hook = MPSKit._PREPARE_OOM_HOOK[]
+    try
+        MPSKit._PREPARE_OOM_HOOK[] = _ -> throw(OutOfMemoryError())
+        Hac2_fin_oom = MPSKit.AC2_hamiltonian(2, ψ_fin, H_fin, ψ_fin, envs_fin3; prepare = :auto)
+        @test ismissing(Hac2_fin_oom._CA_perm) && ismissing(Hac2_fin_oom._AB_perm)
+        @test all(isnothing, envs_fin3.halves.AC2.left)
+        @test all(isnothing, envs_fin3.halves.AC2.right)
+        @test Hac2_fin_oom(ac2) ≈ Hac2_auto(ac2) atol = 1e-12
+    finally
+        MPSKit._PREPARE_OOM_HOOK[] = old_hook
+        MPSKit._reset_decision_log!()
+    end
 end
 
 @testset "VUMPS / DMRG2 / TDVP prepare=:never parity" begin

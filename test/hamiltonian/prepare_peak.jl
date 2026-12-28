@@ -210,3 +210,115 @@ end
     end
     @test isempty(relevant)
 end
+
+@testset "Transient peak estimator, unknown-memory fail-closed, perms skip & OOM fallback" begin
+    rng = Random.MersenneTwister(99)
+    P = U1Space(0 => 1, 1 => 1)
+    V = U1Space(-2 => 2, -1 => 4, 0 => 12, 1 => 8, 2 => 2)
+    V_triv = U1Space(0 => 1)
+    # Skewed D_in != D_out (D1=6, D2=12)
+    V_sum1 = SumSpace(V_triv, U1Space(-1 => 1, 0 => 3, 1 => 2), V_triv)
+    V_sum2 = SumSpace(V_triv, U1Space(-1 => 2, 0 => 6, 1 => 4), V_triv)
+    Ws = map(1:2) do i
+        Vl = i == 1 ? V_sum1 : V_sum2
+        Vr = i == 1 ? V_sum2 : V_sum1
+        W = MPSKit.JordanMPOTensor{ComplexF64}(undef, Vl ⊗ P ← P ⊗ Vr)
+        h_loc = randn(rng, ComplexF64, P ← P)
+        W[1, 1, 1, 3] = MPSKit.add_util_leg(0.05 * (h_loc + h_loc'))
+        W[1, 1, 1, 2] = 0.02 * randn(rng, ComplexF64, V_triv ⊗ P ← P ⊗ Vr[2])
+        W[2, 1, 1, 3] = 0.02 * randn(rng, ComplexF64, Vl[2] ⊗ P ← P ⊗ V_triv)
+        W[2, 1, 1, 2] = 0.01 * randn(rng, ComplexF64, Vl[2] ⊗ P ← P ⊗ Vr[2])
+        W
+    end
+    H = InfiniteMPOHamiltonian(Ws)
+    ψ = InfiniteMPS(randn, ComplexF64, fill(P, 2), fill(V, 2))
+    envs = environments(ψ, H, ψ; krylovdim = 8)
+
+    # 1. Exact target byte size & transient peak estimate
+    Hac_u = AC_hamiltonian(1, ψ, H, ψ, envs; prepare = :never)
+    Hac_p = AC_hamiltonian(1, ψ, H, ψ, envs; prepare = :always)
+    Hac2_u = AC2_hamiltonian(1, ψ, H, ψ, envs; prepare = :never)
+    Hac2_p = AC2_hamiltonian(1, ψ, H, ψ, envs; prepare = :always)
+    Hc_u = C_hamiltonian(1, ψ, H, ψ, envs; prepare = :never)
+
+    L_ac_bytes = length(Hac_p.A.leftenv.data) * sizeof(ComplexF64)
+    L_ac2_bytes = length(Hac2_p.AA.leftenv.data) * sizeof(ComplexF64)
+    R_ac2_bytes = length(Hac2_p.AA.rightenv.data) * sizeof(ComplexF64)
+    @test MPSKit._estimated_prepared_left_bytes(Hac_u.A.leftenv, only(Hac_u.A.operators)) == L_ac_bytes
+    @test MPSKit._estimated_prepared_left_bytes(Hac2_u.AA.leftenv, Hac2_u.AA.operators[1]) == L_ac2_bytes
+    @test MPSKit._estimated_prepared_right_bytes(Hac2_u.AA.rightenv, Hac2_u.AA.operators[2]) == R_ac2_bytes
+
+    est_ac = _estimated_prepared_env_bytes(Hac_u.A)
+    est_ac2 = _estimated_prepared_env_bytes(Hac2_u.AA)
+    est_c = _estimated_prepared_env_bytes(Hc_u)
+    @test est_ac >= 2 * L_ac_bytes
+    @test est_ac2 >= max(2 * L_ac2_bytes, L_ac2_bytes + 2 * R_ac2_bytes)
+    @test est_c > 0
+    # Jordan estimator includes _C_perm / _CA_perm / _AB_perm
+    @test _estimated_prepared_env_bytes(Hac_u) >= est_ac
+    @test _estimated_prepared_env_bytes(Hac2_u) >= est_ac2
+    if !ismissing(Hac_u.C)
+        @test _estimated_prepared_env_bytes(Hac_u) == est_ac + MPSKit._tensor_storage_bytes(Hac_u.C)
+    end
+    if !ismissing(Hac2_u.CA) && !ismissing(Hac2_u.AB)
+        @test _estimated_prepared_env_bytes(Hac2_u) ==
+            est_ac2 + MPSKit._tensor_storage_bytes(Hac2_u.CA) + MPSKit._tensor_storage_bytes(Hac2_u.AB)
+    end
+
+    # 2. Unknown free-memory query fails closed for large estimates, allows tiny estimates
+    lim = MPSKit._UNKNOWN_MEM_PREPARE_LIMIT_BYTES
+    @test MPSKit._should_prepare_with_free(1024, 0.25, nothing) === true
+    @test MPSKit._should_prepare_with_free(lim, 0.25, nothing) === true
+    @test MPSKit._should_prepare_with_free(lim + 1, 0.25, nothing) === false
+    @test MPSKit._should_prepare_with_free(lim + 1, Inf, nothing) === true
+    @test MPSKit._should_prepare_with_free(0, 0.0, nothing) === false
+
+    # 3. Budget skip also skips _C_perm / _CA_perm / _AB_perm
+    withenv("MPSKIT_PREPARE_RAM_FRACTION" => "0") do
+        Hac_s = AC_hamiltonian(1, ψ, H, ψ, envs; prepare = :auto)
+        Hac2_s = AC2_hamiltonian(1, ψ, H, ψ, envs; prepare = :auto)
+        @test !(Hac_s.A isa MPSKit.PrecomputedDerivative)
+        @test ismissing(Hac_s._C_perm)
+        @test !(Hac2_s.AA isa MPSKit.PrecomputedDerivative)
+        @test ismissing(Hac2_s._CA_perm) && ismissing(Hac2_s._AB_perm)
+        @test norm(Hac_s(ψ.AC[1]) - Hac_p(ψ.AC[1])) / norm(Hac_p(ψ.AC[1])) < 1e-12
+        ac2 = MPSKit._transpose_front(ψ.AC[1]) * MPSKit._transpose_tail(ψ.AR[2])
+        @test norm(Hac2_s(ac2) - Hac2_p(ac2)) / norm(Hac2_p(ac2)) < 1e-12
+    end
+
+    # 4. Forced OOM fallback via _PREPARE_OOM_HOOK (logs once per op_tag, returns valid unprepared op)
+    MPSKit._reset_decision_log!()
+    calls = Ref(0)
+    old_hook = MPSKit._PREPARE_OOM_HOOK[]
+    try
+        MPSKit._PREPARE_OOM_HOOK[] = tag -> begin
+            calls[] += 1
+            throw(OutOfMemoryError())
+        end
+        logs, (Hac_fb1, Hac_fb2, Hac2_fb, Hc_fb) = Test.collect_test_logs(; min_level = Base.CoreLogging.Warn) do
+            (
+                AC_hamiltonian(1, ψ, H, ψ, envs; prepare = :auto),
+                AC_hamiltonian(1, ψ, H, ψ, envs; prepare = :auto),
+                AC2_hamiltonian(1, ψ, H, ψ, envs; prepare = :auto),
+                C_hamiltonian(1, ψ, H, ψ, envs; prepare = :auto),
+            )
+        end
+        @test calls[] == 4
+        @test !(Hac_fb1.A isa MPSKit.PrecomputedDerivative)
+        @test ismissing(Hac_fb1._C_perm)
+        @test !(Hac2_fb.AA isa MPSKit.PrecomputedDerivative)
+        @test ismissing(Hac2_fb._CA_perm) && ismissing(Hac2_fb._AB_perm)
+        @test !(Hc_fb isa MPSKit.PrecomputedDerivative)
+        @test norm(Hac_fb1(ψ.AC[1]) - Hac_p(ψ.AC[1])) / norm(Hac_p(ψ.AC[1])) < 1e-12
+        # Logged once per (op_tag, is_dev): 3 distinct tags (:jordan_ac, :jordan_ac2, :jordan_c)
+        oom_warns = filter(r -> occursin("Operator preparation hit OOM", r.message), logs)
+        @test length(oom_warns) == 3
+    finally
+        MPSKit._PREPARE_OOM_HOOK[] = old_hook
+        MPSKit._reset_decision_log!()
+    end
+
+    # 5. _free_prepared! on JordanMPO_AC2_Hamiltonian is a safe no-op on CPU
+    @test MPSKit._free_prepared!(Hac2_p, true, envs.GLs, envs.GRs) === nothing
+    @test MPSKit._free_prepared!(Hac2_p, envs.GLs, envs.GRs) === nothing
+end
