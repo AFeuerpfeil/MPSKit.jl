@@ -1,0 +1,519 @@
+mutable struct _DevSlotCache{DT}
+    const ctx::CUDA.CuContext
+    const ctx_id::UInt
+    const owner_ref::WeakRef
+    const lock::ReentrantLock
+    key1::Int
+    val1::Union{Nothing, DT}
+    key2::Int
+    val2::Union{Nothing, DT}
+    mru::UInt8
+    last_task::Union{Nothing, Task}
+    multi_task::Bool
+    epoch::UInt64
+    cleared::Bool
+    last_key::Int
+    pf_key::Int
+    pf_val::Union{Nothing, DT}
+    pf_event::Union{Nothing, CUDA.CuEvent}
+    pf_use_event::Union{Nothing, CUDA.CuEvent}
+    pf_busy::Bool
+    pf_pinned_busy::Bool
+    pf_need_use_wait::Bool
+    pf_pinned::Union{Nothing, _PinnedHostBuf{UInt8}}
+    sync_pinned::Union{Nothing, _PinnedHostBuf{UInt8}}
+    stage_ev0::Union{Nothing, CUDA.CuEvent}
+    stage_ev1::Union{Nothing, CUDA.CuEvent}
+    pf_hits::Int
+    pf_launches::Int
+end
+
+const _HOST_ENV_CACHE_LOCK = ReentrantLock()
+# Keyed by `(ctx_id::UInt, objectid(owner_vector)::UInt, DT::DataType)` -> `_DevSlotCache{DT}`
+const _HOST_ENV_DEV_CACHES = Dict{Tuple{UInt, UInt, DataType}, Any}()
+
+@inline function _note_task_locked!(cache::_DevSlotCache)::Bool
+    cur = current_task()
+    prev = cache.last_task
+    if prev === cur
+        return cache.multi_task
+    elseif isnothing(prev) || istaskdone(prev)
+        cache.last_task = cur
+        return cache.multi_task
+    else
+        cache.multi_task = true
+        cache.last_task = cur
+        return true
+    end
+end
+
+function _ensure_event_locked(ev::Union{Nothing, CUDA.CuEvent}, ctx::CUDA.CuContext)::Union{Nothing, CUDA.CuEvent}
+    if !isnothing(ev) && _cuda_ctx_isvalid(ev.ctx) && ev.ctx == ctx
+        return ev
+    end
+    return try
+        _with_valid_ctx(() -> CUDA.CuEvent(CUDA.EVENT_DISABLE_TIMING), ctx)
+    catch err
+        err isa InterruptException && rethrow()
+        _is_host_env_alloc_err(err) ? nothing : rethrow()
+    end
+end
+
+# Caller must hold `cache.lock`. Returns `true` if all requested events are verified complete
+# (or none were pending), `false` if waiting was skipped because the stream is capturing or the
+# context is invalid.
+function _sync_pf_events_locked!(
+        cache::_DevSlotCache; sync_dma::Bool = true, sync_use::Bool = false
+    )::Bool
+    ok = true
+    if sync_dma && (cache.pf_busy || cache.pf_pinned_busy)
+        ev = cache.pf_event
+        if !isnothing(ev)
+            if _cuda_ctx_isvalid(ev.ctx) && _cuda_ctx_isvalid(cache.ctx) && !_is_host_env_capturing()
+                res = _with_valid_ctx(cache.ctx) do
+                    CUDA.CUDACore.isdone(ev) || CUDA.synchronize(ev)
+                    return true
+                end
+                res === true || (ok = false)
+            else
+                ok = false
+            end
+        end
+        if ok
+            cache.pf_busy = false
+            cache.pf_pinned_busy = false
+        end
+    end
+    if sync_use && cache.pf_need_use_wait
+        uev = cache.pf_use_event
+        if !isnothing(uev)
+            if _cuda_ctx_isvalid(uev.ctx) && _cuda_ctx_isvalid(cache.ctx) && !_is_host_env_capturing()
+                res = _with_valid_ctx(cache.ctx) do
+                    CUDA.CUDACore.isdone(uev) || CUDA.synchronize(uev)
+                    return true
+                end
+                res === true || (ok = false)
+            else
+                ok = false
+            end
+        end
+        ok && (cache.pf_need_use_wait = false)
+    end
+    return ok
+end
+
+# Caller must hold `cache.lock`. Invalidates pending prefetch targeting `k`, syncing any
+# in-flight DMA before unlinking/returning `pf_val` to be freed outside the lock.
+function _invalidate_pf_key_locked!(cache::_DevSlotCache, k::Int)
+    cache.pf_key == k || return nothing
+    multi = cache.multi_task
+    synced = _sync_pf_events_locked!(cache; sync_dma = true, sync_use = !multi)
+    old = cache.pf_val
+    cache.pf_key = 0
+    cache.epoch += UInt64(1)
+    if multi || !synced
+        cache.pf_val = nothing
+        return nothing
+    else
+        cache.pf_val = nothing
+        return old
+    end
+end
+
+# Unlink the tensors and staging buffers of `c`, and free them unless `free = false`, which leaves
+# them to the garbage collector (for contexts that could not be synchronized). Also drop any
+# `_HOST_ENV_LRU` entries owned by `c.owner_ref.value` (outside `c.lock`).
+# Host `cuMemHostRegister` ranges are kept across routine device-cache clears so D2H/H2D stays on
+# the direct DMA path across VUMPS/env steps; pass `unregister_host = true` only on environment
+# release, explicit cache reclaim, or compaction.
+function _clear_dev_slot_cache!(
+        c::_DevSlotCache; free::Bool = true, sync_pf::Bool = false,
+        unregister_host::Bool = false, drop_lru::Bool = true
+    )::Nothing
+    owner = c.owner_ref.value
+    if owner !== nothing
+        drop_lru && MPSKit._host_env_lru_drop_owner!(owner)
+        unregister_host && _unregister_host_ranges_for_owner!(objectid(owner))
+    elseif _HOST_ENV_REG_RETIRED_FLAG[]
+        _drain_retired_host_registrations!()
+    end
+    v1, v2, pv, pp, sp, do_free = @lock c.lock begin
+        synced = free
+        if sync_pf && (c.pf_busy || c.pf_pinned_busy || c.pf_need_use_wait)
+            synced = _sync_pf_events_locked!(c; sync_dma = true, sync_use = true) && free
+        end
+        a = c.val1
+        b = c.val2
+        p = c.pf_val
+        pbuf = c.pf_pinned
+        sbuf = c.sync_pinned
+        c.key1 = 0
+        c.val1 = nothing
+        c.key2 = 0
+        c.val2 = nothing
+        c.mru = 0x00
+        c.last_task = nothing
+        c.multi_task = false
+        c.epoch += UInt64(1)
+        c.cleared = true
+        c.last_key = 0
+        c.pf_key = 0
+        c.pf_val = nothing
+        c.pf_event = nothing
+        c.pf_use_event = nothing
+        c.pf_busy = false
+        c.pf_pinned_busy = false
+        c.pf_need_use_wait = false
+        c.pf_pinned = nothing
+        c.sync_pinned = nothing
+        c.stage_ev0 = nothing
+        c.stage_ev1 = nothing
+        (a, b, p, pbuf, sbuf, synced)
+    end
+    do_free || return nothing
+    has_gpu = !(isnothing(v1) && isnothing(v2) && isnothing(pv))
+    has_pin = !(isnothing(pp) && isnothing(sp))
+    (has_gpu || has_pin) || return nothing
+    _cuda_ctx_isvalid(c.ctx) || return nothing
+    _with_valid_ctx(c.ctx) do
+        isnothing(v1) || MPSKit._free_temp_gpu_tensor!(v1)
+        if !isnothing(v2) && v2 !== v1
+            MPSKit._free_temp_gpu_tensor!(v2)
+        end
+        if !isnothing(pv) && pv !== v1 && pv !== v2
+            MPSKit._free_temp_gpu_tensor!(pv)
+        end
+        isnothing(pp) || _free_pinned_buf!(pp)
+        if !isnothing(sp) && sp !== pp
+            _free_pinned_buf!(sp)
+        end
+    end
+    return nothing
+end
+
+function _get_dev_cache(slots, ::Type{DT})::_DevSlotCache{DT} where {DT}
+    owner = MPSKit._slot_container_key(slots)
+    ctx = _cuda_ctx()
+    ctx_id = _gemm_ctx_id(ctx)
+    ckey = (ctx_id, objectid(owner), DT)
+    stale = nothing
+    cache = @lock _HOST_ENV_CACHE_LOCK begin
+        existing = get(_HOST_ENV_DEV_CACHES, ckey, nothing)
+        if !isnothing(existing) && existing.owner_ref.value === owner &&
+                existing.ctx == ctx && _cuda_ctx_isvalid(existing.ctx)
+            existing
+        else
+            if !isnothing(existing)
+                stale = Any[existing]
+                delete!(_HOST_ENV_DEV_CACHES, ckey)
+            end
+            for (k, c) in collect(_HOST_ENV_DEV_CACHES)
+                if isnothing(c.owner_ref.value) || !_cuda_ctx_isvalid(c.ctx)
+                    delete!(_HOST_ENV_DEV_CACHES, k)
+                    stale === nothing && (stale = Any[])
+                    push!(stale, c)
+                end
+            end
+            c_new = _DevSlotCache{DT}(
+                ctx, ctx_id, WeakRef(owner), ReentrantLock(),
+                0, nothing, 0, nothing, 0x00, nothing, false, UInt64(0), false,
+                0, 0, nothing, nothing, nothing, false, false, false, nothing, nothing,
+                nothing, nothing, 0, 0,
+            )
+            _HOST_ENV_DEV_CACHES[ckey] = c_new
+            c_new
+        end
+    end
+    if !isnothing(stale)
+        for s in stale
+            _clear_dev_slot_cache!(s; sync_pf = true)
+        end
+    end
+    return cache::_DevSlotCache{DT}
+end
+
+# Collect active `(objectid(owner), slot_idx)` keys from all live `_DevSlotCache` instances
+# (the 2 cached GPU slots + pending prefetch target) so LRU eviction never drops hot slots.
+function _collect_host_env_active_keys!(protected::Set{Tuple{UInt, Int}})
+    isempty(_HOST_ENV_DEV_CACHES) && return protected
+    caches = @lock _HOST_ENV_CACHE_LOCK collect(values(_HOST_ENV_DEV_CACHES))
+    for c in caches
+        owner = c.owner_ref.value
+        owner === nothing && continue
+        oid = objectid(owner)
+        k1, k2, pk = @lock c.lock (c.key1, c.key2, c.pf_key)
+        k1 != 0 && push!(protected, (oid, k1))
+        k2 != 0 && push!(protected, (oid, k2))
+        pk != 0 && push!(protected, (oid, pk))
+    end
+    return protected
+end
+
+function _host_env_pinned_staging_bytes()::Int64
+    isempty(_HOST_ENV_DEV_CACHES) && return Int64(0)
+    caches = @lock _HOST_ENV_CACHE_LOCK collect(values(_HOST_ENV_DEV_CACHES))
+    total = Int64(0)
+    for c in caches
+        pp, sp = @lock c.lock (c.pf_pinned, c.sync_pinned)
+        if !isnothing(pp) && !pp.freed
+            total += Int64(length(pp.data))
+        end
+        if !isnothing(sp) && !sp.freed
+            total += Int64(length(sp.data))
+        end
+    end
+    return total
+end
+
+function _total_host_env_pinned_bytes()::Int64
+    return _host_env_pinned_staging_bytes() + _host_env_registered_bytes()
+end
+
+# Inspect live `HostEnvStorage` containers referenced by `_HOST_ENV_DEV_CACHES` to separate
+# memory-backed host slot bytes from disk-backed (`MmapStorage`) host slot bytes (E2 MEMLOG).
+function _host_env_slot_bytes_breakdown()
+    isempty(_HOST_ENV_DEV_CACHES) && return (; mem_bytes = Int64(0), disk_bytes = Int64(0))
+    caches = @lock _HOST_ENV_CACHE_LOCK collect(values(_HOST_ENV_DEV_CACHES))
+    seen_owners = Set{UInt}()
+    seen_data = IdDict{Any, Nothing}()
+    mem_bytes = Int64(0)
+    disk_bytes = Int64(0)
+    for c in caches
+        owner = c.owner_ref.value
+        owner === nothing && continue
+        oid = objectid(owner)
+        oid in seen_owners && continue
+        push!(seen_owners, oid)
+        owner isa AbstractVector || continue
+        for i in eachindex(owner)
+            isassigned(owner, i) || continue
+            t = @inbounds owner[i]
+            mem_bytes, disk_bytes = _accum_host_slot_bytes(t, seen_data, mem_bytes, disk_bytes)
+        end
+    end
+    return (; mem_bytes, disk_bytes)
+end
+
+function _accum_host_slot_bytes(t::TensorMap, seen::IdDict{Any, Nothing}, mem_b::Int64, disk_b::Int64)
+    d = t.data
+    d isa DenseArray || return mem_b, disk_b
+    haskey(seen, d) && return mem_b, disk_b
+    seen[d] = nothing
+    nb = Int64(sizeof(d))
+    nb > 0 || return mem_b, disk_b
+    is_mm = GC.@preserve d MPSKit._is_registered_mmap_range(UInt(pointer(d)), Int(nb))
+    return is_mm ? (mem_b, disk_b + nb) : (mem_b + nb, disk_b)
+end
+function _accum_host_slot_bytes(
+        t::Union{BlockTensorMap, SparseBlockTensorMap}, seen::IdDict{Any, Nothing}, mem_b::Int64, disk_b::Int64
+    )
+    for b in nonzero_values(t)
+        mem_b, disk_b = _accum_host_slot_bytes(b, seen, mem_b, disk_b)
+    end
+    return mem_b, disk_b
+end
+_accum_host_slot_bytes(x, seen::IdDict{Any, Nothing}, mem_b::Int64, disk_b::Int64) = (mem_b, disk_b)
+
+# Register hooks once when `MPSKitCUDAExt` loads (called lazily on first cache lookup too).
+const _HOST_ENV_LRU_HOOKS_REGISTERED = Ref{Bool}(false)
+@inline function _ensure_host_env_lru_hooks!()
+    _HOST_ENV_LRU_HOOKS_REGISTERED[] && return nothing
+    MPSKit._HOST_ENV_ACTIVE_KEYS_HOOK[] = _collect_host_env_active_keys!
+    MPSKit._HOST_ENV_PINNED_BYTES_HOOK[] = _total_host_env_pinned_bytes
+    _HOST_ENV_LRU_HOOKS_REGISTERED[] = true
+    return nothing
+end
+
+function _clear_host_env_dev_caches_ext!(
+        slots; unregister_host::Bool = false, drop_lru::Bool = true
+    )::Nothing
+    CUDA.functional() && _is_host_env_capturing() && return nothing
+    if isempty(_HOST_ENV_DEV_CACHES) &&
+            (!unregister_host || (isempty(_HOST_ENV_REG_MAP) && !_HOST_ENV_REG_RETIRED_FLAG[]))
+        return nothing
+    end
+    ids = Set{UInt}()
+    for (c, _) in slots
+        owner = MPSKit._slot_container_key(c)
+        oid = objectid(owner)
+        if !(oid in ids)
+            push!(ids, oid)
+            drop_lru && MPSKit._host_env_lru_drop_owner!(owner)
+        end
+    end
+    isempty(ids) && return nothing
+    evicted = Any[]
+    @lock _HOST_ENV_CACHE_LOCK begin
+        for (k, c) in collect(_HOST_ENV_DEV_CACHES)
+            if (k[2] in ids) || isnothing(c.owner_ref.value) || !_cuda_ctx_isvalid(c.ctx)
+                delete!(_HOST_ENV_DEV_CACHES, k)
+                push!(evicted, c)
+            end
+        end
+    end
+    if !isempty(evicted)
+        ctxs = CUDA.CuContext[]
+        _collect_valid_ctxs!(ctxs, evicted)
+        synced = CUDA.CuContext[]
+        for ctx in ctxs
+            cs_ok = _sync_host_env_copy_stream!(ctx)
+            ctx_ok = _sync_context!(ctx)
+            (cs_ok && ctx_ok) && push!(synced, ctx)
+        end
+        # Only free the device tensors and pinned buffers of contexts that synced, such that no
+        # pending kernel or async DMA still uses them; caches on contexts that did not sync are only
+        # unlinked, and their buffers left to the garbage collector.
+        for c in evicted
+            _clear_dev_slot_cache!(c; free = any(==(c.ctx), synced), unregister_host, drop_lru)
+        end
+    end
+    if unregister_host
+        for oid in ids
+            _unregister_host_ranges_for_owner!(oid)
+        end
+    end
+    return nothing
+end
+
+# Evict device cache slots not in `keep` (`nothing` evicts `val1`, `val2`, and `pf_val`;
+# an integer site key keeps only that canonical slot and evicts the other slot + `pf_val`).
+# Keeps the `_DevSlotCache` struct and its host pinned staging buffers registered so
+# subsequent write-throughs reuse `sync_pinned` without reallocating pinned memory.
+function _trim_host_env_dev_cache_ext!(slots; keep = nothing)::Nothing
+    CUDA.functional() && _is_host_env_capturing() && return nothing
+    isempty(_HOST_ENV_DEV_CACHES) && return nothing
+    owner = MPSKit._slot_container_key(slots)
+    oid = objectid(owner)
+    keep_k = isnothing(keep) ? 0 : MPSKit._canonical_slot_index(slots, Int(keep))
+    matches = nothing
+    @lock _HOST_ENV_CACHE_LOCK begin
+        for (ckey, c) in _HOST_ENV_DEV_CACHES
+            ckey[2] == oid || continue
+            c.owner_ref.value === owner || continue
+            matches === nothing && (matches = Any[])
+            push!(matches, c)
+        end
+    end
+    isnothing(matches) && return nothing
+    to_free = nothing
+    for c in matches
+        v1_f, v2_f, pf_f, kept = @lock c.lock begin
+            multi = _note_task_locked!(c)
+            synced_pf = _sync_pf_events_locked!(c; sync_dma = true, sync_use = !multi)
+            pf_old = c.pf_val
+            c.pf_key = 0
+            c.pf_val = nothing
+            c.pf_busy = false
+            c.pf_pinned_busy = false
+            c.pf_need_use_wait = false
+            pff = (!multi && synced_pf && !isnothing(pf_old)) ? pf_old : nothing
+
+            v1f = nothing
+            v2f = nothing
+            kept_val = nothing
+            if c.key1 != 0 && (keep_k == 0 || c.key1 != keep_k)
+                old1 = c.val1
+                c.key1 = 0
+                c.val1 = nothing
+                (!multi && !isnothing(old1)) && (v1f = old1)
+            elseif c.key1 != 0
+                kept_val = c.val1
+            end
+            if c.key2 != 0 && (keep_k == 0 || c.key2 != keep_k)
+                old2 = c.val2
+                c.key2 = 0
+                c.val2 = nothing
+                (!multi && !isnothing(old2)) && (v2f = old2)
+            elseif c.key2 != 0
+                kept_val = c.val2
+            end
+            if c.key1 != 0 && !isnothing(c.val1)
+                c.mru = 0x01
+            elseif c.key2 != 0 && !isnothing(c.val2)
+                c.mru = 0x02
+            else
+                c.mru = 0x00
+            end
+            c.last_key = keep_k
+            c.epoch += UInt64(1)
+            (v1f, v2f, pff, kept_val)
+        end
+        if !isnothing(v1_f) && v1_f !== kept
+            to_free === nothing && (to_free = Tuple{CUDA.CuContext, Any}[])
+            push!(to_free, (c.ctx, v1_f))
+        end
+        if !isnothing(v2_f) && v2_f !== kept && v2_f !== v1_f
+            to_free === nothing && (to_free = Tuple{CUDA.CuContext, Any}[])
+            push!(to_free, (c.ctx, v2_f))
+        end
+        if !isnothing(pf_f) && pf_f !== kept && pf_f !== v1_f && pf_f !== v2_f
+            to_free === nothing && (to_free = Tuple{CUDA.CuContext, Any}[])
+            push!(to_free, (c.ctx, pf_f))
+        end
+    end
+    if !isnothing(to_free)
+        for (ctx, v) in to_free
+            _cuda_ctx_isvalid(ctx) && _with_valid_ctx(() -> MPSKit._free_temp_gpu_tensor!(v), ctx)
+        end
+    end
+    return nothing
+end
+
+@inline function _invalidate_host_env_dev_slot_ext!(slots, i)::Nothing
+    isempty(_HOST_ENV_DEV_CACHES) && return nothing
+    return _invalidate_host_env_dev_slot_slow!(slots, i)
+end
+
+@noinline function _invalidate_host_env_dev_slot_slow!(slots, i)::Nothing
+    owner = MPSKit._slot_container_key(slots)
+    oid = objectid(owner)
+    k = MPSKit._canonical_slot_index(slots, i)
+    matches = nothing
+    @lock _HOST_ENV_CACHE_LOCK begin
+        for (ckey, c) in _HOST_ENV_DEV_CACHES
+            ckey[2] == oid || continue
+            c.owner_ref.value === owner || continue
+            matches === nothing && (matches = Any[])
+            push!(matches, c)
+        end
+    end
+    isnothing(matches) && return nothing
+    to_free = nothing
+    for c in matches
+        v, pv = @lock c.lock begin
+            multi = _note_task_locked!(c)
+            pf_old = _invalidate_pf_key_locked!(c, k)
+            v_old = if c.key1 == k
+                old = c.val1
+                c.key1 = 0
+                c.val1 = nothing
+                c.epoch += UInt64(1)
+                multi ? nothing : old
+            elseif c.key2 == k
+                old = c.val2
+                c.key2 = 0
+                c.val2 = nothing
+                c.epoch += UInt64(1)
+                multi ? nothing : old
+            else
+                nothing
+            end
+            (v_old, pf_old)
+        end
+        if !isnothing(v)
+            to_free === nothing && (to_free = Tuple{CUDA.CuContext, Any}[])
+            push!(to_free, (c.ctx, v))
+        end
+        if !isnothing(pv) && pv !== v
+            to_free === nothing && (to_free = Tuple{CUDA.CuContext, Any}[])
+            push!(to_free, (c.ctx, pv))
+        end
+    end
+    if !isnothing(to_free)
+        for (ctx, v) in to_free
+            _cuda_ctx_isvalid(ctx) && _with_valid_ctx(() -> MPSKit._free_temp_gpu_tensor!(v), ctx)
+        end
+    end
+    return nothing
+end
+

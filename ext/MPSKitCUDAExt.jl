@@ -232,7 +232,11 @@ include("mpskit_gpu_kernels.jl")
 include("mpskit_gpu_qr.jl")
 include("mpskit_gpu_svd_f64.jl")
 include("mpskit_gpu_svd.jl")
-include("mpskit_host_env_storage.jl")
+include("host_env/registration.jl")
+include("host_env/dev_cache.jl")
+include("host_env/staging.jl")
+include("host_env/oom_reclaim.jl")
+include("host_env/slots.jl")
 include("mpskit_memlog.jl")
 
 function _reclaim_idle_gpu_caches!(; include_pinned::Bool = false, include_shared_caches::Bool = true)::Nothing
