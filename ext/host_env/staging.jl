@@ -317,6 +317,7 @@ function _ensure_sync_pinned_locked!(cache::_DevSlotCache, need_bytes::Int)::Uni
         end
         sp = _try_alloc_pinned_u8(need_bytes)
         cache.sync_pinned = sp
+        _sync_cache_staging_pinned_bytes_locked!(cache)
     end
     return sp
 end
@@ -871,6 +872,7 @@ function _maybe_prefetch_next!(
                             end
                             if !isnothing(cand_pinned)
                                 cache.pf_pinned = target_pinned
+                                _sync_cache_staging_pinned_bytes_locked!(cache)
                             end
                             try
                                 copy_stream = _get_host_env_copy_stream(cache.ctx, cache.ctx_id)
@@ -891,6 +893,7 @@ function _maybe_prefetch_next!(
                                 CUDA.record(ev, copy_stream)
                                 _record_host_env_h2d!(nbytes, time_ns() - t_pf0, 0)
                                 cache.pf_key = next_k
+                                cache.apk[] = next_k
                                 cache.pf_busy = true
                                 cache.pf_pinned_busy = true
                                 cache.pf_launches += 1
@@ -901,6 +904,7 @@ function _maybe_prefetch_next!(
                                 _is_host_env_alloc_err(err) || rethrow()
                                 synced_cs = _sync_host_env_copy_stream!(cache.ctx)
                                 cache.pf_key = 0
+                                cache.apk[] = 0
                                 if synced_cs
                                     cache.pf_busy = false
                                     cache.pf_pinned_busy = false
@@ -909,6 +913,7 @@ function _maybe_prefetch_next!(
                                     # Copy stream could not be synced; unlink buffers and let GC reclaim.
                                     cache.pf_val = nothing
                                     cache.pf_pinned = nothing
+                                    _sync_cache_staging_pinned_bytes_locked!(cache)
                                     cache.pf_busy = false
                                     cache.pf_pinned_busy = false
                                     cache.pf_need_use_wait = false

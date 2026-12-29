@@ -268,7 +268,7 @@ function _reclaim_host_env_dev_caches!()::Nothing
                             # in use by another task, so no concurrent `_get_dev_cache` / `_acquire_dev_cache`
                             # can hand `c` out and orphan it.
                             delete!(_HOST_ENV_DEV_CACHES, ckey)
-                            _HOST_ENV_DEV_CACHES_COUNT[] = length(_HOST_ENV_DEV_CACHES)
+                            _sync_dev_caches_snapshot_locked!()
                             c.cleared = true
                             (:drop, nothing, nothing, nothing)
                         else
@@ -304,6 +304,7 @@ function _reclaim_host_env_dev_caches!()::Nothing
                                 c.mru = 0x00
                             end
                             c.epoch += UInt64(1)
+                            _sync_cache_active_keys_locked!(c)
                             (:partial, v1f, v2f, pf_old)
                         end
                     end

@@ -45,6 +45,10 @@ mutable struct _DevSlotCache{DT}
     const owner_ref::WeakRef
     const lock::ReentrantLock
     const users::Threads.Atomic{Int}
+    const staging_pinned_bytes::Threads.Atomic{Int64}
+    const ak1::Threads.Atomic{Int}
+    const ak2::Threads.Atomic{Int}
+    const apk::Threads.Atomic{Int}
     key1::Int
     val1::Union{Nothing, DT}
     key2::Int
@@ -75,6 +79,38 @@ const _HOST_ENV_CACHE_LOCK = ReentrantLock()
 # Keyed by `(ctx_id::UInt, objectid(owner_vector)::UInt, DT::DataType)` -> `_DevSlotCache{DT}`
 const _HOST_ENV_DEV_CACHES = Dict{Tuple{UInt, UInt, DataType}, Any}()
 const _HOST_ENV_DEV_CACHES_COUNT = Threads.Atomic{Int}(0)
+
+mutable struct _DevCacheSnapshotRef
+    @atomic caches::Vector{Any}
+end
+const _HOST_ENV_DEV_CACHES_SNAPSHOT = _DevCacheSnapshotRef(Any[])
+
+@inline function _sync_dev_caches_snapshot_locked!()::Nothing
+    _HOST_ENV_DEV_CACHES_COUNT[] = length(_HOST_ENV_DEV_CACHES)
+    @atomic :release _HOST_ENV_DEV_CACHES_SNAPSHOT.caches = collect(values(_HOST_ENV_DEV_CACHES))
+    return nothing
+end
+
+@inline function _sync_cache_active_keys_locked!(c::_DevSlotCache)::Nothing
+    c.ak1[] = c.key1
+    c.ak2[] = c.key2
+    c.apk[] = c.pf_key
+    return nothing
+end
+
+@inline function _sync_cache_staging_pinned_bytes_locked!(c::_DevSlotCache)::Nothing
+    b = Int64(0)
+    pp = c.pf_pinned
+    if !isnothing(pp) && !pp.freed
+        b += Int64(length(pp.data))
+    end
+    sp = c.sync_pinned
+    if !isnothing(sp) && !sp.freed
+        b += Int64(length(sp.data))
+    end
+    c.staging_pinned_bytes[] = b
+    return nothing
+end
 
 @inline function _enter_dev_cache_user!(cache::_DevSlotCache)::Nothing
     st = _get_task_dev_cache_stack()
@@ -246,6 +282,7 @@ function _invalidate_pf_key_locked!(cache::_DevSlotCache, k::Int)
     synced = _sync_pf_events_locked!(cache; sync_dma = true, sync_use = !multi)
     old = cache.pf_val
     cache.pf_key = 0
+    cache.apk[] = 0
     cache.epoch += UInt64(1)
     if multi || !synced
         cache.pf_val = nothing
@@ -317,6 +354,8 @@ function _clear_dev_slot_cache!(
         c.sync_pinned = nothing
         c.stage_ev0 = nothing
         c.stage_ev1 = nothing
+        _sync_cache_active_keys_locked!(c)
+        c.staging_pinned_bytes[] = Int64(0)
         (a, b, p, pbuf, sbuf, synced)
     end
     if protect_other_tasks
@@ -366,19 +405,14 @@ function _get_dev_cache_impl(
     ctx_id = _gemm_ctx_id(ctx)
     ckey = (ctx_id, objectid(owner), DT)
     stale = nothing
+    is_existing = false
     cache = @lock _HOST_ENV_CACHE_LOCK begin
         existing = get(_HOST_ENV_DEV_CACHES, ckey, nothing)
-        if !isnothing(existing) && existing.owner_ref.value === owner &&
+        if !isnothing(existing) && !existing.cleared &&
+                existing.owner_ref.value === owner &&
                 existing.ctx == ctx && _cuda_ctx_isvalid(existing.ctx)
-            if acquire_user
-                _enter_dev_cache_user!(existing)
-                try
-                    @lock existing.lock _note_task_locked!(existing)
-                catch
-                    _exit_dev_cache_user!(existing)
-                    rethrow()
-                end
-            end
+            acquire_user && _enter_dev_cache_user!(existing)
+            is_existing = true
             existing
         else
             if !isnothing(existing)
@@ -394,6 +428,8 @@ function _get_dev_cache_impl(
             end
             c_new = _DevSlotCache{DT}(
                 ctx, ctx_id, WeakRef(owner), ReentrantLock(), Threads.Atomic{Int}(0),
+                Threads.Atomic{Int64}(Int64(0)),
+                Threads.Atomic{Int}(0), Threads.Atomic{Int}(0), Threads.Atomic{Int}(0),
                 0, nothing, 0, nothing, 0x00,
                 acquire_user ? current_task() : nothing, nothing, false, UInt64(0), false,
                 0, 0, nothing, nothing, nothing, false, false, false, nothing, nothing,
@@ -401,7 +437,7 @@ function _get_dev_cache_impl(
             )
             acquire_user && _enter_dev_cache_user!(c_new)
             _HOST_ENV_DEV_CACHES[ckey] = c_new
-            _HOST_ENV_DEV_CACHES_COUNT[] = length(_HOST_ENV_DEV_CACHES)
+            _sync_dev_caches_snapshot_locked!()
             c_new
         end
     end
@@ -415,6 +451,14 @@ function _get_dev_cache_impl(
             rethrow()
         end
     end
+    if acquire_user && is_existing
+        try
+            @lock cache.lock _note_task_locked!(cache)
+        catch
+            _exit_dev_cache_user!(cache)
+            rethrow()
+        end
+    end
     return cache::_DevSlotCache{DT}
 end
 
@@ -422,12 +466,21 @@ end
 # (the 2 cached GPU slots + pending prefetch target) so LRU eviction never drops hot slots.
 function _collect_host_env_active_keys!(protected::Set{Tuple{UInt, Int}})
     _HOST_ENV_DEV_CACHES_COUNT[] == 0 && return protected
-    caches = @lock _HOST_ENV_CACHE_LOCK collect(values(_HOST_ENV_DEV_CACHES))
-    for c in caches
+    caches = @atomic :acquire _HOST_ENV_DEV_CACHES_SNAPSHOT.caches
+    @inbounds for i in eachindex(caches)
+        c = caches[i]::_DevSlotCache
         owner = c.owner_ref.value
         owner === nothing && continue
         oid = objectid(owner)
-        k1, k2, pk = @lock c.lock (c.key1, c.key2, c.pf_key)
+        k1, k2, pk = if trylock(c.lock)
+            try
+                (c.key1, c.key2, c.pf_key)
+            finally
+                unlock(c.lock)
+            end
+        else
+            (c.ak1[], c.ak2[], c.apk[])
+        end
         k1 != 0 && push!(protected, (oid, k1))
         k2 != 0 && push!(protected, (oid, k2))
         pk != 0 && push!(protected, (oid, pk))
@@ -437,16 +490,11 @@ end
 
 function _host_env_pinned_staging_bytes()::Int64
     _HOST_ENV_DEV_CACHES_COUNT[] == 0 && return Int64(0)
-    caches = @lock _HOST_ENV_CACHE_LOCK collect(values(_HOST_ENV_DEV_CACHES))
+    caches = @atomic :acquire _HOST_ENV_DEV_CACHES_SNAPSHOT.caches
     total = Int64(0)
-    for c in caches
-        pp, sp = @lock c.lock (c.pf_pinned, c.sync_pinned)
-        if !isnothing(pp) && !pp.freed
-            total += Int64(length(pp.data))
-        end
-        if !isnothing(sp) && !sp.freed
-            total += Int64(length(sp.data))
-        end
+    @inbounds for i in eachindex(caches)
+        c = caches[i]::_DevSlotCache
+        total += c.staging_pinned_bytes[]
     end
     return total
 end
@@ -536,7 +584,7 @@ function _clear_host_env_dev_caches_ext!(
                 push!(evicted, c)
             end
         end
-        _HOST_ENV_DEV_CACHES_COUNT[] = length(_HOST_ENV_DEV_CACHES)
+        _sync_dev_caches_snapshot_locked!()
     end
     if !isempty(evicted)
         ctxs = CUDA.CuContext[]
@@ -629,6 +677,7 @@ function _trim_host_env_dev_cache_ext!(slots; keep = nothing)::Nothing
                 end
                 c.last_key = keep_k
                 c.epoch += UInt64(1)
+                _sync_cache_active_keys_locked!(c)
                 (v1f, v2f, pff, kept_val)
             end
         end
@@ -697,6 +746,7 @@ end
                 else
                     nothing
                 end
+                _sync_cache_active_keys_locked!(c)
                 (v_old, pf_old)
             end
         end

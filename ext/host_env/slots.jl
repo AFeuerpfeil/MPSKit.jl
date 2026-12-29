@@ -89,6 +89,7 @@ function _put_dev_slot_locked!(cache::_DevSlotCache{DT}, k::Int, dev_val::DT) wh
         cache.mru = 0x01
     end
     cache.epoch += UInt64(1)
+    _sync_cache_active_keys_locked!(cache)
     to_free = (!multi && !isnothing(old) && old !== dev_val) ? old : nothing
     return dev_val, to_free
 end
@@ -103,6 +104,7 @@ function _detach_dev_dst_locked!(cache::_DevSlotCache{DT}, k::Int, V, src) where
             cache.key1 = 0
             cache.val1 = nothing
             cache.epoch += UInt64(1)
+            _sync_cache_active_keys_locked!(cache)
             if !multi
                 _can_reuse_dev_space(v, V) && return v, nothing
                 return nothing, v
@@ -115,6 +117,7 @@ function _detach_dev_dst_locked!(cache::_DevSlotCache{DT}, k::Int, V, src) where
             cache.key2 = 0
             cache.val2 = nothing
             cache.epoch += UInt64(1)
+            _sync_cache_active_keys_locked!(cache)
             if !multi
                 _can_reuse_dev_space(v, V) && return v, nothing
                 return nothing, v
@@ -135,6 +138,7 @@ function _detach_dev_dst_locked!(cache::_DevSlotCache{DT}, k::Int, V, src) where
             cache.val2 = nothing
         end
         cache.epoch += UInt64(1)
+        _sync_cache_active_keys_locked!(cache)
         if !multi && !isnothing(old) && old !== src
             _can_reuse_dev_space(old, V) && return old, nothing
             return nothing, old
@@ -171,12 +175,14 @@ function _get_dev_slot_sparse(slots, i, k::Int, ::Type{DT})::DT where {DT <: _Cu
                             cache.key2 = 0
                             cache.val2 = nothing
                             cache.epoch += UInt64(1)
+                            _sync_cache_active_keys_locked!(cache)
                             multi || (tf = old)
                         else
                             old = cache.val1::DT
                             cache.key1 = 0
                             cache.val1 = nothing
                             cache.epoch += UInt64(1)
+                            _sync_cache_active_keys_locked!(cache)
                             multi || (tf = old)
                         end
                     end
@@ -309,6 +315,7 @@ function MPSKit._get_dev_slot(
                     end
                     pk = cache.last_key
                     k != pk && (cache.last_key = k)
+                    _sync_cache_active_keys_locked!(cache)
                     (pv, nothing, nothing, nothing, pk, true)
                 else
                     stale_pv = _invalidate_pf_key_locked!(cache, k)
@@ -318,10 +325,12 @@ function MPSKit._get_dev_slot(
                         old = cache.val2::DT
                         if _can_reuse_dev_tensor(old, h)
                             cache.key2 = 0
+                            _sync_cache_active_keys_locked!(cache)
                             _copy_host_to_dev_sync_locked!(cache, old, h, slots, k)
                             cache.key2 = k
                             cache.epoch += UInt64(1)
                             cache.mru = 0x02
+                            _sync_cache_active_keys_locked!(cache)
                             pk = cache.last_key
                             k != pk && (cache.last_key = k)
                             (old, nothing, nothing, stale_pv, pk, k != pk)
@@ -329,16 +338,19 @@ function MPSKit._get_dev_slot(
                             cache.key2 = 0
                             cache.val2 = nothing
                             cache.epoch += UInt64(1)
+                            _sync_cache_active_keys_locked!(cache)
                             (nothing, space(h), old, stale_pv, 0, false)
                         end
                     else
                         old = cache.val1::DT
                         if _can_reuse_dev_tensor(old, h)
                             cache.key1 = 0
+                            _sync_cache_active_keys_locked!(cache)
                             _copy_host_to_dev_sync_locked!(cache, old, h, slots, k)
                             cache.key1 = k
                             cache.epoch += UInt64(1)
                             cache.mru = 0x01
+                            _sync_cache_active_keys_locked!(cache)
                             pk = cache.last_key
                             k != pk && (cache.last_key = k)
                             (old, nothing, nothing, stale_pv, pk, k != pk)
@@ -346,6 +358,7 @@ function MPSKit._get_dev_slot(
                             cache.key1 = 0
                             cache.val1 = nothing
                             cache.epoch += UInt64(1)
+                            _sync_cache_active_keys_locked!(cache)
                             (nothing, space(h), old, stale_pv, 0, false)
                         end
                     end
@@ -359,10 +372,12 @@ function MPSKit._get_dev_slot(
                     if !multi && _can_reuse_dev_tensor(old, h)
                         stale_pf = _invalidate_pf_key_locked!(cache, k)
                         cache.key2 = 0
+                        _sync_cache_active_keys_locked!(cache)
                         _copy_host_to_dev_sync_locked!(cache, old, h, slots, k)
                         cache.key2 = k
                         cache.epoch += UInt64(1)
                         cache.mru = 0x02
+                        _sync_cache_active_keys_locked!(cache)
                         pk = cache.last_key
                         k != pk && (cache.last_key = k)
                         (old, nothing, nothing, stale_pf, pk, !capturing && k != pk)
@@ -370,6 +385,7 @@ function MPSKit._get_dev_slot(
                         cache.key2 = 0
                         cache.val2 = nothing
                         cache.epoch += UInt64(1)
+                        _sync_cache_active_keys_locked!(cache)
                         (nothing, space(h), multi ? nothing : old, nothing, 0, false)
                     end
                 else
@@ -377,10 +393,12 @@ function MPSKit._get_dev_slot(
                     if !multi && _can_reuse_dev_tensor(old, h)
                         stale_pf = _invalidate_pf_key_locked!(cache, k)
                         cache.key1 = 0
+                        _sync_cache_active_keys_locked!(cache)
                         _copy_host_to_dev_sync_locked!(cache, old, h, slots, k)
                         cache.key1 = k
                         cache.epoch += UInt64(1)
                         cache.mru = 0x01
+                        _sync_cache_active_keys_locked!(cache)
                         pk = cache.last_key
                         k != pk && (cache.last_key = k)
                         (old, nothing, nothing, stale_pf, pk, !capturing && k != pk)
@@ -388,6 +406,7 @@ function MPSKit._get_dev_slot(
                         cache.key1 = 0
                         cache.val1 = nothing
                         cache.epoch += UInt64(1)
+                        _sync_cache_active_keys_locked!(cache)
                         (nothing, space(h), multi ? nothing : old, nothing, 0, false)
                     end
                 end
@@ -720,6 +739,7 @@ function _set_dev_slot_block_ext!(
                 end
             end
             cache.epoch += UInt64(1)
+            _sync_cache_active_keys_locked!(cache)
             (ev, pf_old)
         end
         (!isnothing(evicted_slot) && evicted_slot !== x_block) &&
