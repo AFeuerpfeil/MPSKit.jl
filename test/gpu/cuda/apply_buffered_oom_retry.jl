@@ -349,6 +349,7 @@ end
     end
 
     @testset "Partial-slot reclaim, cleared guards, and OOM retry on slot writers" begin
+        rng = MersenneTwister(351)
         ext_cuda = Base.get_extension(MPSKit, :MPSKitCUDAExt)
         MPSKit.reclaim_gpu_caches!()
         @test isempty(ext_cuda._HOST_ENV_DEV_CACHES)
@@ -497,8 +498,11 @@ end
         # 6. Per-owner teardown safety: dropping cache A for `owner` does NOT drop LRU or host
         #    registrations of a live sibling cache B (`DT2`) for the same `owner`.
         h_sib = [randn(rng, ComplexF32, ℂ^128 ← ℂ^128)]
-        DT_sib1 = typeof(adapt(_CuVecCF32_E17, h_sib[1]))
-        DT_sib2 = typeof(adapt(CuVector{Float32, CUDA.DeviceMemory}, TensorMap(zeros(Float32, 128, 128), ℂ^128 ← ℂ^128)))
+        DT_sib1 = MPSKit._like_tensortype(typeof(h_sib[1]), _CuVecCF32_E17)
+        DT_sib2 = MPSKit._like_tensortype(
+            typeof(TensorMap(zeros(Float32, 1, 1), ℂ^1 ← ℂ^1)),
+            CuVector{Float32, CUDA.DeviceMemory},
+        )
         s1 = MPSKit._get_dev_slot(storage, h_sib, 1, DT_sib1)
         c_sib1 = ext_cuda._get_dev_cache(h_sib, DT_sib1)
         # Hold sibling DT2 cache open via `_acquire_dev_cache` so reclaim skips DT2 and drops DT1
