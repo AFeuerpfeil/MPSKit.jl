@@ -1220,8 +1220,8 @@ function _fill_braiding_tensor!(O_id::TensorMap{TC}, Oij::BraidingTensor) where 
 end
 
 function _materialize_braiding_cached!(
-        id_cache::Dict{K, TT_id}, Oij::BraidingTensor, ::Type{TT_id}, allocator
-    )::TT_id where {K, TT_id}
+        id_cache::Dict{K, V_id}, Oij::BraidingTensor, ::Type{TT_id}, allocator
+    ) where {K, V_id, TT_id}
     ckey = (space(Oij), Oij.adjoint)
     O_mat = get(id_cache, ckey, nothing)
     if isnothing(O_mat)
@@ -1234,7 +1234,7 @@ function _materialize_braiding_cached!(
         end
         id_cache[ckey] = O_mat
     end
-    return O_mat::TT_id
+    return O_mat
 end
 
 # Contract chunk `j` of the left prepare: `Σᵢ GL[1, i, 1] ⋅ O[i, 1, 1, j]`, then fuse and repartition.
@@ -1244,9 +1244,18 @@ function _prepare_left_chunk(
     isempty(keys_j) && return nothing
     GL_O = nothing
     M_id = TensorKit.similarstoragetype(storagetype(GL), TC)
-    TT_id = TensorKit.tensormaptype(spacetype(O), 2, 2, M_id)
-    K_id = Tuple{typeof(eachspace(O)[first(keys_j)]), Bool}
-    id_cache = O isa JordanMPOTensor ? Dict{K_id, TT_id}() : nothing
+    S_id = spacetype(O)
+    TT_id = TensorKit.tensormaptype(S_id, 2, 2, M_id)
+    id_cache = if O isa JordanMPOTensor
+        K_id = Tuple{typeof(eachspace(O)[first(keys_j)]), Bool}
+        A_id = Base.promote_op(TensorOperations.tensoralloc, Type{M_id}, Int, Val{true}, typeof(allocator))
+        V_id = (isconcretetype(A_id) && A_id <: AbstractVector{TC}) ?
+            TensorKit.tensormaptype(S_id, 2, 2, A_id) :
+            TensorKit.TensorMap{TC, S_id, 2, 2}
+        Dict{K_id, V_id}()
+    else
+        nothing
+    end
     try
         try
             for I in keys_j
@@ -1254,8 +1263,8 @@ function _prepare_left_chunk(
                 isnothing(GLi) && continue
                 Oij, c = _jordan_entry(O, I)
                 iszero(c) && continue
-                O_mat = Oij isa BraidingTensor ?
-                    _materialize_braiding_cached!(id_cache::Dict{K_id, TT_id}, Oij, TT_id, allocator) : Oij
+                O_mat = (Oij isa BraidingTensor && !isnothing(id_cache)) ?
+                    _materialize_braiding_cached!(id_cache, Oij, TT_id, allocator) : Oij
                 if isnothing(GL_O)
                     GL_O = TensorOperations.tensoralloc_contract(
                         TC,
@@ -1300,9 +1309,18 @@ function _prepare_right_chunk(
     isempty(keys_i) && return nothing
     O_GR = nothing
     M_id = TensorKit.similarstoragetype(storagetype(GR), TC)
-    TT_id = TensorKit.tensormaptype(spacetype(O), 2, 2, M_id)
-    K_id = Tuple{typeof(eachspace(O)[first(keys_i)]), Bool}
-    id_cache = O isa JordanMPOTensor ? Dict{K_id, TT_id}() : nothing
+    S_id = spacetype(O)
+    TT_id = TensorKit.tensormaptype(S_id, 2, 2, M_id)
+    id_cache = if O isa JordanMPOTensor
+        K_id = Tuple{typeof(eachspace(O)[first(keys_i)]), Bool}
+        A_id = Base.promote_op(TensorOperations.tensoralloc, Type{M_id}, Int, Val{true}, typeof(allocator))
+        V_id = (isconcretetype(A_id) && A_id <: AbstractVector{TC}) ?
+            TensorKit.tensormaptype(S_id, 2, 2, A_id) :
+            TensorKit.TensorMap{TC, S_id, 2, 2}
+        Dict{K_id, V_id}()
+    else
+        nothing
+    end
     try
         try
             for I in keys_i
@@ -1310,8 +1328,8 @@ function _prepare_right_chunk(
                 isnothing(GRj) && continue
                 Oij, c = _jordan_entry(O, I)
                 iszero(c) && continue
-                O_mat = Oij isa BraidingTensor ?
-                    _materialize_braiding_cached!(id_cache::Dict{K_id, TT_id}, Oij, TT_id, allocator) : Oij
+                O_mat = (Oij isa BraidingTensor && !isnothing(id_cache)) ?
+                    _materialize_braiding_cached!(id_cache, Oij, TT_id, allocator) : Oij
                 if isnothing(O_GR)
                     O_GR = TensorOperations.tensoralloc_contract(
                         TC,

@@ -215,6 +215,16 @@ end
         @test norm(LJ_man - LJ_un) <= 8 * eps(real(T)) * max(norm(LJ_un), 1)
         @test norm(RJ_man - RJ_un) <= 8 * eps(real(T)) * max(norm(RJ_un), 1)
 
+        buf_alloc = MPSKit.default_allocator(GL_full, MPSKit.SerialScheduler())
+        LJ_buf, RJ_buf = MPSKit.with_prepare_chunk_min_bytes(0) do
+            (
+                prepare_operator_left(Val(1), GL_full, W_j1, DefaultBackend(), buf_alloc),
+                prepare_operator_right(Val(2), GR_full, W_j2, DefaultBackend(), buf_alloc),
+            )
+        end
+        @test norm(LJ_buf - LJ_un) <= 8 * eps(real(T)) * max(norm(LJ_un), 1)
+        @test norm(RJ_buf - RJ_un) <= 8 * eps(real(T)) * max(norm(RJ_un), 1)
+
         # Real multi-block bosonic U1 FiniteMPOHamiltonian driving the production AC/AC2
         # chunked prepare path: `W.A` is a `SparseBlockTensorMap{<:TensorMap}` (identities
         # already materialized by `getproperty(:A)`), so the `TensorMap` branch runs.
