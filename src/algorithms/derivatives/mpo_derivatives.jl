@@ -571,46 +571,55 @@ end
 
 function _try_prepare_operator(op_tag::Symbol, f_prepare::F1, f_fallback::F2, is_dev::Bool, pins::Tuple = ()) where {F1, F2}
     hook = _prepare_oom_hook()
-    try
-        isnothing(hook) || hook(op_tag)
-        return f_prepare()
-    catch err
-        if _is_prepare_oom_error(err) && _prepare_oom_reclaim!(pins)
-            _log_prepare_oom_once(op_tag, is_dev, err)
-            return f_fallback()
+    run_prepare = () -> begin
+        try
+            isnothing(hook) || hook(op_tag)
+            return f_prepare()
+        catch err
+            if _is_prepare_oom_error(err) && _prepare_oom_reclaim!(pins)
+                _log_prepare_oom_once(op_tag, is_dev, err)
+                return f_fallback()
+            end
+            rethrow()
         end
-        rethrow()
     end
+    return is_dev ? _with_reclaim_pins(run_prepare, pins) : run_prepare()
 end
 
 function _try_prepare_op(op_tag::Symbol, H, is_dev::Bool)
     hook = _prepare_oom_hook()
-    try
-        isnothing(hook) || hook(op_tag)
-        return prepare_operator!!(H)
-    catch err
-        if _is_prepare_oom_error(err) && _prepare_oom_reclaim!((H,))
-            _log_prepare_oom_once(op_tag, is_dev, err)
-            return H
+    run_prepare = () -> begin
+        try
+            isnothing(hook) || hook(op_tag)
+            return prepare_operator!!(H)
+        catch err
+            if _is_prepare_oom_error(err) && _prepare_oom_reclaim!((H,))
+                _log_prepare_oom_once(op_tag, is_dev, err)
+                return H
+            end
+            rethrow()
         end
-        rethrow()
     end
+    return is_dev ? _with_reclaim_pins(run_prepare, (H,)) : run_prepare()
 end
 
 function _try_hamiltonian_from_halves(
         op_tag::Symbol, n::Val{N}, site::Int, below, envs, backend, allocator, is_dev::Bool
     ) where {N}
     hook = _prepare_oom_hook()
-    try
-        isnothing(hook) || hook(op_tag)
-        return hamiltonian_from_halves(n, site, below, envs, backend, allocator)
-    catch err
-        if _is_prepare_oom_error(err) && _prepare_oom_reclaim!((envs,))
-            _log_prepare_oom_once(op_tag, is_dev, err)
-            return nothing
+    run_prepare = () -> begin
+        try
+            isnothing(hook) || hook(op_tag)
+            return hamiltonian_from_halves(n, site, below, envs, backend, allocator)
+        catch err
+            if _is_prepare_oom_error(err) && _prepare_oom_reclaim!((envs,))
+                _log_prepare_oom_once(op_tag, is_dev, err)
+                return nothing
+            end
+            rethrow()
         end
-        rethrow()
     end
+    return is_dev ? _with_reclaim_pins(run_prepare, (envs,)) : run_prepare()
 end
 
 function _prepare_fraction(envkey::String, default::Float64)::Float64

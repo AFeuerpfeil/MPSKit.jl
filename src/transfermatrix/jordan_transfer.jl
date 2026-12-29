@@ -551,23 +551,36 @@ function transfer_left!(
         backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator()
     ) where {S}
     backend_eff = backend isa DefaultBackend ? _with_cached_cutensor(backend, A) : backend
+    is_dev = _is_device_storage(storagetype(y))
     if BraidingStyle(sectortype(S)) isa Bosonic
         if _jordan_should_use_general_blockwise(y, x, O, A)
-            return _jordan_transfer_general!(Val(:left), y, x, O, A, Ab, α, β, backend_eff, allocator)
+            return is_dev ?
+                _with_reclaim_pins(
+                    () -> _jordan_transfer_general!(Val(:left), y, x, O, A, Ab, α, β, backend_eff, allocator),
+                    (y, x, O, A, Ab),
+                ) :
+                _jordan_transfer_general!(Val(:left), y, x, O, A, Ab, α, β, backend_eff, allocator)
         end
-        if !_is_device_storage(storagetype(y)) || Defaults.transfer_blockwise_mode() === :off
+        if !is_dev || Defaults.transfer_blockwise_mode() === :off
             return _jordan_transfer_bosonic!(Val(:left), y, x, O, A, Ab, α, β, backend_eff, allocator)
         end
-        try
-            return _jordan_transfer_bosonic!(Val(:left), y, x, O, A, Ab, α, β, backend_eff, allocator)
-        catch err
-            if _is_oom_error(err) && _iszero_scalar(β) && _transfer_oom_reclaim!((y, x, O, A, Ab))
-                return _jordan_transfer_general!(Val(:left), y, x, O, A, Ab, α, β, backend_eff, allocator)
+        return _with_reclaim_pins((y, x, O, A, Ab)) do
+            try
+                return _jordan_transfer_bosonic!(Val(:left), y, x, O, A, Ab, α, β, backend_eff, allocator)
+            catch err
+                if _is_oom_error(err) && _iszero_scalar(β) && _transfer_oom_reclaim!()
+                    return _jordan_transfer_general!(Val(:left), y, x, O, A, Ab, α, β, backend_eff, allocator)
+                end
+                rethrow()
             end
-            rethrow()
         end
     else
-        return _jordan_transfer_general!(Val(:left), y, x, O, A, Ab, α, β, backend_eff, allocator)
+        return is_dev ?
+            _with_reclaim_pins(
+                () -> _jordan_transfer_general!(Val(:left), y, x, O, A, Ab, α, β, backend_eff, allocator),
+                (y, x, O, A, Ab),
+            ) :
+            _jordan_transfer_general!(Val(:left), y, x, O, A, Ab, α, β, backend_eff, allocator)
     end
 end
 function transfer_right!(
@@ -579,23 +592,36 @@ function transfer_right!(
         backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator()
     ) where {S}
     backend_eff = backend isa DefaultBackend ? _with_cached_cutensor(backend, A) : backend
+    is_dev = _is_device_storage(storagetype(y))
     if BraidingStyle(sectortype(S)) isa Bosonic
         if _jordan_should_use_general_blockwise(y, x, O, A)
-            return _jordan_transfer_general!(Val(:right), y, x, O, A, Ab, α, β, backend_eff, allocator)
+            return is_dev ?
+                _with_reclaim_pins(
+                    () -> _jordan_transfer_general!(Val(:right), y, x, O, A, Ab, α, β, backend_eff, allocator),
+                    (y, x, O, A, Ab),
+                ) :
+                _jordan_transfer_general!(Val(:right), y, x, O, A, Ab, α, β, backend_eff, allocator)
         end
-        if !_is_device_storage(storagetype(y)) || Defaults.transfer_blockwise_mode() === :off
+        if !is_dev || Defaults.transfer_blockwise_mode() === :off
             return _jordan_transfer_bosonic!(Val(:right), y, x, O, A, Ab, α, β, backend_eff, allocator)
         end
-        try
-            return _jordan_transfer_bosonic!(Val(:right), y, x, O, A, Ab, α, β, backend_eff, allocator)
-        catch err
-            if _is_oom_error(err) && _iszero_scalar(β) && _transfer_oom_reclaim!((y, x, O, A, Ab))
-                return _jordan_transfer_general!(Val(:right), y, x, O, A, Ab, α, β, backend_eff, allocator)
+        return _with_reclaim_pins((y, x, O, A, Ab)) do
+            try
+                return _jordan_transfer_bosonic!(Val(:right), y, x, O, A, Ab, α, β, backend_eff, allocator)
+            catch err
+                if _is_oom_error(err) && _iszero_scalar(β) && _transfer_oom_reclaim!()
+                    return _jordan_transfer_general!(Val(:right), y, x, O, A, Ab, α, β, backend_eff, allocator)
+                end
+                rethrow()
             end
-            rethrow()
         end
     else
-        return _jordan_transfer_general!(Val(:right), y, x, O, A, Ab, α, β, backend_eff, allocator)
+        return is_dev ?
+            _with_reclaim_pins(
+                () -> _jordan_transfer_general!(Val(:right), y, x, O, A, Ab, α, β, backend_eff, allocator),
+                (y, x, O, A, Ab),
+            ) :
+            _jordan_transfer_general!(Val(:right), y, x, O, A, Ab, α, β, backend_eff, allocator)
     end
 end
 

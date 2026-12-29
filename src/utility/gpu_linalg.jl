@@ -439,6 +439,57 @@ end
 
 const _RECLAIM_PIN_LOCK = ReentrantLock()
 const _RECLAIM_PINNED_BUFFERS = Dict{UInt, Int}()
+const _RECLAIM_PINNED_COUNT = Threads.Atomic{Int}(0)
+
+abstract type _AbstractReclaimPinFrame end
+struct _ReclaimPinFrame{P, N <: Union{Nothing, _AbstractReclaimPinFrame}} <: _AbstractReclaimPinFrame
+    pins::P
+    prev::N
+end
+
+const _ACTIVE_RECLAIM_PIN_SCOPES = Threads.Atomic{Int}(0)
+const _RECLAIM_PIN_KEY = :mpskit_reclaim_pins
+
+@static if isdefined(Base, :ScopedValues)
+    const _RECLAIM_PIN_SCOPED = Base.ScopedValues.ScopedValue{Union{Nothing, _AbstractReclaimPinFrame}}(nothing)
+
+    @inline function _current_reclaim_pin_frame()::Union{Nothing, _AbstractReclaimPinFrame}
+        return _RECLAIM_PIN_SCOPED[]
+    end
+
+    @inline function _install_reclaim_pin_frame(f::F, frame::_AbstractReclaimPinFrame) where {F}
+        return Base.ScopedValues.with(f, _RECLAIM_PIN_SCOPED => frame)
+    end
+else
+    @inline function _current_reclaim_pin_frame()::Union{Nothing, _AbstractReclaimPinFrame}
+        _ACTIVE_RECLAIM_PIN_SCOPES[] == 0 && return nothing
+        tls = current_task().storage
+        tls === nothing && return nothing
+        frame = get(tls, _RECLAIM_PIN_KEY, nothing)
+        frame === nothing && return nothing
+        return frame::_AbstractReclaimPinFrame
+    end
+
+    @inline function _install_reclaim_pin_frame(f::F, frame::_AbstractReclaimPinFrame) where {F}
+        Threads.atomic_add!(_ACTIVE_RECLAIM_PIN_SCOPES, 1)
+        try
+            return task_local_storage(f, _RECLAIM_PIN_KEY, frame)
+        finally
+            Threads.atomic_sub!(_ACTIVE_RECLAIM_PIN_SCOPES, 1)
+        end
+    end
+end
+
+@inline function _with_reclaim_pins(f::F, pins) where {F}
+    (isnothing(pins) || (pins isa Tuple && isempty(pins))) && return f()
+    return _with_reclaim_pins_slow(f, pins)
+end
+
+@noinline function _with_reclaim_pins_slow(f::F, pins::P) where {F, P}
+    prev = _current_reclaim_pin_frame()
+    frame = _ReclaimPinFrame{P, typeof(prev)}(pins, prev)
+    return _install_reclaim_pin_frame(f, frame)
+end
 
 @inline function _record_reclaim_pin_id!(id::UInt, delta::Int)::Nothing
     @lock _RECLAIM_PIN_LOCK begin
@@ -448,70 +499,69 @@ const _RECLAIM_PINNED_BUFFERS = Dict{UInt, Int}()
         else
             _RECLAIM_PINNED_BUFFERS[id] = cur
         end
+        _RECLAIM_PINNED_COUNT[] = length(_RECLAIM_PINNED_BUFFERS)
     end
     return nothing
 end
 
-@inline function _record_reclaim_pins!(x, delta::Int)::Nothing
-    isnothing(x) && return nothing
-    if x isa TensorMap
-        for id in _buffer_dataids(x.data)
-            _record_reclaim_pin_id!(id, delta)
-        end
-    elseif x isa AbstractBlockTensorMap
-        for b in BlockTensorKit.nonzero_values(x)
-            _record_reclaim_pins!(b, delta)
-        end
-    elseif x isa AbstractArray{<:Number}
-        for id in _buffer_dataids(x)
-            _record_reclaim_pin_id!(id, delta)
-        end
-    elseif x isa Tuple
-        for el in x
-            _record_reclaim_pins!(el, delta)
-        end
-    elseif x isa AbstractVector
-        for i in eachindex(x)
-            isassigned(x, i) && _record_reclaim_pins!(@inbounds(x[i]), delta)
-        end
-    elseif x isa TensorKit.AdjointTensorMap
-        _record_reclaim_pins!(parent(x), delta)
-    elseif x isa DerivativeOperator
-        for fn in (:leftenv, :rightenv, :operators, :I, :E, :D, :C, :B, :A, :GL_I, :GR_E,
-                   :_C_perm, :II, :IC, :ID, :CB, :CA, :AB, :AA, :BE, :DE, :EE,
-                   :_CA_perm, :_AB_perm)
-            hasproperty(x, fn) || continue
-            v = getproperty(x, fn)
-            ismissing(v) || _record_reclaim_pins!(v, delta)
-        end
-    elseif hasproperty(x, :GLs) && hasproperty(x, :GRs)
-        _record_reclaim_pins!(getproperty(x, :GLs), delta)
-        _record_reclaim_pins!(getproperty(x, :GRs), delta)
-    elseif hasproperty(x, :tensors) && hasproperty(x, :scalars)
-        _record_reclaim_pins!(getproperty(x, :tensors), delta)
-    elseif hasproperty(x, :leftenv) && hasproperty(x, :rightenv)
-        _record_reclaim_pins!(getproperty(x, :leftenv), delta)
-        _record_reclaim_pins!(getproperty(x, :rightenv), delta)
-    elseif hasproperty(x, :above) && hasproperty(x, :middle) && hasproperty(x, :below)
-        _record_reclaim_pins!(getproperty(x, :above), delta)
-        _record_reclaim_pins!(getproperty(x, :middle), delta)
-        _record_reclaim_pins!(getproperty(x, :below), delta)
-    elseif hasproperty(x, :tm) && hasproperty(x, :lvec) && hasproperty(x, :rvec)
-        _record_reclaim_pins!(getproperty(x, :tm), delta)
-        _record_reclaim_pins!(getproperty(x, :lvec), delta)
-        _record_reclaim_pins!(getproperty(x, :rvec), delta)
+_record_reclaim_pins!(::Nothing, ::Int)::Nothing = nothing
+_record_reclaim_pins!(::Missing, ::Int)::Nothing = nothing
+function _record_reclaim_pins!(x::TensorMap, delta::Int)::Nothing
+    for id in _buffer_dataids(x.data)
+        _record_reclaim_pin_id!(id, delta)
+    end
+    return nothing
+end
+function _record_reclaim_pins!(x::DiagonalTensorMap, delta::Int)::Nothing
+    for id in _buffer_dataids(x.data)
+        _record_reclaim_pin_id!(id, delta)
+    end
+    return nothing
+end
+_record_reclaim_pins!(x::TensorKit.AdjointTensorMap, delta::Int)::Nothing =
+    _record_reclaim_pins!(parent(x), delta)
+function _record_reclaim_pins!(x::AbstractBlockTensorMap, delta::Int)::Nothing
+    for b in BlockTensorKit.nonzero_values(x)
+        _record_reclaim_pins!(b, delta)
+    end
+    return nothing
+end
+_record_reclaim_pins!(::AbstractTensorMap, ::Int)::Nothing = nothing
+function _record_reclaim_pins!(x::AbstractArray{<:Number}, delta::Int)::Nothing
+    for id in _buffer_dataids(x)
+        _record_reclaim_pin_id!(id, delta)
+    end
+    return nothing
+end
+function _record_reclaim_pins!(x::Tuple, delta::Int)::Nothing
+    for el in x
+        _record_reclaim_pins!(el, delta)
+    end
+    return nothing
+end
+_record_reclaim_pins!(x, ::Int)::Nothing = nothing
+
+@noinline function _push_pin_stack!(frame::Union{Nothing, _AbstractReclaimPinFrame}, delta::Int)::Nothing
+    cur = frame
+    while cur !== nothing
+        _record_reclaim_pins!(cur.pins, delta)
+        cur = cur.prev
     end
     return nothing
 end
 
 @inline function _is_tensor_reclaim_pinned(x)::Bool
     isnothing(x) && return false
-    isempty(_RECLAIM_PINNED_BUFFERS) && return false
+    _RECLAIM_PINNED_COUNT[] == 0 && return false
     return _is_tensor_reclaim_pinned_slow(x)
 end
 
 @noinline function _is_tensor_reclaim_pinned_slow(x)::Bool
     if x isa TensorMap
+        ids = _buffer_dataids(x.data)
+        isempty(ids) && return false
+        return @lock _RECLAIM_PIN_LOCK any(id -> haskey(_RECLAIM_PINNED_BUFFERS, id), ids)
+    elseif x isa DiagonalTensorMap
         ids = _buffer_dataids(x.data)
         isempty(ids) && return false
         return @lock _RECLAIM_PIN_LOCK any(id -> haskey(_RECLAIM_PINNED_BUFFERS, id), ids)
@@ -536,13 +586,9 @@ end
         gc::Bool = false,
         clear_host_caches::Bool = false,
     )::Nothing
-    _record_reclaim_pins!(pins, 1)
-    try
+    return _with_reclaim_pins(pins) do
         reclaim_device_memory!(; include_pinned, gc, clear_host_caches)
-    finally
-        _record_reclaim_pins!(pins, -1)
     end
-    return nothing
 end
 
 """
@@ -618,16 +664,22 @@ function reclaim_device_memory!(;
     )::Nothing
     b = active_device_backend()
     is_capturing(b) && return nothing
-    gc && GC.gc(true)
-    device_reclaim_caches!(b; include_pinned)
-    if clear_host_caches && isdefined(TensorKit, :empty_globalcaches!)
-        TensorKit.empty_globalcaches!()
-    else
-        _maybe_trim_tk_weights_cache!()
-        _maybe_trim_tk_device_cache!()
+    frame = _current_reclaim_pin_frame()
+    frame === nothing || _push_pin_stack!(frame, 1)
+    try
+        gc && GC.gc(true)
+        device_reclaim_caches!(b; include_pinned)
+        if clear_host_caches && isdefined(TensorKit, :empty_globalcaches!)
+            TensorKit.empty_globalcaches!()
+        else
+            _maybe_trim_tk_weights_cache!()
+            _maybe_trim_tk_device_cache!()
+        end
+        gc && GC.gc(false)
+        device_reclaim_pool!(b)
+    finally
+        frame === nothing || _push_pin_stack!(frame, -1)
     end
-    gc && GC.gc(false)
-    device_reclaim_pool!(b)
     return nothing
 end
 

@@ -31,6 +31,13 @@ end
 const _HOST_ENV_CACHE_LOCK = ReentrantLock()
 # Keyed by `(ctx_id::UInt, objectid(owner_vector)::UInt, DT::DataType)` -> `_DevSlotCache{DT}`
 const _HOST_ENV_DEV_CACHES = Dict{Tuple{UInt, UInt, DataType}, Any}()
+const _HOST_ENV_DEV_CACHES_COUNT = Threads.Atomic{Int}(0)
+
+@inline function _cache_in_use_by_other_task_locked(cache::_DevSlotCache)::Bool
+    cache.multi_task && return true
+    prev = cache.last_task
+    return !isnothing(prev) && prev !== current_task() && !istaskdone(prev)
+end
 
 @inline function _note_task_locked!(cache::_DevSlotCache)::Bool
     cur = current_task()
@@ -128,16 +135,28 @@ end
 # release, explicit cache reclaim, or compaction.
 function _clear_dev_slot_cache!(
         c::_DevSlotCache; free::Bool = true, sync_pf::Bool = false,
-        unregister_host::Bool = false, drop_lru::Bool = true
-    )::Nothing
+        unregister_host::Bool = false, drop_lru::Bool = true,
+        protect_other_tasks::Bool = false,
+    )::Bool
+    if protect_other_tasks
+        in_use = @lock c.lock _cache_in_use_by_other_task_locked(c)
+        in_use && return false
+    end
+    # When `protect_other_tasks` is set, defer LRU/host-reg teardown until after `c.lock`
+    # confirms no other live task owns `c` and its slots have been detached.
     owner = c.owner_ref.value
-    if owner !== nothing
-        drop_lru && MPSKit._host_env_lru_drop_owner!(owner)
-        unregister_host && _unregister_host_ranges_for_owner!(objectid(owner))
-    elseif _HOST_ENV_REG_RETIRED_FLAG[]
-        _drain_retired_host_registrations!()
+    if !protect_other_tasks
+        if owner !== nothing
+            drop_lru && MPSKit._host_env_lru_drop_owner!(owner)
+            unregister_host && _unregister_host_ranges_for_owner!(objectid(owner))
+        elseif _HOST_ENV_REG_RETIRED_FLAG[]
+            _drain_retired_host_registrations!()
+        end
     end
     v1, v2, pv, pp, sp, do_free = @lock c.lock begin
+        if protect_other_tasks && _cache_in_use_by_other_task_locked(c)
+            return false
+        end
         synced = free
         if sync_pf && (c.pf_busy || c.pf_pinned_busy || c.pf_need_use_wait)
             synced = _sync_pf_events_locked!(c; sync_dma = true, sync_use = true) && free
@@ -170,11 +189,19 @@ function _clear_dev_slot_cache!(
         c.stage_ev1 = nothing
         (a, b, p, pbuf, sbuf, synced)
     end
-    do_free || return nothing
+    if protect_other_tasks
+        if owner !== nothing
+            drop_lru && MPSKit._host_env_lru_drop_owner!(owner)
+            unregister_host && _unregister_host_ranges_for_owner!(objectid(owner))
+        elseif _HOST_ENV_REG_RETIRED_FLAG[]
+            _drain_retired_host_registrations!()
+        end
+    end
+    do_free || return true
     has_gpu = !(isnothing(v1) && isnothing(v2) && isnothing(pv))
     has_pin = !(isnothing(pp) && isnothing(sp))
-    (has_gpu || has_pin) || return nothing
-    _cuda_ctx_isvalid(c.ctx) || return nothing
+    (has_gpu || has_pin) || return true
+    _cuda_ctx_isvalid(c.ctx) || return true
     _with_valid_ctx(c.ctx) do
         if !isnothing(v1) && !MPSKit._is_tensor_reclaim_pinned(v1)
             MPSKit._free_temp_gpu_tensor!(v1)
@@ -190,7 +217,7 @@ function _clear_dev_slot_cache!(
             _free_pinned_buf!(sp)
         end
     end
-    return nothing
+    return true
 end
 
 function _get_dev_cache(slots, ::Type{DT})::_DevSlotCache{DT} where {DT}
@@ -223,6 +250,7 @@ function _get_dev_cache(slots, ::Type{DT})::_DevSlotCache{DT} where {DT}
                 nothing, nothing, 0, 0,
             )
             _HOST_ENV_DEV_CACHES[ckey] = c_new
+            _HOST_ENV_DEV_CACHES_COUNT[] = length(_HOST_ENV_DEV_CACHES)
             c_new
         end
     end
@@ -237,7 +265,7 @@ end
 # Collect active `(objectid(owner), slot_idx)` keys from all live `_DevSlotCache` instances
 # (the 2 cached GPU slots + pending prefetch target) so LRU eviction never drops hot slots.
 function _collect_host_env_active_keys!(protected::Set{Tuple{UInt, Int}})
-    isempty(_HOST_ENV_DEV_CACHES) && return protected
+    _HOST_ENV_DEV_CACHES_COUNT[] == 0 && return protected
     caches = @lock _HOST_ENV_CACHE_LOCK collect(values(_HOST_ENV_DEV_CACHES))
     for c in caches
         owner = c.owner_ref.value
@@ -252,7 +280,7 @@ function _collect_host_env_active_keys!(protected::Set{Tuple{UInt, Int}})
 end
 
 function _host_env_pinned_staging_bytes()::Int64
-    isempty(_HOST_ENV_DEV_CACHES) && return Int64(0)
+    _HOST_ENV_DEV_CACHES_COUNT[] == 0 && return Int64(0)
     caches = @lock _HOST_ENV_CACHE_LOCK collect(values(_HOST_ENV_DEV_CACHES))
     total = Int64(0)
     for c in caches
@@ -274,7 +302,7 @@ end
 # Inspect live `HostEnvStorage` containers referenced by `_HOST_ENV_DEV_CACHES` to separate
 # memory-backed host slot bytes from disk-backed (`MmapStorage`) host slot bytes (E2 MEMLOG).
 function _host_env_slot_bytes_breakdown()
-    isempty(_HOST_ENV_DEV_CACHES) && return (; mem_bytes = Int64(0), disk_bytes = Int64(0))
+    _HOST_ENV_DEV_CACHES_COUNT[] == 0 && return (; mem_bytes = Int64(0), disk_bytes = Int64(0))
     caches = @lock _HOST_ENV_CACHE_LOCK collect(values(_HOST_ENV_DEV_CACHES))
     seen_owners = Set{UInt}()
     seen_data = IdDict{Any, Nothing}()
@@ -330,7 +358,7 @@ function _clear_host_env_dev_caches_ext!(
         slots; unregister_host::Bool = false, drop_lru::Bool = true
     )::Nothing
     CUDA.functional() && _is_host_env_capturing() && return nothing
-    if isempty(_HOST_ENV_DEV_CACHES) &&
+    if _HOST_ENV_DEV_CACHES_COUNT[] == 0 &&
             (!unregister_host || (isempty(_HOST_ENV_REG_MAP) && !_HOST_ENV_REG_RETIRED_FLAG[]))
         return nothing
     end
@@ -352,6 +380,7 @@ function _clear_host_env_dev_caches_ext!(
                 push!(evicted, c)
             end
         end
+        _HOST_ENV_DEV_CACHES_COUNT[] = length(_HOST_ENV_DEV_CACHES)
     end
     if !isempty(evicted)
         ctxs = CUDA.CuContext[]
@@ -383,7 +412,7 @@ end
 # subsequent write-throughs reuse `sync_pinned` without reallocating pinned memory.
 function _trim_host_env_dev_cache_ext!(slots; keep = nothing)::Nothing
     CUDA.functional() && _is_host_env_capturing() && return nothing
-    isempty(_HOST_ENV_DEV_CACHES) && return nothing
+    _HOST_ENV_DEV_CACHES_COUNT[] == 0 && return nothing
     owner = MPSKit._slot_container_key(slots)
     oid = objectid(owner)
     keep_k = isnothing(keep) ? 0 : MPSKit._canonical_slot_index(slots, Int(keep))
@@ -402,13 +431,16 @@ function _trim_host_env_dev_cache_ext!(slots; keep = nothing)::Nothing
         v1_f, v2_f, pf_f, kept = @lock c.lock begin
             multi = _note_task_locked!(c)
             synced_pf = _sync_pf_events_locked!(c; sync_dma = true, sync_use = !multi)
-            pf_old = c.pf_val
-            c.pf_key = 0
-            c.pf_val = nothing
-            c.pf_busy = false
-            c.pf_pinned_busy = false
-            c.pf_need_use_wait = false
-            pff = (!multi && synced_pf && !isnothing(pf_old)) ? pf_old : nothing
+            pff = nothing
+            if synced_pf && !isnothing(c.pf_val)
+                pf_old = c.pf_val
+                c.pf_key = 0
+                c.pf_val = nothing
+                c.pf_busy = false
+                c.pf_pinned_busy = false
+                c.pf_need_use_wait = false
+                multi || (pff = pf_old)
+            end
 
             v1f = nothing
             v2f = nothing
@@ -464,7 +496,7 @@ function _trim_host_env_dev_cache_ext!(slots; keep = nothing)::Nothing
 end
 
 @inline function _invalidate_host_env_dev_slot_ext!(slots, i)::Nothing
-    isempty(_HOST_ENV_DEV_CACHES) && return nothing
+    _HOST_ENV_DEV_CACHES_COUNT[] == 0 && return nothing
     return _invalidate_host_env_dev_slot_slow!(slots, i)
 end
 

@@ -30,7 +30,8 @@ end
 function _transfer_alloc_bytes(V, ::Type{T})::Int64 where {T}
     return try
         _transfer_space_bytes(V, T)
-    catch
+    catch err
+        err isa InterruptException && rethrow()
         Int64(-1)
     end
 end

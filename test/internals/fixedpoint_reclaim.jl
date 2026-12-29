@@ -239,3 +239,102 @@ end
         Defaults.tk_device_cache_trim_bytes[] = old_dev_bytes
     end
 end
+
+struct _NoGetindexVec <: AbstractVector{Int}
+    n::Int
+end
+Base.size(v::_NoGetindexVec) = (v.n,)
+Base.getindex(::_NoGetindexVec, ::Int) = error("getindex must not be called during pin traversal")
+
+@testset "Reclaim pin stack (_with_reclaim_pins) & concrete dispatch" begin
+    @test MPSKit._current_reclaim_pin_frame() === nothing
+    @test isempty(MPSKit._RECLAIM_PINNED_BUFFERS)
+    @test MPSKit._RECLAIM_PINNED_COUNT[] == 0
+
+    t1 = TensorMap(randn, Float64, ℂ^2, ℂ^2)
+    t2 = TensorMap(randn, Float64, ℂ^3, ℂ^3)
+    t3 = TensorMap(randn, Float64, ℂ^4, ℂ^4)
+    A_mps = TensorMap(randn, Float64, ℂ^2 ⊗ ℂ^2 ← ℂ^2)
+    tm1 = MPSKit.SingleTransferMatrix(A_mps, nothing, A_mps, false, MPSKit.DefaultBackend(), MPSKit.DefaultAllocator())
+    tm_prod = MPSKit.ProductTransferMatrix([tm1, tm1])
+    tm_reg = MPSKit.RegTransferMatrix(tm_prod, t1, t2)
+
+    # Empty tuple fast path does not push a frame
+    MPSKit._with_reclaim_pins(()) do
+        @test MPSKit._current_reclaim_pin_frame() === nothing
+    end
+
+    # Nesting, unioning via _push_pin_stack!, and exception cleanup
+    MPSKit._with_reclaim_pins((t1,)) do
+        f1 = MPSKit._current_reclaim_pin_frame()
+        @test f1 !== nothing
+        @test f1.pins === (t1,)
+        @test f1.prev === nothing
+
+        MPSKit._with_reclaim_pins((t2, tm_reg)) do
+            f2 = MPSKit._current_reclaim_pin_frame()
+            @test f2 !== nothing
+            @test f2.prev === f1
+            @test MPSKit._is_tensor_reclaim_pinned(t1) == false
+            MPSKit._push_pin_stack!(f2, 1)
+            try
+                @test MPSKit._RECLAIM_PINNED_COUNT[] > 0
+                @test MPSKit._is_tensor_reclaim_pinned(t1)
+                @test MPSKit._is_tensor_reclaim_pinned(t2)
+                @test MPSKit._is_tensor_reclaim_pinned(A_mps)
+                @test !MPSKit._is_tensor_reclaim_pinned(t3)
+            finally
+                MPSKit._push_pin_stack!(f2, -1)
+            end
+            @test MPSKit._RECLAIM_PINNED_COUNT[] == 0
+            @test isempty(MPSKit._RECLAIM_PINNED_BUFFERS)
+
+            # Task inheritance across Threads.@spawn (ScopedValue on Julia 1.11+)
+            @static if isdefined(Base, :ScopedValues)
+                child_res = fetch(Threads.@spawn begin
+                    fc = MPSKit._current_reclaim_pin_frame()
+                    fc === nothing && return (false, false)
+                    MPSKit._push_pin_stack!(fc, 1)
+                    try
+                        return (
+                            MPSKit._is_tensor_reclaim_pinned(t1),
+                            MPSKit._is_tensor_reclaim_pinned(t2),
+                        )
+                    finally
+                        MPSKit._push_pin_stack!(fc, -1)
+                    end
+                end)
+                @test child_res == (true, true)
+            end
+        end
+
+        @test MPSKit._current_reclaim_pin_frame() === f1
+        @test_throws ErrorException MPSKit._with_reclaim_pins((t3,)) do
+            error("boom")
+        end
+        @test MPSKit._current_reclaim_pin_frame() === f1
+    end
+    @test MPSKit._current_reclaim_pin_frame() === nothing
+    @test MPSKit._RECLAIM_PINNED_COUNT[] == 0
+    @test isempty(MPSKit._RECLAIM_PINNED_BUFFERS)
+
+    # Arbitrary AbstractVector does NOT trigger getindex during _record_reclaim_pins!
+    bad_vec = _NoGetindexVec(4)
+    MPSKit._record_reclaim_pins!(bad_vec, 1)
+    @test MPSKit._RECLAIM_PINNED_COUNT[] == 0
+    MPSKit._record_reclaim_pins!(bad_vec, -1)
+
+    # Warm CPU _apply_buffered / _apply_inplace! has zero allocation overhead from pin stack
+    Random.seed!(101)
+    ψ_cpu = InfiniteMPS(randn, Float64, [ℂ^2, ℂ^2], [ℂ^4, ℂ^4])
+    buf_cpu = BufferAllocator()
+    tm_cpu = MPSKit.TransferMatrix(ψ_cpu.AL, ψ_cpu.AL; allocator = buf_cpu)
+    x_cpu = copy(ψ_cpu.C[1])
+    dst_cpu = similar(x_cpu)
+    function _warm_apply_inplace!(dst, tm, x)
+        return KrylovKit._apply_inplace!(dst, tm, x)
+    end
+    _warm_apply_inplace!(dst_cpu, tm_cpu, x_cpu)
+    _warm_apply_inplace!(dst_cpu, tm_cpu, x_cpu)
+    @test @allocated(_warm_apply_inplace!(dst_cpu, tm_cpu, x_cpu)) == 0
+end

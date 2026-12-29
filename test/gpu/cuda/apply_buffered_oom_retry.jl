@@ -187,4 +187,124 @@ end
         MPSKit.reclaim_gpu_caches!()
         @test isempty(MPSKit._RECLAIM_PINNED_BUFFERS)
     end
+
+    @testset "Nested OOM at step 2 of 2-site ProductTransferMatrix / RegTransferMatrix preserves HostEnvStorage vec & lvec/rvec" begin
+        rng = MersenneTwister(2028)
+        P = ℂ^2
+        V = ℂ^4
+        W = ℂ^2
+        ψ_mpo = adapt(_CuVecCF32_E17, InfiniteMPS(randn, ComplexF32, [P, P], [V, V]))
+        O1_h = randn(rng, ComplexF32, W ⊗ P ← P ⊗ W)
+        O2_h = randn(rng, ComplexF32, W ⊗ P ← P ⊗ W)
+        O1_g = adapt(_CuVecCF32_E17, O1_h)
+        O2_g = adapt(_CuVecCF32_E17, O2_h)
+        alloc_mpo = default_allocator(ψ_mpo, SerialScheduler())
+        bk_mpo = MPSKit.cached_cutensor_backend()
+        tm1 = MPSKit.SingleTransferMatrix(ψ_mpo.AL[1], O1_g, ψ_mpo.AL[1], true, bk_mpo, alloc_mpo)
+        tm2 = MPSKit.SingleTransferMatrix(ψ_mpo.AL[2], O2_g, ψ_mpo.AL[2], true, bk_mpo, alloc_mpo)
+        tm_2site = MPSKit.ProductTransferMatrix([tm1, tm2])
+
+        storage = MPSKit.HostEnvStorage(; disk = false)
+        # `O::(W ⊗ P ← P ⊗ W)` has `space(O, 2) = P`, `space(O, 4) = W'`, so `right_virtualspace(O) = space(O, 4)' = W`.
+        # `transfer_left` contracts `x[1 2; 4] * O[2 3; 5 -2]` where leg 2 is dual to `O[2]` and leg -2 matches `right_virtualspace(O)' = W'`.
+        h_v = [randn(rng, ComplexF32, V ⊗ W' ← V) for _ in 1:2]
+        DT_v = typeof(adapt(_CuVecCF32_E17, h_v[1]))
+        v_slot = MPSKit._get_dev_slot(storage, h_v, 1, DT_v)
+        v_ref_g = adapt(_CuVecCF32_E17, copy(h_v[1]))
+
+        y_ref_2 = foldr((a, b) -> a(b), tm_2site.tms; init = v_ref_g)
+        y_ref_2_h = Array(y_ref_2.data)
+
+        # (a1) Inject OOM at the SECOND step (:transfer_left_dense call #2) of tm_2site(v_slot)
+        old_bw_mode = Defaults.transfer_blockwise[]
+        Defaults.set_transfer_blockwise!(:auto)
+        try
+            # Keep `cold_cached` in a separate slot owner so it stays resident alongside `v_slot`
+            # until the OOM reclaim fires (same owner would evict/reuse its own 2-slot cache).
+            cold_slots = [similar(h_v[1])]
+            cold_cached = MPSKit._get_dev_slot(storage, cold_slots, 1, DT_v)
+            v_slot = MPSKit._get_dev_slot(storage, h_v, 1, DT_v)
+            dense_calls = Ref(0)
+            hook_step2 = (site, bytes) -> begin
+                if site === :transfer_left_dense
+                    dense_calls[] += 1
+                    if dense_calls[] == 2
+                        throw(CUDA.OutOfGPUMemoryError(max(Int(bytes), 1)))
+                    end
+                end
+                return nothing
+            end
+            y_res = _e17_with_hook(() -> tm_2site(v_slot), hook_step2)
+            @test dense_calls[] == 2
+            @test !MPSKit._is_freed(v_slot.data)
+            @test MPSKit._is_freed(cold_cached.data)
+            @test isapprox(Array(y_res.data), y_ref_2_h; rtol = 1.0f-4, atol = 1.0f-5)
+            @test isempty(MPSKit._RECLAIM_PINNED_BUFFERS)
+        finally
+            Defaults.set_transfer_blockwise!(old_bw_mode)
+        end
+
+        # (a2) RegTransferMatrix wrapping 2-site ProductTransferMatrix with HostEnvStorage lvec/rvec
+        V_lr = space(x)
+        h_lr = [randn(rng, ComplexF32, V_lr) for _ in 1:2]
+        DT_lr = typeof(adapt(_CuVecCF32_E17, h_lr[1]))
+        lvec_ref = adapt(_CuVecCF32_E17, copy(h_lr[1]))
+        rvec_ref = adapt(_CuVecCF32_E17, copy(h_lr[2]))
+        reg_ref = MPSKit.RegTransferMatrix(tm, lvec_ref, rvec_ref)
+        y_reg_ref_h = Array(reg_ref(x).data)
+
+        x_slot = MPSKit._get_dev_slot(storage, h_lr, 1, DT_lr)
+        # Use a separate HostEnvStorage slot vector for rvec/lvec so both stay resident simultaneously
+        h_l = [copy(h_lr[1])]
+        h_r = [copy(h_lr[2])]
+        lvec_slot = MPSKit._get_dev_slot(storage, h_l, 1, DT_lr)
+        rvec_slot = MPSKit._get_dev_slot(storage, h_r, 1, DT_lr)
+        reg_cached = MPSKit.RegTransferMatrix(tm, lvec_slot, rvec_slot)
+        y_reg = _e17_with_hook(() -> reg_cached(x_slot), _e17_oom_hook(:apply_buffered_out, 1))
+        @test !MPSKit._is_freed(x_slot.data)
+        @test !MPSKit._is_freed(lvec_slot.data)
+        @test !MPSKit._is_freed(rvec_slot.data)
+        @test isapprox(Array(y_reg.data), y_reg_ref_h; rtol = 1.0f-4, atol = 1.0f-5)
+        @test isempty(MPSKit._RECLAIM_PINNED_BUFFERS)
+        MPSKit.reclaim_gpu_caches!()
+    end
+
+    @testset "Two-task reclaim protects concurrent worker B's cache-slot tensor" begin
+        storage = MPSKit.HostEnvStorage(; disk = false)
+        h_slots = [TensorMap(Array(x.data), space(x)), TensorMap(Array(x.data), space(x))]
+        x_ref_h = Array(x.data)
+        DT_x = typeof(x)
+
+        ready = Channel{Nothing}(1)
+        proceed = Channel{Nothing}(1)
+        b_ok = Ref(false)
+
+        task_b = Threads.@spawn begin
+            t_b = MPSKit._get_dev_slot(storage, h_slots, 1, DT_x)
+            put!(ready, nothing)
+            take!(proceed)
+            ok_freed = !MPSKit._is_freed(t_b.data)
+            ok_data = ok_freed && (Array(t_b.data) == x_ref_h)
+            ok_op = ok_freed && isapprox(norm(t_b), norm(x); rtol = 1.0f-5)
+            b_ok[] = ok_freed && ok_data && ok_op
+            return t_b
+        end
+
+        take!(ready)
+        try
+            MPSKit.reclaim_device_memory!(; gc = false)
+            MPSKit.reclaim_gpu_caches!()
+        finally
+            put!(proceed, nothing)
+        end
+        t_b_ret = fetch(task_b)
+        @test b_ok[]
+        @test !MPSKit._is_freed(t_b_ret.data)
+        @test Array(t_b_ret.data) == x_ref_h
+        @test isempty(MPSKit._RECLAIM_PINNED_BUFFERS)
+
+        # Once task B is finished (istaskdone), a subsequent reclaim can free the cache cleanly
+        @test istaskdone(task_b)
+        MPSKit.reclaim_gpu_caches!()
+    end
 end

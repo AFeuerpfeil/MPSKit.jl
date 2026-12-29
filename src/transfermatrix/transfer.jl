@@ -264,6 +264,11 @@ end
     return true
 end
 
+function _record_reclaim_pins!(x::JordanMPOTensor, delta::Int)::Nothing
+    _record_reclaim_pins!(x.tensors, delta)
+    return nothing
+end
+
 @inline _transfer_retry_chunks()::Int =
     max(Defaults.transfer_chunk_count(), last(_BLOCKWISE_CHUNK_CANDIDATES))
 
@@ -283,6 +288,7 @@ function transfer_left(x::MPSTensor, O::MPOTensor, A::MPSTensor, Ab::MPSTensor; 
     end
     try
         if is_bos
+            _maybe_transfer_alloc_hook(:transfer_left_dense, space(x), scalartype(x))
             return @tensor backend = backend allocator = allocator y[-1 -2; -3] := x[1 2; 4] * A[4 5; -3] * O[2 3; 5 -2] * conj(Ab[1 3; -1])
         end
         return @plansor backend = backend allocator = allocator y[-1 -2; -3] := x[1 2; 4] * A[4 5; -3] * O[2 3; 5 -2] * conj(Ab[1 3; -1])
@@ -322,6 +328,7 @@ function transfer_right(v::MPSTensor, O::MPOTensor, A::MPSTensor, Ab::MPSTensor;
     end
     try
         if is_bos
+            _maybe_transfer_alloc_hook(:transfer_right_dense, space(v), scalartype(v))
             return @tensor backend = backend allocator = allocator v[-1 -2; -3] := A[-1 2; 1] * O[-2 4; 2 3] * conj(Ab[-3 4; 5]) * v[1 3; 5]
         end
         return @plansor backend = backend allocator = allocator v[-1 -2; -3] := A[-1 2; 1] * O[-2 4; 2 3] * conj(Ab[-3 4; 5]) * v[1 3; 5]
@@ -630,6 +637,7 @@ function transfer_left!(
     β_eff = β_zero ? Zero() : One()
     try
         if is_bos
+            _maybe_transfer_alloc_hook(:transfer_left_dense, space(y), scalartype(y))
             return @_tensor_inplace backend allocator α β_eff y[-1 -2; -3] := x[1 2; 4] * A[4 5; -3] * O[2 3; 5 -2] * conj(Ab[1 3; -1])
         end
         return @_plansor_inplace backend allocator α β_eff y[-1 -2; -3] := x[1 2; 4] * A[4 5; -3] * O[2 3; 5 -2] * conj(Ab[1 3; -1])
@@ -672,6 +680,7 @@ function transfer_right!(
     β_eff = β_zero ? Zero() : One()
     try
         if is_bos
+            _maybe_transfer_alloc_hook(:transfer_right_dense, space(y), scalartype(y))
             return @_tensor_inplace backend allocator α β_eff y[-1 -2; -3] := A[-1 2; 1] * O[-2 4; 2 3] * conj(Ab[-3 4; 5]) * v[1 3; 5]
         end
         return @_plansor_inplace backend allocator α β_eff y[-1 -2; -3] := A[-1 2; 1] * O[-2 4; 2 3] * conj(Ab[-3 4; 5]) * v[1 3; 5]
