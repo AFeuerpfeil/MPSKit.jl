@@ -402,39 +402,34 @@ end
         @test cache_al_rep !== cache_al
         @test !cache_al_rep.cleared
 
-        # 3. Same-task OOM reclaim inside `_update_dev_slot!`: triggers OOM inside `_apply_inplace!`,
-        #    which clears `cache_u` mid-operation; verify `cache_u.users[] == 0`, no detached
-        #    `sync_pinned` buffer allocated on `cache_u`, and result matches reference.
+        # 3. Same-task OOM reclaim inside `_update_dev_slot!`: populate `cache_u` first, then pass
+        #    caller-owned `x` so `_e17_oom_hook(:apply_buffered_out, 1)` clears idle `cache_u` safely;
+        #    verify `cache_u.cleared`, `cache_u.users[] == 0`, no detached `sync_pinned`, and `y_ref_h`.
         MPSKit.reclaim_gpu_caches!()
         h_u = [TensorMap(Array(x.data), space(x)), TensorMap(Array(x.data), space(x))]
         DT_x = typeof(x)
-        x_u = MPSKit._get_dev_slot(storage, h_u, 1, DT_x)
+        MPSKit._get_dev_slot(storage, h_u, 1, DT_x)
         cache_u = ext_cuda._get_dev_cache(h_u, DT_x)
-        tm_s1 = MPSKit.SingleTransferMatrix(
-            tm.tms[1].above, tm.tms[1].middle, tm.tms[1].below, tm.tms[1].isflipped, tm.tms[1].backend, alloc
-        )
-        y_u_ref = Array(tm_s1(x).data)
         y_u = _e17_with_hook(
-            () -> MPSKit._update_dev_slot!(storage, h_u, 2, tm_s1, x_u),
-            _e17_oom_hook(:apply_inplace_tmp, 1),
+            () -> MPSKit._update_dev_slot!(storage, h_u, 2, tm, x),
+            _e17_oom_hook(:apply_buffered_out, 1),
         )
         @test cache_u.users[] == 0
         @test cache_u.cleared
         @test isnothing(cache_u.sync_pinned)
         @test cache_u.staging_pinned_bytes[] == 0
-        @test isapprox(Array(y_u.data), y_u_ref; rtol = 1.0f-4, atol = 1.0f-5)
-        @test isapprox(Array(h_u[2].data), y_u_ref; rtol = 1.0f-4, atol = 1.0f-5)
-        MPSKit._free_temp_gpu_tensor!(y_u)
+        @test isapprox(Array(y_u.data), y_ref_h; rtol = 1.0f-4, atol = 1.0f-5)
+        @test isapprox(Array(h_u[2].data), y_ref_h; rtol = 1.0f-4, atol = 1.0f-5)
         MPSKit.reclaim_gpu_caches!()
 
         # Also test persistent OOM rethrow leaves `cache.users[] == 0`
         h_f = [TensorMap(Array(x.data), space(x))]
-        x_f = MPSKit._get_dev_slot(storage, h_f, 1, DT_x)
+        MPSKit._get_dev_slot(storage, h_f, 1, DT_x)
         cache_f = ext_cuda._get_dev_cache(h_f, DT_x)
         err_u = try
             _e17_with_hook(
-                () -> MPSKit._update_dev_slot!(storage, h_f, 1, tm_s1, x_f),
-                _e17_oom_hook(:apply_inplace_tmp, 2),
+                () -> MPSKit._update_dev_slot!(storage, h_f, 1, tm, x),
+                _e17_oom_hook(:apply_buffered_out, 2),
             )
             nothing
         catch e
@@ -444,21 +439,28 @@ end
         @test cache_f.users[] == 0
         MPSKit.reclaim_gpu_caches!()
 
-        # 4. `_set_dev_slot!` & `_zero_dev_slot!` when cache is cleared mid-op (simulate concurrent/same-task
-        #    reclaim after `_acquire_dev_cache`): write-through succeeds without re-populating cleared cache.
+        # 4. `_ensure_sync_pinned_locked!` guard + `_set_dev_slot!` / `_zero_dev_slot!` after cache clear:
+        #    verify cleared cache never re-allocates `sync_pinned`, and replacement cache stays consistent.
         h_sz = [TensorMap(Array(x.data), space(x))]
         cache_sz = ext_cuda._acquire_dev_cache(h_sz, DT_x)
         try
-            @lock cache_sz.lock (cache_sz.cleared = true)
+            @lock cache_sz.lock begin
+                cache_sz.cleared = true
+                @test ext_cuda._ensure_sync_pinned_locked!(cache_sz, 64) === nothing
+                @test isnothing(cache_sz.sync_pinned)
+                @test cache_sz.staging_pinned_bytes[] == 0
+            end
             x_new_h = randn(MersenneTwister(909), ComplexF32, space(x))
             x_new_g = adapt(_CuVecCF32_E17, x_new_h)
             ret_s = MPSKit._set_dev_slot!(storage, h_sz, 1, x_new_g)
             @test Array(h_sz[1].data) == Array(x_new_h.data)
             @test isnothing(cache_sz.sync_pinned) && isnothing(cache_sz.val1)
-            MPSKit._free_temp_gpu_tensor!(ret_s)
             ret_z = MPSKit._zero_dev_slot!(storage, h_sz, 1, DT_x)
+            @test maximum(abs, Array(ret_z.data)) == 0
             @test isnothing(cache_sz.val1) && isnothing(cache_sz.val2)
-            MPSKit._free_temp_gpu_tensor!(ret_z)
+            cache_sz_rep = ext_cuda._get_dev_cache(h_sz, DT_x)
+            @test cache_sz_rep !== cache_sz
+            @test !cache_sz_rep.cleared && cache_sz_rep.users[] == 0
             MPSKit._free_temp_gpu_tensor!(x_new_g)
         finally
             ext_cuda._release_dev_cache!(cache_sz)

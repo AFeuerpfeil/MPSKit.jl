@@ -127,8 +127,14 @@ end
         if @inbounds(st[end]) === cache
             pop!(st)
         else
-            idx = findlast(===(cache), st)
-            idx === nothing || deleteat!(st, idx)
+            idx = 0
+            @inbounds for i in length(st):-1:1
+                if st[i] === cache
+                    idx = i
+                    break
+                end
+            end
+            idx == 0 || deleteat!(st, idx)
         end
     end
     Threads.atomic_sub!(cache.users, 1)

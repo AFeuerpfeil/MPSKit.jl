@@ -376,8 +376,10 @@ end
 
         # Concurrent deadlock regression test: Task A holds `c1.lock` and calls
         # `_collect_host_env_active_keys!` + `_host_env_pinned_staging_bytes()`, while Task B
-        # runs `_reclaim_host_env_dev_caches!()` and drops `c2`.
+        # runs `_reclaim_host_env_dev_caches!()` and drops `c2` (`t_reclaim` waits on `c1.lock`
+        # after acquiring `_HOST_ENV_CACHE_LOCK`, so `wait(t_reclaim)` must run outside `@lock c1.lock`).
         @lock c2.lock (c2.last_task = nothing)
+        t_reclaim = nothing
         @lock c1.lock begin
             t_reclaim = Threads.@spawn ext_cuda._reclaim_host_env_dev_caches!()
             for _ in 1:10
@@ -385,8 +387,8 @@ end
                 @test ext_cuda._host_env_pinned_staging_bytes() >= 0
                 yield()
             end
-            wait(t_reclaim)
         end
+        wait(t_reclaim)
         @test c2.cleared && !haskey(ext_cuda._HOST_ENV_DEV_CACHES, (c2.ctx_id, objectid(envs2.GLs), DT))
 
         compact_environments!(envs1; force = true)
