@@ -572,11 +572,12 @@ end
     _wait_all_rethrow_first(tasks; first_err = nothing) -> Nothing
 
 Wait for every `Task` in `tasks` to finish before throwing the first exception encountered
-(or `first_err` if already non-`nothing`), preserving `TaskFailedException` semantics from
-`wait`. Prevents early unwind while sibling worker tasks still access shared scratch or
-output buffers.
+in `tasks` iteration order (with `first_err` taking precedence if already non-`nothing`),
+preserving `TaskFailedException` semantics from `wait`. Prevents early unwind while
+sibling worker tasks still access shared scratch or output buffers.
 """
 function _wait_all_rethrow_first(tasks; first_err = nothing)::Nothing
+    @nospecialize first_err
     err1 = first_err
     for t in tasks
         try

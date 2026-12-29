@@ -64,7 +64,11 @@ function _foreach_sector_mt!(f::F, descs::Vector{_BlockDesc}) where {F}
     catch err
         first_err = err
     end
-    MPSKit._wait_all_rethrow_first(view(tasks, 1:spawned); first_err)
+    if first_err === nothing && spawned == nworkers
+        MPSKit._wait_all_rethrow_first(tasks)
+    else
+        MPSKit._wait_all_rethrow_first(view(tasks, 1:spawned); first_err)
+    end
     return nothing
 end
 

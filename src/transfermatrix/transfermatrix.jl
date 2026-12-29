@@ -202,9 +202,13 @@ function _apply_buffered(
     if _is_device_storage(M)
         return _apply_buffered_device(tms, vec, allocator, outalloc, V, T, M)
     end
+    return _apply_buffered_cpu(tms, vec, allocator, outalloc, V, T, M)
+end
 
-    # CPU path: single specialized loop with type-stable single-assignment locals (no indirection or Core.Box).
-    Vout = V
+function _apply_buffered_cpu(
+        tms::Union{AbstractVector, Tuple}, vec::Union{TensorMap, BlockTensorMap},
+        allocator, outalloc, Vout, ::Type{Tout}, ::Type{M}
+    ) where {Tout, M}
     TT_out = _transfer_tensortype(Vout, M)
     lazy_mode = _E1_LAZY_TRANSFER_OUT[]
     lazy_out = lazy_mode && !(outalloc isa BufferAllocator)
@@ -263,7 +267,7 @@ function _apply_buffered(
             end
         end
         returned = true
-        return out
+        return out::TT_out
     finally
         if !returned
             if !isnothing(spare) && spare !== vec && spare !== out
@@ -352,7 +356,7 @@ function _apply_buffered_impl(
             end
         end
         returned = true
-        return out
+        return out::TT_out
     finally
         # On exception, release any live intermediates and any allocated unreturned `out` buffer.
         if !returned
@@ -507,8 +511,13 @@ function KrylovKit._apply_inplace!(
     if _is_device_storage(M)
         return _apply_inplace_product_device!(dst, tms, vec, allocator, T, M)
     end
+    return _apply_inplace_product_cpu!(dst, tms, vec, allocator, T, M)
+end
 
-    # CPU path: direct tensoralloc / tensorfree!, zero indirection
+function _apply_inplace_product_cpu!(
+        dst::Union{TensorMap, BlockTensorMap}, tms, vec::Union{TensorMap, BlockTensorMap},
+        allocator, ::Type{T}, ::Type{M}
+    ) where {T, M}
     cp = allocator_checkpoint!(allocator)
     x = vec
     y = nothing
