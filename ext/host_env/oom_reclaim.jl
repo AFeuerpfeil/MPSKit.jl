@@ -217,8 +217,12 @@ MPSKit._record_reclaim_pins!(x::MPSKit.ScratchOutputOperator, delta::Int)::Nothi
     MPSKit._record_reclaim_pins!(x.op, delta)
 MPSKit._record_reclaim_pins!(x::MPSKit.LinearCombination, delta::Int)::Nothing =
     MPSKit._record_reclaim_pins!(x.opps, delta)
-MPSKit._record_reclaim_pins!(x::MPSKit.LazySum, delta::Int)::Nothing =
-    MPSKit._record_reclaim_pins!(x.ops, delta)
+function MPSKit._record_reclaim_pins!(x::MPSKit.LazySum, delta::Int)::Nothing
+    for op in x.ops
+        MPSKit._record_reclaim_pins!(op, delta)
+    end
+    return nothing
+end
 MPSKit._record_reclaim_pins!(x::Base.Fix2, delta::Int)::Nothing =
     MPSKit._record_reclaim_pins!(x.f, delta)
 
@@ -245,70 +249,70 @@ function _reclaim_host_env_dev_caches!()::Nothing
     end
     for (ckey, c) in caches
         ctx_synced = any(==(c.ctx), synced)
-        drop_cache, v1_f, v2_f, pf_f = @lock c.lock begin
-            if _cache_in_use_by_other_task_locked(c)
-                # Another live task (or concurrent multi_task workload) owns or shares this cache;
-                # skip freeing or detaching its slot tensors so worker B is never UAF'd.
-                (false, nothing, nothing, nothing)
+        action, v1_f, v2_f, pf_f = @lock _HOST_ENV_CACHE_LOCK begin
+            if get(_HOST_ENV_DEV_CACHES, ckey, nothing) !== c
+                (:skip, nothing, nothing, nothing)
             else
-                synced_pf = ctx_synced && _sync_pf_events_locked!(c; sync_dma = true, sync_use = true)
-                p1 = !isnothing(c.val1) && MPSKit._is_tensor_reclaim_pinned(c.val1)
-                p2 = !isnothing(c.val2) && MPSKit._is_tensor_reclaim_pinned(c.val2)
-                pp = !isnothing(c.pf_val) && MPSKit._is_tensor_reclaim_pinned(c.pf_val)
-                if !(p1 || p2 || pp)
-                    (true, nothing, nothing, nothing)
-                else
-                    pf_old = nothing
-                    if !pp && !isnothing(c.pf_val) && synced_pf
-                        pf_old = c.pf_val
-                        c.pf_key = 0
-                        c.pf_val = nothing
-                        c.pf_busy = false
-                        c.pf_pinned_busy = false
-                        c.pf_need_use_wait = false
-                    end
-                    v1f = nothing
-                    if !p1 && !isnothing(c.val1)
-                        old1 = c.val1
-                        c.key1 = 0
-                        c.val1 = nothing
-                        ctx_synced && (v1f = old1)
-                    end
-                    v2f = nothing
-                    if !p2 && !isnothing(c.val2)
-                        old2 = c.val2
-                        c.key2 = 0
-                        c.val2 = nothing
-                        ctx_synced && (v2f = old2)
-                    end
-                    if c.key1 != 0 && !isnothing(c.val1)
-                        c.mru = 0x01
-                    elseif c.key2 != 0 && !isnothing(c.val2)
-                        c.mru = 0x02
+                @lock c.lock begin
+                    if _cache_in_use_by_other_task_locked(c)
+                        # Another live task owns or actively uses this cache; skip freeing or
+                        # detaching its slot tensors so worker B is never UAF'd.
+                        (:skip, nothing, nothing, nothing)
                     else
-                        c.mru = 0x00
+                        p1 = !isnothing(c.val1) && MPSKit._is_tensor_reclaim_pinned(c.val1)
+                        p2 = !isnothing(c.val2) && MPSKit._is_tensor_reclaim_pinned(c.val2)
+                        pp = !isnothing(c.pf_val) && MPSKit._is_tensor_reclaim_pinned(c.pf_val)
+                        if !(p1 || p2 || pp)
+                            # Delete from `_HOST_ENV_DEV_CACHES` and mark `cleared = true` while
+                            # holding `_HOST_ENV_CACHE_LOCK` -> `c.lock` after confirming `c` is not
+                            # in use by another task, so no concurrent `_get_dev_cache` / `_acquire_dev_cache`
+                            # can hand `c` out and orphan it.
+                            delete!(_HOST_ENV_DEV_CACHES, ckey)
+                            _HOST_ENV_DEV_CACHES_COUNT[] = length(_HOST_ENV_DEV_CACHES)
+                            c.cleared = true
+                            (:drop, nothing, nothing, nothing)
+                        else
+                            synced_pf = ctx_synced && _sync_pf_events_locked!(c; sync_dma = true, sync_use = true)
+                            pf_old = nothing
+                            if !pp && !isnothing(c.pf_val) && synced_pf
+                                pf_old = c.pf_val
+                                c.pf_key = 0
+                                c.pf_val = nothing
+                                c.pf_busy = false
+                                c.pf_pinned_busy = false
+                                c.pf_need_use_wait = false
+                            end
+                            v1f = nothing
+                            if !p1 && !isnothing(c.val1)
+                                old1 = c.val1
+                                c.key1 = 0
+                                c.val1 = nothing
+                                ctx_synced && (v1f = old1)
+                            end
+                            v2f = nothing
+                            if !p2 && !isnothing(c.val2)
+                                old2 = c.val2
+                                c.key2 = 0
+                                c.val2 = nothing
+                                ctx_synced && (v2f = old2)
+                            end
+                            if c.key1 != 0 && !isnothing(c.val1)
+                                c.mru = 0x01
+                            elseif c.key2 != 0 && !isnothing(c.val2)
+                                c.mru = 0x02
+                            else
+                                c.mru = 0x00
+                            end
+                            c.epoch += UInt64(1)
+                            (:partial, v1f, v2f, pf_old)
+                        end
                     end
-                    c.epoch += UInt64(1)
-                    (false, v1f, v2f, pf_old)
                 end
             end
         end
-        if drop_cache
-            # Delete from `_HOST_ENV_DEV_CACHES` only after `_clear_dev_slot_cache!` confirms no
-            # other live task grabbed `c` in the meantime; protect_other_tasks prevents clearing
-            # a cache acquired concurrently by another task.
-            cleared = _clear_dev_slot_cache!(
-                c; free = ctx_synced, unregister_host = true, protect_other_tasks = true
-            )
-            if cleared
-                @lock _HOST_ENV_CACHE_LOCK begin
-                    if get(_HOST_ENV_DEV_CACHES, ckey, nothing) === c
-                        delete!(_HOST_ENV_DEV_CACHES, ckey)
-                        _HOST_ENV_DEV_CACHES_COUNT[] = length(_HOST_ENV_DEV_CACHES)
-                    end
-                end
-            end
-        elseif ctx_synced && _cuda_ctx_isvalid(c.ctx)
+        if action === :drop
+            _clear_dev_slot_cache!(c; free = ctx_synced, unregister_host = true, protect_other_tasks = false)
+        elseif action === :partial && ctx_synced && _cuda_ctx_isvalid(c.ctx)
             _with_valid_ctx(c.ctx) do
                 if !isnothing(v1_f) && !MPSKit._is_tensor_reclaim_pinned(v1_f)
                     MPSKit._free_temp_gpu_tensor!(v1_f)

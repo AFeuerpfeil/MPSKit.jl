@@ -1,14 +1,57 @@
+# Per-task stack of currently active `_DevSlotCache` operations (between `_acquire_dev_cache`
+# and `_release_dev_cache!`), stored lazily in TLS so steady-state push/pop allocates 0 B.
+const _DEV_CACHE_USERS_KEY = :mpskit_dev_cache_users
+
+@inline function _get_task_dev_cache_stack()::Vector{Any}
+    tls = current_task().storage
+    if tls === nothing
+        st = sizehint!(Any[], 4)
+        task_local_storage(_DEV_CACHE_USERS_KEY, st)
+        return st
+    end
+    st = get(tls, _DEV_CACHE_USERS_KEY, nothing)
+    if st === nothing
+        st_new = sizehint!(Any[], 4)
+        tls[_DEV_CACHE_USERS_KEY] = st_new
+        return st_new
+    end
+    return st::Vector{Any}
+end
+
+@inline function _current_task_dev_cache_stack()::Union{Nothing, Vector{Any}}
+    tls = current_task().storage
+    tls === nothing && return nothing
+    st = get(tls, _DEV_CACHE_USERS_KEY, nothing)
+    st === nothing && return nothing
+    return st::Vector{Any}
+end
+
+# Per-container 2-slot GPU staging cache with explicit live-user & live-task tracking:
+# - `users`: atomic count of tasks currently executing a cache slot operation
+#   (`_acquire_dev_cache` .. `_release_dev_cache!`). Combined with the task-local stack
+#   `_DEV_CACHE_USERS_KEY`, `users[] > _current_task_cache_user_count(c)` detects another task
+#   mid-operation even before `c.lock` is acquired.
+# - `last_task` & `other_tasks`: tasks that have obtained slot tensors from `c` since the last
+#   clear and are still `!istaskdone(t)`. Because slot getters hand out raw device tensors that
+#   callers may retain after returning, live tasks in `(last_task, other_tasks)` protect `c`
+#   from OOM reclaim until those tasks finish; finished tasks (`istaskdone`) are pruned lazily.
+# - `multi_task`: disables in-place reuse, immediate `unsafe_free!` on eviction, and async
+#   1-step prefetch while multiple live tasks share `c` (or when manually forced for testing).
+#   Automatically resets to `false` once `other_tasks` drains to empty; never blocks OOM reclaim
+#   after other tasks finish.
 mutable struct _DevSlotCache{DT}
     const ctx::CUDA.CuContext
     const ctx_id::UInt
     const owner_ref::WeakRef
     const lock::ReentrantLock
+    const users::Threads.Atomic{Int}
     key1::Int
     val1::Union{Nothing, DT}
     key2::Int
     val2::Union{Nothing, DT}
     mru::UInt8
     last_task::Union{Nothing, Task}
+    other_tasks::Union{Nothing, Vector{Task}}
     multi_task::Bool
     epoch::UInt64
     cleared::Bool
@@ -33,23 +76,109 @@ const _HOST_ENV_CACHE_LOCK = ReentrantLock()
 const _HOST_ENV_DEV_CACHES = Dict{Tuple{UInt, UInt, DataType}, Any}()
 const _HOST_ENV_DEV_CACHES_COUNT = Threads.Atomic{Int}(0)
 
+@inline function _enter_dev_cache_user!(cache::_DevSlotCache)::Nothing
+    st = _get_task_dev_cache_stack()
+    push!(st, cache)
+    Threads.atomic_add!(cache.users, 1)
+    return nothing
+end
+
+@inline function _exit_dev_cache_user!(cache::_DevSlotCache)::Nothing
+    st = _current_task_dev_cache_stack()
+    if st !== nothing && !isempty(st)
+        if @inbounds(st[end]) === cache
+            pop!(st)
+        else
+            idx = findlast(===(cache), st)
+            idx === nothing || deleteat!(st, idx)
+        end
+    end
+    Threads.atomic_sub!(cache.users, 1)
+    return nothing
+end
+
+@inline function _current_task_cache_user_count(cache::_DevSlotCache)::Int
+    st = _current_task_dev_cache_stack()
+    st === nothing && return 0
+    n = 0
+    @inbounds for i in eachindex(st)
+        st[i] === cache && (n += 1)
+    end
+    return n
+end
+
 @inline function _cache_in_use_by_other_task_locked(cache::_DevSlotCache)::Bool
-    cache.multi_task && return true
+    cache.users[] > _current_task_cache_user_count(cache) && return true
+    cur = current_task()
     prev = cache.last_task
-    return !isnothing(prev) && prev !== current_task() && !istaskdone(prev)
+    if !isnothing(prev)
+        if istaskdone(prev)
+            cache.last_task = nothing
+        elseif prev !== cur
+            return true
+        end
+    end
+    ot = cache.other_tasks
+    if !isnothing(ot)
+        filter!(!istaskdone, ot)
+        if isempty(ot)
+            cache.other_tasks = nothing
+            cache.multi_task = false
+        else
+            for t in ot
+                t !== cur && return true
+            end
+            cache.last_task = cur
+            empty!(ot)
+            cache.other_tasks = nothing
+            cache.multi_task = false
+        end
+    end
+    return false
 end
 
 @inline function _note_task_locked!(cache::_DevSlotCache)::Bool
     cur = current_task()
     prev = cache.last_task
+    if prev === cur && isnothing(cache.other_tasks)
+        return cache.multi_task
+    end
+    return _note_task_slow_locked!(cache, cur, prev)
+end
+
+@noinline function _note_task_slow_locked!(
+        cache::_DevSlotCache, cur::Task, prev::Union{Nothing, Task}
+    )::Bool
+    if !isnothing(prev) && istaskdone(prev)
+        cache.last_task = nothing
+        prev = nothing
+    end
+    ot = cache.other_tasks
+    if !isnothing(ot)
+        filter!(t -> !istaskdone(t) && t !== cur && t !== prev, ot)
+        if isempty(ot)
+            cache.other_tasks = nothing
+            ot = nothing
+            cache.multi_task = false
+        end
+    end
     if prev === cur
         return cache.multi_task
-    elseif isnothing(prev) || istaskdone(prev)
+    elseif isnothing(prev)
         cache.last_task = cur
-        return cache.multi_task
+        if isnothing(ot)
+            return cache.multi_task
+        else
+            cache.multi_task = true
+            return true
+        end
     else
-        cache.multi_task = true
+        ot_vec = isnothing(ot) ? (cache.other_tasks = Task[]) : ot
+        if !(prev in ot_vec)
+            push!(ot_vec, prev)
+        end
         cache.last_task = cur
+        cache.multi_task = true
         return true
     end
 end
@@ -172,6 +301,7 @@ function _clear_dev_slot_cache!(
         c.val2 = nothing
         c.mru = 0x00
         c.last_task = nothing
+        c.other_tasks = nothing
         c.multi_task = false
         c.epoch += UInt64(1)
         c.cleared = true
@@ -220,7 +350,17 @@ function _clear_dev_slot_cache!(
     return true
 end
 
-function _get_dev_cache(slots, ::Type{DT})::_DevSlotCache{DT} where {DT}
+@inline _get_dev_cache(slots, ::Type{DT}) where {DT} =
+    _get_dev_cache_impl(slots, DT; acquire_user = false)
+
+@inline _acquire_dev_cache(slots, ::Type{DT}) where {DT} =
+    _get_dev_cache_impl(slots, DT; acquire_user = true)
+
+@inline _release_dev_cache!(cache::_DevSlotCache)::Nothing = _exit_dev_cache_user!(cache)
+
+function _get_dev_cache_impl(
+        slots, ::Type{DT}; acquire_user::Bool
+    )::_DevSlotCache{DT} where {DT}
     owner = MPSKit._slot_container_key(slots)
     ctx = _cuda_ctx()
     ctx_id = _gemm_ctx_id(ctx)
@@ -230,6 +370,15 @@ function _get_dev_cache(slots, ::Type{DT})::_DevSlotCache{DT} where {DT}
         existing = get(_HOST_ENV_DEV_CACHES, ckey, nothing)
         if !isnothing(existing) && existing.owner_ref.value === owner &&
                 existing.ctx == ctx && _cuda_ctx_isvalid(existing.ctx)
+            if acquire_user
+                _enter_dev_cache_user!(existing)
+                try
+                    @lock existing.lock _note_task_locked!(existing)
+                catch
+                    _exit_dev_cache_user!(existing)
+                    rethrow()
+                end
+            end
             existing
         else
             if !isnothing(existing)
@@ -244,19 +393,26 @@ function _get_dev_cache(slots, ::Type{DT})::_DevSlotCache{DT} where {DT}
                 end
             end
             c_new = _DevSlotCache{DT}(
-                ctx, ctx_id, WeakRef(owner), ReentrantLock(),
-                0, nothing, 0, nothing, 0x00, nothing, false, UInt64(0), false,
+                ctx, ctx_id, WeakRef(owner), ReentrantLock(), Threads.Atomic{Int}(0),
+                0, nothing, 0, nothing, 0x00,
+                acquire_user ? current_task() : nothing, nothing, false, UInt64(0), false,
                 0, 0, nothing, nothing, nothing, false, false, false, nothing, nothing,
                 nothing, nothing, 0, 0,
             )
+            acquire_user && _enter_dev_cache_user!(c_new)
             _HOST_ENV_DEV_CACHES[ckey] = c_new
             _HOST_ENV_DEV_CACHES_COUNT[] = length(_HOST_ENV_DEV_CACHES)
             c_new
         end
     end
     if !isnothing(stale)
-        for s in stale
-            _clear_dev_slot_cache!(s; sync_pf = true)
+        try
+            for s in stale
+                _clear_dev_slot_cache!(s; sync_pf = true)
+            end
+        catch
+            acquire_user && _exit_dev_cache_user!(cache)
+            rethrow()
         end
     end
     return cache::_DevSlotCache{DT}
@@ -429,48 +585,52 @@ function _trim_host_env_dev_cache_ext!(slots; keep = nothing)::Nothing
     to_free = nothing
     for c in matches
         v1_f, v2_f, pf_f, kept = @lock c.lock begin
-            multi = _note_task_locked!(c)
-            synced_pf = _sync_pf_events_locked!(c; sync_dma = true, sync_use = !multi)
-            pff = nothing
-            if synced_pf && !isnothing(c.pf_val)
-                pf_old = c.pf_val
-                c.pf_key = 0
-                c.pf_val = nothing
-                c.pf_busy = false
-                c.pf_pinned_busy = false
-                c.pf_need_use_wait = false
-                multi || (pff = pf_old)
-            end
-
-            v1f = nothing
-            v2f = nothing
-            kept_val = nothing
-            if c.key1 != 0 && (keep_k == 0 || c.key1 != keep_k)
-                old1 = c.val1
-                c.key1 = 0
-                c.val1 = nothing
-                (!multi && !isnothing(old1)) && (v1f = old1)
-            elseif c.key1 != 0
-                kept_val = c.val1
-            end
-            if c.key2 != 0 && (keep_k == 0 || c.key2 != keep_k)
-                old2 = c.val2
-                c.key2 = 0
-                c.val2 = nothing
-                (!multi && !isnothing(old2)) && (v2f = old2)
-            elseif c.key2 != 0
-                kept_val = c.val2
-            end
-            if c.key1 != 0 && !isnothing(c.val1)
-                c.mru = 0x01
-            elseif c.key2 != 0 && !isnothing(c.val2)
-                c.mru = 0x02
+            if c.cleared
+                (nothing, nothing, nothing, nothing)
             else
-                c.mru = 0x00
+                multi = _note_task_locked!(c)
+                synced_pf = _sync_pf_events_locked!(c; sync_dma = true, sync_use = !multi)
+                pff = nothing
+                if synced_pf && !isnothing(c.pf_val)
+                    pf_old = c.pf_val
+                    c.pf_key = 0
+                    c.pf_val = nothing
+                    c.pf_busy = false
+                    c.pf_pinned_busy = false
+                    c.pf_need_use_wait = false
+                    multi || (pff = pf_old)
+                end
+
+                v1f = nothing
+                v2f = nothing
+                kept_val = nothing
+                if c.key1 != 0 && (keep_k == 0 || c.key1 != keep_k)
+                    old1 = c.val1
+                    c.key1 = 0
+                    c.val1 = nothing
+                    (!multi && !isnothing(old1)) && (v1f = old1)
+                elseif c.key1 != 0
+                    kept_val = c.val1
+                end
+                if c.key2 != 0 && (keep_k == 0 || c.key2 != keep_k)
+                    old2 = c.val2
+                    c.key2 = 0
+                    c.val2 = nothing
+                    (!multi && !isnothing(old2)) && (v2f = old2)
+                elseif c.key2 != 0
+                    kept_val = c.val2
+                end
+                if c.key1 != 0 && !isnothing(c.val1)
+                    c.mru = 0x01
+                elseif c.key2 != 0 && !isnothing(c.val2)
+                    c.mru = 0x02
+                else
+                    c.mru = 0x00
+                end
+                c.last_key = keep_k
+                c.epoch += UInt64(1)
+                (v1f, v2f, pff, kept_val)
             end
-            c.last_key = keep_k
-            c.epoch += UInt64(1)
-            (v1f, v2f, pff, kept_val)
         end
         if !isnothing(v1_f) && v1_f !== kept
             to_free === nothing && (to_free = Tuple{CUDA.CuContext, Any}[])
@@ -517,24 +677,28 @@ end
     to_free = nothing
     for c in matches
         v, pv = @lock c.lock begin
-            multi = _note_task_locked!(c)
-            pf_old = _invalidate_pf_key_locked!(c, k)
-            v_old = if c.key1 == k
-                old = c.val1
-                c.key1 = 0
-                c.val1 = nothing
-                c.epoch += UInt64(1)
-                multi ? nothing : old
-            elseif c.key2 == k
-                old = c.val2
-                c.key2 = 0
-                c.val2 = nothing
-                c.epoch += UInt64(1)
-                multi ? nothing : old
+            if c.cleared
+                (nothing, nothing)
             else
-                nothing
+                multi = _note_task_locked!(c)
+                pf_old = _invalidate_pf_key_locked!(c, k)
+                v_old = if c.key1 == k
+                    old = c.val1
+                    c.key1 = 0
+                    c.val1 = nothing
+                    c.epoch += UInt64(1)
+                    multi ? nothing : old
+                elseif c.key2 == k
+                    old = c.val2
+                    c.key2 = 0
+                    c.val2 = nothing
+                    c.epoch += UInt64(1)
+                    multi ? nothing : old
+                else
+                    nothing
+                end
+                (v_old, pf_old)
             end
-            (v_old, pf_old)
         end
         if !isnothing(v)
             to_free === nothing && (to_free = Tuple{CUDA.CuContext, Any}[])

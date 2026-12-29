@@ -253,7 +253,8 @@ end
         reg_ref = MPSKit.RegTransferMatrix(tm, lvec_ref, rvec_ref)
         y_reg_ref_h = Array(reg_ref(x).data)
 
-        x_slot = MPSKit._get_dev_slot(storage, h_lr, 1, DT_lr)
+        h_x_lr = [TensorMap(Array(x.data), V_lr)]
+        x_slot = MPSKit._get_dev_slot(storage, h_x_lr, 1, DT_lr)
         # Use a separate HostEnvStorage slot vector for rvec/lvec so both stay resident simultaneously
         h_l = [copy(h_lr[1])]
         h_r = [copy(h_lr[2])]
@@ -306,5 +307,43 @@ end
         # Once task B is finished (istaskdone), a subsequent reclaim can free the cache cleanly
         @test istaskdone(task_b)
         MPSKit.reclaim_gpu_caches!()
+        ext_cuda = Base.get_extension(MPSKit, :MPSKitCUDAExt)
+        @test isempty(ext_cuda._HOST_ENV_DEV_CACHES)
+    end
+
+    @testset "LazySum _record_reclaim_pins! preserves operator tensors" begin
+        ext_cuda = Base.get_extension(MPSKit, :MPSKitCUDAExt)
+        MPSKit.reclaim_gpu_caches!()
+        storage = MPSKit.HostEnvStorage(; disk = false)
+        h_al = [TensorMap(Array(ψ_inf.AL[k].data), space(ψ_inf.AL[k])) for k in 1:2]
+        h_cold = [TensorMap(Array(x.data), space(x))]
+        DT_al = typeof(ψ_inf.AL[1])
+        DT_x = typeof(x)
+        al1_cached = MPSKit._get_dev_slot(storage, h_al, 1, DT_al)
+        al2_cached = MPSKit._get_dev_slot(storage, h_al, 2, DT_al)
+        cold_cached = MPSKit._get_dev_slot(storage, h_cold, 1, DT_x)
+        tm_a = MPSKit.SingleTransferMatrix(al1_cached, nothing, al1_cached, tm.tms[1].isflipped, tm.tms[1].backend, alloc)
+        tm_b = MPSKit.SingleTransferMatrix(al2_cached, nothing, al2_cached, tm.tms[2].isflipped, tm.tms[2].backend, alloc)
+        lsum = MPSKit.LazySum([tm_a, tm_b])
+
+        MPSKit._with_reclaim_pins(lsum) do
+            st = MPSKit._current_reclaim_pin_stacks()
+            @test st !== nothing
+            MPSKit._push_pin_stack!(st, 1)
+            try
+                @test MPSKit._is_tensor_reclaim_pinned(al1_cached)
+                @test MPSKit._is_tensor_reclaim_pinned(al2_cached)
+                @test !MPSKit._is_tensor_reclaim_pinned(cold_cached)
+                MPSKit.reclaim_gpu_caches!()
+                @test !MPSKit._is_freed(al1_cached.data)
+                @test !MPSKit._is_freed(al2_cached.data)
+                @test MPSKit._is_freed(cold_cached.data)
+            finally
+                MPSKit._push_pin_stack!(st, -1)
+            end
+        end
+        @test isempty(MPSKit._RECLAIM_PINNED_BUFFERS)
+        MPSKit.reclaim_gpu_caches!()
+        @test isempty(ext_cuda._HOST_ENV_DEV_CACHES)
     end
 end

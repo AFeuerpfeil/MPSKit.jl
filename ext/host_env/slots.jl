@@ -152,71 +152,74 @@ end
 
 function _get_dev_slot_sparse(slots, i, k::Int, ::Type{DT})::DT where {DT <: _CuEnvSparseBlockTensorMap}
     for attempt in 1:3
-        cache = _get_dev_cache(slots, DT)
-        hit, to_free = @lock cache.lock begin
-            multi = _note_task_locked!(cache)
-            if cache.key1 == k && !isnothing(cache.val1)
-                cache.mru = 0x01
-                (cache.val1::DT, nothing)
-            elseif cache.key2 == k && !isnothing(cache.val2)
-                cache.mru = 0x02
-                (cache.val2::DT, nothing)
-            else
-                tf = nothing
-                if !(cache.key1 == 0 || isnothing(cache.val1) || cache.key2 == 0 || isnothing(cache.val2))
-                    if cache.mru == 0x01
-                        old = cache.val2::DT
-                        cache.key2 = 0
-                        cache.val2 = nothing
-                        cache.epoch += UInt64(1)
-                        multi || (tf = old)
-                    else
-                        old = cache.val1::DT
-                        cache.key1 = 0
-                        cache.val1 = nothing
-                        cache.epoch += UInt64(1)
-                        multi || (tf = old)
-                    end
-                end
-                (nothing, tf)
-            end
-        end
-        !isnothing(hit) && return hit::DT
-        isnothing(to_free) || MPSKit._free_temp_gpu_tensor!(to_free)
+        cache = _acquire_dev_cache(slots, DT)
         need_reclaim = false
-        res = @lock cache.lock begin
-            _note_task_locked!(cache)
-            if cache.key1 == k && !isnothing(cache.val1)
-                cache.mru = 0x01
-                (cache.val1::DT, nothing)
-            elseif cache.key2 == k && !isnothing(cache.val2)
-                cache.mru = 0x02
-                (cache.val2::DT, nothing)
-            else
-                try
-                    v = _to_device_like_tensor_raw(DT, @inbounds slots[i])
-                    if cache.cleared
-                        (v, nothing)
-                    else
-                        _put_dev_slot_locked!(cache, k, v)
+        try
+            hit, to_free = @lock cache.lock begin
+                multi = _note_task_locked!(cache)
+                if cache.key1 == k && !isnothing(cache.val1)
+                    cache.mru = 0x01
+                    (cache.val1::DT, nothing)
+                elseif cache.key2 == k && !isnothing(cache.val2)
+                    cache.mru = 0x02
+                    (cache.val2::DT, nothing)
+                else
+                    tf = nothing
+                    if !(cache.key1 == 0 || isnothing(cache.val1) || cache.key2 == 0 || isnothing(cache.val2))
+                        if cache.mru == 0x01
+                            old = cache.val2::DT
+                            cache.key2 = 0
+                            cache.val2 = nothing
+                            cache.epoch += UInt64(1)
+                            multi || (tf = old)
+                        else
+                            old = cache.val1::DT
+                            cache.key1 = 0
+                            cache.val1 = nothing
+                            cache.epoch += UInt64(1)
+                            multi || (tf = old)
+                        end
                     end
-                catch err
-                    if attempt <= 2 && _is_oom_recoverable(err)
-                        need_reclaim = true
-                        (nothing, nothing)
-                    else
-                        rethrow()
+                    (nothing, tf)
+                end
+            end
+            !isnothing(hit) && return hit::DT
+            isnothing(to_free) || MPSKit._free_temp_gpu_tensor!(to_free)
+            res = @lock cache.lock begin
+                _note_task_locked!(cache)
+                if cache.key1 == k && !isnothing(cache.val1)
+                    cache.mru = 0x01
+                    (cache.val1::DT, nothing)
+                elseif cache.key2 == k && !isnothing(cache.val2)
+                    cache.mru = 0x02
+                    (cache.val2::DT, nothing)
+                else
+                    try
+                        v = _to_device_like_tensor_raw(DT, @inbounds slots[i])
+                        if cache.cleared
+                            (v, nothing)
+                        else
+                            _put_dev_slot_locked!(cache, k, v)
+                        end
+                    catch err
+                        if attempt <= 2 && _is_oom_recoverable(err)
+                            need_reclaim = true
+                            (nothing, nothing)
+                        else
+                            rethrow()
+                        end
                     end
                 end
             end
+            if !need_reclaim
+                dv, tf2 = res
+                isnothing(tf2) || MPSKit._free_temp_gpu_tensor!(tf2)
+                return dv::DT
+            end
+        finally
+            _release_dev_cache!(cache)
         end
-        if need_reclaim
-            _reclaim_for_gpu_oom!(; include_shared_caches = (attempt == 2))
-            continue
-        end
-        dv, tf2 = res
-        isnothing(tf2) || MPSKit._free_temp_gpu_tensor!(tf2)
-        return dv::DT
+        _reclaim_for_gpu_oom!(; include_shared_caches = (attempt == 2))
     end
     error("unreachable: _get_dev_slot_sparse retry loop exhausted")
 end
@@ -232,8 +235,9 @@ function MPSKit._get_dev_slot(
     # while H2D copy runs inside Lock 2 so it never races with `_write_through_host!` or returns
     # stale data.
     for attempt in 1:4
-        cache = _get_dev_cache(slots, DT)
-        hit, need_space, to_free, to_free_pf, prev_k, do_pf = @lock cache.lock begin
+        cache = _acquire_dev_cache(slots, DT)
+        try
+            hit, need_space, to_free, to_free_pf, prev_k, do_pf = @lock cache.lock begin
             multi = _note_task_locked!(cache)
             if cache.key1 == k && !isnothing(cache.val1)
                 cache.mru = 0x01
@@ -439,14 +443,21 @@ function MPSKit._get_dev_slot(
         if !isnothing(to_free_pf2) && to_free_pf2 !== to_free2
             MPSKit._free_temp_gpu_tensor!(to_free_pf2)
         end
-        if !retry
-            do_pf2 && _maybe_prefetch_next!(cache, slots, k, prev_k2)
-            return res::DT
+            if !retry
+                do_pf2 && _maybe_prefetch_next!(cache, slots, k, prev_k2)
+                return res::DT
+            end
+        finally
+            _release_dev_cache!(cache)
         end
     end
     # Bounded fallback under extreme concurrent space churn: copy under fresh cache lock without caching.
-    cache_fb = _get_dev_cache(slots, DT)
-    h_fb = @lock cache_fb.lock deepcopy(@inbounds slots[i])
+    cache_fb = _acquire_dev_cache(slots, DT)
+    h_fb = try
+        @lock cache_fb.lock deepcopy(@inbounds slots[i])
+    finally
+        _release_dev_cache!(cache_fb)
+    end
     return _to_device_like_tensor(DT, h_fb; include_shared_caches = false)
 end
 
@@ -456,8 +467,9 @@ function MPSKit._set_dev_slot!(
     DT = MPSKit._like_tensortype(eltype(slots), TensorKit.storagetype(x))
     x_dev = (x isa DT ? x : convert(DT, x))::DT
     res = nothing
+    cache = nothing
     try
-        cache = _get_dev_cache(slots, DT)
+        cache = _acquire_dev_cache(slots, DT)
         k = MPSKit._canonical_slot_index(slots, i)
         hit, pf_free = @lock cache.lock begin
             _note_task_locked!(cache)
@@ -519,6 +531,7 @@ function MPSKit._set_dev_slot!(
         end
         return res::DT
     finally
+        isnothing(cache) || _release_dev_cache!(cache)
         if x_dev !== x && x_dev !== res
             MPSKit._free_temp_gpu_tensor!(x_dev)
         end
@@ -535,24 +548,28 @@ function MPSKit._update_dev_slot!(
             Ty = MPSKit._transfer_scalartype(x, T.middle, T.above, T.below)
             TT = MPSKit._transfer_tensortype(W, TensorKit.similarstoragetype(TensorKit.storagetype(x), Ty))
             if DT <: TT
-                cache = _get_dev_cache(slots, DT)
-                k = MPSKit._canonical_slot_index(slots, i)
-                y = _acquire_dev_dst!(cache, k, W, x)
+                cache = _acquire_dev_cache(slots, DT)
                 try
-                    MPSKit._apply_inplace!(y, T, x)
-                catch
-                    MPSKit._free_temp_gpu_tensor!(y)
-                    rethrow()
+                    k = MPSKit._canonical_slot_index(slots, i)
+                    y = _acquire_dev_dst!(cache, k, W, x)
+                    try
+                        MPSKit._apply_inplace!(y, T, x)
+                    catch
+                        MPSKit._free_temp_gpu_tensor!(y)
+                        rethrow()
+                    end
+                    res, tf2, pf_free = @lock cache.lock begin
+                        pfo = _invalidate_pf_key_locked!(cache, k)
+                        _write_through_host!(storage.backing, slots, i, y, cache)
+                        c, tf = _put_dev_slot_locked!(cache, k, y)
+                        (c, tf, pfo)
+                    end
+                    isnothing(tf2) || MPSKit._free_temp_gpu_tensor!(tf2)
+                    isnothing(pf_free) || MPSKit._free_temp_gpu_tensor!(pf_free)
+                    return res::DT
+                finally
+                    _release_dev_cache!(cache)
                 end
-                res, tf2, pf_free = @lock cache.lock begin
-                    pfo = _invalidate_pf_key_locked!(cache, k)
-                    _write_through_host!(storage.backing, slots, i, y, cache)
-                    c, tf = _put_dev_slot_locked!(cache, k, y)
-                    (c, tf, pfo)
-                end
-                isnothing(tf2) || MPSKit._free_temp_gpu_tensor!(tf2)
-                isnothing(pf_free) || MPSKit._free_temp_gpu_tensor!(pf_free)
-                return res::DT
             end
         end
     end
@@ -577,25 +594,29 @@ function MPSKit._update_qp_right_dev_slot!(
             )
             TT = MPSKit._transfer_tensortype(V, TensorKit.similarstoragetype(TensorKit.storagetype(GBR), T_out))
             if DT <: TT
-                cache = _get_dev_cache(slots, DT)
-                k = MPSKit._canonical_slot_index(slots, dst_idx)
-                y = _acquire_dev_dst!(cache, k, V, GBR)
+                cache = _acquire_dev_cache(slots, DT)
                 try
-                    MPSKit.transfer_right!(y, GBR, O, A_prop, Ab, α, Zero(); backend, allocator)
-                    MPSKit.transfer_right!(y, GR, O, B, Ab, α, One(); backend, allocator)
-                catch
-                    MPSKit._free_temp_gpu_tensor!(y)
-                    rethrow()
+                    k = MPSKit._canonical_slot_index(slots, dst_idx)
+                    y = _acquire_dev_dst!(cache, k, V, GBR)
+                    try
+                        MPSKit.transfer_right!(y, GBR, O, A_prop, Ab, α, Zero(); backend, allocator)
+                        MPSKit.transfer_right!(y, GR, O, B, Ab, α, One(); backend, allocator)
+                    catch
+                        MPSKit._free_temp_gpu_tensor!(y)
+                        rethrow()
+                    end
+                    res, tf2, pf_free = @lock cache.lock begin
+                        pfo = _invalidate_pf_key_locked!(cache, k)
+                        _write_through_host!(storage.backing, slots, dst_idx, y, cache)
+                        c, tf = _put_dev_slot_locked!(cache, k, y)
+                        (c, tf, pfo)
+                    end
+                    isnothing(tf2) || MPSKit._free_temp_gpu_tensor!(tf2)
+                    isnothing(pf_free) || MPSKit._free_temp_gpu_tensor!(pf_free)
+                    return res::DT
+                finally
+                    _release_dev_cache!(cache)
                 end
-                res, tf2, pf_free = @lock cache.lock begin
-                    pfo = _invalidate_pf_key_locked!(cache, k)
-                    _write_through_host!(storage.backing, slots, dst_idx, y, cache)
-                    c, tf = _put_dev_slot_locked!(cache, k, y)
-                    (c, tf, pfo)
-                end
-                isnothing(tf2) || MPSKit._free_temp_gpu_tensor!(tf2)
-                isnothing(pf_free) || MPSKit._free_temp_gpu_tensor!(pf_free)
-                return res::DT
             end
         end
     end
@@ -608,45 +629,49 @@ end
 function MPSKit._zero_dev_slot!(
         ::MPSKit.HostEnvStorage, slots, idx, ::Type{DT}
     )::DT where {DT <: _CuEnvTensor}
-    cache = _get_dev_cache(slots, DT)
-    k = MPSKit._canonical_slot_index(slots, idx)
-    reused, target_space, pf_free = @lock cache.lock begin
-        multi = _note_task_locked!(cache)
-        pf_old = _invalidate_pf_key_locked!(cache, k)
-        ht = @inbounds slots[idx]
-        if !multi && cache.key1 == k && !isnothing(cache.val1) && _can_reuse_dev_tensor(cache.val1::DT, ht)
-            v = cache.val1::DT
-            zerovector!(v)
-            cache.epoch += UInt64(1)
-            cache.mru = 0x01
-            (v, nothing, pf_old)
-        elseif !multi && cache.key2 == k && !isnothing(cache.val2) && _can_reuse_dev_tensor(cache.val2::DT, ht)
-            v = cache.val2::DT
-            zerovector!(v)
-            cache.epoch += UInt64(1)
-            cache.mru = 0x02
-            (v, nothing, pf_old)
-        else
-            (nothing, space(ht), pf_old)
-        end
-    end
-    isnothing(pf_free) || MPSKit._free_temp_gpu_tensor!(pf_free)
-    !isnothing(reused) && return reused::DT
-    v = _acquire_dev_dst!(cache, k, something(target_space), nothing)
+    cache = _acquire_dev_cache(slots, DT)
     try
-        zerovector!(v)
-    catch
-        MPSKit._free_temp_gpu_tensor!(v)
-        rethrow()
+        k = MPSKit._canonical_slot_index(slots, idx)
+        reused, target_space, pf_free = @lock cache.lock begin
+            multi = _note_task_locked!(cache)
+            pf_old = _invalidate_pf_key_locked!(cache, k)
+            ht = @inbounds slots[idx]
+            if !multi && cache.key1 == k && !isnothing(cache.val1) && _can_reuse_dev_tensor(cache.val1::DT, ht)
+                v = cache.val1::DT
+                zerovector!(v)
+                cache.epoch += UInt64(1)
+                cache.mru = 0x01
+                (v, nothing, pf_old)
+            elseif !multi && cache.key2 == k && !isnothing(cache.val2) && _can_reuse_dev_tensor(cache.val2::DT, ht)
+                v = cache.val2::DT
+                zerovector!(v)
+                cache.epoch += UInt64(1)
+                cache.mru = 0x02
+                (v, nothing, pf_old)
+            else
+                (nothing, space(ht), pf_old)
+            end
+        end
+        isnothing(pf_free) || MPSKit._free_temp_gpu_tensor!(pf_free)
+        !isnothing(reused) && return reused::DT
+        v = _acquire_dev_dst!(cache, k, something(target_space), nothing)
+        try
+            zerovector!(v)
+        catch
+            MPSKit._free_temp_gpu_tensor!(v)
+            rethrow()
+        end
+        committed, to_free2, pf_free2 = @lock cache.lock begin
+            pfo = _invalidate_pf_key_locked!(cache, k)
+            c, tf = _put_dev_slot_locked!(cache, k, v)
+            (c, tf, pfo)
+        end
+        isnothing(to_free2) || MPSKit._free_temp_gpu_tensor!(to_free2)
+        isnothing(pf_free2) || MPSKit._free_temp_gpu_tensor!(pf_free2)
+        return committed::DT
+    finally
+        _release_dev_cache!(cache)
     end
-    committed, to_free2, pf_free2 = @lock cache.lock begin
-        pfo = _invalidate_pf_key_locked!(cache, k)
-        c, tf = _put_dev_slot_locked!(cache, k, v)
-        (c, tf, pfo)
-    end
-    isnothing(to_free2) || MPSKit._free_temp_gpu_tensor!(to_free2)
-    isnothing(pf_free2) || MPSKit._free_temp_gpu_tensor!(pf_free2)
-    return committed::DT
 end
 
 # Write through a single MPO-level block `x_block` into host `slots[site][block_idx]` and
@@ -655,52 +680,56 @@ function _set_dev_slot_block_ext!(
         storage::MPSKit.HostEnvStorage, slots, site, block_idx::Int, x_block::_CuEnvTensorMap
     )
     DT = MPSKit._like_tensortype(eltype(slots), TensorKit.storagetype(x_block))
-    cache = _get_dev_cache(slots, DT)
-    k = MPSKit._canonical_slot_index(slots, site)
-    evicted_slot, pf_free = @lock cache.lock begin
-        multi = _note_task_locked!(cache)
-        pf_old = _invalidate_pf_key_locked!(cache, k)
-        _write_through_host_block!(storage.backing, slots, site, block_idx, x_block, cache)
-        ev = nothing
-        if cache.key1 == k && !isnothing(cache.val1)
-            dev_blk = cache.val1[block_idx]
-            if dev_blk !== x_block
-                if typeof(dev_blk) === typeof(x_block) && space(dev_blk) == space(x_block)
-                    MPSKit._copy_tensor_data!(dev_blk, x_block)
+    cache = _acquire_dev_cache(slots, DT)
+    try
+        k = MPSKit._canonical_slot_index(slots, site)
+        evicted_slot, pf_free = @lock cache.lock begin
+            multi = _note_task_locked!(cache)
+            pf_old = _invalidate_pf_key_locked!(cache, k)
+            _write_through_host_block!(storage.backing, slots, site, block_idx, x_block, cache)
+            ev = nothing
+            if cache.key1 == k && !isnothing(cache.val1)
+                dev_blk = cache.val1[block_idx]
+                if dev_blk !== x_block
+                    if typeof(dev_blk) === typeof(x_block) && space(dev_blk) == space(x_block)
+                        MPSKit._copy_tensor_data!(dev_blk, x_block)
+                        cache.mru = 0x01
+                    else
+                        old = cache.val1
+                        cache.key1 = 0
+                        cache.val1 = nothing
+                        multi || (ev = old)
+                    end
+                else
                     cache.mru = 0x01
-                else
-                    old = cache.val1
-                    cache.key1 = 0
-                    cache.val1 = nothing
-                    multi || (ev = old)
                 end
-            else
-                cache.mru = 0x01
-            end
-        elseif cache.key2 == k && !isnothing(cache.val2)
-            dev_blk = cache.val2[block_idx]
-            if dev_blk !== x_block
-                if typeof(dev_blk) === typeof(x_block) && space(dev_blk) == space(x_block)
-                    MPSKit._copy_tensor_data!(dev_blk, x_block)
+            elseif cache.key2 == k && !isnothing(cache.val2)
+                dev_blk = cache.val2[block_idx]
+                if dev_blk !== x_block
+                    if typeof(dev_blk) === typeof(x_block) && space(dev_blk) == space(x_block)
+                        MPSKit._copy_tensor_data!(dev_blk, x_block)
+                        cache.mru = 0x02
+                    else
+                        old = cache.val2
+                        cache.key2 = 0
+                        cache.val2 = nothing
+                        multi || (ev = old)
+                    end
+                else
                     cache.mru = 0x02
-                else
-                    old = cache.val2
-                    cache.key2 = 0
-                    cache.val2 = nothing
-                    multi || (ev = old)
                 end
-            else
-                cache.mru = 0x02
             end
+            cache.epoch += UInt64(1)
+            (ev, pf_old)
         end
-        cache.epoch += UInt64(1)
-        (ev, pf_old)
+        (!isnothing(evicted_slot) && evicted_slot !== x_block) &&
+            MPSKit._free_temp_gpu_tensor!(evicted_slot)
+        (!isnothing(pf_free) && pf_free !== x_block && pf_free !== evicted_slot) &&
+            MPSKit._free_temp_gpu_tensor!(pf_free)
+        return x_block
+    finally
+        _release_dev_cache!(cache)
     end
-    (!isnothing(evicted_slot) && evicted_slot !== x_block) &&
-        MPSKit._free_temp_gpu_tensor!(evicted_slot)
-    (!isnothing(pf_free) && pf_free !== x_block && pf_free !== evicted_slot) &&
-        MPSKit._free_temp_gpu_tensor!(pf_free)
-    return x_block
 end
 
 # Zero host `slots[site][block_idx]` directly (no D2H transfer and no write-amplification to
@@ -710,24 +739,28 @@ function _zero_dev_slot_block_ext!(
         ::MPSKit.HostEnvStorage, slots, site, block_idx::Int, dev_slot::_CuEnvTensor
     )
     DT = MPSKit._like_tensortype(eltype(slots), TensorKit.storagetype(dev_slot))
-    cache = _get_dev_cache(slots, DT)
-    k = MPSKit._canonical_slot_index(slots, site)
-    pf_free = @lock cache.lock begin
-        _note_task_locked!(cache)
-        pf_old = _invalidate_pf_key_locked!(cache, k)
-        zerovector!((@inbounds slots[site])[block_idx])
-        if cache.key1 == k && !isnothing(cache.val1)
-            cache.val1 === dev_slot || zerovector!(cache.val1[block_idx])
-            cache.mru = 0x01
-        elseif cache.key2 == k && !isnothing(cache.val2)
-            cache.val2 === dev_slot || zerovector!(cache.val2[block_idx])
-            cache.mru = 0x02
+    cache = _acquire_dev_cache(slots, DT)
+    try
+        k = MPSKit._canonical_slot_index(slots, site)
+        pf_free = @lock cache.lock begin
+            _note_task_locked!(cache)
+            pf_old = _invalidate_pf_key_locked!(cache, k)
+            zerovector!((@inbounds slots[site])[block_idx])
+            if cache.key1 == k && !isnothing(cache.val1)
+                cache.val1 === dev_slot || zerovector!(cache.val1[block_idx])
+                cache.mru = 0x01
+            elseif cache.key2 == k && !isnothing(cache.val2)
+                cache.val2 === dev_slot || zerovector!(cache.val2[block_idx])
+                cache.mru = 0x02
+            end
+            cache.epoch += UInt64(1)
+            pf_old
         end
-        cache.epoch += UInt64(1)
-        pf_old
+        (!isnothing(pf_free) && pf_free !== dev_slot) && MPSKit._free_temp_gpu_tensor!(pf_free)
+        return dev_slot[block_idx]
+    finally
+        _release_dev_cache!(cache)
     end
-    (!isnothing(pf_free) && pf_free !== dev_slot) && MPSKit._free_temp_gpu_tensor!(pf_free)
-    return dev_slot[block_idx]
 end
 
 # -----------------------------------------------------------------------------
