@@ -25,17 +25,20 @@ function _pp_dense_prepare_left_ref(GL, O)
         TC, GL, ((1, 3), (2,)), false, O, ((1,), (2, 3, 4)), false,
         ((1, 3, 5), (2, 4)), Val(true), DefaultAllocator()
     )
-    TensorOperations.tensorcontract!(
-        GL_O, GL, ((1, 3), (2,)), false, O, ((1,), (2, 3, 4)), false,
-        ((1, 3, 5), (2, 4)), 1, 0, DefaultBackend(), DefaultAllocator()
-    )
-    TT = TensorKit.tensormaptype(spacetype(GL_O), numout(GL_O), numin(GL_O), storagetype(GL_O))
-    S = spacetype(GL_O)
-    V = ProductSpace{S, numout(GL_O)}(BlockTensorKit.oplus.(codomain(GL_O).spaces)) ←
-        ProductSpace{S, numin(GL_O)}(BlockTensorKit.oplus.(domain(GL_O).spaces))
-    tdense = TensorOperations.tensoralloc(TT, V, Val(true), DefaultAllocator())
-    BlockTensorKit.issparse(GL_O) && zerovector!(tdense)
-    BlockTensorKit._copy_subblocks!(tdense, GL_O)
+    MPSKit.@plansor backend = DefaultBackend() allocator = DefaultAllocator() begin
+        GL_O[-1 -2 -3; -4 -5] = GL[-1 1; -4] * O[1 -2; -5 -3]
+    end
+    if GL_O isa BlockTensorKit.AbstractBlockTensorMap
+        TT = TensorKit.tensormaptype(spacetype(GL_O), numout(GL_O), numin(GL_O), storagetype(GL_O))
+        S = spacetype(GL_O)
+        V = ProductSpace{S, numout(GL_O)}(BlockTensorKit.oplus.(codomain(GL_O).spaces)) ←
+            ProductSpace{S, numin(GL_O)}(BlockTensorKit.oplus.(domain(GL_O).spaces))
+        tdense = TensorOperations.tensoralloc(TT, V, Val(true), DefaultAllocator())
+        BlockTensorKit.issparse(GL_O) && zerovector!(tdense)
+        BlockTensorKit._copy_subblocks!(tdense, GL_O)
+    else
+        tdense = GL_O
+    end
     return repartition(MPSKit.fuse_legs(tdense, 1, 2), 2, 2; copy = true)
 end
 
@@ -45,17 +48,20 @@ function _pp_dense_prepare_right_val2_ref(GR, O)
         TC, O, ((1, 2, 3), (4,)), false, GR, ((2,), (1, 3)), false,
         ((4, 3), (5, 2, 1)), Val(true), DefaultAllocator()
     )
-    TensorOperations.tensorcontract!(
-        O_GR, O, ((1, 2, 3), (4,)), false, GR, ((2,), (1, 3)), false,
-        ((4, 3), (5, 2, 1)), 1, 0, DefaultBackend(), DefaultAllocator()
-    )
-    TT = TensorKit.tensormaptype(spacetype(O_GR), numout(O_GR), numin(O_GR), storagetype(O_GR))
-    S = spacetype(O_GR)
-    V = ProductSpace{S, numout(O_GR)}(BlockTensorKit.oplus.(codomain(O_GR).spaces)) ←
-        ProductSpace{S, numin(O_GR)}(BlockTensorKit.oplus.(domain(O_GR).spaces))
-    tdense = TensorOperations.tensoralloc(TT, V, Val(true), DefaultAllocator())
-    BlockTensorKit.issparse(O_GR) && zerovector!(tdense)
-    BlockTensorKit._copy_subblocks!(tdense, O_GR)
+    MPSKit.@plansor backend = DefaultBackend() allocator = DefaultAllocator() begin
+        O_GR[-1 -2; -4 -5 -3] = O[-3 -5; -2 1] * GR[-1 1; -4]
+    end
+    if O_GR isa BlockTensorKit.AbstractBlockTensorMap
+        TT = TensorKit.tensormaptype(spacetype(O_GR), numout(O_GR), numin(O_GR), storagetype(O_GR))
+        S = spacetype(O_GR)
+        V = ProductSpace{S, numout(O_GR)}(BlockTensorKit.oplus.(codomain(O_GR).spaces)) ←
+            ProductSpace{S, numin(O_GR)}(BlockTensorKit.oplus.(domain(O_GR).spaces))
+        tdense = TensorOperations.tensoralloc(TT, V, Val(true), DefaultAllocator())
+        BlockTensorKit.issparse(O_GR) && zerovector!(tdense)
+        BlockTensorKit._copy_subblocks!(tdense, O_GR)
+    else
+        tdense = O_GR
+    end
     return repartition(MPSKit.fuse_legs(tdense, 2, 1), 2, 2; copy = true)
 end
 
@@ -182,7 +188,8 @@ end
         W1_id[1, 1, 1, 5] = MPSKit.add_util_leg(0.05 * (h_id + h_id'))
         W1_id[1, 1, 1, 2] = 0.02 * randn(rng, T, V_triv ⊗ P ← P ⊗ Vc)
         W1_id[2, 1, 1, 2] = convert(T, 0.5)
-        W1_id[2, 1, 1, 3] = 0.01 * randn(rng, T, Vc ⊗ P ← P ⊗ Vc)
+        W1_id[2, 1, 1, 3] = convert(T, 0.3)
+        W1_id[3, 1, 1, 2] = 0.01 * randn(rng, T, Vc ⊗ P ← P ⊗ Vc)
         W1_id[3, 1, 1, 3] = convert(T, -0.25)
         W1_id[3, 1, 1, 5] = 0.02 * randn(rng, T, Vc ⊗ P ← P ⊗ V_triv)
         H_id = InfiniteMPOHamiltonian([W1_id, copy(W1_id)])
@@ -190,6 +197,11 @@ end
         GL_full = envs_id.GLs[1]
         GR_full = envs_id.GRs[2]
         W_j1, W_j2 = H_id[1], H_id[2]
+        @test MPSKit._prepared_braiding_cache_bytes(W_j1, T, 1) == MPSKit._space_dim_bytes(P ← P, T)
+        @test MPSKit._fast_ac_prepare_upper_bytes(GL_full, W_j1, GR_full) >=
+            _estimated_prepared_env_bytes(MPSKit.MPO_AC_Hamiltonian(GL_full, W_j1, GR_full, DefaultBackend(), DefaultAllocator()))
+        @test MPSKit._fast_ac2_prepare_upper_bytes(GL_full, W_j1, W_j2, GR_full) >=
+            _estimated_prepared_env_bytes(MPSKit.MPO_AC2_Hamiltonian(GL_full, W_j1, W_j2, GR_full, DefaultBackend(), DefaultAllocator()))
         LJ_ch, RJ_ch = MPSKit.with_prepare_chunk_min_bytes(0) do
             @test MPSKit._prepare_chunk_eligible(GL_full, W_j1, 4, 1)
             (
@@ -224,6 +236,132 @@ end
         end
         @test norm(LJ_buf - LJ_un) <= 8 * eps(real(T)) * max(norm(LJ_un), 1)
         @test norm(RJ_buf - RJ_un) <= 8 * eps(real(T)) * max(norm(RJ_un), 1)
+
+        # Mixed eltype (`ComplexF64` env with `Float64` JordanMPOTensor and vice versa)
+        if T == Float64
+            GL_c = complex(GL_full)
+            GR_c = complex(GR_full)
+            L_mix1, R_mix1 = MPSKit.with_prepare_chunk_min_bytes(0) do
+                (
+                    prepare_operator_left(Val(1), GL_c, W_j1, DefaultBackend(), TensorOperations.ManualAllocator()),
+                    prepare_operator_right(Val(2), GR_c, W_j2, DefaultBackend(), TensorOperations.ManualAllocator()),
+                )
+            end
+            L_mix1_ref, R_mix1_ref = MPSKit.with_prepare_chunk_min_bytes(typemax(Int)) do
+                (
+                    prepare_operator_left(Val(1), GL_c, W_j1, DefaultBackend(), DefaultAllocator()),
+                    prepare_operator_right(Val(2), GR_c, W_j2, DefaultBackend(), DefaultAllocator()),
+                )
+            end
+            @test scalartype(L_mix1) == ComplexF64 && scalartype(R_mix1) == ComplexF64
+            @test norm(L_mix1 - L_mix1_ref) <= 8 * eps(Float64) * max(norm(L_mix1_ref), 1)
+            @test norm(R_mix1 - R_mix1_ref) <= 8 * eps(Float64) * max(norm(R_mix1_ref), 1)
+
+            W_c1, W_c2 = complex(W_j1), complex(W_j2)
+            L_mix2, R_mix2 = MPSKit.with_prepare_chunk_min_bytes(0) do
+                (
+                    prepare_operator_left(Val(1), GL_full, W_c1, DefaultBackend(), TensorOperations.ManualAllocator()),
+                    prepare_operator_right(Val(2), GR_full, W_c2, DefaultBackend(), TensorOperations.ManualAllocator()),
+                )
+            end
+            L_mix2_ref, R_mix2_ref = MPSKit.with_prepare_chunk_min_bytes(typemax(Int)) do
+                (
+                    prepare_operator_left(Val(1), GL_full, W_c1, DefaultBackend(), DefaultAllocator()),
+                    prepare_operator_right(Val(2), GR_full, W_c2, DefaultBackend(), DefaultAllocator()),
+                )
+            end
+            @test scalartype(L_mix2) == ComplexF64 && scalartype(R_mix2) == ComplexF64
+            @test norm(L_mix2 - L_mix2_ref) <= 8 * eps(Float64) * max(norm(L_mix2_ref), 1)
+            @test norm(R_mix2 - R_mix2_ref) <= 8 * eps(Float64) * max(norm(R_mix2_ref), 1)
+        end
+
+        # Non-Jordan SparseBlockTensorMap{AbstractTensorMap} containing BraidingTensor entries
+        # (including cache reuse and adjoint=true/false) through prepare_operator_left/right
+        P1_nb = U1Space(0 => 1, 1 => 1)
+        P2_nb = U1Space(0 => 1, 1 => 2)
+        V_nb = SumSpace(V_triv, Vc, Vc, V_triv)
+        V_mps_nb = U1Space(-1 => 2, 0 => 3, 1 => 2)
+        GL_nb = BlockTensorMap(randn(rng, T, V_mps_nb ⊗ V_nb' ← V_mps_nb))
+        GR_nb = BlockTensorMap(randn(rng, T, V_mps_nb ⊗ V_nb ← V_mps_nb))
+        O_nb = SparseBlockTensorMap{AbstractTensorMap{T, typeof(P1_nb), 2, 2}}(undef, V_nb ⊗ P1_nb ← P1_nb ⊗ V_nb)
+        O_nb[1, 1, 1, 2] = TensorMap(randn(rng, T, V_triv ⊗ P1_nb ← P1_nb ⊗ Vc))
+        O_nb[2, 1, 1, 2] = TensorKit.BraidingTensor{T}(P1_nb, Vc, false) # idP cache init
+        O_nb[3, 1, 1, 2] = TensorKit.BraidingTensor{T}(P1_nb, Vc, false) # idP cache reuse
+        O_nb[3, 1, 1, 3] = TensorKit.BraidingTensor{T}(Vc, P1_nb, true)  # adjoint=true
+        O_nb[1, 1, 1, 4] = TensorMap(randn(rng, T, V_triv ⊗ P1_nb ← P1_nb ⊗ V_triv))
+        @test MPSKit._prepared_braiding_cache_bytes(O_nb, T, 1) > 0
+        @test MPSKit._fast_ac_prepare_upper_bytes(GL_nb, O_nb, GR_nb) >=
+            _estimated_prepared_env_bytes(MPSKit.MPO_AC_Hamiltonian(GL_nb, O_nb, GR_nb, DefaultBackend(), DefaultAllocator()))
+        O_nb_dense = TensorMap(O_nb)
+        L_nb_ref = _pp_dense_prepare_left_ref(TensorMap(GL_nb), O_nb_dense)
+        R_nb_ref = _pp_dense_prepare_right_val2_ref(TensorMap(GR_nb), O_nb_dense)
+        for alloc_nb in (DefaultAllocator(), TensorOperations.ManualAllocator())
+            L_nb_ch, R_nb_ch = MPSKit.with_prepare_chunk_min_bytes(0) do
+                @test MPSKit._prepare_chunk_eligible(GL_nb, O_nb, 4, 0)
+                @test MPSKit._prepare_chunk_eligible(GR_nb, O_nb, 1, 0)
+                (
+                    prepare_operator_left(Val(1), GL_nb, O_nb, DefaultBackend(), alloc_nb),
+                    prepare_operator_right(Val(2), GR_nb, O_nb, DefaultBackend(), alloc_nb),
+                )
+            end
+            @test norm(L_nb_ch - L_nb_ref) <= 8 * eps(real(T)) * max(norm(L_nb_ref), 1)
+            @test norm(R_nb_ch - R_nb_ref) <= 8 * eps(real(T)) * max(norm(R_nb_ref), 1)
+        end
+
+        # Multi-block physical space (size(O, 2) > 1): ineligible for chunking -> falls back to unchunked,
+        # while `_update_idP_cache!` evicts & frees previous `idP` when key changes.
+        P_nb = SumSpace(P1_nb, P2_nb)
+        O_nb_ev = SparseBlockTensorMap{AbstractTensorMap{T, typeof(P1_nb), 2, 2}}(undef, V_nb ⊗ P_nb ← P_nb ⊗ V_nb)
+        O_nb_ev[2, 1, 1, 2] = TensorKit.BraidingTensor{T}(P1_nb, Vc, false)
+        O_nb_ev[2, 2, 2, 2] = TensorKit.BraidingTensor{T}(Vc, P2_nb, true)
+        O_nb_ev[3, 1, 1, 2] = TensorKit.BraidingTensor{T}(P1_nb, Vc, false)
+        @test !MPSKit._prepare_chunk_eligible(GL_nb, O_nb_ev, 4, 0)
+        @test !MPSKit._prepare_chunk_eligible(GR_nb, O_nb_ev, 1, 0)
+        O_nb_ev_dense = TensorMap(O_nb_ev)
+        L_ev_ch = prepare_operator_left(Val(1), GL_nb, O_nb_ev, DefaultBackend(), TensorOperations.ManualAllocator())
+        R_ev_ch = prepare_operator_right(Val(2), GR_nb, O_nb_ev, DefaultBackend(), TensorOperations.ManualAllocator())
+        L_ev_ref = _pp_dense_prepare_left_ref(TensorMap(GL_nb), O_nb_ev_dense)
+        R_ev_ref = _pp_dense_prepare_right_val2_ref(TensorMap(GR_nb), O_nb_ev_dense)
+        @test norm(L_ev_ch - L_ev_ref) <= 8 * eps(real(T)) * max(norm(L_ev_ref), 1)
+        @test norm(R_ev_ch - R_ev_ref) <= 8 * eps(real(T)) * max(norm(R_ev_ref), 1)
+        let man_alloc = TensorOperations.ManualAllocator()
+            TT_id_ev = TensorKit.tensormaptype(typeof(P1_nb), 1, 1, Vector{T})
+            V_id1 = P1_nb ← P1_nb
+            V_id2 = P2_nb ← P2_nb
+            id1 = MPSKit._alloc_idP(V_id1, TT_id_ev, man_alloc)
+            c_ev = MPSKit._SingleTensorCache(V_id1, id1)
+            @test MPSKit._update_idP_cache!(c_ev, V_id1, TT_id_ev, man_alloc) === id1
+            id2 = MPSKit._update_idP_cache!(c_ev, V_id2, TT_id_ev, man_alloc)
+            @test id2 !== id1 && c_ev.key == V_id2 && c_ev.has
+            MPSKit._free_single_cache!(c_ev, man_alloc)
+            @test !c_ev.has
+        end
+
+        # Non-Bosonic (FermionParity) 4-leg BraidingTensor chunk materialization:
+        # exercises _prepare_*_chunk_braiding_mat_loop!, cache reuse, eviction on adjoint change
+        Pf1 = Vect[FermionParity](0 => 1, 1 => 1)
+        Vf_triv = Vect[FermionParity](0 => 1)
+        Vf_c = Vect[FermionParity](0 => 1, 1 => 1)
+        Vf_sum = SumSpace(Vf_triv, Vf_c, Vf_c, Vf_c, Vf_triv)
+        V_mps_f = Vect[FermionParity](0 => 2, 1 => 2)
+        GL_f = BlockTensorMap(randn(rng, T, V_mps_f ⊗ Vf_sum' ← V_mps_f))
+        GR_f = BlockTensorMap(randn(rng, T, V_mps_f ⊗ Vf_sum ← V_mps_f))
+        O_f = SparseBlockTensorMap{AbstractTensorMap{T, typeof(Pf1), 2, 2}}(undef, Vf_sum ⊗ Pf1 ← Pf1 ⊗ Vf_sum)
+        O_f[1, 1, 1, 2] = TensorMap(randn(rng, T, Vf_triv ⊗ Pf1 ← Pf1 ⊗ Vf_c))
+        O_f[2, 1, 1, 2] = TensorKit.BraidingTensor{T}(Pf1, Vf_c, false) # cache init
+        O_f[3, 1, 1, 2] = TensorKit.BraidingTensor{T}(Pf1, Vf_c, false) # cache reuse
+        O_f[4, 1, 1, 2] = TensorKit.BraidingTensor{T}(Vf_c, Pf1, true)  # adjoint change -> eviction
+        O_f[2, 1, 1, 3] = TensorKit.BraidingTensor{T}(Pf1, Vf_c, false)
+        O_f[2, 1, 1, 4] = TensorKit.BraidingTensor{T}(Vf_c, Pf1, true)
+        O_f[3, 1, 1, 5] = TensorMap(randn(rng, T, Vf_c ⊗ Pf1 ← Pf1 ⊗ Vf_triv))
+        @test MPSKit._prepared_braiding_cache_bytes(O_f, T, 1) > 0
+        O_f_dense = TensorMap(O_f)
+        L_f_ref = _pp_dense_prepare_left_ref(TensorMap(GL_f), O_f_dense)
+        R_f_ref = _pp_dense_prepare_right_val2_ref(TensorMap(GR_f), O_f_dense)
+        L_f_ch = MPSKit._prepare_env_chunked(Val(:left), GL_f, O_f, DefaultBackend(), TensorOperations.ManualAllocator())
+        R_f_ch = MPSKit._prepare_env_chunked(Val(:right), GR_f, O_f, DefaultBackend(), TensorOperations.ManualAllocator())
+        @test norm(L_f_ch - L_f_ref) <= 8 * eps(real(T)) * max(norm(L_f_ref), 1)
+        @test norm(R_f_ch - R_f_ref) <= 8 * eps(real(T)) * max(norm(R_f_ref), 1)
 
         # Real multi-block bosonic U1 FiniteMPOHamiltonian driving the production AC/AC2
         # chunked prepare path: `W.A` is a `SparseBlockTensorMap{<:TensorMap}` (identities
@@ -595,6 +733,7 @@ _fast_tests || @testset "Transient peak estimator, unknown-memory fail-closed, p
         L_nj_bytes + 2 * R2_nj_bytes + MPSKit._tensor_storage_bytes(GR_nj) + MPSKit._tensor_storage_bytes(O2_nj),
     )
     @test est_nj_ac == cpu_transient_min_ac
+    @test est_nj_ac2 == cpu_transient_min_ac2
     @test fast_nj_ac >= est_nj_ac >= cpu_transient_min_ac
     @test fast_nj_ac2 >= est_nj_ac2 >= cpu_transient_min_ac2
     cpu_alloc_left = @allocated prepare_operator_left(Val(1), GL_nj, O1_nj, DefaultBackend(), DefaultAllocator())

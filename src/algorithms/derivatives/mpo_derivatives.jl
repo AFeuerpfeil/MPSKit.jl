@@ -819,11 +819,65 @@ end
     return _space_dim_bytes(V, TC)
 end
 
+@inline function _is_trivial_braiding_sector(::Type{I})::Bool where {I <: Sector}
+    return BraidingStyle(I) isa Bosonic && FusionStyle(I) isa UniqueFusion
+end
+
+@inline function _is_trivial_braiding_id(Oij::BraidingTensor)::Bool
+    I = sectortype(Oij)
+    BraidingStyle(I) isa Bosonic || return false
+    FusionStyle(I) isa UniqueFusion && return true
+    return all(isunit, sectors(codomain(Oij)[1]))
+end
+
+@inline _may_contain_braiding(::TensorMap)::Bool = false
+@inline _may_contain_braiding(::JordanMPOTensor)::Bool = true
+@inline _may_contain_braiding(t::AbstractBlockTensorMap)::Bool = !(eltype(t) <: TensorMap)
+@inline _may_contain_braiding(::Any)::Bool = false
+
+@inline function _prepared_braiding_cache_bytes(O, ::Type{TC}, align::Int)::Int where {TC}
+    _may_contain_braiding(O) || return 0
+    if O isa JordanMPOTensor
+        isempty(O.scalars) && return 0
+        if _is_trivial_braiding_sector(sectortype(O))
+            V_phys = _collapse_sumspace(codomain(O)[2]) ← _collapse_sumspace(domain(O)[1])
+            return _align_up_bytes(_space_dim_bytes(V_phys, TC), align)
+        end
+        max_b = 0
+        for K in keys(O.scalars)
+            V_k = eachspace(O)[K]
+            b = (BraidingStyle(sectortype(O)) isa Bosonic && all(isunit, sectors(codomain(V_k)[1]))) ?
+                _space_dim_bytes(codomain(V_k)[2] ← domain(V_k)[1], TC) :
+                _space_dim_bytes(V_k, TC)
+            max_b = max(max_b, b)
+        end
+        return _align_up_bytes(max_b, align)
+    end
+    max_b = 0
+    for v in BlockTensorKit.nonzero_values(O)
+        v isa BraidingTensor || continue
+        b = _is_trivial_braiding_id(v) ?
+            _space_dim_bytes(codomain(v)[2] ← domain(v)[1], TC) :
+            _space_dim_bytes(space(v), TC)
+        max_b = max(max_b, b)
+    end
+    return max_b == 0 ? 0 : _align_up_bytes(max_b, align)
+end
+
+@inline function _fast_braiding_cache_upper_bytes(
+        O, d_p::Float64, D_in::Float64, D_out::Float64, sz::Float64, align::Int
+    )::Float64
+    _may_contain_braiding(O) || return 0.0
+    raw = _is_trivial_braiding_sector(sectortype(O)) ? (d_p * sz) : (D_in * D_out * d_p * sz)
+    return raw + (align > 1 ? Float64(align - 1) : 0.0)
+end
+
 @inline function _estimated_prepared_env_bytes(H::MPO_AC_Hamiltonian)::Int
     # Transient peak during `prepare_operator_left` is `2 * L_bytes` (GL_O and Cnew during
     # `_block_blas_contract!`, or GL_O + tdense during `_fuse_env`), plus the permuted contraction
-    # input temporaries (`|GL| + |O|`, aligned per block on device to account for pool rounding),
-    # and `L_bytes + R_copy` if `prepare_operator_right(Val(1))` densifies GR.
+    # input temporaries (`|GL| + |O|`, plus any bounded 1-entry braiding/idP cache, aligned per
+    # block on device to account for pool rounding), and `L_bytes + R_copy` if
+    # `prepare_operator_right(Val(1))` densifies GR.
     O = only(H.operators)
     O isa AbstractTensorMap || return 0
     align = _prepared_alloc_align(H.leftenv)
@@ -832,13 +886,15 @@ end
     R_copy = _needs_dense_copy(H.rightenv) ? _align_up_bytes(_dense_tensor_bytes(H.rightenv), align) : 0
     gl_bytes = _prepared_input_scratch_bytes(H.leftenv, align)
     o_bytes = _prepared_input_scratch_bytes(O, align)
+    TC_l = TensorOperations.promote_contract(scalartype(H.leftenv), scalartype(O))
+    id_bytes = _prepared_braiding_cache_bytes(O, TC_l, align)
     out_pad = _prepared_output_align_pad(Val(:left), H.leftenv, O, align)
-    return max(2 * L_bytes + gl_bytes + o_bytes + out_pad, L_copy + R_copy)
+    return max(2 * L_bytes + gl_bytes + o_bytes + id_bytes + out_pad, L_copy + R_copy)
 end
 @inline function _estimated_prepared_env_bytes(H::MPO_AC2_Hamiltonian)::Int
-    # Step 1 (`prepare_operator_left`): peaks at `2 * L_bytes + |GL| + |O1|`, leaves `L_bytes` live.
-    # Step 2 (`prepare_operator_right`): peaks at `2 * R_bytes + |GR| + |O2|` while `L_bytes` is live.
-    # Include both input env and operator scratch (aligned per block on device for pool rounding).
+    # Step 1 (`prepare_operator_left`): peaks at `2 * L_bytes + |GL| + |O1| + |id1|`, leaves `L_bytes` live.
+    # Step 2 (`prepare_operator_right`): peaks at `2 * R_bytes + |GR| + |O2| + |id2|` while `L_bytes` is live.
+    # Include input env, operator, and bounded 1-entry braiding/idP cache scratch (aligned per block on device).
     O1, O2 = H.operators
     (O1 isa AbstractTensorMap && O2 isa AbstractTensorMap) || return 0
     align = _prepared_alloc_align(H.leftenv)
@@ -849,11 +905,15 @@ end
     gr_bytes = _prepared_input_scratch_bytes(H.rightenv, align)
     o1_bytes = _prepared_input_scratch_bytes(O1, align)
     o2_bytes = _prepared_input_scratch_bytes(O2, align)
+    TC_l = TensorOperations.promote_contract(scalartype(H.leftenv), scalartype(O1))
+    TC_r = TensorOperations.promote_contract(scalartype(O2), scalartype(H.rightenv))
+    id1_bytes = _prepared_braiding_cache_bytes(O1, TC_l, align)
+    id2_bytes = _prepared_braiding_cache_bytes(O2, TC_r, align)
     pad_l = _prepared_output_align_pad(Val(:left), H.leftenv, O1, align)
     pad_r = _prepared_output_align_pad(Val(:right), H.rightenv, O2, align)
     return max(
-        2 * L_bytes + gl_bytes + o1_bytes + pad_l,
-        L_live + 2 * R_bytes + gr_bytes + o2_bytes + pad_r,
+        2 * L_bytes + gl_bytes + o1_bytes + id1_bytes + pad_l,
+        L_live + 2 * R_bytes + gr_bytes + o2_bytes + id2_bytes + pad_r,
     )
 end
 @inline function _estimated_prepared_env_bytes(H::MPO_C_Hamiltonian)::Int
@@ -894,10 +954,11 @@ end
     GR_max = d_r * D_out * sz
     O_max = D_in * D_out * d_p * sz
     align = _prepared_alloc_align(GL)
+    id_max = _fast_braiding_cache_upper_bytes(O, d_p, D_in, D_out, sz, align)
     in_pad, out_pad = _prepare_align_pad_components(Val(:left), GL, O, align)
     pad_r_copy = align > 1 ? 2.0 * Float64(align - 1) : 0.0
     perm_max = d_r * d_p * sz
-    return max(2.0 * L_max + GL_max + O_max + in_pad + out_pad, L_max + GR_max + pad_r_copy) + perm_max
+    return max(2.0 * L_max + GL_max + O_max + id_max + in_pad + out_pad, L_max + GR_max + pad_r_copy) + perm_max
 end
 @inline function _fast_ac2_prepare_upper_bytes(GL, O1, O2, GR)::Float64
     (
@@ -919,13 +980,15 @@ end
     O1_max = D1_in * D_mid * d_p1 * sz
     O2_max = D_mid * D2_out * d_p2 * sz
     align = _prepared_alloc_align(GL)
+    id1_max = _fast_braiding_cache_upper_bytes(O1, d_p1, D1_in, D_mid, sz, align)
+    id2_max = _fast_braiding_cache_upper_bytes(O2, d_p2, D_mid, D2_out, sz, align)
     in_pad_l, out_pad_l = _prepare_align_pad_components(Val(:left), GL, O1, align)
     in_pad_r, out_pad_r = _prepare_align_pad_components(Val(:right), GR, O2, align)
     pad_l_live = align > 1 ? Float64(align - 1) : 0.0
     perm_max = (d_r + d_l) * d_p1 * d_p2 * sz
     return max(
-        2.0 * L_max + GL_max + O1_max + in_pad_l + out_pad_l,
-        L_max + pad_l_live + 2.0 * R_max + GR_max + O2_max + in_pad_r + out_pad_r,
+        2.0 * L_max + GL_max + O1_max + id1_max + in_pad_l + out_pad_l,
+        L_max + pad_l_live + 2.0 * R_max + GR_max + O2_max + id2_max + in_pad_r + out_pad_r,
     ) + perm_max
 end
 
@@ -1219,22 +1282,329 @@ function _fill_braiding_tensor!(O_id::TensorMap{TC}, Oij::BraidingTensor) where 
     return O_id
 end
 
-function _materialize_braiding_cached!(
-        id_cache::Dict{K, V_id}, Oij::BraidingTensor, ::Type{TT_id}, allocator
-    ) where {K, V_id, TT_id}
+mutable struct _SingleTensorCache{K, T}
+    has::Bool
+    key::K
+    val::T
+end
+_SingleTensorCache(key::K, val::T) where {K, T} = _SingleTensorCache{K, T}(true, key, val)
+
+@inline function _alloc_idP(V_id, ::Type{TT_id}, allocator) where {TT_id}
+    idP = TensorOperations.tensoralloc(TT_id, V_id, Val(true), allocator)
+    try
+        return TensorKit.id!(idP)
+    catch
+        _free_prepare_tmp!(idP, allocator)
+        rethrow()
+    end
+end
+
+@inline function _alloc_braiding_mat(Oij::BraidingTensor, ::Type{TT_id}, allocator) where {TT_id}
+    O_mat = TensorOperations.tensoralloc(TT_id, space(Oij), Val(true), allocator)
+    try
+        return _fill_braiding_tensor!(O_mat, Oij)
+    catch
+        _free_prepare_tmp!(O_mat, allocator)
+        rethrow()
+    end
+end
+
+@inline function _free_single_cache!(cache::_SingleTensorCache, allocator)::Nothing
+    if cache.has
+        old = cache.val
+        cache.has = false
+        _free_prepare_tmp!(old, allocator)
+    end
+    return nothing
+end
+
+@inline function _update_idP_cache!(
+        cache::_SingleTensorCache{K, T}, key::K, ::Type{TT_id}, allocator
+    )::T where {K, T, TT_id}
+    cache.has && cache.key == key && return cache.val
+    _free_single_cache!(cache, allocator)
+    new_val = _alloc_idP(key, TT_id, allocator)
+    cache.key = key
+    cache.val = new_val
+    cache.has = true
+    return new_val
+end
+
+@inline function _update_braiding_mat_cache!(
+        cache::_SingleTensorCache{K, T}, Oij::BraidingTensor, ::Type{TT_id}, allocator
+    )::T where {K, T, TT_id}
     ckey = (space(Oij), Oij.adjoint)
-    O_mat = get(id_cache, ckey, nothing)
-    if isnothing(O_mat)
-        O_mat = TensorOperations.tensoralloc(TT_id, space(Oij), Val(true), allocator)
-        try
-            _fill_braiding_tensor!(O_mat, Oij)
+    cache.has && cache.key == ckey && return cache.val
+    _free_single_cache!(cache, allocator)
+    new_val = _alloc_braiding_mat(Oij, TT_id, allocator)
+    cache.key = ckey
+    cache.val = new_val
+    cache.has = true
+    return new_val
+end
+
+@inline function _alloc_contract_left(GLi, O_mat, c, ::Type{TC}, backend, allocator) where {TC}
+    GL_O = TensorOperations.tensoralloc_contract(
+        TC,
+        GLi, ((1, 3), (2,)), false,
+        O_mat, ((1,), (2, 3, 4)), false,
+        ((1, 3, 5), (2, 4)), Val(true), allocator
+    )
+    try
+        if c isa One
+            @plansor backend = backend allocator = allocator begin
+                GL_O[-1 -2 -3; -4 -5] = GLi[-1 1; -4] * O_mat[1 -2; -5 -3]
+            end
+        else
+            @plansor backend = backend allocator = allocator begin
+                GL_O[-1 -2 -3; -4 -5] = (GLi[-1 1; -4] * O_mat[1 -2; -5 -3]) * c
+            end
+        end
+    catch
+        _free_prepare_tmp!(GL_O, allocator)
+        rethrow()
+    end
+    return GL_O
+end
+
+@inline function _accum_contract_left!(GL_O, GLi, O_mat, c, backend, allocator)
+    if c isa One
+        @plansor backend = backend allocator = allocator begin
+            GL_O[-1 -2 -3; -4 -5] += GLi[-1 1; -4] * O_mat[1 -2; -5 -3]
+        end
+    else
+        @plansor backend = backend allocator = allocator begin
+            GL_O[-1 -2 -3; -4 -5] += (GLi[-1 1; -4] * O_mat[1 -2; -5 -3]) * c
+        end
+    end
+    return GL_O
+end
+
+@inline function _alloc_contract_left_id(GLi, idP, c, ::Type{TC}, backend, allocator) where {TC}
+    GL_O = TensorOperations.tensoralloc_contract(
+        TC,
+        GLi, ((1, 2, 3), ()), false,
+        idP, ((), (1, 2)), false,
+        ((1, 4, 2), (3, 5)), Val(true), allocator
+    )
+    try
+        TensorOperations.tensorcontract!(
+            GL_O,
+            GLi, ((1, 2, 3), ()), false,
+            idP, ((), (1, 2)), false,
+            ((1, 4, 2), (3, 5)), c, Zero(), backend, allocator
+        )
+    catch
+        _free_prepare_tmp!(GL_O, allocator)
+        rethrow()
+    end
+    return GL_O
+end
+
+@inline function _accum_contract_left_id!(GL_O, GLi, idP, c, backend, allocator)
+    TensorOperations.tensorcontract!(
+        GL_O,
+        GLi, ((1, 2, 3), ()), false,
+        idP, ((), (1, 2)), false,
+        ((1, 4, 2), (3, 5)), c, One(), backend, allocator
+    )
+    return GL_O
+end
+
+@inline function _alloc_contract_right(O_mat, GRj, c, ::Type{TC}, backend, allocator) where {TC}
+    O_GR = TensorOperations.tensoralloc_contract(
+        TC,
+        O_mat, ((1, 2, 3), (4,)), false,
+        GRj, ((2,), (1, 3)), false,
+        ((4, 3), (5, 2, 1)), Val(true), allocator
+    )
+    try
+        if c isa One
+            @plansor backend = backend allocator = allocator begin
+                O_GR[-1 -2; -4 -5 -3] = O_mat[-3 -5; -2 1] * GRj[-1 1; -4]
+            end
+        else
+            @plansor backend = backend allocator = allocator begin
+                O_GR[-1 -2; -4 -5 -3] = (O_mat[-3 -5; -2 1] * GRj[-1 1; -4]) * c
+            end
+        end
+    catch
+        _free_prepare_tmp!(O_GR, allocator)
+        rethrow()
+    end
+    return O_GR
+end
+
+@inline function _accum_contract_right!(O_GR, O_mat, GRj, c, backend, allocator)
+    if c isa One
+        @plansor backend = backend allocator = allocator begin
+            O_GR[-1 -2; -4 -5 -3] += O_mat[-3 -5; -2 1] * GRj[-1 1; -4]
+        end
+    else
+        @plansor backend = backend allocator = allocator begin
+            O_GR[-1 -2; -4 -5 -3] += (O_mat[-3 -5; -2 1] * GRj[-1 1; -4]) * c
+        end
+    end
+    return O_GR
+end
+
+@inline function _alloc_contract_right_id(GRj, idP, c, ::Type{TC}, backend, allocator) where {TC}
+    O_GR = TensorOperations.tensoralloc_contract(
+        TC,
+        GRj, ((1, 2, 3), ()), false,
+        idP, ((), (1, 2)), false,
+        ((1, 4), (3, 5, 2)), Val(true), allocator
+    )
+    try
+        TensorOperations.tensorcontract!(
+            O_GR,
+            GRj, ((1, 2, 3), ()), false,
+            idP, ((), (1, 2)), false,
+            ((1, 4), (3, 5, 2)), c, Zero(), backend, allocator
+        )
+    catch
+        _free_prepare_tmp!(O_GR, allocator)
+        rethrow()
+    end
+    return O_GR
+end
+
+@inline function _accum_contract_right_id!(O_GR, GRj, idP, c, backend, allocator)
+    TensorOperations.tensorcontract!(
+        O_GR,
+        GRj, ((1, 2, 3), ()), false,
+        idP, ((), (1, 2)), false,
+        ((1, 4), (3, 5, 2)), c, One(), backend, allocator
+    )
+    return O_GR
+end
+
+function _prepare_left_chunk_braiding_id_loop!(
+        GL_O, GL, O, keys_j::Vector{CartesianIndex{4}}, next_idx::Int,
+        id_cache::_SingleTensorCache, ::Type{TT_id1}, ::Type{M_id}, backend, allocator
+    ) where {TT_id1, M_id}
+    for idx in next_idx:lastindex(keys_j)
+        I = keys_j[idx]
+        GLi = _env_block_or_nothing(GL, CartesianIndex(1, I[1], 1))
+        isnothing(GLi) && continue
+        Oij, c = _jordan_entry(O, I)
+        iszero(c) && continue
+        if Oij isa BraidingTensor
+            if _is_trivial_braiding_id(Oij)
+                V_id = codomain(Oij)[2] ← domain(Oij)[1]
+                idP = _update_idP_cache!(id_cache, V_id, TT_id1, allocator)
+                _accum_contract_left_id!(GL_O, GLi, idP, c, backend, allocator)
+            else
+                TT_id4 = TensorKit.tensormaptype(spacetype(Oij), 2, 2, M_id)
+                O_mat = _alloc_braiding_mat(Oij, TT_id4, allocator)
+                try
+                    _accum_contract_left!(GL_O, GLi, O_mat, c, backend, allocator)
+                finally
+                    _free_prepare_tmp!(O_mat, allocator)
+                end
+            end
+        else
+            _accum_contract_left!(GL_O, GLi, Oij, c, backend, allocator)
+        end
+    end
+    return GL_O
+end
+
+function _prepare_left_chunk_braiding_mat_loop!(
+        GL_O, GL, O, keys_j::Vector{CartesianIndex{4}}, next_idx::Int,
+        omat_cache::_SingleTensorCache, ::Type{TT_id4}, backend, allocator
+    ) where {TT_id4}
+    for idx in next_idx:lastindex(keys_j)
+        I = keys_j[idx]
+        GLi = _env_block_or_nothing(GL, CartesianIndex(1, I[1], 1))
+        isnothing(GLi) && continue
+        Oij, c = _jordan_entry(O, I)
+        iszero(c) && continue
+        if Oij isa BraidingTensor
+            O_mat = _update_braiding_mat_cache!(omat_cache, Oij, TT_id4, allocator)
+            _accum_contract_left!(GL_O, GLi, O_mat, c, backend, allocator)
+        else
+            _accum_contract_left!(GL_O, GLi, Oij, c, backend, allocator)
+        end
+    end
+    return GL_O
+end
+
+function _prepare_left_chunk_braiding(
+        GL_O_in, GL, O, keys_j::Vector{CartesianIndex{4}}, start_idx::Int,
+        ::Type{TC}, backend, allocator
+    ) where {TC}
+    I0 = keys_j[start_idx]
+    GLi0 = _env_block_or_nothing(GL, CartesianIndex(1, I0[1], 1))
+    Oij0, c0 = _jordan_entry(O, I0)
+    M_id = TensorKit.similarstoragetype(storagetype(GLi0), TC)
+    if _is_trivial_braiding_id(Oij0)
+        TT_id1 = TensorKit.tensormaptype(spacetype(GLi0), 1, 1, M_id)
+        V_id0 = codomain(Oij0)[2] ← domain(Oij0)[1]
+        idP0 = try
+            _alloc_idP(V_id0, TT_id1, allocator)
         catch
-            _free_prepare_tmp!(O_mat, allocator)
+            isnothing(GL_O_in) || _free_prepare_tmp!(GL_O_in, allocator)
             rethrow()
         end
-        id_cache[ckey] = O_mat
+        id_cache = _SingleTensorCache(V_id0, idP0)
+        GL_O = if isnothing(GL_O_in)
+            try
+                _alloc_contract_left_id(GLi0, idP0, c0, TC, backend, allocator)
+            catch
+                _free_single_cache!(id_cache, allocator)
+                rethrow()
+            end
+        else
+            GL_O_in
+        end
+        next_idx = isnothing(GL_O_in) ? (start_idx + 1) : start_idx
+        try
+            try
+                _prepare_left_chunk_braiding_id_loop!(
+                    GL_O, GL, O, keys_j, next_idx, id_cache, TT_id1, M_id, backend, allocator
+                )
+            finally
+                _free_single_cache!(id_cache, allocator)
+            end
+        catch
+            _free_prepare_tmp!(GL_O, allocator)
+            rethrow()
+        end
+        return _fuse_env(GL_O, 1, 2, backend, allocator; free_src = true)
     end
-    return O_mat
+    TT_id4 = TensorKit.tensormaptype(spacetype(Oij0), 2, 2, M_id)
+    O_mat0 = try
+        _alloc_braiding_mat(Oij0, TT_id4, allocator)
+    catch
+        isnothing(GL_O_in) || _free_prepare_tmp!(GL_O_in, allocator)
+        rethrow()
+    end
+    omat_cache = _SingleTensorCache((space(Oij0), Oij0.adjoint), O_mat0)
+    GL_O = if isnothing(GL_O_in)
+        try
+            _alloc_contract_left(GLi0, O_mat0, c0, TC, backend, allocator)
+        catch
+            _free_single_cache!(omat_cache, allocator)
+            rethrow()
+        end
+    else
+        GL_O_in
+    end
+    next_idx = isnothing(GL_O_in) ? (start_idx + 1) : start_idx
+    try
+        try
+            _prepare_left_chunk_braiding_mat_loop!(
+                GL_O, GL, O, keys_j, next_idx, omat_cache, TT_id4, backend, allocator
+            )
+        finally
+            _free_single_cache!(omat_cache, allocator)
+        end
+    catch
+        _free_prepare_tmp!(GL_O, allocator)
+        rethrow()
+    end
+    return _fuse_env(GL_O, 1, 2, backend, allocator; free_src = true)
 end
 
 # Contract chunk `j` of the left prepare: `Σᵢ GL[1, i, 1] ⋅ O[i, 1, 1, j]`, then fuse and repartition.
@@ -1242,64 +1612,172 @@ function _prepare_left_chunk(
         GL, O, keys_j::Vector{CartesianIndex{4}}, ::Type{TC}, backend, allocator
     ) where {TC}
     isempty(keys_j) && return nothing
-    GL_O = nothing
-    M_id = TensorKit.similarstoragetype(storagetype(GL), TC)
-    S_id = spacetype(O)
-    TT_id = TensorKit.tensormaptype(S_id, 2, 2, M_id)
-    id_cache = if O isa JordanMPOTensor
-        K_id = Tuple{typeof(eachspace(O)[first(keys_j)]), Bool}
-        A_id = Base.promote_op(TensorOperations.tensoralloc, Type{M_id}, Int, Val{true}, typeof(allocator))
-        V_id = (isconcretetype(A_id) && A_id <: AbstractVector{TC}) ?
-            TensorKit.tensormaptype(S_id, 2, 2, A_id) :
-            TensorKit.TensorMap{TC, S_id, 2, 2}
-        Dict{K_id, V_id}()
-    else
-        nothing
+    first_idx = 0
+    for idx in eachindex(keys_j)
+        I = keys_j[idx]
+        GLi = _env_block_or_nothing(GL, CartesianIndex(1, I[1], 1))
+        isnothing(GLi) && continue
+        Oij, c = _jordan_entry(O, I)
+        iszero(c) && continue
+        if Oij isa BraidingTensor
+            return _prepare_left_chunk_braiding(nothing, GL, O, keys_j, idx, TC, backend, allocator)
+        end
+        first_idx = idx
+        break
     end
+    first_idx == 0 && return nothing
+    I0 = keys_j[first_idx]
+    GLi0 = _env_block_or_nothing(GL, CartesianIndex(1, I0[1], 1))
+    Oij0, c0 = _jordan_entry(O, I0)
+    GL_O = _alloc_contract_left(GLi0, Oij0, c0, TC, backend, allocator)
+    braid_idx = 0
     try
-        try
-            for I in keys_j
-                GLi = _env_block_or_nothing(GL, CartesianIndex(1, I[1], 1))
-                isnothing(GLi) && continue
-                Oij, c = _jordan_entry(O, I)
-                iszero(c) && continue
-                O_mat = (Oij isa BraidingTensor && !isnothing(id_cache)) ?
-                    _materialize_braiding_cached!(id_cache, Oij, TT_id, allocator) : Oij
-                if isnothing(GL_O)
-                    GL_O = TensorOperations.tensoralloc_contract(
-                        TC,
-                        GLi, ((1, 3), (2,)), false,
-                        O_mat, ((1,), (2, 3, 4)), false,
-                        ((1, 3, 5), (2, 4)), Val(true), allocator
-                    )
-                    TensorOperations.tensorcontract!(
-                        GL_O,
-                        GLi, ((1, 3), (2,)), false,
-                        O_mat, ((1,), (2, 3, 4)), false,
-                        ((1, 3, 5), (2, 4)), c, Zero(), backend, allocator
-                    )
-                else
-                    TensorOperations.tensorcontract!(
-                        GL_O,
-                        GLi, ((1, 3), (2,)), false,
-                        O_mat, ((1,), (2, 3, 4)), false,
-                        ((1, 3, 5), (2, 4)), c, One(), backend, allocator
-                    )
-                end
+        for idx in (first_idx + 1):lastindex(keys_j)
+            I = keys_j[idx]
+            GLi = _env_block_or_nothing(GL, CartesianIndex(1, I[1], 1))
+            isnothing(GLi) && continue
+            Oij, c = _jordan_entry(O, I)
+            iszero(c) && continue
+            if Oij isa BraidingTensor
+                braid_idx = idx
+                break
             end
-        finally
-            if !isnothing(id_cache)
-                for O_id in values(id_cache)
-                    _free_prepare_tmp!(O_id, allocator)
-                end
-            end
+            _accum_contract_left!(GL_O, GLi, Oij, c, backend, allocator)
         end
     catch
-        isnothing(GL_O) || _free_prepare_tmp!(GL_O, allocator)
+        _free_prepare_tmp!(GL_O, allocator)
         rethrow()
     end
-    isnothing(GL_O) && return nothing
+    braid_idx != 0 && return _prepare_left_chunk_braiding(GL_O, GL, O, keys_j, braid_idx, TC, backend, allocator)
     return _fuse_env(GL_O, 1, 2, backend, allocator; free_src = true)
+end
+
+function _prepare_right_chunk_braiding_id_loop!(
+        O_GR, GR, O, keys_i::Vector{CartesianIndex{4}}, next_idx::Int,
+        id_cache::_SingleTensorCache, ::Type{TT_id1}, ::Type{M_id}, backend, allocator
+    ) where {TT_id1, M_id}
+    for idx in next_idx:lastindex(keys_i)
+        I = keys_i[idx]
+        GRj = _env_block_or_nothing(GR, CartesianIndex(1, I[4], 1))
+        isnothing(GRj) && continue
+        Oij, c = _jordan_entry(O, I)
+        iszero(c) && continue
+        if Oij isa BraidingTensor
+            if _is_trivial_braiding_id(Oij)
+                V_id = domain(Oij)[1]' ← codomain(Oij)[2]'
+                idP = _update_idP_cache!(id_cache, V_id, TT_id1, allocator)
+                _accum_contract_right_id!(O_GR, GRj, idP, c, backend, allocator)
+            else
+                TT_id4 = TensorKit.tensormaptype(spacetype(Oij), 2, 2, M_id)
+                O_mat = _alloc_braiding_mat(Oij, TT_id4, allocator)
+                try
+                    _accum_contract_right!(O_GR, O_mat, GRj, c, backend, allocator)
+                finally
+                    _free_prepare_tmp!(O_mat, allocator)
+                end
+            end
+        else
+            _accum_contract_right!(O_GR, Oij, GRj, c, backend, allocator)
+        end
+    end
+    return O_GR
+end
+
+function _prepare_right_chunk_braiding_mat_loop!(
+        O_GR, GR, O, keys_i::Vector{CartesianIndex{4}}, next_idx::Int,
+        omat_cache::_SingleTensorCache, ::Type{TT_id4}, backend, allocator
+    ) where {TT_id4}
+    for idx in next_idx:lastindex(keys_i)
+        I = keys_i[idx]
+        GRj = _env_block_or_nothing(GR, CartesianIndex(1, I[4], 1))
+        isnothing(GRj) && continue
+        Oij, c = _jordan_entry(O, I)
+        iszero(c) && continue
+        if Oij isa BraidingTensor
+            O_mat = _update_braiding_mat_cache!(omat_cache, Oij, TT_id4, allocator)
+            _accum_contract_right!(O_GR, O_mat, GRj, c, backend, allocator)
+        else
+            _accum_contract_right!(O_GR, Oij, GRj, c, backend, allocator)
+        end
+    end
+    return O_GR
+end
+
+function _prepare_right_chunk_braiding(
+        O_GR_in, GR, O, keys_i::Vector{CartesianIndex{4}}, start_idx::Int,
+        ::Type{TC}, backend, allocator
+    ) where {TC}
+    I0 = keys_i[start_idx]
+    GRj0 = _env_block_or_nothing(GR, CartesianIndex(1, I0[4], 1))
+    Oij0, c0 = _jordan_entry(O, I0)
+    M_id = TensorKit.similarstoragetype(storagetype(GRj0), TC)
+    if _is_trivial_braiding_id(Oij0)
+        TT_id1 = TensorKit.tensormaptype(spacetype(GRj0), 1, 1, M_id)
+        V_id0 = domain(Oij0)[1]' ← codomain(Oij0)[2]'
+        idP0 = try
+            _alloc_idP(V_id0, TT_id1, allocator)
+        catch
+            isnothing(O_GR_in) || _free_prepare_tmp!(O_GR_in, allocator)
+            rethrow()
+        end
+        id_cache = _SingleTensorCache(V_id0, idP0)
+        O_GR = if isnothing(O_GR_in)
+            try
+                _alloc_contract_right_id(GRj0, idP0, c0, TC, backend, allocator)
+            catch
+                _free_single_cache!(id_cache, allocator)
+                rethrow()
+            end
+        else
+            O_GR_in
+        end
+        next_idx = isnothing(O_GR_in) ? (start_idx + 1) : start_idx
+        try
+            try
+                _prepare_right_chunk_braiding_id_loop!(
+                    O_GR, GR, O, keys_i, next_idx, id_cache, TT_id1, M_id, backend, allocator
+                )
+            finally
+                _free_single_cache!(id_cache, allocator)
+            end
+        catch
+            _free_prepare_tmp!(O_GR, allocator)
+            rethrow()
+        end
+        return _fuse_env(O_GR, 2, 1, backend, allocator; free_src = true)
+    end
+    TT_id4 = TensorKit.tensormaptype(spacetype(Oij0), 2, 2, M_id)
+    O_mat0 = try
+        _alloc_braiding_mat(Oij0, TT_id4, allocator)
+    catch
+        isnothing(O_GR_in) || _free_prepare_tmp!(O_GR_in, allocator)
+        rethrow()
+    end
+    omat_cache = _SingleTensorCache((space(Oij0), Oij0.adjoint), O_mat0)
+    O_GR = if isnothing(O_GR_in)
+        try
+            _alloc_contract_right(O_mat0, GRj0, c0, TC, backend, allocator)
+        catch
+            _free_single_cache!(omat_cache, allocator)
+            rethrow()
+        end
+    else
+        O_GR_in
+    end
+    next_idx = isnothing(O_GR_in) ? (start_idx + 1) : start_idx
+    try
+        try
+            _prepare_right_chunk_braiding_mat_loop!(
+                O_GR, GR, O, keys_i, next_idx, omat_cache, TT_id4, backend, allocator
+            )
+        finally
+            _free_single_cache!(omat_cache, allocator)
+        end
+    catch
+        _free_prepare_tmp!(O_GR, allocator)
+        rethrow()
+    end
+    return _fuse_env(O_GR, 2, 1, backend, allocator; free_src = true)
 end
 
 # Contract chunk `i` of the right prepare: `Σⱼ O[i, 1, 1, j] ⋅ GR[1, j, 1]`, then fuse and repartition.
@@ -1307,63 +1785,43 @@ function _prepare_right_chunk(
         GR, O, keys_i::Vector{CartesianIndex{4}}, ::Type{TC}, backend, allocator
     ) where {TC}
     isempty(keys_i) && return nothing
-    O_GR = nothing
-    M_id = TensorKit.similarstoragetype(storagetype(GR), TC)
-    S_id = spacetype(O)
-    TT_id = TensorKit.tensormaptype(S_id, 2, 2, M_id)
-    id_cache = if O isa JordanMPOTensor
-        K_id = Tuple{typeof(eachspace(O)[first(keys_i)]), Bool}
-        A_id = Base.promote_op(TensorOperations.tensoralloc, Type{M_id}, Int, Val{true}, typeof(allocator))
-        V_id = (isconcretetype(A_id) && A_id <: AbstractVector{TC}) ?
-            TensorKit.tensormaptype(S_id, 2, 2, A_id) :
-            TensorKit.TensorMap{TC, S_id, 2, 2}
-        Dict{K_id, V_id}()
-    else
-        nothing
+    first_idx = 0
+    for idx in eachindex(keys_i)
+        I = keys_i[idx]
+        GRj = _env_block_or_nothing(GR, CartesianIndex(1, I[4], 1))
+        isnothing(GRj) && continue
+        Oij, c = _jordan_entry(O, I)
+        iszero(c) && continue
+        if Oij isa BraidingTensor
+            return _prepare_right_chunk_braiding(nothing, GR, O, keys_i, idx, TC, backend, allocator)
+        end
+        first_idx = idx
+        break
     end
+    first_idx == 0 && return nothing
+    I0 = keys_i[first_idx]
+    GRj0 = _env_block_or_nothing(GR, CartesianIndex(1, I0[4], 1))
+    Oij0, c0 = _jordan_entry(O, I0)
+    O_GR = _alloc_contract_right(Oij0, GRj0, c0, TC, backend, allocator)
+    braid_idx = 0
     try
-        try
-            for I in keys_i
-                GRj = _env_block_or_nothing(GR, CartesianIndex(1, I[4], 1))
-                isnothing(GRj) && continue
-                Oij, c = _jordan_entry(O, I)
-                iszero(c) && continue
-                O_mat = (Oij isa BraidingTensor && !isnothing(id_cache)) ?
-                    _materialize_braiding_cached!(id_cache, Oij, TT_id, allocator) : Oij
-                if isnothing(O_GR)
-                    O_GR = TensorOperations.tensoralloc_contract(
-                        TC,
-                        O_mat, ((1, 2, 3), (4,)), false,
-                        GRj, ((2,), (1, 3)), false,
-                        ((4, 3), (5, 2, 1)), Val(true), allocator
-                    )
-                    TensorOperations.tensorcontract!(
-                        O_GR,
-                        O_mat, ((1, 2, 3), (4,)), false,
-                        GRj, ((2,), (1, 3)), false,
-                        ((4, 3), (5, 2, 1)), c, Zero(), backend, allocator
-                    )
-                else
-                    TensorOperations.tensorcontract!(
-                        O_GR,
-                        O_mat, ((1, 2, 3), (4,)), false,
-                        GRj, ((2,), (1, 3)), false,
-                        ((4, 3), (5, 2, 1)), c, One(), backend, allocator
-                    )
-                end
+        for idx in (first_idx + 1):lastindex(keys_i)
+            I = keys_i[idx]
+            GRj = _env_block_or_nothing(GR, CartesianIndex(1, I[4], 1))
+            isnothing(GRj) && continue
+            Oij, c = _jordan_entry(O, I)
+            iszero(c) && continue
+            if Oij isa BraidingTensor
+                braid_idx = idx
+                break
             end
-        finally
-            if !isnothing(id_cache)
-                for O_id in values(id_cache)
-                    _free_prepare_tmp!(O_id, allocator)
-                end
-            end
+            _accum_contract_right!(O_GR, Oij, GRj, c, backend, allocator)
         end
     catch
-        isnothing(O_GR) || _free_prepare_tmp!(O_GR, allocator)
+        _free_prepare_tmp!(O_GR, allocator)
         rethrow()
     end
-    isnothing(O_GR) && return nothing
+    braid_idx != 0 && return _prepare_right_chunk_braiding(O_GR, GR, O, keys_i, braid_idx, TC, backend, allocator)
     return _fuse_env(O_GR, 2, 1, backend, allocator; free_src = true)
 end
 

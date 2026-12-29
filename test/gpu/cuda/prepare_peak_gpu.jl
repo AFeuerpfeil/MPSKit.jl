@@ -428,15 +428,231 @@ end
         peak_sk = _pp_get_pool_high() - base_sk
         MPSKit._free_prepared!(Hac_sk_p, true); Hac_sk_p = nothing
 
-        @printf("Non-Jordan GPU: AC peak=%d B est=%d B fast=%.0f B | AC2 peak=%d B est=%d B fast=%.0f B | C peak=%d B est=%d B fast=%.0f B | Skew AC peak=%d B est=%d B fast=%.0f B\n",
-            peak_ac, est_ac, fast_ac, peak_ac2, est_ac2, fast_ac2, peak_c, est_c, fast_c, peak_sk, est_sk, fast_sk)
+        # Skewed MPO_AC2_Hamiltonian where step 2 (`L_live + 2 * R_bytes + ...`) dominates step 1
+        V_gr2_l = SumSpace(V_big1, V_big2)
+        V_gr2_r = SumSpace(V_big2, V_big1)
+        GR_sk2_c = BlockTensorMap(randn(rng, ComplexF64, V_gr2_l ⊗ V_tiny_m ← V_gr2_r))
+        O2_sk_c = BlockTensorMap(randn(rng, ComplexF64, V_tiny_m ⊗ P_nj ← P_nj ⊗ V_tiny_m))
+        GR_sk2_g = Adapt.adapt(CuArray, GR_sk2_c)
+        O2_sk_g = Adapt.adapt(CuArray, O2_sk_c)
+        Hac2_sk = MPSKit.MPO_AC2_Hamiltonian(GL_sk_g, O_sk_g, O2_sk_g, GR_sk2_g, bk, al)
+        est_ac2_sk = MPSKit._estimated_prepared_env_bytes(Hac2_sk)
+        fast_ac2_sk = MPSKit._fast_ac2_prepare_upper_bytes(GL_sk_g, O_sk_g, O2_sk_g, GR_sk2_g)
+        Hac2_sk_w = MPSKit.prepare_operator!!(Hac2_sk)
+        MPSKit._free_prepared!(Hac2_sk_w, true); Hac2_sk_w = nothing
+        GC.gc(true); MPSKit.reclaim_gpu_caches!(); CUDA.reclaim(); CUDA.synchronize()
+        base_ac2_sk = _pp_get_pool_curr(); _pp_reset_pool_high!()
+        Hac2_sk_p = MPSKit.prepare_operator!!(Hac2_sk)
+        CUDA.synchronize()
+        peak_ac2_sk = _pp_get_pool_high() - base_ac2_sk
+        MPSKit._free_prepared!(Hac2_sk_p, true); Hac2_sk_p = nothing
+
+        # Skewed MPO_C_Hamiltonian where `L_dense + R_copy` dominates `L_copy + L_dense`
+        GL_c_sk_c = BlockTensorMap(randn(rng, ComplexF64, V_tiny ⊗ V_tiny_m ← V_tiny))
+        GL_c_sk_g = Adapt.adapt(CuArray, GL_c_sk_c)
+        Hc_sk = MPSKit.MPO_C_Hamiltonian(GL_c_sk_g, GR_sk_g, bk, al)
+        L_dense_c_sk = MPSKit._align_up_bytes(MPSKit._dense_tensor_bytes(GL_c_sk_g), align_g)
+        R_copy_c_sk = MPSKit._align_up_bytes(MPSKit._dense_tensor_bytes(GR_sk_g), align_g)
+        est_c_sk = MPSKit._estimated_prepared_env_bytes(Hc_sk)
+        fast_c_sk = MPSKit._fast_c_prepare_upper_bytes(GL_c_sk_g, GR_sk_g)
+        @test est_c_sk == L_dense_c_sk + R_copy_c_sk
+        Hc_sk_w = MPSKit.prepare_operator!!(Hc_sk)
+        MPSKit._free_prepared!(Hc_sk_w, true); Hc_sk_w = nothing
+        GC.gc(true); MPSKit.reclaim_gpu_caches!(); CUDA.reclaim(); CUDA.synchronize()
+        base_c_sk = _pp_get_pool_curr(); _pp_reset_pool_high!()
+        Hc_sk_p = MPSKit.prepare_operator!!(Hc_sk)
+        CUDA.synchronize()
+        peak_c_sk = _pp_get_pool_high() - base_c_sk
+        MPSKit._free_prepared!(Hc_sk_p, true); Hc_sk_p = nothing
+
+        @printf("Non-Jordan GPU: AC peak=%d B est=%d B fast=%.0f B | AC2 peak=%d B est=%d B fast=%.0f B | C peak=%d B est=%d B fast=%.0f B | Skew AC=%d/%d AC2=%d/%d C=%d/%d\n",
+            peak_ac, est_ac, fast_ac, peak_ac2, est_ac2, fast_ac2, peak_c, est_c, fast_c,
+            peak_sk, est_sk, peak_ac2_sk, est_ac2_sk, peak_c_sk, est_c_sk)
         @test peak_ac > 0
         @test peak_ac2 > 0
         @test peak_c > 0
         @test peak_sk > 0
+        @test peak_ac2_sk > 0
+        @test peak_c_sk > 0
         @test fast_ac >= est_ac >= peak_ac
         @test fast_ac2 >= est_ac2 >= peak_ac2
         @test fast_c >= est_c >= peak_c
         @test fast_sk >= est_sk >= peak_sk
+        @test fast_ac2_sk >= est_ac2_sk >= peak_ac2_sk
+        @test fast_c_sk >= est_c_sk >= peak_c_sk
+    end
+end
+
+@testset "GPU Jordan + braiding chunked prepare under allowscalar(false)" begin
+    if CUDA.functional()
+        CUDA.allowscalar(false)
+        let
+            rng = Random.MersenneTwister(31415)
+            P = U1Space(0 => 1, 1 => 1)
+            V = U1Space(-1 => 4, 0 => 6, 1 => 4)
+            V_triv = U1Space(0 => 1)
+            Vc = U1Space(-1 => 1, 0 => 2, 1 => 1)
+            V_sum = SumSpace(V_triv, Vc, Vc, V_triv)
+            W1 = MPSKit.JordanMPOTensor{ComplexF64}(undef, V_sum ⊗ P ← P ⊗ V_sum)
+            h_loc = randn(rng, ComplexF64, P ← P)
+            W1[1, 1, 1, 4] = MPSKit.add_util_leg(0.05 * (h_loc + h_loc'))
+            W1[1, 1, 1, 2] = 0.02 * randn(rng, ComplexF64, V_triv ⊗ P ← P ⊗ Vc)
+            W1[2, 1, 1, 2] = 0.5 + 0.0im
+            W1[2, 1, 1, 3] = 0.3 + 0.0im
+            W1[3, 1, 1, 2] = 0.01 * randn(rng, ComplexF64, Vc ⊗ P ← P ⊗ Vc)
+            W1[3, 1, 1, 3] = -0.25 + 0.0im
+            W1[3, 1, 1, 4] = 0.02 * randn(rng, ComplexF64, Vc ⊗ P ← P ⊗ V_triv)
+            H_j = InfiniteMPOHamiltonian([W1, copy(W1)])
+            ψ_j = InfiniteMPS(randn, ComplexF64, [P, P], [V, V])
+            envs_j = environments(ψ_j, H_j, ψ_j; krylovdim = 6)
+
+            GL_cpu = envs_j.GLs[1]
+            GR_cpu = envs_j.GRs[2]
+            W1_cpu, W2_cpu = H_j[1], H_j[2]
+            bk = MPSKit.DefaultBackend()
+            L_ref = MPSKit.with_prepare_chunk_min_bytes(typemax(Int)) do
+                MPSKit.prepare_operator_left(Val(1), GL_cpu, W1_cpu, bk, MPSKit.DefaultAllocator())
+            end
+            R_ref = MPSKit.with_prepare_chunk_min_bytes(typemax(Int)) do
+                MPSKit.prepare_operator_right(Val(2), GR_cpu, W2_cpu, bk, MPSKit.DefaultAllocator())
+            end
+
+            GL_g = Adapt.adapt(CuArray, GL_cpu)
+            GR_g = Adapt.adapt(CuArray, GR_cpu)
+            W1_g = Adapt.adapt(CuArray, W1_cpu)
+            W2_g = Adapt.adapt(CuArray, W2_cpu)
+            cuda_alloc = MPSKit.default_allocator(GL_g, MPSKit.SerialScheduler())
+            for al_g in (MPSKit.DefaultAllocator(), cuda_alloc)
+                MPSKit.with_prepare_chunk_min_bytes(0) do
+                    Lw = MPSKit.prepare_operator_left(Val(1), GL_g, W1_g, bk, al_g)
+                    Rw = MPSKit.prepare_operator_right(Val(2), GR_g, W2_g, bk, al_g)
+                    @test norm(Array(Lw.data) - L_ref.data) <= 8 * eps(Float64) * max(norm(L_ref.data), 1)
+                    @test norm(Array(Rw.data) - R_ref.data) <= 8 * eps(Float64) * max(norm(R_ref.data), 1)
+                    CUDA.unsafe_free!(Lw.data); CUDA.unsafe_free!(Rw.data)
+                end
+            end
+
+            # Mixed eltype on GPU: ComplexF64 env with Float64 JordanMPOTensor
+            W1_f = MPSKit.JordanMPOTensor{Float64}(undef, V_sum ⊗ P ← P ⊗ V_sum)
+            h_f = randn(rng, Float64, P ← P)
+            W1_f[1, 1, 1, 4] = MPSKit.add_util_leg(0.05 * (h_f + h_f'))
+            W1_f[1, 1, 1, 2] = 0.02 * randn(rng, Float64, V_triv ⊗ P ← P ⊗ Vc)
+            W1_f[2, 1, 1, 2] = 0.5
+            W1_f[3, 1, 1, 4] = 0.02 * randn(rng, Float64, Vc ⊗ P ← P ⊗ V_triv)
+            L_mix_ref = MPSKit.with_prepare_chunk_min_bytes(typemax(Int)) do
+                MPSKit.prepare_operator_left(Val(1), GL_cpu, W1_f, bk, MPSKit.DefaultAllocator())
+            end
+            W1_f_g = Adapt.adapt(CuArray, W1_f)
+            L_mix_g = MPSKit.with_prepare_chunk_min_bytes(0) do
+                MPSKit.prepare_operator_left(Val(1), GL_g, W1_f_g, bk, cuda_alloc)
+            end
+            @test norm(Array(L_mix_g.data) - L_mix_ref.data) <= 8 * eps(Float64) * max(norm(L_mix_ref.data), 1)
+            CUDA.unsafe_free!(L_mix_g.data)
+
+            # Non-Jordan SparseBlockTensorMap{AbstractTensorMap} with BraidingTensor entries
+            P1_nb = U1Space(0 => 1, 1 => 1)
+            P2_nb = U1Space(0 => 1, 1 => 2)
+            O_nb_cpu = SparseBlockTensorMap{AbstractTensorMap{ComplexF64, typeof(P1_nb), 2, 2}}(undef, V_sum ⊗ P1_nb ← P1_nb ⊗ V_sum)
+            O_nb_cpu[1, 1, 1, 2] = TensorMap(randn(rng, ComplexF64, V_triv ⊗ P1_nb ← P1_nb ⊗ Vc))
+            O_nb_cpu[2, 1, 1, 2] = TensorKit.BraidingTensor{ComplexF64}(P1_nb, Vc, false)
+            O_nb_cpu[3, 1, 1, 2] = TensorKit.BraidingTensor{ComplexF64}(P1_nb, Vc, false)
+            O_nb_cpu[3, 1, 1, 3] = TensorKit.BraidingTensor{ComplexF64}(Vc, P1_nb, true)
+            O_nb_cpu[1, 1, 1, 4] = TensorMap(randn(rng, ComplexF64, V_triv ⊗ P1_nb ← P1_nb ⊗ V_triv))
+            GL_nb_cpu = BlockTensorMap(randn(rng, ComplexF64, V ⊗ V_sum' ← V))
+            GR_nb_cpu = BlockTensorMap(randn(rng, ComplexF64, V ⊗ V_sum ← V))
+            O_nb_dense = TensorMap(O_nb_cpu)
+            L_nb_ref = MPSKit.prepare_operator_left(Val(1), TensorMap(GL_nb_cpu), O_nb_dense, bk, MPSKit.DefaultAllocator())
+            R_nb_ref = MPSKit.prepare_operator_right(Val(2), TensorMap(GR_nb_cpu), O_nb_dense, bk, MPSKit.DefaultAllocator())
+
+            GL_nb_g = Adapt.adapt(CuArray, GL_nb_cpu)
+            GR_nb_g = Adapt.adapt(CuArray, GR_nb_cpu)
+            st_nb_g = TensorKit.storagetype(GL_nb_g)
+            O_nb_g = SparseBlockTensorMap{AbstractTensorMap{ComplexF64, typeof(P1_nb), 2, 2}}(undef, space(O_nb_cpu))
+            for (K, v) in BlockTensorKit.nonzero_pairs(O_nb_cpu)
+                O_nb_g[K] = v isa TensorKit.BraidingTensor ?
+                    TensorKit.BraidingTensor{ComplexF64, typeof(v.V1), st_nb_g}(v.V1, v.V2, v.adjoint) :
+                    Adapt.adapt(CuArray, v)
+            end
+            L_nb_g, R_nb_g = MPSKit.with_prepare_chunk_min_bytes(0) do
+                @test MPSKit._prepare_chunk_eligible(GL_nb_g, O_nb_g, 4, 0)
+                @test MPSKit._prepare_chunk_eligible(GR_nb_g, O_nb_g, 1, 0)
+                (
+                    MPSKit.prepare_operator_left(Val(1), GL_nb_g, O_nb_g, bk, cuda_alloc),
+                    MPSKit.prepare_operator_right(Val(2), GR_nb_g, O_nb_g, bk, cuda_alloc),
+                )
+            end
+            @test norm(Array(L_nb_g.data) - L_nb_ref.data) <= 8 * eps(Float64) * max(norm(L_nb_ref.data), 1)
+            @test norm(Array(R_nb_g.data) - R_nb_ref.data) <= 8 * eps(Float64) * max(norm(R_nb_ref.data), 1)
+            CUDA.unsafe_free!(L_nb_g.data); CUDA.unsafe_free!(R_nb_g.data)
+
+            # Multi-block physical space (size(O, 2) > 1): ineligible for chunking -> falls back to unchunked on GPU,
+            # while `_update_idP_cache!` evicts & frees previous GPU `idP` on key change.
+            P_nb = SumSpace(P1_nb, P2_nb)
+            O_ev_cpu = SparseBlockTensorMap{AbstractTensorMap{ComplexF64, typeof(P1_nb), 2, 2}}(undef, V_sum ⊗ P_nb ← P_nb ⊗ V_sum)
+            O_ev_cpu[2, 1, 1, 2] = TensorKit.BraidingTensor{ComplexF64}(P1_nb, Vc, false)
+            O_ev_cpu[2, 2, 2, 2] = TensorKit.BraidingTensor{ComplexF64}(Vc, P2_nb, true)
+            O_ev_cpu[3, 1, 1, 2] = TensorKit.BraidingTensor{ComplexF64}(P1_nb, Vc, false)
+            O_ev_dense = TensorMap(O_ev_cpu)
+            L_ev_ref = MPSKit.prepare_operator_left(Val(1), TensorMap(GL_nb_cpu), O_ev_dense, bk, MPSKit.DefaultAllocator())
+            R_ev_ref = MPSKit.prepare_operator_right(Val(2), TensorMap(GR_nb_cpu), O_ev_dense, bk, MPSKit.DefaultAllocator())
+            O_ev_g = SparseBlockTensorMap{TensorMap{ComplexF64, typeof(P1_nb), 2, 2, st_nb_g}}(undef, space(O_ev_cpu))
+            for (K, v) in BlockTensorKit.nonzero_pairs(O_ev_cpu)
+                O_ev_g[K] = Adapt.adapt(CuArray, TensorMap(v))
+            end
+            @test !MPSKit._prepare_chunk_eligible(GL_nb_g, O_ev_g, 4, 0)
+            @test !MPSKit._prepare_chunk_eligible(GR_nb_g, O_ev_g, 1, 0)
+            L_ev_g = MPSKit.prepare_operator_left(Val(1), GL_nb_g, O_ev_g, bk, cuda_alloc)
+            R_ev_g = MPSKit.prepare_operator_right(Val(2), GR_nb_g, O_ev_g, bk, cuda_alloc)
+            @test norm(Array(L_ev_g.data) - L_ev_ref.data) <= 8 * eps(Float64) * max(norm(L_ev_ref.data), 1)
+            @test norm(Array(R_ev_g.data) - R_ev_ref.data) <= 8 * eps(Float64) * max(norm(R_ev_ref.data), 1)
+            CUDA.unsafe_free!(L_ev_g.data); CUDA.unsafe_free!(R_ev_g.data)
+            let
+                TT_id_ev_g = TensorKit.tensormaptype(typeof(P1_nb), 1, 1, st_nb_g)
+                V_id1 = P1_nb ← P1_nb
+                V_id2 = P2_nb ← P2_nb
+                id1_g = MPSKit._alloc_idP(V_id1, TT_id_ev_g, cuda_alloc)
+                c_ev_g = MPSKit._SingleTensorCache(V_id1, id1_g)
+                @test MPSKit._update_idP_cache!(c_ev_g, V_id1, TT_id_ev_g, cuda_alloc) === id1_g
+                id2_g = MPSKit._update_idP_cache!(c_ev_g, V_id2, TT_id_ev_g, cuda_alloc)
+                @test id2_g !== id1_g && c_ev_g.key == V_id2 && c_ev_g.has
+                MPSKit._free_single_cache!(c_ev_g, cuda_alloc)
+                @test !c_ev_g.has
+            end
+
+            # Non-Bosonic (FermionParity) 4-leg _fill_braiding_tensor! path on GPU
+            Pf1 = Vect[FermionParity](0 => 1, 1 => 1)
+            Vf_triv = Vect[FermionParity](0 => 1)
+            Vf_c = Vect[FermionParity](0 => 1, 1 => 1)
+            Vf_sum = SumSpace(Vf_triv, Vf_c, Vf_c, Vf_c, Vf_triv)
+            V_mps_f = Vect[FermionParity](0 => 2, 1 => 2)
+            GL_f_cpu = BlockTensorMap(randn(rng, ComplexF64, V_mps_f ⊗ Vf_sum' ← V_mps_f))
+            GR_f_cpu = BlockTensorMap(randn(rng, ComplexF64, V_mps_f ⊗ Vf_sum ← V_mps_f))
+            O_f_cpu = SparseBlockTensorMap{AbstractTensorMap{ComplexF64, typeof(Pf1), 2, 2}}(undef, Vf_sum ⊗ Pf1 ← Pf1 ⊗ Vf_sum)
+            O_f_cpu[1, 1, 1, 2] = TensorMap(randn(rng, ComplexF64, Vf_triv ⊗ Pf1 ← Pf1 ⊗ Vf_c))
+            O_f_cpu[2, 1, 1, 2] = TensorKit.BraidingTensor{ComplexF64}(Pf1, Vf_c, false)
+            O_f_cpu[3, 1, 1, 2] = TensorKit.BraidingTensor{ComplexF64}(Pf1, Vf_c, false)
+            O_f_cpu[4, 1, 1, 2] = TensorKit.BraidingTensor{ComplexF64}(Vf_c, Pf1, true)
+            O_f_cpu[2, 1, 1, 3] = TensorKit.BraidingTensor{ComplexF64}(Pf1, Vf_c, false)
+            O_f_cpu[2, 1, 1, 4] = TensorKit.BraidingTensor{ComplexF64}(Vf_c, Pf1, true)
+            O_f_cpu[3, 1, 1, 5] = TensorMap(randn(rng, ComplexF64, Vf_c ⊗ Pf1 ← Pf1 ⊗ Vf_triv))
+            O_f_dense = TensorMap(O_f_cpu)
+            L_f_ref = MPSKit.prepare_operator_left(Val(1), TensorMap(GL_f_cpu), O_f_dense, bk, MPSKit.DefaultAllocator())
+            R_f_ref = MPSKit.prepare_operator_right(Val(2), TensorMap(GR_f_cpu), O_f_dense, bk, MPSKit.DefaultAllocator())
+
+            GL_f_g = Adapt.adapt(CuArray, GL_f_cpu)
+            GR_f_g = Adapt.adapt(CuArray, GR_f_cpu)
+            st_f_g = TensorKit.storagetype(GL_f_g)
+            O_f_g = SparseBlockTensorMap{AbstractTensorMap{ComplexF64, typeof(Pf1), 2, 2}}(undef, space(O_f_cpu))
+            for (K, v) in BlockTensorKit.nonzero_pairs(O_f_cpu)
+                O_f_g[K] = v isa TensorKit.BraidingTensor ?
+                    TensorKit.BraidingTensor{ComplexF64, typeof(v.V1), st_f_g}(v.V1, v.V2, v.adjoint) :
+                    Adapt.adapt(CuArray, v)
+            end
+            L_f_g = MPSKit._prepare_env_chunked(Val(:left), GL_f_g, O_f_g, bk, cuda_alloc)
+            R_f_g = MPSKit._prepare_env_chunked(Val(:right), GR_f_g, O_f_g, bk, cuda_alloc)
+            @test norm(Array(L_f_g.data) - L_f_ref.data) <= 8 * eps(Float64) * max(norm(L_f_ref.data), 1)
+            @test norm(Array(R_f_g.data) - R_f_ref.data) <= 8 * eps(Float64) * max(norm(R_f_ref.data), 1)
+            CUDA.unsafe_free!(L_f_g.data); CUDA.unsafe_free!(R_f_g.data)
+        end
     end
 end
