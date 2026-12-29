@@ -6,7 +6,7 @@ All runtime configuration knobs (`MPSKIT_*` environment variables and `Preferenc
 are declared in a single table (`MPSKit.Defaults.KNOBS` in `src/config/knobs.jl`).
 
 - **Precedence:** scoped `MPSKit.with_config(f; kw...)` > environment variable (`MPSKIT_*`) > `LocalPreferences.toml` > built-in default.
-- **Task inheritance (`with_config`):** overrides set via `MPSKit.with_config` are inherited by MPSKit worker tasks (`OhMyThreads` `tforeach`/`tmap`/`tmap!` on Julia 1.10+, and all `Threads.@spawn` tasks on Julia 1.11+ via `Base.ScopedValues`). Compile-time preference knobs (`buffering`, `precompile_workload`) throw `ArgumentError` if passed to `with_config`.
+- **Task inheritance (`with_config`):** overrides set via `MPSKit.with_config` are inherited by MPSKit's own spawn sites (`OhMyThreads` `tforeach`/`tmap`/`tmap!` wrappers and `Defaults._spawn_with_config` on Julia 1.10+, and all `Threads.@spawn` tasks on Julia 1.11+ via `Base.ScopedValues`). On Julia 1.10, `with_config` does not reach threaded loops inside external dependencies such as TensorKit or KrylovKit. Compile-time preference knobs (`buffering`, `precompile_workload`) throw `ArgumentError` if passed to `with_config`.
 - **Runtime `ENV["MPSKIT_*"]` semantics:**
   - **Cold knobs (`Hot = no`):** read `ENV` directly on every call; runtime `ENV` mutations take effect **immediately** without calling `reload_config!()`.
   - **Hot knobs (`Hot = yes`):** cached in lock-free `_CachedConfig` slots (zero allocations on warm reads). Runtime `ENV` changes to hot knobs are detected and refreshed **automatically** at coarse algorithm, environment, and Krylov solve entries (`find_groundstate`, `leading_boundary`, `timestep`/`timestep!`, `excitations`, `approximate`, `environments`, `recalculate!`, `fixedpoint`/`integrate`). Call `MPSKit.reload_config!()` (or `withenv_config` in tests) if you mutate a hot `ENV["MPSKIT_*"]` variable and query its low-level accessor directly before entering an algorithm.
@@ -53,13 +53,13 @@ are declared in a single table (`MPSKit.Defaults.KNOBS` in `src/config/knobs.jl`
 | Environment Variable | Preference | Default | Valid Modes | Hot | Description |
 | :--- | :--- | :--- | :--- | :---: | :--- |
 | `MPSKIT_TRANSFER_BLOCKWISE` | — | `:auto` | `:auto` \| `:always` \| `:off` (aliases: `:on` → `:always`) | yes | Blockwise MPO transfer policy: `:auto` (CPU unchanged; GPU chunks only when unchunked peak exceeds budget), `:always` (force chunking on CPU & GPU), or `:off`. |
-| `MPSKIT_TRANSFER_CHUNKS` | — | `8` | — | no | Target outer-bond chunk count `K >= 1` for blockwise transfer applications under `:always` mode. |
-| `MPSKIT_TRANSFER_MIN_BYTES` | — | `1 MiB` | — | no | Minimum input tensor size in bytes (`1 MiB`) before `:auto` blockwise transfer activates on GPU. |
-| `MPSKIT_TRANSFER_BLOCKWISE_VRAM_FRACTION` | — | `0.5` | — | no | Fraction of free device VRAM budgeted for unchunked vs chunked blockwise transfer under `:auto` mode. |
+| `MPSKIT_TRANSFER_CHUNKS` | — | `8` | — | yes | Target outer-bond chunk count `K >= 1` for blockwise transfer applications under `:always` mode. |
+| `MPSKIT_TRANSFER_MIN_BYTES` | — | `1 MiB` | — | yes | Minimum input tensor size in bytes (`1 MiB`) before `:auto` blockwise transfer activates on GPU. |
+| `MPSKIT_TRANSFER_BLOCKWISE_VRAM_FRACTION` | — | `0.5` | — | yes | Fraction of free device VRAM budgeted for unchunked vs chunked blockwise transfer under `:auto` mode. |
 | `MPSKIT_DERIVATIVE_BLOCKWISE` | — | `:auto` | `:auto` \| `:on` \| `:off` (aliases: `:always` → `:on`) | yes | Blockwise unprepared MPO derivative policy: `:auto` (CPU unchanged; GPU chunks when peak exceeds budget), `:on` (force chunking), or `:off`. |
-| `MPSKIT_DERIVATIVE_CHUNKS` | — | `8` | — | no | Target outer-bond chunk count `K >= 1` for blockwise derivative applications under `:on` mode. |
-| `MPSKIT_DERIVATIVE_MIN_BYTES` | — | `1 MiB` | — | no | Minimum environment tensor size in bytes (`1 MiB`) before `:auto` blockwise derivative activates on GPU. |
-| `MPSKIT_DERIVATIVE_BLOCKWISE_VRAM_FRACTION` (alias: `MPSKIT_DERIVATIVE_VRAM_FRACTION`) | — | `0.25` | — | no | Fraction of free device VRAM budgeted for unchunked vs chunked blockwise derivative execution under `:auto` mode. Legacy alias: `MPSKIT_DERIVATIVE_VRAM_FRACTION`. |
+| `MPSKIT_DERIVATIVE_CHUNKS` | — | `8` | — | yes | Target outer-bond chunk count `K >= 1` for blockwise derivative applications under `:on` mode. |
+| `MPSKIT_DERIVATIVE_MIN_BYTES` | — | `1 MiB` | — | yes | Minimum environment tensor size in bytes (`1 MiB`) before `:auto` blockwise derivative activates on GPU. |
+| `MPSKIT_DERIVATIVE_BLOCKWISE_VRAM_FRACTION` (alias: `MPSKIT_DERIVATIVE_VRAM_FRACTION`) | — | `0.25` | — | yes | Fraction of free device VRAM budgeted for unchunked vs chunked blockwise derivative execution under `:auto` mode. Legacy alias: `MPSKIT_DERIVATIVE_VRAM_FRACTION`. |
 
 ## Host & TensorKit Memory Management
 

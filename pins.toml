@@ -7,7 +7,7 @@ rev = "0a3b178b8b486249ae2c823468f36455946b7ef6"
 
 [pins.KrylovKit]
 url = "https://github.com/AFeuerpfeil/KrylovKit.jl"
-rev = "f314d539cae39965891597030c44760920cdc0ad"
+rev = "8726438b7c723eceac8ef8b14bf5de4eab3dcc53"
 
 [pins.TensorKit]
 url = "https://github.com/AFeuerpfeil/TensorKit.jl"

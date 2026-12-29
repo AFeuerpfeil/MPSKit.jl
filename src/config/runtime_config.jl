@@ -28,18 +28,23 @@ end
 # Task-local / task-inherited overrides via `with_config(f; kwargs...)`.
 # On Julia 1.11+, backed by `Base.ScopedValues.ScopedValue` so overrides are automatically
 # inherited by spawned tasks (`Threads.@spawn`, `OhMyThreads.tforeach`/`tmap`). On Julia 1.10,
-# backed by `task_local_storage` and propagated across all MPSKit spawn sites via
+# backed by `task_local_storage` and propagated across MPSKit's own spawn sites via
 # `_capture_config` / `_with_inherited_config` / `_spawn_with_config` and the MPSKit
-# `tforeach`/`tmap`/`tmap!` wrappers.
+# `tforeach`/`tmap`/`tmap!` wrappers (not threaded loops inside TensorKit/KrylovKit).
 # When no `with_config` block is active, runtime accessors execute with zero allocations (~1 ns).
 const _ACTIVE_CONFIG_OVERRIDES = Threads.Atomic{Int}(0)
 const _CONFIG_OVERRIDES_KEY = :mpskit_config_overrides
 
 @static if isdefined(Base, :ScopedValues)
-    const _CONFIG_OVERRIDES_SCOPED = Base.ScopedValues.ScopedValue{Union{Nothing, Dict{Symbol, Any}}}(nothing)
+    # Use `ScopedValue{Any}` rather than `Union{Nothing, Dict{Symbol, Any}}`: on Julia 1.12.7,
+    # reading a small-Union `ScopedValue` boxes (16 B/call), whereas `ScopedValue{Any}` is 0 B
+    # without needing an `_ACTIVE_CONFIG_OVERRIDES` guard (which would race with spawned tasks
+    # that inherit the `ScopedValue` across `with_config` exit).
+    const _CONFIG_OVERRIDES_SCOPED = Base.ScopedValues.ScopedValue{Any}(nothing)
 
     @inline function _current_config_dict()::Union{Nothing, Dict{Symbol, Any}}
-        return _CONFIG_OVERRIDES_SCOPED[]
+        ov = _CONFIG_OVERRIDES_SCOPED[]
+        return ov === nothing ? nothing : ov::Dict{Symbol, Any}
     end
 
     @inline function _install_config_scope(f::F, cfg::Dict{Symbol, Any}) where {F}
@@ -149,9 +154,11 @@ Execute `f()` with scoped overrides for one or more runtime configuration knobs 
 `vumps_tol_schedule = :legacy`, `cuda_graph = true`, `exact_svd_tol = 0.0`,
 `krylov_basis_storage = :off`, `env_storage = :memory`, `verbosity = 2`).
 
-Overrides are inherited by child tasks spawned by MPSKit (including `OhMyThreads`
-`tforeach`/`tmap`/`tmap!` workers on all Julia 1.10+ versions, and all `Threads.@spawn` tasks
-on Julia 1.11+ via `Base.ScopedValues`), and are safely restored on return or exception.
+Overrides are inherited by child tasks spawned at MPSKit's own spawn sites (including
+`OhMyThreads` `tforeach`/`tmap`/`tmap!` wrappers and `Defaults._spawn_with_config` on
+Julia 1.10+, and all `Threads.@spawn` tasks on Julia 1.11+ via `Base.ScopedValues`), and are
+safely restored on return or exception. On Julia 1.10, `with_config` does not reach threaded
+loops inside external dependencies such as TensorKit or KrylovKit.
 Compile-time preference knobs (`:buffering`, `:precompile_workload`) cannot be overridden at
 runtime and throw an `ArgumentError`.
 
@@ -442,7 +449,13 @@ const _CACHE_KRYLOV_BASIS_STORAGE = _CachedConfig{Symbol}(:__unset__)
 const _CACHE_PREPARE = _CachedConfig{Symbol}(:__unset__)
 const _CACHE_KRYLOV_SCRATCH = _CachedConfig{Symbol}(:__unset__)
 const _CACHE_TRANSFER_BLOCKWISE = _CachedConfig{Symbol}(:__unset__)
+const _CACHE_TRANSFER_CHUNKS = _CachedConfig{Int}(-1)
+const _CACHE_TRANSFER_MIN_BYTES = _CachedConfig{Int}(-1)
+const _CACHE_TRANSFER_VRAM_FRAC = _CachedConfig{Float64}(-1.0)
 const _CACHE_DERIVATIVE_BLOCKWISE = _CachedConfig{Symbol}(:__unset__)
+const _CACHE_DERIVATIVE_CHUNKS = _CachedConfig{Int}(-1)
+const _CACHE_DERIVATIVE_MIN_BYTES = _CachedConfig{Int}(-1)
+const _CACHE_DERIVATIVE_VRAM_FRAC = _CachedConfig{Float64}(-1.0)
 const _CACHE_CPU_BUFFER_TRIM = _CachedConfig{Symbol}(:__unset__)
 const _CACHE_CPU_TEMP_ALLOCATOR = _CachedConfig{Symbol}(:__unset__)
 const _CACHE_TK_CACHE_TRIM = _CachedConfig{Symbol}(:__unset__)
@@ -1110,14 +1123,16 @@ Target number of outer-bond chunks `K` for blockwise transfer applications.
 Reads `ENV["MPSKIT_TRANSFER_CHUNKS"]` if set and non-empty, otherwise
 `Defaults.transfer_blockwise_chunks[]` (default `8`).
 """
-function transfer_chunk_count()::Int
+@inline function transfer_chunk_count()::Int
     ov = _current_config_override(:transfer_chunks)
     if ov !== nothing
         k = _parse_int_override(ov, "with_config(transfer_chunks)")
         k >= 1 || throw(ArgumentError("invalid transfer chunk count $k, expected >= 1"))
         return k
     end
-    env = _parse_int_env_warn("MPSKIT_TRANSFER_CHUNKS", 1)
+    env = _get_cached_config(_CACHE_TRANSFER_CHUNKS) do
+        return _parse_int_env_warn("MPSKIT_TRANSFER_CHUNKS", 1)
+    end
     k = env >= 1 ? env : transfer_blockwise_chunks[]
     k >= 1 || throw(ArgumentError("invalid transfer chunk count $k, expected >= 1"))
     return k
@@ -1142,14 +1157,16 @@ Minimum input tensor size (in bytes) for enabling blockwise transfer under `:aut
 device-backed storage. Reads `ENV["MPSKIT_TRANSFER_MIN_BYTES"]` if set and non-empty,
 otherwise `Defaults.transfer_blockwise_min_bytes[]` (default `1 MiB`).
 """
-function transfer_min_bytes()::Int
+@inline function transfer_min_bytes()::Int
     ov = _current_config_override(:transfer_min_bytes)
     if ov !== nothing
         b = _parse_int_override(ov, "with_config(transfer_min_bytes)")
         b >= 0 || throw(ArgumentError("invalid transfer min bytes $b, expected >= 0"))
         return b
     end
-    env = _parse_int_env_warn("MPSKIT_TRANSFER_MIN_BYTES", 0)
+    env = _get_cached_config(_CACHE_TRANSFER_MIN_BYTES) do
+        return _parse_int_env_warn("MPSKIT_TRANSFER_MIN_BYTES", 0)
+    end
     b = env >= 0 ? env : transfer_blockwise_min_bytes[]
     b >= 0 || throw(ArgumentError("invalid transfer min bytes $b, expected >= 0"))
     return b
@@ -1175,18 +1192,19 @@ the fast unchunked transfer path (`≈ 8v`) and blockwise chunk counts `K ∈ {2
 `:auto` mode. Reads `ENV["MPSKIT_TRANSFER_BLOCKWISE_VRAM_FRACTION"]` if set and non-empty,
 otherwise `Defaults.transfer_blockwise_vram_fraction[]` (default `0.5`).
 """
-function transfer_blockwise_vram_frac()::Float64
+@inline function transfer_blockwise_vram_frac()::Float64
     ov = _current_config_override(:transfer_blockwise_vram_fraction)
     ov !== nothing && return _parse_host_fraction_setting(ov, "with_config(transfer_blockwise_vram_fraction)")
-    raw = strip(get(ENV, "MPSKIT_TRANSFER_BLOCKWISE_VRAM_FRACTION", ""))
-    if !isempty(raw)
+    env = _get_cached_config(_CACHE_TRANSFER_VRAM_FRAC) do
+        raw = strip(get(ENV, "MPSKIT_TRANSFER_BLOCKWISE_VRAM_FRACTION", ""))
+        isempty(raw) && return -1.0
         val = tryparse(Float64, raw)
         if val === nothing || isnan(val) || val < 0.0
             throw(ArgumentError("invalid transfer_blockwise_vram_fraction=$(repr(raw)), expected non-negative Float64"))
         end
         return val
     end
-    return transfer_blockwise_vram_fraction[]
+    return env >= 0.0 ? env : transfer_blockwise_vram_fraction[]
 end
 
 """
@@ -1267,14 +1285,16 @@ Target number of outer-bond chunks `K` for blockwise derivative applications und
 Reads `ENV["MPSKIT_DERIVATIVE_CHUNKS"]` if set and non-empty, otherwise
 `Defaults.derivative_blockwise_chunks[]` (default `8`).
 """
-function derivative_chunk_count()::Int
+@inline function derivative_chunk_count()::Int
     ov = _current_config_override(:derivative_chunks)
     if ov !== nothing
         k = _parse_int_override(ov, "with_config(derivative_chunks)")
         k >= 1 || throw(ArgumentError("invalid derivative chunk count $k, expected >= 1"))
         return k
     end
-    env = _parse_int_env_warn("MPSKIT_DERIVATIVE_CHUNKS", 1)
+    env = _get_cached_config(_CACHE_DERIVATIVE_CHUNKS) do
+        return _parse_int_env_warn("MPSKIT_DERIVATIVE_CHUNKS", 1)
+    end
     k = env >= 1 ? env : derivative_blockwise_chunks[]
     k >= 1 || throw(ArgumentError("invalid derivative chunk count $k, expected >= 1"))
     return k
@@ -1299,14 +1319,16 @@ Minimum environment tensor size (in bytes) for enabling blockwise derivative und
 mode on device-backed storage. Reads `ENV["MPSKIT_DERIVATIVE_MIN_BYTES"]` if set and
 non-empty, otherwise `Defaults.derivative_blockwise_min_bytes[]` (default `1 MiB`).
 """
-function derivative_min_bytes()::Int
+@inline function derivative_min_bytes()::Int
     ov = _current_config_override(:derivative_min_bytes)
     if ov !== nothing
         b = _parse_int_override(ov, "with_config(derivative_min_bytes)")
         b >= 0 || throw(ArgumentError("invalid derivative min bytes $b, expected >= 0"))
         return b
     end
-    env = _parse_int_env_warn("MPSKIT_DERIVATIVE_MIN_BYTES", 0)
+    env = _get_cached_config(_CACHE_DERIVATIVE_MIN_BYTES) do
+        return _parse_int_env_warn("MPSKIT_DERIVATIVE_MIN_BYTES", 0)
+    end
     b = env >= 0 ? env : derivative_blockwise_min_bytes[]
     b >= 0 || throw(ArgumentError("invalid derivative min bytes $b, expected >= 0"))
     return b
@@ -1333,19 +1355,20 @@ the unchunked derivative path and blockwise chunk counts `K ∈ {2, 4, 8, 16, 32
 `ENV["MPSKIT_DERIVATIVE_VRAM_FRACTION"]` if set and non-empty, otherwise
 `Defaults.derivative_blockwise_vram_fraction[]` (default `0.25`).
 """
-function derivative_blockwise_vram_frac()::Float64
+@inline function derivative_blockwise_vram_frac()::Float64
     ov = _current_config_override(:derivative_blockwise_vram_fraction)
     ov !== nothing && return _parse_host_fraction_setting(ov, "with_config(derivative_blockwise_vram_fraction)")
-    raw = strip(get(ENV, "MPSKIT_DERIVATIVE_BLOCKWISE_VRAM_FRACTION", ""))
-    isempty(raw) && (raw = strip(get(ENV, "MPSKIT_DERIVATIVE_VRAM_FRACTION", "")))
-    if !isempty(raw)
+    env = _get_cached_config(_CACHE_DERIVATIVE_VRAM_FRAC) do
+        raw = strip(get(ENV, "MPSKIT_DERIVATIVE_BLOCKWISE_VRAM_FRACTION", ""))
+        isempty(raw) && (raw = strip(get(ENV, "MPSKIT_DERIVATIVE_VRAM_FRACTION", "")))
+        isempty(raw) && return -1.0
         val = tryparse(Float64, raw)
         if val === nothing || isnan(val) || val < 0.0
             throw(ArgumentError("invalid derivative_blockwise_vram_fraction=$(repr(raw)), expected non-negative Float64"))
         end
         return val
     end
-    return derivative_blockwise_vram_fraction[]
+    return env >= 0.0 ? env : derivative_blockwise_vram_fraction[]
 end
 
 """
@@ -1880,17 +1903,41 @@ end
 const _HOT_ENV_FINGERPRINT = Threads.Atomic{UInt64}(UInt64(0))
 const _HOT_ENV_FINGERPRINT_VALID = Threads.Atomic{Bool}(false)
 
-function _hot_env_fingerprint()::UInt64
-    h = UInt64(0x9e3779b97f4a7c15)
-    for k in _HOT_ENV_KEYS
+# Zero-allocation C `getenv` byte hash on Unix so `_refresh_config_if_env_changed!()` allocates
+# 0 bytes even when SLURM / `MPSKIT_*` hot variables are set in `ENV`.
+# Note on locking: Julia 1.10, 1.12, and 1.13 have NO `ENV` lock on Unix (`Base/env.jl`
+# only guards Windows' `env_dict`, and `Base.ENV` documents "Mutating the environment is not
+# thread-safe"). Only read bytes from `p` immediately inside this helper without retaining `p`.
+@inline function _hash_env_var(k::String, h::UInt64)::UInt64
+    @static if Sys.isunix()
+        p = ccall(:getenv, Ptr{UInt8}, (Cstring,), k)
+        p == C_NULL && return hash(UInt8(0), h)
+        h = hash(k, h)
+        h = hash(UInt8(1), h)
+        # Note: length/terminator-safe FNV-1a mix over the NUL-terminated C string bytes
+        i = 1
+        while true
+            b = unsafe_load(p, i)
+            b == 0x00 && break
+            h = xor(h, UInt64(b)) * UInt64(0x00000100000001b3)
+            i += 1
+        end
+        return h
+    else
         v = get(ENV, k, nothing)
         if v !== nothing
             h = hash(k, h)
             h = hash(v, h)
-            h = hash(UInt8(1), h)
-        else
-            h = hash(UInt8(0), h)
+            return hash(UInt8(1), h)
         end
+        return hash(UInt8(0), h)
+    end
+end
+
+function _hot_env_fingerprint()::UInt64
+    h = UInt64(0x9e3779b97f4a7c15)
+    for k in _HOT_ENV_KEYS
+        h = _hash_env_var(k, h)
     end
     return h
 end
@@ -1938,10 +1985,13 @@ host memory limits). Thread-safe.
 
 - **Cold knobs** (`hot = false` in [`KNOBS`](@ref), e.g. `MPSKIT_ENV_DIR`, `MPSKIT_ENV_STORAGE`,
   `MPSKIT_CUDA_GRAPH`, `MPSKIT_VERBOSITY`, `MPSKIT_VUMPS_STAGNATION`, `MPSKIT_GPU_FP64_MODE`,
-  `MPSKIT_CUTENSOR_CACHE_BYTES`, chunk/threshold knobs) read `ENV` directly on every call, so
+  `MPSKIT_CUTENSOR_CACHE_BYTES`) read `ENV` directly on every call, so
   runtime `ENV` mutations take effect **immediately** without calling `reload_config!()`.
 - **Hot knobs** (`hot = true` in [`KNOBS`](@ref), e.g. `MPSKIT_PREPARE`, `MPSKIT_MEMLOG`,
-  `MPSKIT_TRANSFER_BLOCKWISE`, `MPSKIT_DERIVATIVE_BLOCKWISE`, `MPSKIT_KRYLOV_SCRATCH`,
+  `MPSKIT_TRANSFER_BLOCKWISE`, `MPSKIT_DERIVATIVE_BLOCKWISE`, `MPSKIT_TRANSFER_CHUNKS`,
+  `MPSKIT_TRANSFER_MIN_BYTES`, `MPSKIT_TRANSFER_BLOCKWISE_VRAM_FRACTION`,
+  `MPSKIT_DERIVATIVE_CHUNKS`, `MPSKIT_DERIVATIVE_MIN_BYTES`,
+  `MPSKIT_DERIVATIVE_BLOCKWISE_VRAM_FRACTION`, `MPSKIT_KRYLOV_SCRATCH`,
   `MPSKIT_CPU_BUFFER_TRIM`, `MPSKIT_HOST_ENV_DROP_PAGES`, `MPSKIT_ENV_EAGER_FREE`) are cached in
   lock-free `_CachedConfig` slots (zero allocations on warm reads). Runtime `ENV` changes to hot
   knobs are detected and refreshed **automatically** at coarse algorithm, environment, and Krylov

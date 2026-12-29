@@ -46,12 +46,18 @@ function _foreach_sector_mt!(f::F, descs::Vector{_BlockDesc}) where {F}
     nb = length(descs)
     order = sortperm(descs; by = d -> d.m * d.n * d.minmn, rev = true)
     next = Threads.Atomic{Int}(1)
-    Threads.@threads for _ in 1:min(Threads.nthreads(), nb)
+    nworkers = min(Threads.nthreads(), nb)
+    worker = function ()
         while true
             k = Threads.atomic_add!(next, 1); k > nb && break
             f(@inbounds order[k])
         end
     end
+    tasks = Vector{Task}(undef, nworkers)
+    for t in 1:nworkers
+        tasks[t] = MPSKit.Defaults._spawn_with_config(worker)
+    end
+    foreach(wait, tasks)
     return nothing
 end
 

@@ -118,7 +118,13 @@ end
             for f in (
                     Defaults.memlog_enabled,
                     Defaults.derivative_blockwise_mode,
+                    Defaults.derivative_chunk_count,
+                    Defaults.derivative_min_bytes,
+                    Defaults.derivative_blockwise_vram_frac,
                     Defaults.transfer_blockwise_mode,
+                    Defaults.transfer_chunk_count,
+                    Defaults.transfer_min_bytes,
+                    Defaults.transfer_blockwise_vram_frac,
                     MPSKit._host_env_drop_pages_mode,
                     Defaults.krylov_scratch_mode,
                     Defaults.cpu_buffer_trim_mode,
@@ -133,6 +139,41 @@ end
         finally
             Defaults.set_memlog!(old_memlog)
         end
+    end
+
+    # Also verify 0 B when the per-matvec blockwise ENV vars are explicitly set
+    withenv_config(
+        "MPSKIT_TRANSFER_CHUNKS" => "4",
+        "MPSKIT_TRANSFER_MIN_BYTES" => "2048",
+        "MPSKIT_TRANSFER_BLOCKWISE_VRAM_FRACTION" => "0.3",
+        "MPSKIT_DERIVATIVE_CHUNKS" => "6",
+        "MPSKIT_DERIVATIVE_MIN_BYTES" => "4096",
+        "MPSKIT_DERIVATIVE_BLOCKWISE_VRAM_FRACTION" => "0.4",
+    ) do
+        _alloc_check_set(fn::F) where {F} = (fn(); fn(); @allocated fn())
+        for (f, expected) in (
+                (Defaults.transfer_chunk_count, 4),
+                (Defaults.transfer_min_bytes, 2048),
+                (Defaults.transfer_blockwise_vram_frac, 0.3),
+                (Defaults.derivative_chunk_count, 6),
+                (Defaults.derivative_min_bytes, 4096),
+                (Defaults.derivative_blockwise_vram_frac, 0.4),
+            )
+            @test f() == expected
+            @test _alloc_check_set(f) == 0
+        end
+    end
+
+    # `_refresh_config_if_env_changed!()` must also allocate 0 B when hot/SLURM ENV vars are set
+    withenv_config(
+        "SLURM_MEM_PER_NODE" => "1024",
+        "MPSKIT_PREPARE" => "auto",
+        "MPSKIT_KRYLOV_SCRATCH" => "auto",
+    ) do
+        Defaults._refresh_config_if_env_changed!()
+        Defaults._refresh_config_if_env_changed!()
+        @test (@allocated Defaults._refresh_config_if_env_changed!()) == 0
+        @test (@allocated Defaults._hot_env_fingerprint()) == 0
     end
 end
 
@@ -348,7 +389,7 @@ end
     old_graph = Defaults.graph_capture[]
     try
         Defaults.set_graph_capture!(false)
-        withenv("MPSKIT_ENV_DIR" => nothing, "MPSKIT_CUDA_GRAPH" => nothing, "MPSKIT_ENV_STORAGE" => nothing, "MPSKIT_VERBOSITY" => nothing, "MPSKIT_VUMPS_STAGNATION" => nothing, "MPSKIT_TRANSFER_CHUNKS" => nothing, "MPSKIT_TK_CACHE_TRIM_BYTES" => nothing, "MPSKIT_GPU_FP64_MODE" => nothing, "MPSKIT_CUTENSOR_CACHE_BYTES" => nothing, "MPSKIT_HOST_ENV_REGISTER" => nothing) do
+        withenv("MPSKIT_ENV_DIR" => nothing, "MPSKIT_CUDA_GRAPH" => nothing, "MPSKIT_ENV_STORAGE" => nothing, "MPSKIT_VERBOSITY" => nothing, "MPSKIT_VUMPS_STAGNATION" => nothing, "MPSKIT_TK_CACHE_TRIM_BYTES" => nothing, "MPSKIT_GPU_FP64_MODE" => nothing, "MPSKIT_CUTENSOR_CACHE_BYTES" => nothing, "MPSKIT_HOST_ENV_REGISTER" => nothing) do
             base_dir = Defaults.envdir()
             @test Defaults.graph_capture_enabled() === false
             @test Defaults._memory_log_verbosity() == 1
@@ -361,7 +402,6 @@ end
                 "MPSKIT_CUDA_GRAPH" => "1",
                 "MPSKIT_VERBOSITY" => "3",
                 "MPSKIT_VUMPS_STAGNATION" => "off",
-                "MPSKIT_TRANSFER_CHUNKS" => "4",
                 "MPSKIT_TK_CACHE_TRIM_BYTES" => "1024",
                 "MPSKIT_GPU_FP64_MODE" => "low_fp64",
                 "MPSKIT_CUTENSOR_CACHE_BYTES" => "2048",
@@ -374,7 +414,6 @@ end
                 @test Defaults.graph_capture_enabled() === true
                 @test Defaults._memory_log_verbosity() == 3
                 @test MPSKit.resolve_vumps_stagnation(:auto).enabled === false
-                @test Defaults.transfer_chunk_count() == 4
                 @test Defaults.tk_cache_trim_threshold_bytes() == 1024
                 @test Defaults._gpu_fp64_mode() === :low_fp64
                 @test Defaults._cutensor_cache_bytes() == 2048
@@ -404,7 +443,12 @@ end
     end
 
     # 2. Hot knobs auto-refresh on runtime ENV change at coarse algorithm / environment entries
-    withenv_config("MPSKIT_PREPARE" => nothing, "MPSKIT_DERIVATIVE_BLOCKWISE" => nothing) do
+    withenv_config(
+        "MPSKIT_PREPARE" => nothing,
+        "MPSKIT_DERIVATIVE_BLOCKWISE" => nothing,
+        "MPSKIT_TRANSFER_CHUNKS" => nothing,
+        "MPSKIT_DERIVATIVE_MIN_BYTES" => nothing,
+    ) do
         old_p = Defaults.prepare[]
         old_db = Defaults.derivative_blockwise[]
         Defaults.set_prepare!(:auto)
@@ -435,6 +479,20 @@ end
             end
             environments(ψ_fin, H_fin, ψ_fin; storage = MPSKit.MemoryStorage())
             @test Defaults.derivative_blockwise_mode() === :auto
+
+            # Hot blockwise numeric knobs stay cached until solve entry / reload_config!()
+            @test Defaults.transfer_chunk_count() == 8
+            @test Defaults.derivative_min_bytes() == 1 << 20
+            withenv("MPSKIT_TRANSFER_CHUNKS" => "3", "MPSKIT_DERIVATIVE_MIN_BYTES" => "4096") do
+                @test Defaults.transfer_chunk_count() == 8
+                @test Defaults.derivative_min_bytes() == 1 << 20
+                environments(ψ_fin, H_fin, ψ_fin; storage = MPSKit.MemoryStorage())
+                @test Defaults.transfer_chunk_count() == 3
+                @test Defaults.derivative_min_bytes() == 4096
+            end
+            environments(ψ_fin, H_fin, ψ_fin; storage = MPSKit.MemoryStorage())
+            @test Defaults.transfer_chunk_count() == 8
+            @test Defaults.derivative_min_bytes() == 1 << 20
 
             # Entering excitations refreshes hot ENV cache
             @test Defaults.prepare_mode() === :auto

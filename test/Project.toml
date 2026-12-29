@@ -28,7 +28,7 @@ cuTENSOR = "011b41b2-24ef-40a8-b3eb-fa098493e9e1"
 
 [sources]
 BlockTensorKit = {url = "https://github.com/AFeuerpfeil/BlockTensorKit.jl", rev = "0a3b178b8b486249ae2c823468f36455946b7ef6"}
-KrylovKit = {url = "https://github.com/AFeuerpfeil/KrylovKit.jl", rev = "f314d539cae39965891597030c44760920cdc0ad"}
+KrylovKit = {url = "https://github.com/AFeuerpfeil/KrylovKit.jl", rev = "8726438b7c723eceac8ef8b14bf5de4eab3dcc53"}
 TensorKit = {url = "https://github.com/AFeuerpfeil/TensorKit.jl", rev = "483400354234d0163fb13e992e50d3a4a2d7d329"}
 MPSKit = {path = ".."}
 
