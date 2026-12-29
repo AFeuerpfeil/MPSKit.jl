@@ -526,8 +526,14 @@ function _record_reclaim_pins!(x::AbstractBlockTensorMap, delta::Int)::Nothing
     end
     return nothing
 end
+const _PinArray = Union{
+    DenseArray{<:Number}, SubArray{<:Number}, Base.ReshapedArray{<:Number},
+    Base.ReinterpretArray{<:Number}, PermutedDimsArray{<:Number},
+    LinearAlgebra.Adjoint{<:Number}, LinearAlgebra.Transpose{<:Number},
+}
+
 _record_reclaim_pins!(::AbstractTensorMap, ::Int)::Nothing = nothing
-function _record_reclaim_pins!(x::Union{DenseArray{<:Number}, _WrappedArray{<:Number}}, delta::Int)::Nothing
+function _record_reclaim_pins!(x::_PinArray, delta::Int)::Nothing
     for id in _buffer_dataids(x)
         _record_reclaim_pin_id!(id, delta)
     end
@@ -570,7 +576,7 @@ end
             _is_tensor_reclaim_pinned_slow(b) && return true
         end
         return false
-    elseif x isa Union{DenseArray{<:Number}, _WrappedArray{<:Number}}
+    elseif x isa _PinArray
         ids = _buffer_dataids(x)
         isempty(ids) && return false
         return @lock _RECLAIM_PIN_LOCK any(id -> haskey(_RECLAIM_PINNED_BUFFERS, id), ids)
