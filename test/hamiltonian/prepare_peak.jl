@@ -119,58 +119,91 @@ end
 end
 
 @testset "E18 chunked prepare (multi-block U1 Jordan) matches dense path" begin
-    old_min = MPSKit._PREPARE_CHUNK_MIN_BYTES[]
-    try
-        for T in (Float64, ComplexF64)
-            rng = Random.MersenneTwister(1818)
-            P = U1Space(0 => 1, 1 => 1)
-            V = U1Space(-1 => 4, 0 => 6, 1 => 4)
-            Vc = U1Space(-1 => 1, 0 => 2, 1 => 1)
-            V_triv = U1Space(0 => 1)
-            V_sum = SumSpace(V_triv, Vc, Vc, Vc, V_triv)
-            Ws = map(1:2) do _
-                W = MPSKit.JordanMPOTensor{T}(undef, V_sum ⊗ P ← P ⊗ V_sum)
-                h_loc = randn(rng, T, P ← P)
-                W[1, 1, 1, 5] = MPSKit.add_util_leg(0.05 * (h_loc + h_loc'))
-                for k in 2:4
-                    W[1, 1, 1, k] = 0.02 * randn(rng, T, V_triv ⊗ P ← P ⊗ Vc)
-                    W[k, 1, 1, 5] = 0.02 * randn(rng, T, Vc ⊗ P ← P ⊗ V_triv)
-                end
-                # A-block sparsity: A column 3 (W column 4) and A row 2 (W row 3) stay empty
-                # so the chunked build exercises structurally-zero chunks.
-                for (i, j) in ((2, 2), (2, 3), (4, 2), (4, 3))
-                    W[i, 1, 1, j] = 0.01 * randn(rng, T, Vc ⊗ P ← P ⊗ Vc)
-                end
-                W
+    for T in (Float64, ComplexF64)
+        rng = Random.MersenneTwister(1818)
+        P = U1Space(0 => 1, 1 => 1)
+        V = U1Space(-1 => 4, 0 => 6, 1 => 4)
+        Vc = U1Space(-1 => 1, 0 => 2, 1 => 1)
+        V_triv = U1Space(0 => 1)
+        V_sum = SumSpace(V_triv, Vc, Vc, Vc, V_triv)
+        Ws = map(1:2) do _
+            W = MPSKit.JordanMPOTensor{T}(undef, V_sum ⊗ P ← P ⊗ V_sum)
+            h_loc = randn(rng, T, P ← P)
+            W[1, 1, 1, 5] = MPSKit.add_util_leg(0.05 * (h_loc + h_loc'))
+            for k in 2:4
+                W[1, 1, 1, k] = 0.02 * randn(rng, T, V_triv ⊗ P ← P ⊗ Vc)
+                W[k, 1, 1, 5] = 0.02 * randn(rng, T, Vc ⊗ P ← P ⊗ V_triv)
             end
-            H = InfiniteMPOHamiltonian(Ws)
-            ψ = InfiniteMPS(randn, T, fill(P, 2), fill(V, 2))
-            envs = environments(ψ, H, ψ; krylovdim = 8)
-            GL_b = envs.GLs[1][2:(end - 1)]
-            GR_b2 = envs.GRs[2][2:(end - 1)]
-            O1, O2 = H[1].A, H[2].A
-            @test size(O1, 4) == 3 && size(O2, 1) == 3
-
-            MPSKit._PREPARE_CHUNK_MIN_BYTES[] = 0
-            @test MPSKit._prepare_chunk_eligible(GL_b, O1, 4, 1)
-            L_ch = prepare_operator_left(Val(1), GL_b, O1, DefaultBackend(), DefaultAllocator())
-            R_ch = prepare_operator_right(Val(2), GR_b2, O2, DefaultBackend(), DefaultAllocator())
-            MPSKit._PREPARE_CHUNK_MIN_BYTES[] = typemax(Int)
-            L_un = prepare_operator_left(Val(1), GL_b, O1, DefaultBackend(), DefaultAllocator())
-            R_un = prepare_operator_right(Val(2), GR_b2, O2, DefaultBackend(), DefaultAllocator())
-            L_ref = _pp_dense_prepare_left_ref(GL_b, O1)
-            R_ref = _pp_dense_prepare_right_val2_ref(GR_b2, O2)
-
-            @test space(L_ch) == space(L_ref) && space(R_ch) == space(R_ref)
-            tolL = 8 * eps(real(T)) * max(norm(L_ref), 1)
-            tolR = 8 * eps(real(T)) * max(norm(R_ref), 1)
-            @test norm(L_ch - L_ref) <= tolL
-            @test norm(R_ch - R_ref) <= tolR
-            @test norm(L_ch - L_un) <= tolL
-            @test norm(R_ch - R_un) <= tolR
+            # A-block sparsity: A column 3 (W column 4) and A row 2 (W row 3) stay empty
+            # so the chunked build exercises structurally-zero chunks.
+            for (i, j) in ((2, 2), (2, 3), (4, 2), (4, 3))
+                W[i, 1, 1, j] = 0.01 * randn(rng, T, Vc ⊗ P ← P ⊗ Vc)
+            end
+            W
         end
-    finally
-        MPSKit._PREPARE_CHUNK_MIN_BYTES[] = old_min
+        H = InfiniteMPOHamiltonian(Ws)
+        ψ = InfiniteMPS(randn, T, fill(P, 2), fill(V, 2))
+        envs = environments(ψ, H, ψ; krylovdim = 8)
+        GL_b = envs.GLs[1][2:(end - 1)]
+        GR_b2 = envs.GRs[2][2:(end - 1)]
+        O1, O2 = H[1].A, H[2].A
+        @test size(O1, 4) == 3 && size(O2, 1) == 3
+
+        L_ch, R_ch = MPSKit.with_prepare_chunk_min_bytes(0) do
+            @test MPSKit._prepare_chunk_eligible(GL_b, O1, 4, 1)
+            (
+                prepare_operator_left(Val(1), GL_b, O1, DefaultBackend(), DefaultAllocator()),
+                prepare_operator_right(Val(2), GR_b2, O2, DefaultBackend(), DefaultAllocator()),
+            )
+        end
+        L_un, R_un = MPSKit.with_prepare_chunk_min_bytes(typemax(Int)) do
+            (
+                prepare_operator_left(Val(1), GL_b, O1, DefaultBackend(), DefaultAllocator()),
+                prepare_operator_right(Val(2), GR_b2, O2, DefaultBackend(), DefaultAllocator()),
+            )
+        end
+        L_ref = _pp_dense_prepare_left_ref(GL_b, O1)
+        R_ref = _pp_dense_prepare_right_val2_ref(GR_b2, O2)
+
+        @test space(L_ch) == space(L_ref) && space(R_ch) == space(R_ref)
+        tolL = 8 * eps(real(T)) * max(norm(L_ref), 1)
+        tolR = 8 * eps(real(T)) * max(norm(R_ref), 1)
+        @test norm(L_ch - L_ref) <= tolL
+        @test norm(R_ch - R_ref) <= tolR
+        @test norm(L_ch - L_un) <= tolL
+        @test norm(R_ch - R_un) <= tolR
+
+        # Direct JordanMPOTensor with scalar identity entries in `W.scalars`
+        # (including diagonal corners and interior identity scalars): must match unchunked
+        # within 8*eps without materializing dense identity tensors.
+        W1_id = MPSKit.JordanMPOTensor{T}(undef, V_sum ⊗ P ← P ⊗ V_sum)
+        h_id = randn(rng, T, P ← P)
+        W1_id[1, 1, 1, 5] = MPSKit.add_util_leg(0.05 * (h_id + h_id'))
+        W1_id[1, 1, 1, 2] = 0.02 * randn(rng, T, V_triv ⊗ P ← P ⊗ Vc)
+        W1_id[2, 1, 1, 2] = convert(T, 0.5)
+        W1_id[2, 1, 1, 3] = 0.01 * randn(rng, T, Vc ⊗ P ← P ⊗ Vc)
+        W1_id[3, 1, 1, 3] = convert(T, -0.25)
+        W1_id[3, 1, 1, 5] = 0.02 * randn(rng, T, Vc ⊗ P ← P ⊗ V_triv)
+        H_id = InfiniteMPOHamiltonian([W1_id, copy(W1_id)])
+        envs_id = environments(ψ, H_id, ψ; krylovdim = 8)
+        GL_full = envs_id.GLs[1]
+        GR_full = envs_id.GRs[2]
+        W_j1, W_j2 = H_id[1], H_id[2]
+        LJ_ch, RJ_ch = MPSKit.with_prepare_chunk_min_bytes(0) do
+            @test MPSKit._prepare_chunk_eligible(GL_full, W_j1, 4, 1)
+            (
+                prepare_operator_left(Val(1), GL_full, W_j1, DefaultBackend(), DefaultAllocator()),
+                prepare_operator_right(Val(2), GR_full, W_j2, DefaultBackend(), DefaultAllocator()),
+            )
+        end
+        LJ_un, RJ_un = MPSKit.with_prepare_chunk_min_bytes(typemax(Int)) do
+            (
+                prepare_operator_left(Val(1), GL_full, W_j1, DefaultBackend(), DefaultAllocator()),
+                prepare_operator_right(Val(2), GR_full, W_j2, DefaultBackend(), DefaultAllocator()),
+            )
+        end
+        @test norm(LJ_ch - LJ_un) <= 8 * eps(real(T)) * max(norm(LJ_un), 1)
+        @test norm(RJ_ch - RJ_un) <= 8 * eps(real(T)) * max(norm(RJ_un), 1)
     end
 end
 

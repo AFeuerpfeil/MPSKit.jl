@@ -663,6 +663,39 @@ end
 end
 @inline _tensor_storage_bytes(::Any) = 0
 
+# Align each tensor/block allocation upward to CUDA's mempool granularity (512 B) on device
+# so transient-peak estimates account for per-block pool rounding without inflating host estimates.
+const _GPU_ALLOC_ALIGN_BYTES = 512
+@inline _align_up_bytes(n::Int, align::Int)::Int = n <= 0 ? 0 : ((n + align - 1) & ~(align - 1))
+
+@inline function _tensor_aligned_bytes(t::TensorMap, align::Int)::Int
+    return _align_up_bytes(_tensor_storage_bytes(t), align)
+end
+@inline function _tensor_aligned_bytes(t::AbstractBlockTensorMap, align::Int)::Int
+    align <= 1 && return _tensor_storage_bytes(t)
+    total = 0
+    for b in BlockTensorKit.nonzero_values(t)
+        total += _tensor_aligned_bytes(b, align)
+    end
+    return total
+end
+@inline _tensor_aligned_bytes(::Any, ::Int)::Int = 0
+
+@inline function _prepared_alloc_align(t)::Int
+    return _is_device_storage(TensorKit.storagetype(t)) ? _GPU_ALLOC_ALIGN_BYTES : 1
+end
+
+@inline function _prepared_input_scratch_bytes(t, align::Int)::Int
+    return align <= 1 ? _tensor_storage_bytes(t) : _tensor_aligned_bytes(t, align)
+end
+
+@inline function _prepared_output_align_pad(G, O, align::Int)::Int
+    (align <= 1 || !(G isa AbstractBlockTensorMap && O isa AbstractBlockTensorMap)) && return 0
+    # Each block in `GL_O` / `O_GR` and its `Cnew` temporary can be rounded up by at most `align - 1`.
+    # Bounding by `max(size(G, 2), size(O, ...))` blocks is conservative and allocation-free.
+    return max(size(G, 2), size(O, 1), size(O, 4)) * (align - 1)
+end
+
 @inline function _dense_tensor_bytes(t::TensorMap)::Int
     return _tensor_storage_bytes(t)
 end
@@ -740,27 +773,39 @@ end
 end
 
 @inline function _estimated_prepared_env_bytes(H::MPO_AC_Hamiltonian)::Int
-    # Transient peak during `prepare_operator_left` is `2 * L_bytes` (GL_O and repartitioned L
-    # live concurrently, or GL_O + tdense for multi-block), plus potential contraction input
-    # scratch (~|GL|) and `L_bytes + R_copy` if `prepare_operator_right(Val(1))` densifies GR.
+    # Transient peak during `prepare_operator_left` is `2 * L_bytes` (GL_O and Cnew during
+    # `_block_blas_contract!`, or GL_O + tdense during `_fuse_env`), plus the permuted contraction
+    # input temporaries (`|GL| + |O|`, aligned per block on device to account for pool rounding),
+    # and `L_bytes + R_copy` if `prepare_operator_right(Val(1))` densifies GR.
     O = only(H.operators)
     O isa AbstractTensorMap || return 0
+    align = _prepared_alloc_align(H.leftenv)
     L_bytes = _estimated_prepared_left_bytes(H.leftenv, O)
     R_copy = _needs_dense_copy(H.rightenv) ? _dense_tensor_bytes(H.rightenv) : 0
-    gl_bytes = _tensor_storage_bytes(H.leftenv)
-    return max(2 * L_bytes + gl_bytes, L_bytes + R_copy)
+    gl_bytes = _prepared_input_scratch_bytes(H.leftenv, align)
+    o_bytes = _prepared_input_scratch_bytes(O, align)
+    out_pad = 2 * _prepared_output_align_pad(H.leftenv, O, align)
+    return max(2 * L_bytes + gl_bytes + o_bytes + out_pad, L_bytes + R_copy)
 end
 @inline function _estimated_prepared_env_bytes(H::MPO_AC2_Hamiltonian)::Int
-    # Step 1 (`prepare_operator_left`): peaks at `2 * L_bytes`, leaves `L_bytes` live.
-    # Step 2 (`prepare_operator_right`): peaks at `2 * R_bytes` while `L_bytes` is live.
-    # Include both input env bulk sizes (`|GL| + |GR|`) for contraction scratch / alignment.
+    # Step 1 (`prepare_operator_left`): peaks at `2 * L_bytes + |GL| + |O1|`, leaves `L_bytes` live.
+    # Step 2 (`prepare_operator_right`): peaks at `2 * R_bytes + |GR| + |O2|` while `L_bytes` is live.
+    # Include both input env and operator scratch (aligned per block on device for pool rounding).
     O1, O2 = H.operators
     (O1 isa AbstractTensorMap && O2 isa AbstractTensorMap) || return 0
+    align = _prepared_alloc_align(H.leftenv)
     L_bytes = _estimated_prepared_left_bytes(H.leftenv, O1)
     R_bytes = _estimated_prepared_right_bytes(H.rightenv, O2)
-    gl_bytes = _tensor_storage_bytes(H.leftenv)
-    gr_bytes = _tensor_storage_bytes(H.rightenv)
-    return max(2 * L_bytes, L_bytes + 2 * R_bytes) + gl_bytes + gr_bytes
+    gl_bytes = _prepared_input_scratch_bytes(H.leftenv, align)
+    gr_bytes = _prepared_input_scratch_bytes(H.rightenv, align)
+    o1_bytes = _prepared_input_scratch_bytes(O1, align)
+    o2_bytes = _prepared_input_scratch_bytes(O2, align)
+    pad_l = 2 * _prepared_output_align_pad(H.leftenv, O1, align)
+    pad_r = 2 * _prepared_output_align_pad(H.rightenv, O2, align)
+    return max(
+        2 * L_bytes + gl_bytes + o1_bytes + pad_l,
+        L_bytes + 2 * R_bytes + gr_bytes + o2_bytes + pad_r,
+    )
 end
 @inline function _estimated_prepared_env_bytes(H::MPO_C_Hamiltonian)::Int
     H.leftenv isa MPSTensor || return 0
@@ -795,8 +840,17 @@ end
     L_max = d_l * d_p * D_out * sz
     GL_max = d_l * D_in * sz
     GR_max = d_r * D_out * sz
+    O_max = D_in * D_out * d_p * sz
+    pad = if _is_device_storage(TensorKit.storagetype(GL)) && GL isa AbstractBlockTensorMap && O isa AbstractBlockTensorMap
+        n_gl = Float64(size(GL, 2))
+        n_o = Float64(size(O, 1)) * Float64(size(O, 4))
+        n_out = Float64(max(size(GL, 2), size(O, 1), size(O, 4)))
+        (n_gl + n_o + 2.0 * n_out) * Float64(_GPU_ALLOC_ALIGN_BYTES - 1)
+    else
+        0.0
+    end
     perm_max = d_r * d_p * sz
-    return max(2.0 * L_max + GL_max, L_max + GR_max) + perm_max
+    return max(2.0 * L_max + GL_max + O_max + pad, L_max + GR_max) + perm_max
 end
 @inline function _fast_ac2_prepare_upper_bytes(GL, O1, O2, GR)::Float64
     (
@@ -815,8 +869,22 @@ end
     R_max = d_r * d_p2 * D_mid * sz
     GL_max = d_l * D1_in * sz
     GR_max = d_r * D2_out * sz
+    O1_max = D1_in * D_mid * d_p1 * sz
+    O2_max = D_mid * D2_out * d_p2 * sz
+    pad_l = if _is_device_storage(TensorKit.storagetype(GL)) && GL isa AbstractBlockTensorMap && O1 isa AbstractBlockTensorMap
+        (Float64(size(GL, 2)) + Float64(size(O1, 1)) * Float64(size(O1, 4)) +
+            2.0 * Float64(max(size(GL, 2), size(O1, 1), size(O1, 4)))) * Float64(_GPU_ALLOC_ALIGN_BYTES - 1)
+    else
+        0.0
+    end
+    pad_r = if _is_device_storage(TensorKit.storagetype(GR)) && GR isa AbstractBlockTensorMap && O2 isa AbstractBlockTensorMap
+        (Float64(size(GR, 2)) + Float64(size(O2, 1)) * Float64(size(O2, 4)) +
+            2.0 * Float64(max(size(GR, 2), size(O2, 1), size(O2, 4)))) * Float64(_GPU_ALLOC_ALIGN_BYTES - 1)
+    else
+        0.0
+    end
     perm_max = (d_r + d_l) * d_p1 * d_p2 * sz
-    return max(2.0 * L_max, L_max + 2.0 * R_max) + GL_max + GR_max + perm_max
+    return max(2.0 * L_max + GL_max + O1_max + pad_l, L_max + 2.0 * R_max + GR_max + O2_max + pad_r) + perm_max
 end
 
 @inline function _halves_cached(n::Val{N}, site::Int, envs::FiniteEnvironments, GL, GR)::Bool where {N}
@@ -1010,6 +1078,22 @@ end
 # the unchunked path is kept (tests set the threshold to `0` to force the chunked build).
 const _PREPARE_CHUNK_MIN_BYTES = Ref{Int}(64 * 1024 * 1024)
 
+"""
+    with_prepare_chunk_min_bytes(f, n::Integer)
+
+Test helper: temporarily set `_PREPARE_CHUNK_MIN_BYTES[] = Int(n)` while executing `f()`,
+restoring the previous threshold in a `finally` block.
+"""
+function with_prepare_chunk_min_bytes(f::F, n::Integer) where {F}
+    old = _PREPARE_CHUNK_MIN_BYTES[]
+    _PREPARE_CHUNK_MIN_BYTES[] = Int(n)
+    try
+        return f()
+    finally
+        _PREPARE_CHUNK_MIN_BYTES[] = old
+    end
+end
+
 @inline function _prepare_chunk_eligible(G, O, free_leg::Int, est_bytes::Int)::Bool
     (G isa AbstractBlockTensorMap && O isa AbstractBlockTensorMap) || return false
     I = sectortype(G)
@@ -1044,6 +1128,7 @@ end
 # Copy chunk `env_k` (block `k` along leg `ax` of the 4-leg result) into `dst` at its
 # `SumSpace` offsets `offs` (`BlockTensorKit._sumspace_offsets` convention).
 function _scatter_prepare_chunk!(dst::TensorMap, env_k::TensorMap, offs, k::Int, ::Val{ax}) where {ax}
+    is_dev = _is_device_storage(storagetype(dst)) || _is_device_storage(storagetype(env_k))
     for (f1, f2) in fusiontrees(space(env_k))
         s = ax <= 2 ? f1.uncoupled[ax] : f2.uncoupled[ax - 2]
         r = (offs[s][k] + 1):offs[s][k + 1]
@@ -1054,7 +1139,27 @@ function _scatter_prepare_chunk!(dst::TensorMap, env_k::TensorMap, offs, k::Int,
         d3 = _merge_strided_dims(dsub, md)
         s3 = _merge_strided_dims(sview, md)
         if isnothing(d3) || isnothing(s3)
-            _subblock_copy!(dsub, sview)
+            if is_dev
+                if !(dsub isa TensorKit.StridedView && sview isa TensorKit.StridedView) ||
+                        dsub.op !== identity || sview.op !== identity ||
+                        scalartype(dst) !== scalartype(env_k)
+                    throw(ErrorException(
+                        "_scatter_prepare_chunk!: non-mergeable 4-D device subblock cannot fall back to scalar-indexing copyto! " *
+                        "(dst=$(typeof(dsub)), src=$(typeof(sview)), T=$(scalartype(dst))/$(scalartype(env_k)))"
+                    ))
+                end
+                if ax == 2
+                    for i4 in axes(dsub, 4)
+                        _subblock_copy!(view(dsub, :, :, :, i4), view(sview, :, :, :, i4))
+                    end
+                else
+                    for i1 in axes(dsub, 1)
+                        _subblock_copy!(view(dsub, i1, :, :, :), view(sview, i1, :, :, :))
+                    end
+                end
+            else
+                _subblock_copy!(dsub, sview)
+            end
         else
             _subblock_copy!(d3, s3)
         end
@@ -1063,64 +1168,166 @@ function _scatter_prepare_chunk!(dst::TensorMap, env_k::TensorMap, offs, k::Int,
 end
 
 # Contract chunk `j` of the left prepare: `Σᵢ GL[1, i, 1] ⋅ O[i, 1, 1, j]`, then fuse and repartition.
-function _prepare_left_chunk(GL, O, j::Int, ::Type{TC}, backend, allocator) where {TC}
+function _prepare_left_chunk(
+        GL, O, keys_j::Vector{CartesianIndex{4}}, ::Type{TC}, backend, allocator
+    ) where {TC}
+    isempty(keys_j) && return nothing
     GL_O = nothing
+    idP = nothing
+    V_id_cached = nothing
     try
-        for (I, Oij) in BlockTensorKit.nonzero_pairs(O)
-            I[4] == j || continue
+        for I in keys_j
             GLi = _env_block_or_nothing(GL, CartesianIndex(1, I[1], 1))
             isnothing(GLi) && continue
-            if isnothing(GL_O)
-                GL_O = TensorOperations.tensoralloc_contract(
-                    TC,
-                    GLi, ((1, 3), (2,)), false,
-                    Oij, ((1,), (2, 3, 4)), false,
-                    ((1, 3, 5), (2, 4)), Val(true), allocator
-                )
-                @plansor backend = backend allocator = allocator begin
-                    GL_O[-1 -2 -3; -4 -5] = GLi[-1 1; -4] * Oij[1 -2; -5 -3]
+            Oij, c = _jordan_entry(O, I)
+            iszero(c) && continue
+            if Oij isa BraidingTensor && BraidingStyle(sectortype(Oij)) isa Bosonic
+                V_id = codomain(Oij)[2] ← domain(Oij)[1]
+                if isnothing(idP) || V_id_cached != V_id
+                    isnothing(idP) || _free_prepare_tmp!(idP, allocator)
+                    M_id = TensorKit.similarstoragetype(storagetype(GLi), TC)
+                    TT_id = TensorKit.tensormaptype(spacetype(GLi), 1, 1, M_id)
+                    idP = TensorKit.id!(TensorOperations.tensoralloc(TT_id, V_id, Val(true), allocator))
+                    V_id_cached = V_id
+                end
+                if isnothing(GL_O)
+                    GL_O = TensorOperations.tensoralloc_contract(
+                        TC,
+                        GLi, ((1, 2, 3), ()), false,
+                        idP, ((), (1, 2)), false,
+                        ((1, 4, 2), (3, 5)), Val(true), allocator
+                    )
+                    TensorOperations.tensorcontract!(
+                        GL_O,
+                        GLi, ((1, 2, 3), ()), false,
+                        idP, ((), (1, 2)), false,
+                        ((1, 4, 2), (3, 5)), c, Zero(), backend, allocator
+                    )
+                else
+                    TensorOperations.tensorcontract!(
+                        GL_O,
+                        GLi, ((1, 2, 3), ()), false,
+                        idP, ((), (1, 2)), false,
+                        ((1, 4, 2), (3, 5)), c, One(), backend, allocator
+                    )
                 end
             else
-                @plansor backend = backend allocator = allocator begin
-                    GL_O[-1 -2 -3; -4 -5] += GLi[-1 1; -4] * Oij[1 -2; -5 -3]
+                O_mat = Oij isa BraidingTensor ? TensorMap(Oij) : Oij
+                try
+                    if isnothing(GL_O)
+                        GL_O = TensorOperations.tensoralloc_contract(
+                            TC,
+                            GLi, ((1, 3), (2,)), false,
+                            O_mat, ((1,), (2, 3, 4)), false,
+                            ((1, 3, 5), (2, 4)), Val(true), allocator
+                        )
+                        TensorOperations.tensorcontract!(
+                            GL_O,
+                            GLi, ((1, 3), (2,)), false,
+                            O_mat, ((1,), (2, 3, 4)), false,
+                            ((1, 3, 5), (2, 4)), c, Zero(), backend, allocator
+                        )
+                    else
+                        TensorOperations.tensorcontract!(
+                            GL_O,
+                            GLi, ((1, 3), (2,)), false,
+                            O_mat, ((1,), (2, 3, 4)), false,
+                            ((1, 3, 5), (2, 4)), c, One(), backend, allocator
+                        )
+                    end
+                finally
+                    Oij isa BraidingTensor && _free_prepare_tmp!(O_mat, allocator)
                 end
             end
         end
     catch
         isnothing(GL_O) || _free_prepare_tmp!(GL_O, allocator)
         rethrow()
+    finally
+        isnothing(idP) || _free_prepare_tmp!(idP, allocator)
     end
     isnothing(GL_O) && return nothing
     return _fuse_env(GL_O, 1, 2, backend, allocator; free_src = true)
 end
 
 # Contract chunk `i` of the right prepare: `Σⱼ O[i, 1, 1, j] ⋅ GR[1, j, 1]`, then fuse and repartition.
-function _prepare_right_chunk(GR, O, i::Int, ::Type{TC}, backend, allocator) where {TC}
+function _prepare_right_chunk(
+        GR, O, keys_i::Vector{CartesianIndex{4}}, ::Type{TC}, backend, allocator
+    ) where {TC}
+    isempty(keys_i) && return nothing
     O_GR = nothing
+    idP = nothing
+    V_id_cached = nothing
     try
-        for (I, Oij) in BlockTensorKit.nonzero_pairs(O)
-            I[1] == i || continue
+        for I in keys_i
             GRj = _env_block_or_nothing(GR, CartesianIndex(1, I[4], 1))
             isnothing(GRj) && continue
-            if isnothing(O_GR)
-                O_GR = TensorOperations.tensoralloc_contract(
-                    TC,
-                    Oij, ((1, 2, 3), (4,)), false,
-                    GRj, ((2,), (1, 3)), false,
-                    ((4, 3), (5, 2, 1)), Val(true), allocator
-                )
-                @plansor backend = backend allocator = allocator begin
-                    O_GR[-1 -2; -4 -5 -3] = Oij[-3 -5; -2 1] * GRj[-1 1; -4]
+            Oij, c = _jordan_entry(O, I)
+            iszero(c) && continue
+            if Oij isa BraidingTensor && BraidingStyle(sectortype(Oij)) isa Bosonic
+                V_id = domain(Oij)[1]' ← codomain(Oij)[2]'
+                if isnothing(idP) || V_id_cached != V_id
+                    isnothing(idP) || _free_prepare_tmp!(idP, allocator)
+                    M_id = TensorKit.similarstoragetype(storagetype(GRj), TC)
+                    TT_id = TensorKit.tensormaptype(spacetype(GRj), 1, 1, M_id)
+                    idP = TensorKit.id!(TensorOperations.tensoralloc(TT_id, V_id, Val(true), allocator))
+                    V_id_cached = V_id
+                end
+                if isnothing(O_GR)
+                    O_GR = TensorOperations.tensoralloc_contract(
+                        TC,
+                        GRj, ((1, 2, 3), ()), false,
+                        idP, ((), (1, 2)), false,
+                        ((1, 4), (3, 5, 2)), Val(true), allocator
+                    )
+                    TensorOperations.tensorcontract!(
+                        O_GR,
+                        GRj, ((1, 2, 3), ()), false,
+                        idP, ((), (1, 2)), false,
+                        ((1, 4), (3, 5, 2)), c, Zero(), backend, allocator
+                    )
+                else
+                    TensorOperations.tensorcontract!(
+                        O_GR,
+                        GRj, ((1, 2, 3), ()), false,
+                        idP, ((), (1, 2)), false,
+                        ((1, 4), (3, 5, 2)), c, One(), backend, allocator
+                    )
                 end
             else
-                @plansor backend = backend allocator = allocator begin
-                    O_GR[-1 -2; -4 -5 -3] += Oij[-3 -5; -2 1] * GRj[-1 1; -4]
+                O_mat = Oij isa BraidingTensor ? TensorMap(Oij) : Oij
+                try
+                    if isnothing(O_GR)
+                        O_GR = TensorOperations.tensoralloc_contract(
+                            TC,
+                            O_mat, ((1, 2, 3), (4,)), false,
+                            GRj, ((2,), (1, 3)), false,
+                            ((4, 3), (5, 2, 1)), Val(true), allocator
+                        )
+                        TensorOperations.tensorcontract!(
+                            O_GR,
+                            O_mat, ((1, 2, 3), (4,)), false,
+                            GRj, ((2,), (1, 3)), false,
+                            ((4, 3), (5, 2, 1)), c, Zero(), backend, allocator
+                        )
+                    else
+                        TensorOperations.tensorcontract!(
+                            O_GR,
+                            O_mat, ((1, 2, 3), (4,)), false,
+                            GRj, ((2,), (1, 3)), false,
+                            ((4, 3), (5, 2, 1)), c, One(), backend, allocator
+                        )
+                    end
+                finally
+                    Oij isa BraidingTensor && _free_prepare_tmp!(O_mat, allocator)
                 end
             end
         end
     catch
         isnothing(O_GR) || _free_prepare_tmp!(O_GR, allocator)
         rethrow()
+    finally
+        isnothing(idP) || _free_prepare_tmp!(idP, allocator)
     end
     isnothing(O_GR) && return nothing
     return _fuse_env(O_GR, 2, 1, backend, allocator; free_src = true)
@@ -1135,14 +1342,21 @@ function _prepare_env_chunked(side::Val{S}, G, O, backend, allocator) where {S}
     Vfree = S === :left ? domain(O)[2] : codomain(O)[1]
     offs = BlockTensorKit._sumspace_offsets(Vfree)
     ax = S === :left ? Val(4) : Val(2)
+    nchunks = size(O, S === :left ? 4 : 1)
+    buckets = [CartesianIndex{4}[] for _ in 1:nchunks]
+    for I in BlockTensorKit.nonzero_keys(O)
+        push!(buckets[S === :left ? I[4] : I[1]], I)
+    end
     dst = nothing
     try
-        for k in 1:size(O, S === :left ? 4 : 1)
+        for k in 1:nchunks
+            keys_k = buckets[k]
+            isempty(keys_k) && continue
             cp = allocator_checkpoint!(allocator)
             env_k = nothing
             try
-                env_k = S === :left ? _prepare_left_chunk(G, O, k, TC, backend, allocator) :
-                    _prepare_right_chunk(G, O, k, TC, backend, allocator)
+                env_k = S === :left ? _prepare_left_chunk(G, O, keys_k, TC, backend, allocator) :
+                    _prepare_right_chunk(G, O, keys_k, TC, backend, allocator)
                 isnothing(env_k) && continue
                 if isnothing(dst)
                     Vc = BlockTensorKit.oplus(Vfree)

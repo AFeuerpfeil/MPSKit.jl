@@ -293,12 +293,10 @@ end
         O1 = Adapt.adapt(CuArray, H_c[1].A)
         O2 = Adapt.adapt(CuArray, H_c[2].A)
         bk, al = MPSKit.DefaultBackend(), MPSKit.DefaultAllocator()
-        est_ac = 2 * MPSKit._estimated_prepared_left_bytes(GL, O1) + MPSKit._tensor_storage_bytes(GL)
-        old_min = MPSKit._PREPARE_CHUNK_MIN_BYTES[]
+        est_ac = MPSKit._estimated_prepared_env_bytes(MPSKit.MPO_AC_Hamiltonian(GL, O1, GR, bk, al))
         out = Dict{Symbol, Any}()
-        try
-            for (tag, thr) in ((:unchunked, typemax(Int)), (:chunked, 0))
-                MPSKit._PREPARE_CHUNK_MIN_BYTES[] = thr
+        for (tag, thr) in ((:unchunked, typemax(Int)), (:chunked, 0))
+            MPSKit.with_prepare_chunk_min_bytes(thr) do
                 # Warm up (compile) before measuring the pool high-water mark.
                 Lw = MPSKit.prepare_operator_left(Val(1), GL, O1, bk, al); CUDA.unsafe_free!(Lw.data)
                 Rw = MPSKit.prepare_operator_right(Val(2), GR, O2, bk, al); CUDA.unsafe_free!(Rw.data)
@@ -313,8 +311,6 @@ end
                     length(L.data) * sizeof(eltype(L.data)), length(R.data) * sizeof(eltype(R.data)))
                 CUDA.unsafe_free!(L.data); CUDA.unsafe_free!(R.data)
             end
-        finally
-            MPSKit._PREPARE_CHUNK_MIN_BYTES[] = old_min
         end
         u, c = out[:unchunked], out[:chunked]
         @printf("E18 GPU: L=%.2f MiB peak unchunked=%.2fx chunked=%.2fx est_ac=%.2fx | R=%.2f MiB peak unchunked=%.2fx chunked=%.2fx\n",

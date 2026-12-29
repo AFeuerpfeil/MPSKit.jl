@@ -104,21 +104,6 @@ end
     return CuArray{T, 1}(copy(_cu_storage(src)), (n,); maxsize = _cu_maxsize(src), offset)
 end
 
-# Context / stream validity (`CUDACore.isvalid` is not exported on `CUDA`).
-@inline function _cu_ctx_isvalid(ctx::CUDA.CuContext)::Bool
-    cc = CUDA.CUDACore
-    return isdefined(cc, :isvalid) ? cc.isvalid(ctx) : true
-end
-
-@inline function _cu_stream_isvalid(st::CUDA.CuStream)::Bool
-    cc = CUDA.CUDACore
-    return isdefined(cc, :isvalid) ? cc.isvalid(st) : true
-end
-
-@inline _cu_aligned_sizeof(::Type{T}) where {T} = CUDA.CUDACore.aligned_sizeof(T)
-@inline _cu_memset_d8_async!(ptr, val::UInt8, nbytes, st) =
-    CUDA.CUDACore.cuMemsetD8Async(ptr, val, nbytes, st)
-
 # Non-exported `CUDACore` submodule & feature validation helper.
 const _CUDACore = isdefined(CUDA, :CUDACore) ? CUDA.CUDACore :
     _check_cuda_layout_error("CUDA missing CUDACore submodule")
@@ -128,6 +113,22 @@ function _require_cudacore_symbol(name::Symbol)
         _check_cuda_layout_error("CUDACore missing required symbol :$name")
     return getfield(_CUDACore, name)
 end
+
+# Context / stream validity (`CUDACore.isvalid` is not exported on `CUDA`; fail loudly via
+# `_check_cuda_layout_error` if missing so destroyed contexts/streams never masquerade as valid).
+const _cu_isvalid_fn = let f = _require_cudacore_symbol(:isvalid)
+    f isa Function || _check_cuda_layout_error("CUDACore.isvalid is not a Function: $f")
+    (hasmethod(f, Tuple{CUDA.CuContext}) && hasmethod(f, Tuple{CUDA.CuStream})) ||
+        _check_cuda_layout_error("CUDACore.isvalid missing methods for CuContext/CuStream")
+    f
+end
+
+@inline _cu_ctx_isvalid(ctx::CUDA.CuContext)::Bool = _cu_isvalid_fn(ctx)::Bool
+@inline _cu_stream_isvalid(st::CUDA.CuStream)::Bool = _cu_isvalid_fn(st)::Bool
+
+@inline _cu_aligned_sizeof(::Type{T}) where {T} = CUDA.CUDACore.aligned_sizeof(T)
+@inline _cu_memset_d8_async!(ptr, val::UInt8, nbytes, st) =
+    CUDA.CUDACore.cuMemsetD8Async(ptr, val, nbytes, st)
 
 # FP32/FP64 perf-ratio device attribute (`CU_DEVICE_ATTRIBUTE_SINGLE_TO_DOUBLE_PRECISION_PERF_RATIO`).
 const _CU_SINGLE_TO_DOUBLE_PERF_RATIO_FALLBACK = 87
