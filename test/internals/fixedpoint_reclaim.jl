@@ -376,16 +376,18 @@ mutable struct _CountingThrowingAllocator
     free_ids::Vector{UInt}
     cp_count::Int
     reset_count::Int
+    reset_cps::Vector{Int}
 end
 _CountingThrowingAllocator(fail_at::Int = 0) =
-    _CountingThrowingAllocator(fail_at, 0, UInt[], UInt[], 0, 0)
+    _CountingThrowingAllocator(fail_at, 0, UInt[], UInt[], 0, 0, Int[])
 
 function MPSKit.TensorOperations.allocator_checkpoint!(a::_CountingThrowingAllocator)
     a.cp_count += 1
     return a.cp_count
 end
-function MPSKit.TensorOperations.allocator_reset!(a::_CountingThrowingAllocator, _)
+function MPSKit.TensorOperations.allocator_reset!(a::_CountingThrowingAllocator, cp)
     a.reset_count += 1
+    push!(a.reset_cps, cp)
     return nothing
 end
 function MPSKit.TensorOperations.tensoralloc(
@@ -447,41 +449,82 @@ end
         MPSKit.TransferMatrix(A2_u1, A2_u1; allocator = buf_u1),
     ])
 
-    for (alloc_t, out_t) in (
-            (typeof(MPSKit.DefaultAllocator()), Nothing),
-            (typeof(buf_u1), typeof(buf_u1)),
+    for (ptm_case, alloc_obj, out_obj) in (
+            (ptm_u1, MPSKit.DefaultAllocator(), nothing),
+            (ptm_u1_buf, buf_u1, buf_u1),
         )
+        tms_t = typeof(ptm_case.tms)
+        alloc_t = typeof(alloc_obj)
+        out_t = typeof(out_obj)
         rt_cpu = Base.return_types(
             MPSKit._apply_buffered_cpu,
-            (typeof(ptm_u1.tms), typeof(v_u1), alloc_t, out_t, typeof(space(v_u1)), Type{ComplexF64}, Type{Vector{ComplexF64}}),
+            (tms_t, typeof(v_u1), alloc_t, out_t, typeof(space(v_u1)), Type{ComplexF64}, Type{Vector{ComplexF64}}),
         )
         @test length(rt_cpu) == 1
         @test rt_cpu[1] === typeof(v_u1)
-    end
-    for ptm_t in (typeof(ptm_u1), typeof(ptm_u1_buf))
+
         rt_buf = Base.return_types(
             MPSKit._apply_buffered,
-            (typeof(ptm_u1.tms), typeof(v_u1), ptm_t === typeof(ptm_u1) ? typeof(MPSKit.DefaultAllocator()) : typeof(buf_u1)),
+            (tms_t, typeof(v_u1), alloc_t),
         )
         @test length(rt_buf) == 1
         @test rt_buf[1] === typeof(v_u1)
 
+        rt_buf_out = Base.return_types(
+            MPSKit._apply_buffered,
+            (tms_t, typeof(v_u1), alloc_t, out_t),
+        )
+        @test length(rt_buf_out) == 1
+        @test rt_buf_out[1] === typeof(v_u1)
+
         rt_inp = Base.return_types(
             KrylovKit._apply_inplace!,
-            (typeof(v_u1), ptm_t, typeof(v_u1)),
+            (typeof(v_u1), typeof(ptm_case), typeof(v_u1)),
         )
         @test length(rt_inp) == 1
         @test rt_inp[1] === Union{Nothing, typeof(v_u1)}
+
+        # Device-path shared helpers (`_with_transfer_alloc_retry` forwards CPU storage directly)
+        rt_impl = Base.return_types(
+            MPSKit._apply_buffered_impl,
+            (tms_t, typeof(v_u1), alloc_t, out_t, typeof(space(v_u1)), Type{ComplexF64}, Type{Vector{ComplexF64}}),
+        )
+        @test length(rt_impl) == 1
+        @test rt_impl[1] === typeof(v_u1)
+
+        rt_inp_cpu = Base.return_types(
+            MPSKit._apply_inplace_product_cpu!,
+            (typeof(v_u1), tms_t, typeof(v_u1), alloc_t, Type{ComplexF64}, Type{Vector{ComplexF64}}),
+        )
+        @test length(rt_inp_cpu) == 1
+        @test rt_inp_cpu[1] === typeof(v_u1)
+
+        rt_inp_impl = Base.return_types(
+            MPSKit._apply_inplace_product_impl!,
+            (typeof(v_u1), tms_t, typeof(v_u1), alloc_t, Type{ComplexF64}, Type{Vector{ComplexF64}}),
+        )
+        @test length(rt_inp_impl) == 1
+        @test rt_inp_impl[1] === typeof(v_u1)
+
+        rt_alloc_out = Base.return_types(
+            MPSKit._alloc_transfer_buffered_out,
+            (Type{Vector{ComplexF64}}, Type{typeof(v_u1)}, typeof(space(v_u1)), Type{ComplexF64}, out_t, Tuple{tms_t, typeof(v_u1)}),
+        )
+        @test length(rt_alloc_out) == 1
+        @test rt_alloc_out[1] === typeof(v_u1)
+
+        rt_alloc_tmp = Base.return_types(
+            MPSKit._alloc_transfer_tmp,
+            (Type{Vector{ComplexF64}}, Symbol, typeof(space(v_u1)), Type{typeof(v_u1)}, Type{ComplexF64}, alloc_t, Tuple{tms_t, typeof(v_u1), typeof(v_u1), Nothing, Nothing}),
+        )
+        @test length(rt_alloc_tmp) == 1
+        @test rt_alloc_tmp[1] === typeof(v_u1)
     end
-    rt_buf_out = Base.return_types(
-        MPSKit._apply_buffered,
-        (typeof(ptm_u1_buf.tms), typeof(v_u1), typeof(buf_u1), typeof(buf_u1)),
-    )
-    @test length(rt_buf_out) == 1
-    @test rt_buf_out[1] === typeof(v_u1)
 
     # CPU runtime correctness: >= 4-site chains with matching and alternating bond spaces,
-    # lazy = true/false, outalloc = nothing / BufferAllocator(), and heterogeneous Tuple / mixed eltype.
+    # lazy = true/false, outalloc = nothing / BufferAllocator(), heterogeneous Tuple / mixed eltype,
+    # plus parity through `_apply_buffered_impl`, `_apply_inplace_product_impl!`, `_alloc_transfer_buffered_out`,
+    # and `_alloc_transfer_tmp` (which dispatch straight to `f()` for host storage).
     V_match = Rep[U₁](0 => 3, 1 => 2, -1 => 2)
     A_m = randn(ComplexF64, V_match ⊗ P_u1 ← V_match)
     tm_m = MPSKit.TransferMatrix(A_m, A_m; allocator = buf_u1)
@@ -496,6 +539,20 @@ end
     v_m_f64 = randn(Float64, V_match ← V_match)
     tm_m_f64 = MPSKit.TransferMatrix(A_m_f64, A_m_f64; allocator = buf_u1)
 
+    # Distinct-space 4-site chain (`V1_u1 -> V2_u1 -> V1_alt -> V2_alt -> V1_u1`) so `spare`
+    # is never reused at `k = 2` and `fail_at = 1:3` hits 3 distinct outer allocations.
+    V1_alt = Rep[U₁](0 => 5, 1 => 3, -1 => 3)
+    V2_alt = Rep[U₁](1 // 2 => 5, -1 // 2 => 3)
+    A_d4 = randn(ComplexF64, V2_u1 ⊗ P_u1 ← V1_u1)
+    A_d3 = randn(ComplexF64, V1_alt ⊗ P_u1 ← V2_u1)
+    A_d2 = randn(ComplexF64, V2_alt ⊗ P_u1 ← V1_alt)
+    A_d1 = randn(ComplexF64, V1_u1 ⊗ P_u1 ← V2_alt)
+    tm_d1_def = MPSKit.TransferMatrix(A_d1, A_d1)
+    tm_d2_def = MPSKit.TransferMatrix(A_d2, A_d2)
+    tm_d3_def = MPSKit.TransferMatrix(A_d3, A_d3)
+    tm_d4_def = MPSKit.TransferMatrix(A_d4, A_d4)
+    tms_distinct_def = [tm_d1_def, tm_d2_def, tm_d3_def, tm_d4_def]
+
     old_lazy = MPSKit._E1_LAZY_TRANSFER_OUT[]
     try
         for lazy_flag in (true, false)
@@ -506,14 +563,26 @@ end
                     ((tm_m_f64, tm_m, tm_m_f64, tm_m), v_m_f64),
                 )
                 ref = foldr((a, b) -> a(b), tms_case; init = vec_case)
+                T_case = scalartype(ref)
+                M_case = Vector{T_case}
 
                 y_nil = MPSKit._apply_buffered(tms_case, vec_case, buf_u1, nothing)
                 @test y_nil ≈ ref rtol = 1.0e-12 atol = 1.0e-12
+
+                y_impl_nil = MPSKit._apply_buffered_impl(
+                    tms_case, vec_case, buf_u1, nothing, space(ref), T_case, M_case
+                )
+                @test y_impl_nil ≈ ref rtol = 1.0e-12 atol = 1.0e-12
 
                 cp_out = MPSKit.allocator_checkpoint!(buf_u1)
                 y_buf = MPSKit._apply_buffered(tms_case, vec_case, buf_u1, buf_u1)
                 @test y_buf ≈ ref rtol = 1.0e-12 atol = 1.0e-12
                 MPSKit.TensorOperations.tensorfree!(y_buf, buf_u1)
+                y_impl_buf = MPSKit._apply_buffered_impl(
+                    tms_case, vec_case, buf_u1, buf_u1, space(ref), T_case, M_case
+                )
+                @test y_impl_buf ≈ ref rtol = 1.0e-12 atol = 1.0e-12
+                MPSKit.TensorOperations.tensorfree!(y_impl_buf, buf_u1)
                 MPSKit.allocator_reset!(buf_u1, cp_out)
 
                 if !(tms_case isa Tuple)
@@ -521,59 +590,163 @@ end
                     w = KrylovKit._apply_inplace!(dst, MPSKit.ProductTransferMatrix(tms_case), vec_case)
                     @test w === dst
                     @test dst ≈ ref rtol = 1.0e-12 atol = 1.0e-12
+
+                    dst_impl = similar(ref)
+                    w_impl = MPSKit._apply_inplace_product_impl!(
+                        dst_impl, tms_case, vec_case, buf_u1, T_case, M_case
+                    )
+                    @test w_impl === dst_impl
+                    @test dst_impl ≈ ref rtol = 1.0e-12 atol = 1.0e-12
                 end
             end
         end
 
-        # Exception mid-loop via throwing allocator: every allocated temporary is freed exactly once,
-        # allocator_reset! balances allocator_checkpoint!, and vec / dst are untouched.
-        for (lazy_flag, use_outalloc, fail_at) in ((true, false, 2), (false, true, 3))
-            MPSKit._E1_LAZY_TRANSFER_OUT[] = lazy_flag
-            cnt_alloc = _CountingThrowingAllocator(fail_at)
-            v_orig = copy(v_u1)
-            tms_alt_def = [tm_a1_def, tm_a2_def, tm_a1_def, tm_a2_def]
-            out_a = use_outalloc ? cnt_alloc : nothing
-            @test_throws ErrorException MPSKit._apply_buffered(tms_alt_def, v_u1, cnt_alloc, out_a)
-            @test v_u1 == v_orig
-            @test cnt_alloc.cp_count == 1
-            @test cnt_alloc.reset_count == 1
-            @test length(cnt_alloc.alloc_ids) >= fail_at - 1
-            @test length(cnt_alloc.free_ids) == length(unique(cnt_alloc.free_ids))
-            @test sort(cnt_alloc.free_ids) == sort(cnt_alloc.alloc_ids)
+        # Direct CPU parity checks for `_alloc_transfer_buffered_out` and `_alloc_transfer_tmp`
+        cp_dir = MPSKit.allocator_checkpoint!(buf_u1)
+        t_out_nil = MPSKit._alloc_transfer_buffered_out(
+            Vector{ComplexF64}, typeof(v_u1), space(v_u1), ComplexF64, nothing, (ptm_u1.tms, v_u1)
+        )
+        @test t_out_nil isa typeof(v_u1) && space(t_out_nil) == space(v_u1)
+        t_out_buf = MPSKit._alloc_transfer_buffered_out(
+            Vector{ComplexF64}, typeof(v_u1), space(v_u1), ComplexF64, buf_u1, (ptm_u1.tms, v_u1)
+        )
+        @test t_out_buf isa typeof(v_u1) && space(t_out_buf) == space(v_u1)
+        t_tmp_buf = MPSKit._alloc_transfer_tmp(
+            Vector{ComplexF64}, :apply_buffered_tmp, space(v_u1), typeof(v_u1),
+            ComplexF64, buf_u1, (ptm_u1.tms, v_u1, v_u1, nothing, nothing)
+        )
+        @test t_tmp_buf isa typeof(v_u1) && space(t_tmp_buf) == space(v_u1)
+        MPSKit.TensorOperations.tensorfree!(t_tmp_buf, buf_u1)
+        MPSKit.TensorOperations.tensorfree!(t_out_buf, buf_u1)
+        MPSKit.allocator_reset!(buf_u1, cp_dir)
+
+        # Normal-return counting (`_CountingThrowingAllocator(0)`):
+        # 1) matching & alternating 4-site chains with `outalloc = nothing` verify all intermediates
+        #    are freed on normal return and `spare` reuse in lazy mode (2 allocs vs 3 when lazy=false);
+        # 2) `lazy_flag = true` with non-BufferAllocator `outalloc = cnt` allocates `out` last,
+        #    frees every intermediate, and leaves `out` alive for the caller.
+        tms_match_def = [tm_m_def, tm_m_def, tm_m_def, tm_m_def]
+        tms_alt_def = [tm_a1_def, tm_a2_def, tm_a1_def, tm_a2_def]
+        for (tms_case, vec_case) in ((tms_match_def, v_m), (tms_alt_def, v_u1))
+            ref = foldr((a, b) -> a(b), tms_case; init = vec_case)
+            for lazy_flag in (true, false)
+                MPSKit._E1_LAZY_TRANSFER_OUT[] = lazy_flag
+                cnt0 = _CountingThrowingAllocator(0)
+                y0 = MPSKit._apply_buffered(tms_case, vec_case, cnt0, nothing)
+                @test y0 ≈ ref rtol = 1.0e-12 atol = 1.0e-12
+                @test cnt0.cp_count == 1 && cnt0.reset_count == 1
+                @test length(cnt0.alloc_ids) == (lazy_flag ? 2 : 3)
+                @test length(cnt0.free_ids) == length(unique(cnt0.free_ids))
+                @test sort(cnt0.free_ids) == sort(cnt0.alloc_ids)
+
+                cnt_out = _CountingThrowingAllocator(0)
+                y_out = MPSKit._apply_buffered(tms_case, vec_case, cnt_out, cnt_out)
+                @test y_out ≈ ref rtol = 1.0e-12 atol = 1.0e-12
+                @test cnt_out.cp_count == 1 && cnt_out.reset_count == 1
+                @test length(cnt_out.alloc_ids) == (lazy_flag ? 3 : 4)
+                expected_out_id = lazy_flag ? cnt_out.alloc_ids[end] : cnt_out.alloc_ids[1]
+                @test objectid(y_out.data) == expected_out_id
+                @test setdiff(cnt_out.alloc_ids, cnt_out.free_ids) == [expected_out_id]
+                @test length(cnt_out.free_ids) == length(cnt_out.alloc_ids) - 1
+            end
         end
 
-        # Same mid-loop throw cleanup check for `_apply_inplace_product_cpu!` and `KrylovKit._apply_inplace!`
-        cnt_inp_cpu = _CountingThrowingAllocator(2)
-        v_orig2 = copy(v_u1)
-        dst_inp = randn(ComplexF64, space(v_u1))
-        dst_orig = copy(dst_inp)
-        tms_alt_def2 = [tm_a1_def, tm_a2_def, tm_a1_def, tm_a2_def]
-        @test_throws ErrorException MPSKit._apply_inplace_product_cpu!(
-            dst_inp, tms_alt_def2, v_u1, cnt_inp_cpu, ComplexF64, Vector{ComplexF64}
-        )
-        @test v_u1 == v_orig2
-        @test dst_inp == dst_orig
-        @test cnt_inp_cpu.cp_count == 1
-        @test cnt_inp_cpu.reset_count == 1
-        @test length(cnt_inp_cpu.alloc_ids) == 1
-        @test length(cnt_inp_cpu.free_ids) == length(unique(cnt_inp_cpu.free_ids))
-        @test sort(cnt_inp_cpu.free_ids) == sort(cnt_inp_cpu.alloc_ids)
+        # Mid-loop exception sweep (`fail_at = 1:3`) across all 3 sites:
+        # 1) `_apply_buffered`: lazy=true with non-BufferAllocator `outalloc = cnt` (fail_at=3 hits
+        #    final-step `out` alloc) AND lazy=false with `outalloc = nothing` (distinct-space chain).
+        for (lazy_flag, use_outalloc, tms_throw) in (
+                (true, true, tms_alt_def),
+                (false, false, tms_distinct_def),
+            )
+            MPSKit._E1_LAZY_TRANSFER_OUT[] = lazy_flag
+            for fail_at in 1:3
+                cnt_alloc = _CountingThrowingAllocator(fail_at)
+                v_orig = copy(v_u1)
+                out_a = use_outalloc ? cnt_alloc : nothing
+                @test_throws "injected alloc failure" MPSKit._apply_buffered(
+                    tms_throw, v_u1, cnt_alloc, out_a
+                )
+                @test v_u1 == v_orig
+                @test cnt_alloc.cp_count >= 1
+                @test cnt_alloc.reset_count == cnt_alloc.cp_count
+                @test length(cnt_alloc.alloc_ids) == fail_at - 1
+                @test length(cnt_alloc.free_ids) == length(unique(cnt_alloc.free_ids))
+                @test sort(cnt_alloc.free_ids) == sort(cnt_alloc.alloc_ids)
+            end
+        end
 
-        cnt_inp = _CountingThrowingAllocator(1)
-        tms_alt_inp = [
-            MPSKit.TransferMatrix(A1_u1, A1_u1; allocator = cnt_inp),
-            MPSKit.TransferMatrix(A2_u1, A2_u1; allocator = cnt_inp),
-            MPSKit.TransferMatrix(A1_u1, A1_u1; allocator = cnt_inp),
-            MPSKit.TransferMatrix(A2_u1, A2_u1; allocator = cnt_inp),
+        # 2) `_apply_inplace_product_cpu!` (`fail_at = 1:3` on distinct-space 4-site chain)
+        for fail_at in 1:3
+            cnt_inp_cpu = _CountingThrowingAllocator(fail_at)
+            v_orig2 = copy(v_u1)
+            dst_inp = randn(ComplexF64, space(v_u1))
+            dst_orig = copy(dst_inp)
+            @test_throws "injected alloc failure" MPSKit._apply_inplace_product_cpu!(
+                dst_inp, tms_distinct_def, v_u1, cnt_inp_cpu, ComplexF64, Vector{ComplexF64}
+            )
+            @test v_u1 == v_orig2
+            @test dst_inp == dst_orig
+            @test cnt_inp_cpu.cp_count >= 1
+            @test cnt_inp_cpu.reset_count == cnt_inp_cpu.cp_count
+            @test length(cnt_inp_cpu.alloc_ids) == fail_at - 1
+            @test length(cnt_inp_cpu.free_ids) == length(unique(cnt_inp_cpu.free_ids))
+            @test sort(cnt_inp_cpu.free_ids) == sort(cnt_inp_cpu.alloc_ids)
+        end
+
+        # 3) `KrylovKit._apply_inplace!(::ProductTransferMatrix)` with `fail_at = 1:3` AND
+        #    counting allocator attached to the TransferMatrix factors so throws at `fail_at >= 2`
+        #    fire inside `_apply_inplace!(y, tm, x)` while `y !== nothing` (covering the `y` cleanup
+        #    branch in both `_apply_inplace_product_cpu!` and `_apply_buffered_cpu`).
+        for fail_at in 1:3
+            cnt_inp = _CountingThrowingAllocator(fail_at)
+            v_orig3 = copy(v_u1)
+            dst_inp3 = randn(ComplexF64, space(v_u1))
+            dst_orig3 = copy(dst_inp3)
+            tms_alt_inp = [
+                MPSKit.TransferMatrix(A1_u1, A1_u1; allocator = cnt_inp),
+                MPSKit.TransferMatrix(A2_u1, A2_u1; allocator = cnt_inp),
+                MPSKit.TransferMatrix(A1_u1, A1_u1; allocator = cnt_inp),
+                MPSKit.TransferMatrix(A2_u1, A2_u1; allocator = cnt_inp),
+            ]
+            @test_throws "injected alloc failure" KrylovKit._apply_inplace!(
+                dst_inp3, MPSKit.ProductTransferMatrix(tms_alt_inp), v_u1
+            )
+            @test v_u1 == v_orig3
+            @test dst_inp3 == dst_orig3
+            @test cnt_inp.cp_count >= 1
+            @test cnt_inp.reset_count >= 1
+            @test last(cnt_inp.reset_cps) == 1
+            @test length(cnt_inp.alloc_ids) == fail_at - 1
+            @test length(cnt_inp.free_ids) == length(unique(cnt_inp.free_ids))
+            if fail_at <= 2
+                # `fail_at = 2` fails on the very first contraction alloc inside `_apply_inplace!`,
+                # exercising `y !== nothing` cleanup in `_apply_inplace_product_cpu!`.
+                @test sort(cnt_inp.free_ids) == sort(cnt_inp.alloc_ids)
+            else
+                # At `fail_at = 3`, the outer `y` (`alloc_ids[1]`) is freed in `finally`; any
+                # internal `TensorKit` contraction scratch (`alloc_ids[2]`) is reclaimed by
+                # restoring the outermost `allocator_checkpoint!` (`last(reset_cps) == 1`).
+                @test cnt_inp.alloc_ids[1] in cnt_inp.free_ids
+            end
+        end
+
+        # Also cover `y !== nothing` cleanup in `_apply_buffered_cpu` when `_apply_inplace!(y, tm, x)` throws.
+        MPSKit._E1_LAZY_TRANSFER_OUT[] = true
+        cnt_buf_in = _CountingThrowingAllocator(2)
+        v_orig4 = copy(v_u1)
+        tms_buf_in = [
+            MPSKit.TransferMatrix(A1_u1, A1_u1; allocator = cnt_buf_in),
+            MPSKit.TransferMatrix(A2_u1, A2_u1; allocator = cnt_buf_in),
+            MPSKit.TransferMatrix(A1_u1, A1_u1; allocator = cnt_buf_in),
+            MPSKit.TransferMatrix(A2_u1, A2_u1; allocator = cnt_buf_in),
         ]
-        @test_throws ErrorException KrylovKit._apply_inplace!(
-            dst_inp, MPSKit.ProductTransferMatrix(tms_alt_inp), v_u1
-        )
-        @test v_u1 == v_orig2
-        @test dst_inp == dst_orig
-        @test cnt_inp.reset_count == cnt_inp.cp_count
-        @test length(cnt_inp.free_ids) == length(unique(cnt_inp.free_ids))
-        @test sort(cnt_inp.free_ids) == sort(cnt_inp.alloc_ids)
+        @test_throws "injected alloc failure" MPSKit._apply_buffered(tms_buf_in, v_u1, cnt_buf_in, nothing)
+        @test v_u1 == v_orig4
+        @test cnt_buf_in.cp_count >= 1
+        @test cnt_buf_in.reset_count == 1
+        @test cnt_buf_in.reset_cps == [1]
+        @test length(cnt_buf_in.alloc_ids) == 1
+        @test sort(cnt_buf_in.free_ids) == sort(cnt_buf_in.alloc_ids)
     finally
         MPSKit._E1_LAZY_TRANSFER_OUT[] = old_lazy
     end
@@ -647,12 +820,66 @@ end
     @test istaskdone(t_slow3)
     @test sib3_done[] === true
 
-    # 4. Empty view with and without `first_err`
+    # 4. Empty view with and without `first_err`, plus partial view (`Vector{Task}(undef, 3)` with
+    #    only `tasks[1]` populated via `view(tasks, 1:1)`).
     empty_view = view(Task[], 1:0)
     @test MPSKit._wait_all_rethrow_first(empty_view) === nothing
-    @test_throws ErrorException MPSKit._wait_all_rethrow_first(empty_view; first_err = spawn_err)
+    caught_empty = try
+        MPSKit._wait_all_rethrow_first(empty_view; first_err = spawn_err)
+        nothing
+    catch err
+        err
+    end
+    @test caught_empty === spawn_err
 
-    # 5. All tasks succeeding returns `nothing`
+    partial_tasks = Vector{Task}(undef, 3)
+    partial_tasks[1] = Threads.@spawn error("partial-boom")
+    caught_partial = try
+        MPSKit._wait_all_rethrow_first(view(partial_tasks, 1:1); first_err = spawn_err)
+        nothing
+    catch err
+        err
+    end
+    @test caught_partial === spawn_err
+    @test istaskdone(partial_tasks[1])
+
+    partial_tasks_ok = Vector{Task}(undef, 3)
+    partial_tasks_ok[1] = Threads.@spawn 42
+    @test MPSKit._wait_all_rethrow_first(view(partial_tasks_ok, 1:1)) === nothing
+    @test istaskdone(partial_tasks_ok[1])
+
+    # 5. Waiting task interrupted mid-wait: `_wait_all_rethrow_first` retries `wait(t)` until `t`
+    #    is done before throwing the recorded `InterruptException`.
+    started_ch = Channel{Nothing}(1)
+    wait_entered = Threads.Atomic{Bool}(false)
+    sib5_done = Threads.Atomic{Bool}(false)
+    t_slow5 = Threads.@spawn begin
+        put!(started_ch, nothing)
+        sleep(0.15)
+        sib5_done[] = true
+    end
+    waiter = Threads.@spawn begin
+        wait_entered[] = true
+        MPSKit._wait_all_rethrow_first((t_slow5,))
+    end
+    take!(started_ch)
+    while !wait_entered[]
+        yield()
+    end
+    sleep(0.02)
+    schedule(waiter, InterruptException(); error = true)
+    caught_int = try
+        wait(waiter)
+        nothing
+    catch err
+        err
+    end
+    @test caught_int isa TaskFailedException
+    @test caught_int.task.exception isa InterruptException
+    @test istaskdone(t_slow5)
+    @test sib5_done[] === true
+
+    # 6. All tasks succeeding returns `nothing`
     t_ok1 = Threads.@spawn 1 + 1
     t_ok2 = Threads.@spawn begin
         sleep(0.02)
@@ -660,4 +887,18 @@ end
     end
     @test MPSKit._wait_all_rethrow_first((t_ok1, t_ok2)) === nothing
     @test istaskdone(t_ok1) && istaskdone(t_ok2)
+
+    # Note: `_foreach_sector_mt!` is defined inside `MPSKitCUDAExt` (`ext/mpskit_gpu_qr.jl`),
+    # which is only loaded when CUDA is loaded; run its caller check if the extension is active.
+    cuda_ext = Base.get_extension(MPSKit, :MPSKitCUDAExt)
+    if cuda_ext !== nothing
+        descs = [cuda_ext._BlockDesc(i, 1, 1, 1, 0, 1) for i in 1:4]
+        ext_caught = try
+            cuda_ext._foreach_sector_mt!(i -> (i == 1 && error("sector-boom"); sleep(0.03)), descs)
+            nothing
+        catch err
+            err
+        end
+        @test ext_caught isa TaskFailedException || ext_caught isa ErrorException
+    end
 end

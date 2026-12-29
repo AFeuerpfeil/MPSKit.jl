@@ -580,10 +580,14 @@ function _wait_all_rethrow_first(tasks; first_err = nothing)::Nothing
     @nospecialize first_err
     err1 = first_err
     for t in tasks
-        try
-            wait(t)
-        catch err
-            err1 === nothing && (err1 = err)
+        while true
+            try
+                wait(t)
+                break
+            catch err
+                err1 === nothing && (err1 = err)
+                (istaskdone(t) || err isa TaskFailedException) && break
+            end
         end
     end
     err1 === nothing || throw(err1)
