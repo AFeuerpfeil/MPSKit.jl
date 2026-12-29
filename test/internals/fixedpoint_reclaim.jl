@@ -344,8 +344,8 @@ Base.getindex(::_NoGetindexVec, ::Int) = error("getindex must not be called duri
     end
     _warm_apply_inplace!(dst_cpu, tm_cpu, x_cpu)
     _warm_apply_inplace_raw!(dst_cpu, tm_cpu, x_cpu)
-    # Double-check warm `_with_reclaim_pins` on CPU is NOT entered by `_apply_inplace!`, and
-    # `_with_reclaim_pins` overhead on a pre-compiled closure stays modest (~<= 512 B).
+    # Verify warm CPU `_apply_inplace!` skips `_with_reclaim_pins` (no frame pushed,
+    # no `ScopedValues.with` allocation beyond the pre-existing transfer/wrapper overhead).
     a_full = @allocated(_warm_apply_inplace!(dst_cpu, tm_cpu, x_cpu))
     a_raw = @allocated(_warm_apply_inplace_raw!(dst_cpu, tm_cpu, x_cpu))
     # CPU skips `_with_reclaim_pins` entirely (no ScopedValues.with / frame allocation);
