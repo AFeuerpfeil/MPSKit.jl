@@ -496,7 +496,7 @@ end
         @test isempty(ext_cuda._HOST_ENV_DEV_CACHES)
 
         # 6. Per-owner teardown safety: dropping cache A for `owner` does NOT drop LRU or host
-        #    registrations of a live sibling cache B (`DT2`) for the same `owner`.
+        #    registrations of a live sibling cache B (`DT2`) held by another task for the same `owner`.
         h_sib = [randn(rng, ComplexF32, ℂ^128 ← ℂ^128)]
         DT_sib1 = MPSKit._like_tensortype(typeof(h_sib[1]), _CuVecCF32_E17)
         DT_sib2 = MPSKit._like_tensortype(
@@ -505,12 +505,24 @@ end
         )
         s1 = MPSKit._get_dev_slot(storage, h_sib, 1, DT_sib1)
         c_sib1 = ext_cuda._get_dev_cache(h_sib, DT_sib1)
-        # Hold sibling DT2 cache open via `_acquire_dev_cache` so reclaim skips DT2 and drops DT1
-        c_sib2 = ext_cuda._acquire_dev_cache(h_sib, DT_sib2)
+        # Hold sibling DT2 cache open on another task so reclaim skips DT2 and drops DT1
+        sib_ready = Channel{Any}(1)
+        sib_done = Channel{Nothing}(1)
+        t_sib = Threads.@spawn begin
+            c_sib2 = ext_cuda._acquire_dev_cache(h_sib, DT_sib2)
+            put!(sib_ready, c_sib2)
+            try
+                take!(sib_done)
+            finally
+                ext_cuda._release_dev_cache!(c_sib2)
+            end
+        end
+        c_sib2 = take!(sib_ready)
         try
             c_sib1_pinned = ext_cuda._host_env_registered_count()
             MPSKit.reclaim_gpu_caches!()
             @test c_sib1.cleared
+            @test !haskey(ext_cuda._HOST_ENV_DEV_CACHES, (c_sib1.ctx_id, objectid(h_sib), DT_sib1))
             @test MPSKit._is_freed(s1.data)
             @test !c_sib2.cleared
             @test haskey(ext_cuda._HOST_ENV_DEV_CACHES, (c_sib2.ctx_id, objectid(h_sib), DT_sib2))
@@ -518,7 +530,8 @@ end
                 @test ext_cuda._host_env_registered_count() > 0
             end
         finally
-            ext_cuda._release_dev_cache!(c_sib2)
+            put!(sib_done, nothing)
+            wait(t_sib)
         end
         MPSKit.reclaim_gpu_caches!()
         @test isempty(ext_cuda._HOST_ENV_DEV_CACHES)
