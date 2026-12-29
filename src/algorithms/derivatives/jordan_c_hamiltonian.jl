@@ -16,6 +16,14 @@ struct JordanMPO_C_Hamiltonian{O1, O2, Bk <: AbstractBackend, Al} <: DerivativeO
     GR_E::Union{O1, Missing}
     backend::Bk
     allocator::Al
+
+    function JordanMPO_C_Hamiltonian{O1, O2, Bk, Al}(
+            I::Union{O1, Missing}, E::Union{O1, Missing}, A::Union{O2, Missing},
+            GL_I::Union{O1, Missing}, GR_E::Union{O1, Missing},
+            backend::Bk, allocator::Al
+        ) where {O1, O2, Bk <: AbstractBackend, Al}
+        return new{O1, O2, Bk, Al}(I, E, A, GL_I, GR_E, backend, allocator)
+    end
 end
 VectorInterface.scalartype(::Type{<:JordanMPO_C_Hamiltonian{O1}}) where {O1} = scalartype(O1)
 function JordanMPO_C_Hamiltonian{O1, O2}(

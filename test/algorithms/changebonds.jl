@@ -592,18 +592,23 @@ end
 end
 
 @testset "SVD3SExpand keeps the storage of the environments: unit cell $L" for L in (1, 2)
-    H, ψ = svd3s_case("trivial", Float64, L)
-    envs = environments(ψ, H, ψ; storage = MPSKit.DiskStorage())
-    E = sum(expectation_value(ψ, H, envs))
-    ψ′, envs′ = changebonds(ψ, H, SVD3SExpand(; add_rank = 2), envs)
-    @test envs′.storage isa MPSKit.DiskStorage
-    @test envs′.storage !== envs.storage
-    @test sum(expectation_value(ψ, H, envs)) ≈ E
-    @test real(sum(expectation_value(ψ′, H, envs′))) ≈ real(sum(expectation_value(ψ′, H))) atol = 1.0e-8
+    if !MPSKit.REFCOUNTED_MMAP
+        @info "Skipping DiskStorage SVD3SExpand test: memory-mapped storage requires Julia 1.11+ on Unix"
+        @test_throws ArgumentError MPSKit.DiskStorage()
+    else
+        H, ψ = svd3s_case("trivial", Float64, L)
+        envs = environments(ψ, H, ψ; storage = MPSKit.DiskStorage())
+        E = sum(expectation_value(ψ, H, envs))
+        ψ′, envs′ = changebonds(ψ, H, SVD3SExpand(; add_rank = 2), envs)
+        @test envs′.storage isa MPSKit.DiskStorage
+        @test envs′.storage !== envs.storage
+        @test sum(expectation_value(ψ, H, envs)) ≈ E
+        @test real(sum(expectation_value(ψ′, H, envs′))) ≈ real(sum(expectation_value(ψ′, H))) atol = 1.0e-8
 
-    # in place, with the environments of the output
-    ψ″, envs″ = changebonds!(copy(ψ), H, SVD3SExpand(; add_rank = 2), deepcopy(envs))
-    @test envs″.storage isa MPSKit.DiskStorage
+        # in place, with the environments of the output
+        ψ″, envs″ = changebonds!(copy(ψ), H, SVD3SExpand(; add_rank = 2), deepcopy(envs))
+        @test envs″.storage isa MPSKit.DiskStorage
+    end
 end
 
 @testset "SVD3SExpand sketch is rescaled per sector" begin
@@ -916,10 +921,15 @@ struct _M12BoomBackend <: MPSKit.AbstractBackend end
         ψ₀ = InfiniteMPS(fill(ℂ^2, 2), fill(ℂ^4, 2))
         alg = OptimalExpand(; trunc = truncrank(2))
 
-        for (sname, storage) in (
-                ("DiskStorage", MPSKit.DiskStorage()),
-                ("HostEnvStorage", MPSKit.HostEnvStorage(MPSKit.MemoryStorage())),
-            )
+        storages = if MPSKit.REFCOUNTED_MMAP
+            (("DiskStorage", MPSKit.DiskStorage()), ("HostEnvStorage", MPSKit.HostEnvStorage(MPSKit.MemoryStorage())))
+        else
+            @info "Skipping DiskStorage branch in M12 changebonds test: memory-mapped storage requires Julia 1.11+ on Unix"
+            @test_throws ArgumentError MPSKit.DiskStorage()
+            (("HostEnvStorage", MPSKit.HostEnvStorage(MPSKit.MemoryStorage())),)
+        end
+
+        for (sname, storage) in storages
             envs₀ = environments(ψ₀, H, ψ₀; storage)
             E₀ = sum(expectation_value(ψ₀, H, envs₀))
             ψ_b, envs_b = changebonds(ψ₀, H, alg, envs₀)
@@ -942,7 +952,7 @@ struct _M12BoomBackend <: MPSKit.AbstractBackend end
         end
 
         # SVD3SExpand & SketchedExpand with DiskStorage and HostEnvStorage
-        for storage in (MPSKit.DiskStorage(), MPSKit.HostEnvStorage(MPSKit.MemoryStorage()))
+        for (_, storage) in storages
             for alg2 in (SVD3SExpand(; add_rank = 2), SketchedExpand(; trunc = truncrank(2)))
                 es = environments(ψ₀, H, ψ₀; storage = MPSKit.owned_storage(storage))
                 Es = sum(expectation_value(ψ₀, H, es))
@@ -997,7 +1007,13 @@ struct _M12BoomBackend <: MPSKit.AbstractBackend end
         H = repeat(transverse_field_ising(; g = 1.5), 2)
         ψ₀ = InfiniteMPS(fill(ℂ^2, 2), fill(ℂ^4, 2))
         envs_mem = environments(ψ₀, H, ψ₀; storage = MPSKit.MemoryStorage())
-        envs_disk = environments(ψ₀, H, ψ₀; storage = MPSKit.DiskStorage())
+        envs_disk = if MPSKit.REFCOUNTED_MMAP
+            environments(ψ₀, H, ψ₀; storage = MPSKit.DiskStorage())
+        else
+            @info "Skipping DiskStorage branch in E6 _default_envs_policy test: memory-mapped storage requires Julia 1.11+ on Unix"
+            @test_throws ArgumentError MPSKit.DiskStorage()
+            nothing
+        end
         envs_host = environments(ψ₀, H, ψ₀; storage = MPSKit.HostEnvStorage(MPSKit.MemoryStorage()))
         H_lc = MPSKit.LinearCombination((H,), (1.0,))
         envs_lc = MPSKit.LazyLincoCache(H_lc, (envs_mem,))
@@ -1014,7 +1030,9 @@ struct _M12BoomBackend <: MPSKit.AbstractBackend end
         # Device-backed default is :reuse_inplace (except nothing / LazyLincoCache -> :build)
         fake = _E6FakeDevState()
         @test MPSKit._default_envs_policy(fake, envs_mem) === :reuse_inplace
-        @test MPSKit._default_envs_policy(fake, envs_disk) === :reuse_inplace
+        if !isnothing(envs_disk)
+            @test MPSKit._default_envs_policy(fake, envs_disk) === :reuse_inplace
+        end
         @test MPSKit._default_envs_policy(fake, envs_host) === :reuse_inplace
         @test MPSKit._default_envs_policy(fake, nothing) === :build
         @test MPSKit._default_envs_policy(fake, envs_lc) === :build

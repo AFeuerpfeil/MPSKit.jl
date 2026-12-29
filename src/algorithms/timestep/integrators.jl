@@ -61,12 +61,10 @@ end
 end
 @inline _worth_integrate_graph_capture(y₀, alg) = !(y₀ isa MPSTensor || y₀ isa MPSBondTensor)
 
-function integrate(
-        f, y₀, t::Number, dt::Number, alg::Union{Arnoldi, Lanczos}, scratch;
-        imaginary_evolution::Bool = false
+function _integrate_dt(
+        f, y₀, t::Number, dt::Number, dt′, alg::Union{Arnoldi, Lanczos}, scratch
     )
     alg′ = _precision_integrator(alg, y₀)
-    dt′ = imaginary_evolution ? -dt : -1im * dt
     f_t = _eval_t(f, t + dt / 2)
     y, convhist = _with_krylov_context(
         f_t, y₀, alg′;
@@ -78,4 +76,15 @@ function integrate(
     convhist.converged == 0 &&
         @warn "integrator failed to converge: normres = $(convhist.normres)"
     return y
+end
+
+function integrate(
+        f, y₀, t::Number, dt::Number, alg::Union{Arnoldi, Lanczos}, scratch;
+        imaginary_evolution::Bool = false
+    )
+    if imaginary_evolution
+        return _integrate_dt(f, y₀, t, dt, -dt, alg, scratch)
+    else
+        return _integrate_dt(f, y₀, t, dt, -1im * dt, alg, scratch)
+    end
 end
