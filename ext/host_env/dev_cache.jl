@@ -36,11 +36,18 @@ end
 #   callers may retain after returning, live tasks in `(last_task, other_tasks)` protect `c`
 #   from OOM reclaim until those tasks finish; finished tasks (`istaskdone`) are pruned lazily.
 # - `multi_task`: disables in-place reuse, immediate `unsafe_free!` on eviction, and async
-#   1-step prefetch while multiple live tasks share `c` (or when manually forced for testing).
+#   1-step prefetch while multiple tasks share `c` (or when manually forced for testing).
 #   Stays `true` across normal slot operations even if another task's CPU `Task` exited,
 #   and only resets to `false` once GPU context/stream completion is verified during a synced
-#   clear/reclaim (`_prune_done_tasks_after_sync_locked!`). Never blocks OOM reclaim after
+#   clear/prune (`_prune_done_tasks_after_sync_locked!`). Never blocks OOM reclaim after
 #   other tasks finish.
+# - `has_done_other`: tracks whether any finished (`istaskdone`) other task has touched `c`
+#   since the last synced clear/prune; finished `Task` handles are eagerly swap-popped out of
+#   `other_tasks` so only live tasks are retained (zero O(N²) growth).
+# - `task_gen`: monotonic counter bumped whenever `last_task`, `other_tasks`, or `has_done_other`
+#   transitions. Synced reclaim/clear captures `task_gen` before syncing `c.ctx` and verifies
+#   `c.task_gen == synced_gen` after re-taking `c.lock` so a task that acquires, launches async
+#   GPU work, and exits between the sync and lock re-acquisition never misses a sync.
 mutable struct _DevSlotCache{DT}
     const ctx::CUDA.CuContext
     const ctx_id::UInt
@@ -59,6 +66,8 @@ mutable struct _DevSlotCache{DT}
     last_task::Union{Nothing, Task}
     other_tasks::Union{Nothing, Vector{Task}}
     multi_task::Bool
+    has_done_other::Bool
+    task_gen::UInt64
     epoch::UInt64
     cleared::Bool
     last_key::Int
@@ -75,6 +84,15 @@ mutable struct _DevSlotCache{DT}
     stage_ev1::Union{Nothing, CUDA.CuEvent}
     pf_hits::Int
     pf_launches::Int
+end
+
+const _RECLAIM_AFTER_SYNC_HOOK = Ref{Any}(nothing)
+
+@inline function _maybe_reclaim_after_sync_hook!(c, phase::Symbol)::Nothing
+    MPSKit.Defaults._test_hooks_enabled() || return nothing
+    hook = _RECLAIM_AFTER_SYNC_HOOK[]
+    isnothing(hook) || hook(c, phase)
+    return nothing
 end
 
 const _HOST_ENV_CACHE_LOCK = ReentrantLock()
@@ -151,64 +169,90 @@ end
     return n
 end
 
-# Pure read-only live/done other-task scan (`cache.lock` must be held).
+# Pure live/done other-task scan (`cache.lock` must be held).
+# Swap-pops any finished (`istaskdone`) tasks from `(last_task, other_tasks)` into
+# `has_done_other = true` (bumping `task_gen`) so `other_tasks` never retains dead `Task`s.
 # Returns `(live_busy::Bool, has_done_other::Bool)`:
 # - `live_busy`: true if another task is actively inside `_acquire_dev_cache` .. `_release_dev_cache!`
 #   OR a `!istaskdone` task !== `current_task()` is recorded in `(last_task, other_tasks)`.
-# - `has_done_other`: true if at least one `istaskdone` task !== `current_task()` is recorded in
-#   `(last_task, other_tasks)` (its async GPU streams may still be running until synced).
+# - `has_done_other`: true if any `istaskdone` task !== `current_task()` has touched `cache`
+#   since the last synced clear/prune.
 @inline function _scan_other_tasks_locked(cache::_DevSlotCache)::Tuple{Bool, Bool}
     cache.users[] > _current_task_cache_user_count(cache) && return (true, false)
     cur = current_task()
-    has_done = false
     prev = cache.last_task
     if !isnothing(prev) && prev !== cur
         istaskdone(prev) || return (true, false)
-        has_done = true
+        cache.last_task = nothing
+        cache.has_done_other = true
+        cache.multi_task = true
+        cache.task_gen += UInt64(1)
     end
     ot = cache.other_tasks
     if !isnothing(ot)
-        @inbounds for i in eachindex(ot)
-            t = ot[i]
-            t === cur && continue
-            istaskdone(t) || return (true, false)
-            has_done = true
+        i = 1
+        while i <= length(ot)
+            t = @inbounds ot[i]
+            if t === cur
+                if cache.last_task === nothing
+                    cache.last_task = cur
+                    cache.task_gen += UInt64(1)
+                end
+                @inbounds ot[i] = ot[end]
+                pop!(ot)
+            elseif istaskdone(t)
+                cache.has_done_other = true
+                cache.multi_task = true
+                cache.task_gen += UInt64(1)
+                @inbounds ot[i] = ot[end]
+                pop!(ot)
+            else
+                return (true, false)
+            end
         end
+        isempty(ot) && (cache.other_tasks = nothing)
     end
-    return (false, has_done)
+    return (false, cache.has_done_other)
 end
 
-# Prune finished (`istaskdone`) other tasks and reset `multi_task` when `other_tasks` drains.
-# Caller MUST hold `cache.lock` AND have synchronized `cache.ctx` AFTER observing those tasks
-# to be `istaskdone`. Allocation-free compaction loop (no `Core.Box` / closure).
+# Prune finished (`istaskdone`) other tasks and reset `has_done_other` / `multi_task` when
+# `other_tasks` drains. Caller MUST hold `cache.lock` AND have synchronized `cache.ctx`
+# with `cache.task_gen == synced_gen`. Allocation-free swap-pop loop (no `Core.Box`).
 @noinline function _prune_done_tasks_after_sync_locked!(cache::_DevSlotCache)::Nothing
     cur = current_task()
     prev = cache.last_task
     if !isnothing(prev) && prev !== cur && istaskdone(prev)
         cache.last_task = nothing
+        cache.task_gen += UInt64(1)
     end
     ot = cache.other_tasks
     if !isnothing(ot)
-        w = 0
-        saw_cur = false
-        @inbounds for i in eachindex(ot)
-            t = ot[i]
+        i = 1
+        while i <= length(ot)
+            t = @inbounds ot[i]
             if t === cur
-                saw_cur = true
-            elseif !istaskdone(t) && t !== cache.last_task
-                w += 1
-                ot[w] = t
+                if cache.last_task === nothing
+                    cache.last_task = cur
+                    cache.task_gen += UInt64(1)
+                end
+                @inbounds ot[i] = ot[end]
+                pop!(ot)
+            elseif istaskdone(t) || t === cache.last_task
+                cache.task_gen += UInt64(1)
+                @inbounds ot[i] = ot[end]
+                pop!(ot)
+            else
+                i += 1
             end
         end
-        if saw_cur && cache.last_task === nothing
-            cache.last_task = cur
-        end
-        if w == 0
-            cache.other_tasks = nothing
-            cache.multi_task = false
-        elseif w < length(ot)
-            resize!(ot, w)
-        end
+        isempty(ot) && (cache.other_tasks = nothing)
+    end
+    if cache.has_done_other
+        cache.has_done_other = false
+        cache.task_gen += UInt64(1)
+    end
+    if isnothing(cache.other_tasks)
+        cache.multi_task = false
     end
     return nothing
 end
@@ -230,26 +274,56 @@ end
 @noinline function _note_task_slow_locked!(
         cache::_DevSlotCache, cur::Task, prev::Union{Nothing, Task}
     )::Bool
+    ot = cache.other_tasks
+    if !isnothing(ot)
+        i = 1
+        while i <= length(ot)
+            t = @inbounds ot[i]
+            if t === cur
+                @inbounds ot[i] = ot[end]
+                pop!(ot)
+                cache.task_gen += UInt64(1)
+            elseif istaskdone(t)
+                cache.has_done_other = true
+                cache.multi_task = true
+                cache.task_gen += UInt64(1)
+                @inbounds ot[i] = ot[end]
+                pop!(ot)
+            else
+                i += 1
+            end
+        end
+        if isempty(ot)
+            cache.other_tasks = nothing
+            ot = nothing
+        end
+    end
     if prev === cur
         return cache.multi_task
     elseif isnothing(prev)
         cache.last_task = cur
-        if isnothing(cache.other_tasks)
-            return cache.multi_task
-        else
+        cache.task_gen += UInt64(1)
+        if !isnothing(ot) || cache.has_done_other
             cache.multi_task = true
             return true
         end
+        return cache.multi_task
+    elseif istaskdone(prev)
+        # Never retain dead `Task` handles in `other_tasks`; flag `has_done_other` + `multi_task`
+        # and bump `task_gen` so synced reclaim/clear knows to sync GPU before freeing/pruning.
+        cache.has_done_other = true
+        cache.multi_task = true
+        cache.last_task = cur
+        cache.task_gen += UInt64(1)
+        return true
     else
-        # Keep prior task (even if `istaskdone(prev)`) and keep `multi_task = true` until GPU
-        # context/stream completion is verified during a synced clear/reclaim; CPU task exit
-        # does not imply its async GPU kernels have completed.
-        ot_vec = isnothing(cache.other_tasks) ? (cache.other_tasks = Task[]) : cache.other_tasks::Vector{Task}
+        ot_vec = isnothing(ot) ? (cache.other_tasks = Task[]) : ot::Vector{Task}
         if !(prev in ot_vec)
             push!(ot_vec, prev)
         end
         cache.last_task = cur
         cache.multi_task = true
+        cache.task_gen += UInt64(1)
         return true
     end
 end
@@ -339,15 +413,21 @@ function _clear_dev_slot_cache!(
         unregister_host::Bool = false, drop_lru::Bool = true,
         protect_other_tasks::Bool = false,
     )::Bool
-    sync_needed_for_done = false
+    synced_done = false
+    synced_gen = UInt64(0)
     if protect_other_tasks
-        in_use, has_done = @lock c.lock _scan_other_tasks_locked(c)
+        in_use, has_done, gen = @lock c.lock begin
+            lb, hd = _scan_other_tasks_locked(c)
+            (lb, hd, c.task_gen)
+        end
         in_use && return false
         if free && has_done
             cs_ok = _sync_host_env_copy_stream!(c.ctx)
             ctx_ok = _sync_context!(c.ctx)
             free = cs_ok && ctx_ok
-            sync_needed_for_done = true
+            synced_done = free
+            synced_gen = gen
+            _maybe_reclaim_after_sync_hook!(c, :clear)
         end
     end
     # When `protect_other_tasks` is set, defer LRU/host-reg teardown until after `c.lock`
@@ -356,58 +436,94 @@ function _clear_dev_slot_cache!(
     if !protect_other_tasks
         if owner !== nothing
             drop_lru && MPSKit._host_env_lru_drop_owner!(owner)
-            unregister_host && _unregister_host_ranges_for_owner!(objectid(owner))
+            unregister_host && free && _unregister_host_ranges_for_owner!(objectid(owner))
         elseif _HOST_ENV_REG_RETIRED_FLAG[]
             _drain_retired_host_registrations!()
         end
     end
-    v1, v2, pv, pp, sp, do_free = @lock c.lock begin
-        if protect_other_tasks
-            in_use2, has_done2 = _scan_other_tasks_locked(c)
-            in_use2 && return false
-            if has_done2 && !sync_needed_for_done
-                free = false
+    v1 = v2 = pv = pp = sp = nothing
+    do_free = false
+    cleared_ok = false
+    for attempt in 1:2
+        rescan_sync = false
+        rescan_gen = UInt64(0)
+        cleared_ok, rescan_sync, rescan_gen, v1, v2, pv, pp, sp, do_free = @lock c.lock begin
+            can_unlink = true
+            local_free = free
+            if protect_other_tasks
+                in_use2, has_done2 = _scan_other_tasks_locked(c)
+                if in_use2
+                    can_unlink = false
+                elseif has_done2 && (!synced_done || c.task_gen != synced_gen)
+                    if free && attempt == 1
+                        rescan_sync = true
+                        rescan_gen = c.task_gen
+                        can_unlink = false
+                    elseif !free
+                        local_free = false
+                    else
+                        # Second late task exit during re-sync: do not prune/free/clear this pass.
+                        can_unlink = false
+                    end
+                end
+            end
+            if !can_unlink
+                (false, rescan_sync, rescan_gen, nothing, nothing, nothing, nothing, nothing, false)
+            else
+                synced = local_free
+                if sync_pf && (c.pf_busy || c.pf_pinned_busy || c.pf_need_use_wait)
+                    synced = _sync_pf_events_locked!(c; sync_dma = true, sync_use = true) && local_free
+                end
+                a = c.val1
+                b = c.val2
+                p = c.pf_val
+                pbuf = c.pf_pinned
+                sbuf = c.sync_pinned
+                c.key1 = 0
+                c.val1 = nothing
+                c.key2 = 0
+                c.val2 = nothing
+                c.mru = 0x00
+                c.last_task = nothing
+                c.other_tasks = nothing
+                c.multi_task = false
+                c.has_done_other = false
+                c.task_gen += UInt64(1)
+                c.epoch += UInt64(1)
+                c.cleared = true
+                c.last_key = 0
+                c.pf_key = 0
+                c.pf_val = nothing
+                c.pf_event = nothing
+                c.pf_use_event = nothing
+                c.pf_busy = false
+                c.pf_pinned_busy = false
+                c.pf_need_use_wait = false
+                c.pf_pinned = nothing
+                c.sync_pinned = nothing
+                c.stage_ev0 = nothing
+                c.stage_ev1 = nothing
+                _sync_cache_active_keys_locked!(c)
+                c.staging_pinned_bytes[] = Int64(0)
+                (true, false, UInt64(0), a, b, p, pbuf, sbuf, synced)
             end
         end
-        synced = free
-        if sync_pf && (c.pf_busy || c.pf_pinned_busy || c.pf_need_use_wait)
-            synced = _sync_pf_events_locked!(c; sync_dma = true, sync_use = true) && free
+        if rescan_sync
+            cs_ok = _sync_host_env_copy_stream!(c.ctx)
+            ctx_ok = _sync_context!(c.ctx)
+            free = cs_ok && ctx_ok
+            synced_done = free
+            synced_gen = rescan_gen
+            _maybe_reclaim_after_sync_hook!(c, :clear_resync)
+            continue
         end
-        a = c.val1
-        b = c.val2
-        p = c.pf_val
-        pbuf = c.pf_pinned
-        sbuf = c.sync_pinned
-        c.key1 = 0
-        c.val1 = nothing
-        c.key2 = 0
-        c.val2 = nothing
-        c.mru = 0x00
-        c.last_task = nothing
-        c.other_tasks = nothing
-        c.multi_task = false
-        c.epoch += UInt64(1)
-        c.cleared = true
-        c.last_key = 0
-        c.pf_key = 0
-        c.pf_val = nothing
-        c.pf_event = nothing
-        c.pf_use_event = nothing
-        c.pf_busy = false
-        c.pf_pinned_busy = false
-        c.pf_need_use_wait = false
-        c.pf_pinned = nothing
-        c.sync_pinned = nothing
-        c.stage_ev0 = nothing
-        c.stage_ev1 = nothing
-        _sync_cache_active_keys_locked!(c)
-        c.staging_pinned_bytes[] = Int64(0)
-        (a, b, p, pbuf, sbuf, synced)
+        cleared_ok || return false
+        break
     end
     if protect_other_tasks
         if owner !== nothing
             drop_lru && MPSKit._host_env_lru_drop_owner!(owner)
-            unregister_host && _unregister_host_ranges_for_owner!(objectid(owner))
+            unregister_host && do_free && _unregister_host_ranges_for_owner!(objectid(owner))
         elseif _HOST_ENV_REG_RETIRED_FLAG[]
             _drain_retired_host_registrations!()
         end
@@ -475,7 +591,7 @@ function _get_dev_cache_impl(
                 Threads.Atomic{Int64}(Int64(0)),
                 Threads.Atomic{Int}(0), Threads.Atomic{Int}(0), Threads.Atomic{Int}(0),
                 0, nothing, 0, nothing, 0x00,
-                acquire_user ? current_task() : nothing, nothing, false, UInt64(0), false,
+                acquire_user ? current_task() : nothing, nothing, false, false, UInt64(0), UInt64(0), false,
                 0, 0, nothing, nothing, nothing, false, false, false, nothing, nothing,
                 nothing, nothing, 0, 0,
             )

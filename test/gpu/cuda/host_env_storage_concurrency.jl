@@ -247,7 +247,7 @@ end
         @test cache.cleared
         @test !cache.multi_task
 
-        # 3b. 3-task partial drain + synced `:partial_check` reclaim resets `multi_task`
+        # 3b. 3-task partial drain + synced `:partial_check` reclaim resets `multi_task` & `has_done_other`
         gl_a = MPSKit.leftenv(envs, 1, ψ_gpu)
         cache_3t = ext_cuda._get_dev_cache(envs.GLs, DT)
         c_ready = Channel{Nothing}(1)
@@ -280,10 +280,133 @@ end
                 MPSKit.reclaim_gpu_caches!()
                 @test !cache_3t.cleared
                 @test !(@lock cache_3t.lock cache_3t.multi_task)
+                @test !(@lock cache_3t.lock cache_3t.has_done_other)
                 @test isnothing(@lock cache_3t.lock cache_3t.other_tasks)
             finally
                 MPSKit._push_pin_stack!(st, -1)
             end
+        end
+        MPSKit.reclaim_gpu_caches!()
+        @test isempty(ext_cuda._HOST_ENV_DEV_CACHES)
+
+        # 3c. `_clear_dev_slot_cache!(c; protect_other_tasks=true)`: rejects live task, syncs+clears done task
+        MPSKit.leftenv(envs, 1, ψ_gpu)
+        c_clr = ext_cuda._get_dev_cache(envs.GLs, DT)
+        clr_ready = Channel{Nothing}(1)
+        clr_done = Channel{Nothing}(1)
+        t_clr = Threads.@spawn begin
+            gl_live = MPSKit.leftenv(envs, 2, ψ_gpu)
+            put!(clr_ready, nothing)
+            take!(clr_done)
+            return gl_live
+        end
+        take!(clr_ready)
+        try
+            @test !ext_cuda._clear_dev_slot_cache!(c_clr; protect_other_tasks = true)
+            @test !c_clr.cleared
+        finally
+            put!(clr_done, nothing)
+        end
+        wait(t_clr)
+        @test ext_cuda._clear_dev_slot_cache!(c_clr; protect_other_tasks = true)
+        @test c_clr.cleared && !c_clr.multi_task && !c_clr.has_done_other
+        MPSKit.reclaim_gpu_caches!()
+        @test isempty(ext_cuda._HOST_ENV_DEV_CACHES)
+
+        # 3d. Bounded `other_tasks`: N sequential short-lived tasks keep `length(other_tasks) <= live`
+        MPSKit.leftenv(envs, 1, ψ_gpu)
+        c_seq = ext_cuda._get_dev_cache(envs.GLs, DT)
+        for _ in 1:20
+            wait(Threads.@spawn MPSKit.leftenv(envs, 2, ψ_gpu))
+        end
+        @lock c_seq.lock begin
+            @test c_seq.has_done_other
+            @test c_seq.multi_task
+            @test isnothing(c_seq.other_tasks) || isempty(c_seq.other_tasks)
+        end
+        seq_ready = Channel{Nothing}(1)
+        seq_done = Channel{Nothing}(1)
+        t_seq_live = Threads.@spawn begin
+            gl_sl = MPSKit.leftenv(envs, 3, ψ_gpu)
+            put!(seq_ready, nothing)
+            take!(seq_done)
+            return gl_sl
+        end
+        take!(seq_ready)
+        try
+            for _ in 1:10
+                wait(Threads.@spawn MPSKit.leftenv(envs, 4, ψ_gpu))
+            end
+            @lock c_seq.lock begin
+                @test isnothing(c_seq.other_tasks) || length(c_seq.other_tasks) <= 1
+            end
+        finally
+            put!(seq_done, nothing)
+        end
+        wait(t_seq_live)
+        MPSKit.reclaim_gpu_caches!()
+        @test isempty(ext_cuda._HOST_ENV_DEV_CACHES)
+
+        # 3e. Stale-sync race guard (`task_gen`): task exiting between sync and lock re-take triggers
+        #     re-sync on attempt 1, and skips freeing on attempt 2 if a second late exit races.
+        gl_g1 = MPSKit.leftenv(envs, 1, ψ_gpu)
+        gl_g2 = MPSKit.leftenv(envs, 2, ψ_gpu)
+        c_gen = ext_cuda._get_dev_cache(envs.GLs, DT)
+        wait(Threads.@spawn MPSKit.leftenv(envs, 2, ψ_gpu))
+        MPSKit._with_reclaim_pins(gl_g1) do
+            st = MPSKit._current_reclaim_pin_stacks()
+            MPSKit._push_pin_stack!(st, 1)
+            phases1 = Symbol[]
+            ext_cuda._RECLAIM_AFTER_SYNC_HOOK[] = (c_h, phase) -> begin
+                push!(phases1, phase)
+                if phase === :reclaim_done
+                    wait(Threads.@spawn MPSKit.leftenv(envs, 1, ψ_gpu))
+                end
+                return nothing
+            end
+            try
+                MPSKit.Defaults._with_test_hooks() do
+                    MPSKit.reclaim_gpu_caches!()
+                end
+            finally
+                ext_cuda._RECLAIM_AFTER_SYNC_HOOK[] = nothing
+                MPSKit._push_pin_stack!(st, -1)
+            end
+            @test :reclaim_done in phases1
+            @test :partial_resync in phases1
+            @test !MPSKit._is_freed(gl_g1.data)
+            @test MPSKit._is_freed(gl_g2.data)
+            @test !(@lock c_gen.lock c_gen.has_done_other)
+            @test !(@lock c_gen.lock c_gen.multi_task)
+        end
+        # Attempt 2 still mismatched: must NOT prune or free without another sync
+        gl_g1b = MPSKit.leftenv(envs, 1, ψ_gpu)
+        gl_g2b = MPSKit.leftenv(envs, 2, ψ_gpu)
+        c_gen2 = ext_cuda._get_dev_cache(envs.GLs, DT)
+        wait(Threads.@spawn MPSKit.leftenv(envs, 2, ψ_gpu))
+        MPSKit._with_reclaim_pins(gl_g1b) do
+            st = MPSKit._current_reclaim_pin_stacks()
+            MPSKit._push_pin_stack!(st, 1)
+            phases2 = Symbol[]
+            ext_cuda._RECLAIM_AFTER_SYNC_HOOK[] = (c_h, phase) -> begin
+                push!(phases2, phase)
+                if phase === :reclaim_done || (phase === :partial_resync && c_h === c_gen2)
+                    wait(Threads.@spawn MPSKit.leftenv(envs, 1, ψ_gpu))
+                end
+                return nothing
+            end
+            try
+                MPSKit.Defaults._with_test_hooks() do
+                    MPSKit.reclaim_gpu_caches!()
+                end
+            finally
+                ext_cuda._RECLAIM_AFTER_SYNC_HOOK[] = nothing
+                MPSKit._push_pin_stack!(st, -1)
+            end
+            @test :partial_resync in phases2
+            @test !MPSKit._is_freed(gl_g2b.data)
+            @test (@lock c_gen2.lock c_gen2.has_done_other)
+            @test (@lock c_gen2.lock c_gen2.multi_task)
         end
         MPSKit.reclaim_gpu_caches!()
         @test isempty(ext_cuda._HOST_ENV_DEV_CACHES)
@@ -376,17 +499,24 @@ end
 
         # Concurrent deadlock regression test: Task A holds `c1.lock` and calls
         # `_collect_host_env_active_keys!` + `_host_env_pinned_staging_bytes()`, while Task B
-        # runs `_reclaim_host_env_dev_caches!()` and drops `c2` (`t_reclaim` waits on `c1.lock`
-        # after acquiring `_HOST_ENV_CACHE_LOCK`, so `wait(t_reclaim)` must run outside `@lock c1.lock`).
+        # runs `_reclaim_host_env_dev_caches!()` and drops `c2` (synchronized via Channel so
+        # `t_reclaim` definitely starts and blocks on `c1.lock` while Task A holds `c1.lock`).
         @lock c2.lock (c2.last_task = nothing)
+        b_entered = Channel{Nothing}(1)
         t_reclaim = nothing
         @lock c1.lock begin
-            t_reclaim = Threads.@spawn ext_cuda._reclaim_host_env_dev_caches!()
-            for _ in 1:10
+            t_reclaim = Threads.@spawn begin
+                put!(b_entered, nothing)
+                ext_cuda._reclaim_host_env_dev_caches!()
+            end
+            take!(b_entered)
+            t0 = time()
+            while time() - t0 < 0.05
                 ext_cuda._collect_host_env_active_keys!(Set{Tuple{UInt, Int}}())
                 @test ext_cuda._host_env_pinned_staging_bytes() >= 0
                 yield()
             end
+            @test !istaskdone(t_reclaim)
         end
         wait(t_reclaim)
         @test c2.cleared && !haskey(ext_cuda._HOST_ENV_DEV_CACHES, (c2.ctx_id, objectid(envs2.GLs), DT))

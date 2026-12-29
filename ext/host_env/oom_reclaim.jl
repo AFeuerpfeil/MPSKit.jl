@@ -14,20 +14,33 @@ function _reclaim_for_gpu_oom!(; include_shared_caches::Bool = false)::Nothing
     return nothing
 end
 
+const _DEV_ALLOC_OOM_HOOK = Ref{Any}(nothing)
+
+@inline function _maybe_dev_alloc_oom_hook(attempt::Int, ::Type{DT}, V)::Nothing where {DT}
+    MPSKit.Defaults._test_hooks_enabled() || return nothing
+    hook = _DEV_ALLOC_OOM_HOOK[]
+    isnothing(hook) || hook(attempt, DT, V)
+    return nothing
+end
+
 function _alloc_dev_tensor_oom(::Type{DT}, V; include_shared_caches::Bool = false)::DT where {DT}
     try
+        _maybe_dev_alloc_oom_hook(1, DT, V)
         return _alloc_dev_tensor(DT, V)
     catch err
         _is_oom_recoverable(err) || rethrow()
         _reclaim_for_gpu_oom!(; include_shared_caches)
         if include_shared_caches
+            _maybe_dev_alloc_oom_hook(2, DT, V)
             return _alloc_dev_tensor(DT, V)
         end
         try
+            _maybe_dev_alloc_oom_hook(2, DT, V)
             return _alloc_dev_tensor(DT, V)
         catch err2
             _is_oom_recoverable(err2) || rethrow()
             _reclaim_for_gpu_oom!(; include_shared_caches = true)
+            _maybe_dev_alloc_oom_hook(3, DT, V)
             return _alloc_dev_tensor(DT, V)
         end
     end
@@ -237,22 +250,28 @@ function _reclaim_host_env_dev_caches!()::Nothing
     end
     ctxs = CUDA.CuContext[]
     _collect_valid_ctxs!(ctxs, (p.second for p in caches))
-    synced = CUDA.CuContext[]
+    synced_ctxs = Dict{CUDA.CuContext, Bool}()
     for ctx in ctxs
         cs_ok = _sync_host_env_copy_stream!(ctx)
         ctx_ok = _sync_context!(ctx)
-        (cs_ok && ctx_ok) && push!(synced, ctx)
+        synced_ctxs[ctx] = cs_ok && ctx_ok
     end
     snapshot_dirty = false
     dropped_owners = nothing
     dropped_list = nothing
     partial_candidates = nothing
+    done_ctxs = nothing
     @lock _HOST_ENV_CACHE_LOCK begin
         for (ckey, c) in caches
             get(_HOST_ENV_DEV_CACHES, ckey, nothing) === c || continue
             @lock c.lock begin
                 live_busy, has_done = _scan_other_tasks_locked(c)
                 if !live_busy
+                    gen = c.task_gen
+                    if has_done
+                        done_ctxs === nothing && (done_ctxs = Set{CUDA.CuContext}())
+                        push!(done_ctxs, c.ctx)
+                    end
                     p1 = !isnothing(c.val1) && MPSKit._is_tensor_reclaim_pinned(c.val1)
                     p2 = !isnothing(c.val2) && MPSKit._is_tensor_reclaim_pinned(c.val2)
                     pp = !isnothing(c.pf_val) && MPSKit._is_tensor_reclaim_pinned(c.pf_val)
@@ -262,7 +281,7 @@ function _reclaim_host_env_dev_caches!()::Nothing
                         # in use by another live task, so no concurrent `_get_dev_cache` /
                         # `_acquire_dev_cache` can hand `c` out and orphan it. Snapshot rebuild
                         # is batched once after the loop (`snapshot_dirty`) and per-owner
-                        # host-range/LRU teardown is deferred to a sibling-checked lock section.
+                        # host-range/LRU teardown is deferred to a single-pass sibling check.
                         delete!(_HOST_ENV_DEV_CACHES, ckey)
                         snapshot_dirty = true
                         c.cleared = true
@@ -274,23 +293,41 @@ function _reclaim_host_env_dev_caches!()::Nothing
                         dropped_list === nothing && (dropped_list = Tuple{Any, Bool}[])
                         push!(dropped_list, (c, has_done))
                     else
-                        partial_candidates === nothing && (partial_candidates = Tuple{Any, Bool}[])
-                        push!(partial_candidates, (c, has_done))
+                        partial_candidates === nothing && (partial_candidates = Tuple{Any, Bool, UInt64}[])
+                        push!(partial_candidates, (c, has_done, gen))
                     end
                 end
             end
         end
         snapshot_dirty && _sync_dev_caches_snapshot_locked!()
     end
+    done_synced_ctxs = nothing
+    if done_ctxs !== nothing
+        # Dedupe contexts that observed finished other tasks and sync each once outside locks.
+        done_synced_ctxs = Dict{CUDA.CuContext, Bool}()
+        for ctx in done_ctxs
+            cs_ok = _sync_host_env_copy_stream!(ctx)
+            ctx_ok = _sync_context!(ctx)
+            done_synced_ctxs[ctx] = cs_ok && ctx_ok
+        end
+        _maybe_reclaim_after_sync_hook!(nothing, :reclaim_done)
+    end
+    unsynced_owners = nothing
+    any_unsynced_dropped = false
     if dropped_list !== nothing
         for (c, has_done) in dropped_list
-            ctx_synced = any(==(c.ctx), synced)
-            if has_done
-                # A done other task may have submitted async GPU work and exited after the
-                # pre-loop context sync; sync `c.ctx` after observing `istaskdone` before freeing.
-                cs_ok = _sync_host_env_copy_stream!(c.ctx)
-                ctx_ok = _sync_context!(c.ctx)
-                ctx_synced = cs_ok && ctx_ok
+            ctx_synced = if has_done
+                !isnothing(done_synced_ctxs) && get(done_synced_ctxs, c.ctx, false)
+            else
+                get(synced_ctxs, c.ctx, false)
+            end
+            if !ctx_synced
+                any_unsynced_dropped = true
+                owner = c.owner_ref.value
+                if owner !== nothing
+                    unsynced_owners === nothing && (unsynced_owners = Set{UInt}())
+                    push!(unsynced_owners, objectid(owner))
+                end
             end
             _clear_dev_slot_cache!(
                 c; free = ctx_synced, unregister_host = false, drop_lru = false,
@@ -299,33 +336,35 @@ function _reclaim_host_env_dev_caches!()::Nothing
         end
     end
     if partial_candidates !== nothing
-        for (c, init_has_done) in partial_candidates
-            ctx_synced = any(==(c.ctx), synced)
-            synced_for_done = false
-            if init_has_done
-                cs_ok = _sync_host_env_copy_stream!(c.ctx)
-                ctx_ok = _sync_context!(c.ctx)
-                ctx_synced = cs_ok && ctx_ok
-                synced_for_done = ctx_synced
-            end
+        for (c, init_has_done, init_gen) in partial_candidates
+            has_done_sync = init_has_done && !isnothing(done_synced_ctxs) &&
+                get(done_synced_ctxs, c.ctx, false)
+            synced_gen = init_gen
+            ctx_synced = init_has_done ? has_done_sync : get(synced_ctxs, c.ctx, false)
             v1_f = nothing
             v2_f = nothing
             pf_f = nothing
             do_free = false
             # Run `_sync_pf_events_locked!` and unpinned-slot detachment outside `_HOST_ENV_CACHE_LOCK`
-            # under `c.lock` alone. Re-sync `c.ctx` before pruning done tasks if a new finished
-            # task appeared since the last sync.
-            for _ in 1:2
+            # under `c.lock` alone. Compare `c.task_gen == synced_gen` so a task that acquires,
+            # launches async GPU work, releases, and exits after the sync triggers one re-sync (or
+            # skips freeing/pruning this pass if a second late exit happens during re-sync).
+            for attempt in 1:2
                 rescan_sync = false
-                v1_f, v2_f, pf_f, do_free, rescan_sync = @lock c.lock begin
+                rescan_gen = UInt64(0)
+                v1_f, v2_f, pf_f, do_free, rescan_sync, rescan_gen = @lock c.lock begin
                     if c.cleared
-                        (nothing, nothing, nothing, false, false)
+                        (nothing, nothing, nothing, false, false, UInt64(0))
                     else
                         live_busy, has_done = _scan_other_tasks_locked(c)
                         if live_busy
-                            (nothing, nothing, nothing, false, false)
-                        elseif has_done && !synced_for_done
-                            (nothing, nothing, nothing, false, true)
+                            (nothing, nothing, nothing, false, false, UInt64(0))
+                        elseif has_done && (!has_done_sync || c.task_gen != synced_gen)
+                            if attempt == 1
+                                (nothing, nothing, nothing, false, true, c.task_gen)
+                            else
+                                (nothing, nothing, nothing, false, false, UInt64(0))
+                            end
                         else
                             if has_done
                                 _prune_done_tasks_after_sync_locked!(c)
@@ -366,7 +405,7 @@ function _reclaim_host_env_dev_caches!()::Nothing
                             end
                             c.epoch += UInt64(1)
                             _sync_cache_active_keys_locked!(c)
-                            (v1f, v2f, pf_old, ctx_synced, false)
+                            (v1f, v2f, pf_old, ctx_synced, false, UInt64(0))
                         end
                     end
                 end
@@ -374,8 +413,10 @@ function _reclaim_host_env_dev_caches!()::Nothing
                     cs_ok = _sync_host_env_copy_stream!(c.ctx)
                     ctx_ok = _sync_context!(c.ctx)
                     ctx_synced = cs_ok && ctx_ok
-                    synced_for_done = ctx_synced
-                    !synced_for_done && break
+                    has_done_sync = ctx_synced
+                    synced_gen = rescan_gen
+                    _maybe_reclaim_after_sync_hook!(c, :partial_resync)
+                    !has_done_sync && break
                 else
                     break
                 end
@@ -396,26 +437,25 @@ function _reclaim_host_env_dev_caches!()::Nothing
         end
     end
     if dropped_owners !== nothing || snapshot_dirty
-        # Atomically verify under `_HOST_ENV_CACHE_LOCK` that no replacement/sibling cache exists
-        # for `owner` before dropping LRU entries or unregistering host DMA ranges, and check
-        # `isempty(_HOST_ENV_DEV_CACHES)` atomically before unregistering all host ranges.
+        # Atomically eliminate surviving sibling owners in a single O(C + D) pass under
+        # `_HOST_ENV_CACHE_LOCK`, then drop LRU and unregister host DMA ranges only for
+        # fully-synced owners (and never unregister all ranges if any drop skipped sync).
         @lock _HOST_ENV_CACHE_LOCK begin
             if dropped_owners !== nothing
+                for (k, _) in _HOST_ENV_DEV_CACHES
+                    delete!(dropped_owners, k[2])
+                    isempty(dropped_owners) && break
+                end
                 for (oid, owner) in dropped_owners
-                    has_sibling = false
-                    for (k, _) in _HOST_ENV_DEV_CACHES
-                        if k[2] == oid
-                            has_sibling = true
-                            break
-                        end
-                    end
-                    if !has_sibling
-                        MPSKit._host_env_lru_drop_owner!(owner)
+                    MPSKit._host_env_lru_drop_owner!(owner)
+                    if !(unsynced_owners !== nothing && (oid in unsynced_owners))
                         _unregister_host_ranges_for_owner!(oid)
                     end
                 end
             end
-            isempty(_HOST_ENV_DEV_CACHES) && _unregister_all_host_ranges!()
+            if !any_unsynced_dropped && isempty(_HOST_ENV_DEV_CACHES)
+                _unregister_all_host_ranges!()
+            end
         end
     end
     return nothing
