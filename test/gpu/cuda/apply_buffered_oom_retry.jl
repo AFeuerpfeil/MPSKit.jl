@@ -3,7 +3,7 @@ using Random
 using LinearAlgebra
 using Adapt
 using CUDA, cuTENSOR
-using BlockTensorKit: SparseBlockTensorMap, SumSpace, eachspace
+using BlockTensorKit: SparseBlockTensorMap, SumSpace, eachspace, undef_blocks
 using KrylovKit
 using TensorKit
 using TensorOperations
