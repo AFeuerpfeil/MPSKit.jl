@@ -621,21 +621,28 @@ end
         MPSKit.allocator_reset!(buf_u1, cp_dir)
 
         # Normal-return counting (`_CountingThrowingAllocator(0)`):
-        # 1) matching & alternating 4-site chains with `outalloc = nothing` verify all intermediates
-        #    are freed on normal return and `spare` reuse in lazy mode (2 allocs vs 3 when lazy=false);
+        # 1) matching, alternating, and distinct-space 4-site chains with `outalloc = nothing`
+        #    verify all intermediates are freed once on normal return, `spare` reuse in lazy
+        #    mode (2 allocs vs 3 when lazy=false on matching/alt), and spare-mismatch eviction
+        #    (3 allocs even when lazy=true on distinct spaces);
         # 2) `lazy_flag = true` with non-BufferAllocator `outalloc = cnt` allocates `out` last,
         #    frees every intermediate, and leaves `out` alive for the caller.
         tms_match_def = [tm_m_def, tm_m_def, tm_m_def, tm_m_def]
         tms_alt_def = [tm_a1_def, tm_a2_def, tm_a1_def, tm_a2_def]
-        for (tms_case, vec_case) in ((tms_match_def, v_m), (tms_alt_def, v_u1))
+        for (tms_case, vec_case, lazy_expected) in (
+                (tms_match_def, v_m, 2),
+                (tms_alt_def, v_u1, 2),
+                (tms_distinct_def, v_u1, 3),
+            )
             ref = foldr((a, b) -> a(b), tms_case; init = vec_case)
             for lazy_flag in (true, false)
                 MPSKit._E1_LAZY_TRANSFER_OUT[] = lazy_flag
+                expected_n = lazy_flag ? lazy_expected : 3
                 cnt0 = _CountingThrowingAllocator(0)
                 y0 = MPSKit._apply_buffered(tms_case, vec_case, cnt0, nothing)
                 @test y0 ≈ ref rtol = 1.0e-12 atol = 1.0e-12
                 @test cnt0.cp_count == 1 && cnt0.reset_count == 1
-                @test length(cnt0.alloc_ids) == (lazy_flag ? 2 : 3)
+                @test length(cnt0.alloc_ids) == expected_n
                 @test length(cnt0.free_ids) == length(unique(cnt0.free_ids))
                 @test sort(cnt0.free_ids) == sort(cnt0.alloc_ids)
 
@@ -643,13 +650,86 @@ end
                 y_out = MPSKit._apply_buffered(tms_case, vec_case, cnt_out, cnt_out)
                 @test y_out ≈ ref rtol = 1.0e-12 atol = 1.0e-12
                 @test cnt_out.cp_count == 1 && cnt_out.reset_count == 1
-                @test length(cnt_out.alloc_ids) == (lazy_flag ? 3 : 4)
+                @test length(cnt_out.alloc_ids) == expected_n + 1
                 expected_out_id = lazy_flag ? cnt_out.alloc_ids[end] : cnt_out.alloc_ids[1]
                 @test objectid(y_out.data) == expected_out_id
                 @test setdiff(cnt_out.alloc_ids, cnt_out.free_ids) == [expected_out_id]
                 @test length(cnt_out.free_ids) == length(cnt_out.alloc_ids) - 1
             end
+
+            # Normal-return `_CountingThrowingAllocator(0)` loop for `_apply_inplace_product_cpu!`
+            cnt_inp0 = _CountingThrowingAllocator(0)
+            dst_ok = similar(ref)
+            w_ok = MPSKit._apply_inplace_product_cpu!(
+                dst_ok, tms_case, vec_case, cnt_inp0, scalartype(ref), Vector{scalartype(ref)}
+            )
+            @test w_ok === dst_ok
+            @test dst_ok ≈ ref rtol = 1.0e-12 atol = 1.0e-12
+            @test cnt_inp0.cp_count == 1 && cnt_inp0.reset_count == 1
+            @test length(cnt_inp0.alloc_ids) == lazy_expected
+            @test length(cnt_inp0.free_ids) == length(unique(cnt_inp0.free_ids))
+            @test sort(cnt_inp0.free_ids) == sort(cnt_inp0.alloc_ids)
         end
+
+        # Out-on-error cleanup (`lazy_flag = false`, `tms_distinct_def`, distinct `cnt_out` as
+        # `outalloc` while `cnt_alloc` fails at 1:3): `cnt_out` frees exactly its single `out`.
+        MPSKit._E1_LAZY_TRANSFER_OUT[] = false
+        for fail_at in 1:3
+            cnt_alloc = _CountingThrowingAllocator(fail_at)
+            cnt_out_err = _CountingThrowingAllocator(0)
+            v_orig_o = copy(v_u1)
+            @test_throws "injected alloc failure" MPSKit._apply_buffered(
+                tms_distinct_def, v_u1, cnt_alloc, cnt_out_err
+            )
+            @test v_u1 == v_orig_o
+            @test cnt_out_err.cp_count == 0 && cnt_out_err.reset_count == 0
+            @test length(cnt_out_err.alloc_ids) == 1
+            @test cnt_out_err.free_ids == cnt_out_err.alloc_ids
+            @test cnt_alloc.cp_count == 1 && cnt_alloc.reset_count == 1
+            @test length(cnt_alloc.alloc_ids) == fail_at - 1
+            @test length(cnt_alloc.free_ids) == length(unique(cnt_alloc.free_ids))
+            @test sort(cnt_alloc.free_ids) == sort(cnt_alloc.alloc_ids)
+        end
+
+        # Inner failure inside `_apply_inplace!(y, tm, x)` with distinct `outalloc = cnt_out`:
+        # 1) non-final step (`y !== out`, `out !== nothing`) frees both `y` (via `allocator`) and `out` (via `outalloc`);
+        # 2) final step (`y === out`, `firstindex(tms)`) frees `out` once via `outalloc` without freeing `y` under `allocator`.
+        MPSKit._E1_LAZY_TRANSFER_OUT[] = false
+        cnt_nonfinal = _CountingThrowingAllocator(2)
+        cnt_out_nf = _CountingThrowingAllocator(0)
+        tms_nonfinal = [
+            MPSKit.TransferMatrix(A1_u1, A1_u1; allocator = cnt_nonfinal),
+            MPSKit.TransferMatrix(A2_u1, A2_u1; allocator = cnt_nonfinal),
+            MPSKit.TransferMatrix(A1_u1, A1_u1; allocator = cnt_nonfinal),
+            MPSKit.TransferMatrix(A2_u1, A2_u1; allocator = cnt_nonfinal),
+        ]
+        @test_throws "injected alloc failure" MPSKit._apply_buffered(
+            tms_nonfinal, v_u1, cnt_nonfinal, cnt_out_nf
+        )
+        @test length(cnt_out_nf.alloc_ids) == 1
+        @test cnt_out_nf.free_ids == cnt_out_nf.alloc_ids
+        @test length(cnt_nonfinal.alloc_ids) == 1
+        @test sort(cnt_nonfinal.free_ids) == sort(cnt_nonfinal.alloc_ids)
+        @test cnt_nonfinal.reset_count == 1 && cnt_nonfinal.reset_cps == [1]
+
+        cnt_final_x = _CountingThrowingAllocator(0)
+        cnt_final_tm = _CountingThrowingAllocator(1)
+        cnt_out_fin = _CountingThrowingAllocator(0)
+        tms_final_in = [
+            MPSKit.TransferMatrix(A1_u1, A1_u1; allocator = cnt_final_tm),
+            tm_a2_def,
+            tm_a1_def,
+            tm_a2_def,
+        ]
+        @test_throws "injected alloc failure" MPSKit._apply_buffered(
+            tms_final_in, v_u1, cnt_final_x, cnt_out_fin
+        )
+        @test length(cnt_out_fin.alloc_ids) == 1
+        @test cnt_out_fin.free_ids == cnt_out_fin.alloc_ids
+        @test isempty(cnt_final_tm.alloc_ids) && isempty(cnt_final_tm.free_ids)
+        @test cnt_final_x.cp_count == 1 && cnt_final_x.reset_count == 1
+        @test length(cnt_final_x.alloc_ids) == 3
+        @test sort(cnt_final_x.free_ids) == sort(cnt_final_x.alloc_ids)
 
         # Mid-loop exception sweep (`fail_at = 1:3`) across all 3 sites:
         # 1) `_apply_buffered`: lazy=true with non-BufferAllocator `outalloc = cnt` (fail_at=3 hits
@@ -848,38 +928,49 @@ end
     @test MPSKit._wait_all_rethrow_first(view(partial_tasks_ok, 1:1)) === nothing
     @test istaskdone(partial_tasks_ok[1])
 
-    # 5. Waiting task interrupted mid-wait: `_wait_all_rethrow_first` retries `wait(t)` until `t`
-    #    is done before throwing the recorded `InterruptException`.
-    started_ch = Channel{Nothing}(1)
+    # 5. Waiting task interrupted mid-wait: pre-warm Tuple{Task}, then use Base.Event
+    #    handshake so `t_slow5` cannot finish until after `schedule(waiter, InterruptException())`.
+    MPSKit._wait_all_rethrow_first((Threads.@spawn(nothing),))
+    t_started = Base.Event()
+    release_slow = Base.Event()
     wait_entered = Threads.Atomic{Bool}(false)
     sib5_done = Threads.Atomic{Bool}(false)
     t_slow5 = Threads.@spawn begin
-        put!(started_ch, nothing)
-        sleep(0.15)
+        notify(t_started)
+        wait(release_slow)
         sib5_done[] = true
     end
-    waiter = Threads.@spawn begin
-        wait_entered[] = true
-        MPSKit._wait_all_rethrow_first((t_slow5,))
-    end
-    take!(started_ch)
-    while !wait_entered[]
-        yield()
-    end
-    sleep(0.02)
-    schedule(waiter, InterruptException(); error = true)
     caught_int = try
-        wait(waiter)
-        nothing
-    catch err
-        err
+        waiter = Threads.@spawn begin
+            wait_entered[] = true
+            MPSKit._wait_all_rethrow_first((t_slow5,))
+        end
+        wait(t_started)
+        while !wait_entered[]
+            yield()
+        end
+        sleep(0.01)
+        schedule(waiter, InterruptException(); error = true)
+        yield()
+        notify(release_slow)
+        try
+            wait(waiter)
+            nothing
+        catch err
+            err
+        end
+    finally
+        notify(release_slow)
     end
     @test caught_int isa TaskFailedException
     @test caught_int.task.exception isa InterruptException
     @test istaskdone(t_slow5)
     @test sib5_done[] === true
 
-    # 6. All tasks succeeding returns `nothing`
+    # 6. Passing `current_task()` rethrows deadlock error immediately instead of spinning
+    @test_throws "deadlock" MPSKit._wait_all_rethrow_first((current_task(),))
+
+    # 7. All tasks succeeding returns `nothing`
     t_ok1 = Threads.@spawn 1 + 1
     t_ok2 = Threads.@spawn begin
         sleep(0.02)
@@ -888,17 +979,52 @@ end
     @test MPSKit._wait_all_rethrow_first((t_ok1, t_ok2)) === nothing
     @test istaskdone(t_ok1) && istaskdone(t_ok2)
 
-    # Note: `_foreach_sector_mt!` is defined inside `MPSKitCUDAExt` (`ext/mpskit_gpu_qr.jl`),
-    # which is only loaded when CUDA is loaded; run its caller check if the extension is active.
+    # Note: `_foreach_sector_mt!` and `_hs_foreach_rows` live inside `MPSKitCUDAExt`,
+    # which is only loaded when CUDA is loaded; guard on extension presence and `nthreads() >= 2`.
     cuda_ext = Base.get_extension(MPSKit, :MPSKitCUDAExt)
-    if cuda_ext !== nothing
+    if cuda_ext !== nothing && Threads.nthreads() >= 2
         descs = [cuda_ext._BlockDesc(i, 1, 1, 1, 0, 1) for i in 1:4]
+        started_mt = Threads.Atomic{Int}(0)
+        completed_mt = Threads.Atomic{Int}(0)
+        failed_mt = Threads.Atomic{Bool}(false)
         ext_caught = try
-            cuda_ext._foreach_sector_mt!(i -> (i == 1 && error("sector-boom"); sleep(0.03)), descs)
+            cuda_ext._foreach_sector_mt!(descs) do _idx
+                if !Threads.atomic_cas!(failed_mt, false, true)
+                    error("sector-boom")
+                end
+                Threads.atomic_add!(started_mt, 1)
+                sleep(0.05)
+                Threads.atomic_add!(completed_mt, 1)
+            end
             nothing
         catch err
             err
         end
-        @test ext_caught isa TaskFailedException || ext_caught isa ErrorException
+        @test ext_caught isa TaskFailedException
+        @test occursin("sector-boom", sprint(showerror, ext_caught.task.exception))
+        @test completed_mt[] == started_mt[]
+
+        if cuda_ext._hs_scheduler_max_tasks() >= 2
+            prior_sweeps = cuda_ext._HS_ACTIVE_ROW_SWEEPS[]
+            started_hs = Threads.Atomic{Int}(0)
+            completed_hs = Threads.Atomic{Int}(0)
+            ext_hs_caught = try
+                cuda_ext._hs_foreach_rows(64, 2) do t, _lo, _hi
+                    if t == 1
+                        error("rows-boom")
+                    end
+                    Threads.atomic_add!(started_hs, 1)
+                    sleep(0.05)
+                    Threads.atomic_add!(completed_hs, 1)
+                end
+                nothing
+            catch err
+                err
+            end
+            @test ext_hs_caught isa TaskFailedException
+            @test occursin("rows-boom", sprint(showerror, ext_hs_caught.task.exception))
+            @test completed_hs[] == started_hs[]
+            @test cuda_ext._HS_ACTIVE_ROW_SWEEPS[] == prior_sweeps
+        end
     end
 end

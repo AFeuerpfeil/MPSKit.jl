@@ -266,8 +266,9 @@ function _apply_buffered_cpu(
                 y = nothing
             end
         end
+        res = out::TT_out
         returned = true
-        return out::TT_out
+        return res
     finally
         if !returned
             if !isnothing(spare) && spare !== vec && spare !== out
@@ -355,8 +356,9 @@ function _apply_buffered_impl(
                 y = nothing
             end
         end
+        res = out::TT_out
         returned = true
-        return out::TT_out
+        return res
     finally
         # On exception, release any live intermediates and any allocated unreturned `out` buffer.
         if !returned

@@ -50,7 +50,12 @@ function _foreach_sector_mt!(f::F, descs::Vector{_BlockDesc}) where {F}
     worker = function ()
         while true
             k = Threads.atomic_add!(next, 1); k > nb && break
-            f(@inbounds order[k])
+            try
+                f(@inbounds order[k])
+            catch
+                next[] = nb + 1
+                rethrow()
+            end
         end
     end
     tasks = Vector{Task}(undef, nworkers)
@@ -63,6 +68,7 @@ function _foreach_sector_mt!(f::F, descs::Vector{_BlockDesc}) where {F}
         end
     catch err
         first_err = err
+        next[] = nb + 1
     end
     if first_err === nothing && spawned == nworkers
         MPSKit._wait_all_rethrow_first(tasks)

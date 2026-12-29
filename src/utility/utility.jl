@@ -579,14 +579,16 @@ sibling worker tasks still access shared scratch or output buffers.
 function _wait_all_rethrow_first(tasks; first_err = nothing)::Nothing
     @nospecialize first_err
     err1 = first_err
+    self = current_task()
     for t in tasks
         while true
             try
                 wait(t)
                 break
             catch err
+                t === self && rethrow()
                 err1 === nothing && (err1 = err)
-                (istaskdone(t) || err isa TaskFailedException) && break
+                istaskdone(t) && break
             end
         end
     end
