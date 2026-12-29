@@ -476,9 +476,10 @@ end
         end
         MPSKit.reclaim_gpu_caches!()
 
-        # 4. Trigger same-task OOM reclaim mid-operation inside `_acquire_dev_dst!` via
-        #    `_DEV_ALLOC_OOM_HOOK` (without manual `reclaim_gpu_caches!()`) so `_alloc_dev_tensor_oom`
-        #    itself reclaims `cache_sz` and Lock-2 retries under a fresh live cache.
+        # 4. Exercise `_alloc_dev_tensor_oom`'s internal reclaim path inside `_acquire_dev_dst!`
+        #    via `_DEV_ALLOC_OOM_HOOK` without manual `reclaim_gpu_caches!()`. Because
+        #    `_reclaim_for_gpu_oom!` does not call `_reclaim_host_env_dev_caches!()`, the
+        #    active `cache_sz` remains live (`!cache_sz.cleared`) while OOM retry succeeds.
         DT_x = typeof(x)
         h_sz = [TensorMap(Array(x.data), space(x)), TensorMap(Array(x.data), space(x))]
         MPSKit._get_dev_slot(storage, h_sz, 1, DT_x)
@@ -640,35 +641,43 @@ end
         @test maximum(abs, Array(h_blk[2][1].data)) == 0
 
         # In-lock `cache.cleared` retry branch for `_set_dev_slot_block_ext!` and `_zero_dev_slot_block_ext!`
-        # (Task B passes `_acquire_dev_cache`, blocks on `cache.lock`, Task A marks `cleared = true`).
-        b_go1 = Channel{Nothing}(1)
-        t_sb = nothing
+        # (Task B passes `_acquire_dev_cache` without blocking on `cache.lock`, increments
+        # `users[]` to 1, blocks on `cache.lock`, and Task A marks `cleared = true`).
+        t_sb = Threads.@spawn ext_cuda._set_dev_slot_block_ext!(storage, h_blk, 2, 1, x_blk_g)
+        saw_sb_user = false
         @lock cache_blk_rep2.lock begin
-            t_sb = Threads.@spawn begin
-                put!(b_go1, nothing)
-                ext_cuda._set_dev_slot_block_ext!(storage, h_blk, 2, 1, x_blk_g)
+            t0_sb = time()
+            while time() - t0_sb < 5.0
+                if cache_blk_rep2.users[] >= 1
+                    saw_sb_user = true
+                    break
+                end
+                yield()
             end
-            take!(b_go1)
-            sleep(0.05)
             @atomic cache_blk_rep2.cleared = true
         end
         wait(t_sb)
+        @test saw_sb_user
         cache_blk_rep3 = ext_cuda._get_dev_cache(h_blk, DT_blk)
         @test cache_blk_rep3 !== cache_blk_rep2 && !cache_blk_rep3.cleared && cache_blk_rep3.users[] == 0
         @test Array(h_blk[2][1].data) == Array(x_blk_h.data)
 
-        b_go2 = Channel{Nothing}(1)
         t_zb = nothing
+        saw_zb_user = false
         @lock cache_blk_rep3.lock begin
-            t_zb = Threads.@spawn begin
-                put!(b_go2, nothing)
-                ext_cuda._zero_dev_slot_block_ext!(storage, h_blk, 2, 1, dev_b2)
+            t_zb = Threads.@spawn ext_cuda._zero_dev_slot_block_ext!(storage, h_blk, 2, 1, dev_b2)
+            t0_zb = time()
+            while time() - t0_zb < 5.0
+                if cache_blk_rep3.users[] >= 1
+                    saw_zb_user = true
+                    break
+                end
+                yield()
             end
-            take!(b_go2)
-            sleep(0.05)
             @atomic cache_blk_rep3.cleared = true
         end
         wait(t_zb)
+        @test saw_zb_user
         cache_blk_rep4 = ext_cuda._get_dev_cache(h_blk, DT_blk)
         @test cache_blk_rep4 !== cache_blk_rep3 && !cache_blk_rep4.cleared && cache_blk_rep4.users[] == 0
         @test maximum(abs, Array(h_blk[2][1].data)) == 0

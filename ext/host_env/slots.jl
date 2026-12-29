@@ -227,21 +227,26 @@ function _commit_dev_slot_with_retry!(
     # Bounded fallback under extreme concurrent clear churn.
     if !isnothing(host_src)
         cur_fb = _acquire_dev_cache(slots, DT)
+        fb_cleared = false
         try
-            @lock cur_fb.lock begin
+            res = @lock cur_fb.lock begin
                 if !cur_fb.cleared
                     _note_task_locked!(cur_fb)
-                    _invalidate_pf_key_locked!(cur_fb, k)
+                    pfo = _invalidate_pf_key_locked!(cur_fb, k)
                     _write_through_host!(backing, slots, i, host_src, cur_fb)
                     c, tf = _put_dev_slot_locked!(cur_fb, k, dev_val)
-                    return (c::DT, tf, nothing)
+                    (c::DT, tf, pfo)
                 else
                     _write_through_host!(backing, slots, i, host_src, nothing)
+                    fb_cleared = true
+                    nothing
                 end
             end
+            !isnothing(res) && return res
         finally
             _release_dev_cache!(cur_fb)
         end
+        fb_cleared && _invalidate_host_env_dev_slot_ext!(slots, i)
     end
     return (dev_val, nothing, nothing)
 end
@@ -252,7 +257,6 @@ function _get_dev_slot_sparse(slots, i, k::Int, ::Type{DT})::DT where {DT <: _Cu
     while oom_attempt <= 3 && cleared_retries < 8
         cache = _acquire_dev_cache(slots, DT)
         need_reclaim = false
-        cleared_retry = false
         try
             hit, to_free, cleared1 = @lock cache.lock begin
                 if cache.cleared
@@ -545,22 +549,41 @@ function MPSKit._get_dev_slot(
                         if space(h_cur) != V
                             (nothing, v, nothing, true, 0, false)
                         else
-                            old_apk = cache.apk[]
-                            old_apk == 0 && (cache.apk[] = k)
+                            pub_slot = if cache.ak1[] == 0
+                                cache.ak1[] = k
+                                0x01
+                            elseif cache.ak2[] == 0
+                                cache.ak2[] = k
+                                0x02
+                            elseif cache.apk[] == 0
+                                cache.apk[] = k
+                                0x03
+                            else
+                                0x00
+                            end
+                            copy_ok = false
                             try
                                 _copy_host_to_dev_sync_locked!(cache, v, h_cur, slots, k)
-                            catch
-                                old_apk == 0 && (cache.apk[] = 0)
-                                MPSKit._free_temp_gpu_tensor!(v)
-                                rethrow()
+                                copy_ok = true
                             finally
-                                old_apk == 0 && (cache.apk[] = 0)
+                                if pub_slot == 0x01
+                                    cache.ak1[] = 0
+                                elseif pub_slot == 0x02
+                                    cache.ak2[] = 0
+                                elseif pub_slot == 0x03
+                                    cache.apk[] = 0
+                                end
+                                copy_ok || MPSKit._free_temp_gpu_tensor!(v)
                             end
-                            pfo = _invalidate_pf_key_locked!(cache, k)
-                            dv, tf = _put_dev_slot_locked!(cache, k, v)
-                            pk = cache.last_key
-                            k != pk && (cache.last_key = k)
-                            (dv, tf, pfo, false, pk, !multi2 && !capturing && k != pk)
+                            if cache.cleared
+                                (nothing, v, nothing, true, 0, false)
+                            else
+                                pfo = _invalidate_pf_key_locked!(cache, k)
+                                dv, tf = _put_dev_slot_locked!(cache, k, v)
+                                pk = cache.last_key
+                                k != pk && (cache.last_key = k)
+                                (dv, tf, pfo, false, pk, !multi2 && !capturing && k != pk)
+                            end
                         end
                     end
                 end
@@ -786,9 +809,7 @@ function MPSKit._zero_dev_slot!(
                     end
                 end
             end
-            if cleared1 && attempt < 8
-                continue
-            end
+            cleared1 && continue
             isnothing(pf_free) || MPSKit._free_temp_gpu_tensor!(pf_free)
             !isnothing(reused) && return reused::DT
             V = something(target_space)
@@ -809,7 +830,21 @@ function MPSKit._zero_dev_slot!(
             _release_dev_cache!(cache)
         end
     end
-    error("unreachable: _zero_dev_slot! retry loop exhausted")
+    # Bounded fallback under extreme concurrent clear churn.
+    cache_fb = _acquire_dev_cache(slots, DT)
+    try
+        V = @lock cache_fb.lock space(@inbounds slots[idx])
+        v = _alloc_dev_tensor_oom(DT, V; include_shared_caches = false)
+        try
+            zerovector!(v)
+        catch
+            MPSKit._free_temp_gpu_tensor!(v)
+            rethrow()
+        end
+        return v
+    finally
+        _release_dev_cache!(cache_fb)
+    end
 end
 
 # Write through a single MPO-level block `x_block` into host `slots[site][block_idx]` and
@@ -871,6 +906,7 @@ function _set_dev_slot_block_ext!(
             end
             if !done
                 _write_through_host_block!(storage.backing, slots, site, block_idx, x_block, nothing)
+                _invalidate_host_env_dev_slot_ext!(slots, site)
             end
             (!isnothing(evicted_slot) && evicted_slot !== x_block) &&
                 MPSKit._free_temp_gpu_tensor!(evicted_slot)
@@ -918,6 +954,7 @@ function _zero_dev_slot_block_ext!(
             end
             if !done
                 zerovector!((@inbounds slots[site])[block_idx])
+                _invalidate_host_env_dev_slot_ext!(slots, site)
             end
             (!isnothing(pf_free) && pf_free !== dev_slot) && MPSKit._free_temp_gpu_tensor!(pf_free)
             return dev_slot[block_idx]

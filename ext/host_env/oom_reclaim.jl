@@ -275,7 +275,7 @@ function _reclaim_host_env_dev_caches!()::Nothing
     dropped_owners = nothing
     dropped_list = nothing
     partial_candidates = nothing
-    ctxs_to_sync = pending_ctxs
+    ctxs_to_sync = pending_ctxs === nothing ? nothing : Set{CUDA.CuContext}(keys(pending_ctxs))
     any_has_done = false
     if caches !== nothing
         @lock _HOST_ENV_CACHE_LOCK begin
@@ -325,6 +325,9 @@ function _reclaim_host_env_dev_caches!()::Nothing
     end
     synced_ctxs = Dict{CUDA.CuContext, Bool}()
     inflight_finalized = false
+    lru_drop_owners = nothing
+    unreg_oids = nothing
+    do_unreg_all = false
     try
         if ctxs_to_sync !== nothing
             for ctx in ctxs_to_sync
@@ -441,6 +444,59 @@ function _reclaim_host_env_dev_caches!()::Nothing
                 end
             end
         end
+        # Finalize persistent sync markers and reserve per-owner / global teardown inside `try`
+        # so `finally` rolls back inflight counters strictly on unwinding exceptions and there is
+        # no unlocked gap between decrementing inflight counts and reserving teardown.
+        @lock _HOST_ENV_CACHE_LOCK begin
+            cleared_oids = _prune_synced_unsynced_ctxs_locked!(synced_ctxs, pending_ctxs)
+            if dropped_list !== nothing
+                for (c, _, oid_k) in dropped_list
+                    if !get(synced_ctxs, c.ctx, false)
+                        _record_unsynced_ctx_locked!(oid_k, c.ctx)
+                    end
+                    _HOST_ENV_INFLIGHT_SYNC_GLOBAL[] -= 1
+                    oid_k != UInt(0) && _dec_inflight_owner_locked!(oid_k)
+                end
+                inflight_finalized = true
+            end
+            if dropped_owners !== nothing
+                for (k, _) in _HOST_ENV_DEV_CACHES
+                    delete!(dropped_owners, k[2])
+                    isempty(dropped_owners) && break
+                end
+                for (oid, owner) in dropped_owners
+                    haskey(_HOST_ENV_INFLIGHT_SYNC_OWNERS, oid) && continue
+                    lru_drop_owners === nothing && (lru_drop_owners = Any[])
+                    push!(lru_drop_owners, owner)
+                    if !haskey(_HOST_ENV_UNSYNCED_OWNER_CTXS, oid) &&
+                            get(_HOST_ENV_UNREGISTERING_OWNERS, oid, 0) == 0
+                        _HOST_ENV_UNREGISTERING_OWNERS[oid] = 1
+                        unreg_oids === nothing && (unreg_oids = UInt[])
+                        push!(unreg_oids, oid)
+                    end
+                end
+            end
+            if cleared_oids !== nothing
+                for oid in cleared_oids
+                    haskey(_HOST_ENV_INFLIGHT_SYNC_OWNERS, oid) && continue
+                    haskey(_HOST_ENV_UNSYNCED_OWNER_CTXS, oid) && continue
+                    _owner_has_live_cache_locked(oid) && continue
+                    if get(_HOST_ENV_UNREGISTERING_OWNERS, oid, 0) == 0
+                        _HOST_ENV_UNREGISTERING_OWNERS[oid] = 1
+                        unreg_oids === nothing && (unreg_oids = UInt[])
+                        push!(unreg_oids, oid)
+                    end
+                end
+            end
+            if isempty(_HOST_ENV_DEV_CACHES) &&
+                    _HOST_ENV_INFLIGHT_SYNC_GLOBAL[] == 0 &&
+                    isempty(_HOST_ENV_UNSYNCED_GLOBAL_CTXS) &&
+                    isempty(_HOST_ENV_UNSYNCED_OWNER_CTXS) &&
+                    _HOST_ENV_UNREGISTERING_ALL[] == 0
+                _HOST_ENV_UNREGISTERING_ALL[] += 1
+                do_unreg_all = true
+            end
+        end
     finally
         if !inflight_finalized && dropped_list !== nothing
             @lock _HOST_ENV_CACHE_LOCK begin
@@ -452,61 +508,6 @@ function _reclaim_host_env_dev_caches!()::Nothing
                     oid_k != UInt(0) && _dec_inflight_owner_locked!(oid_k)
                 end
             end
-        end
-    end
-    # Finalize persistent sync markers, reserve per-owner / global teardown under
-    # `_HOST_ENV_CACHE_LOCK`, then drop LRU and call blocking `cuMemHostUnregister` outside it.
-    lru_drop_owners = nothing
-    unreg_oids = nothing
-    do_unreg_all = false
-    @lock _HOST_ENV_CACHE_LOCK begin
-        cleared_oids = _prune_synced_unsynced_ctxs_locked!(synced_ctxs, pending_ctxs)
-        if dropped_list !== nothing
-            for (c, _, oid_k) in dropped_list
-                if !get(synced_ctxs, c.ctx, false)
-                    _record_unsynced_ctx_locked!(oid_k, c.ctx)
-                end
-                _HOST_ENV_INFLIGHT_SYNC_GLOBAL[] -= 1
-                oid_k != UInt(0) && _dec_inflight_owner_locked!(oid_k)
-            end
-            inflight_finalized = true
-        end
-        if dropped_owners !== nothing
-            for (k, _) in _HOST_ENV_DEV_CACHES
-                delete!(dropped_owners, k[2])
-                isempty(dropped_owners) && break
-            end
-            for (oid, owner) in dropped_owners
-                haskey(_HOST_ENV_INFLIGHT_SYNC_OWNERS, oid) && continue
-                lru_drop_owners === nothing && (lru_drop_owners = Any[])
-                push!(lru_drop_owners, owner)
-                if !haskey(_HOST_ENV_UNSYNCED_OWNER_CTXS, oid) &&
-                        get(_HOST_ENV_UNREGISTERING_OWNERS, oid, 0) == 0
-                    _HOST_ENV_UNREGISTERING_OWNERS[oid] = 1
-                    unreg_oids === nothing && (unreg_oids = UInt[])
-                    push!(unreg_oids, oid)
-                end
-            end
-        end
-        if cleared_oids !== nothing
-            for oid in cleared_oids
-                haskey(_HOST_ENV_INFLIGHT_SYNC_OWNERS, oid) && continue
-                haskey(_HOST_ENV_UNSYNCED_OWNER_CTXS, oid) && continue
-                _owner_has_live_cache_locked(oid) && continue
-                if get(_HOST_ENV_UNREGISTERING_OWNERS, oid, 0) == 0
-                    _HOST_ENV_UNREGISTERING_OWNERS[oid] = 1
-                    unreg_oids === nothing && (unreg_oids = UInt[])
-                    push!(unreg_oids, oid)
-                end
-            end
-        end
-        if isempty(_HOST_ENV_DEV_CACHES) &&
-                _HOST_ENV_INFLIGHT_SYNC_GLOBAL[] == 0 &&
-                isempty(_HOST_ENV_UNSYNCED_GLOBAL_CTXS) &&
-                isempty(_HOST_ENV_UNSYNCED_OWNER_CTXS) &&
-                _HOST_ENV_UNREGISTERING_ALL[] == 0
-            _HOST_ENV_UNREGISTERING_ALL[] += 1
-            do_unreg_all = true
         end
     end
     if lru_drop_owners !== nothing || unreg_oids !== nothing || do_unreg_all
