@@ -3,7 +3,7 @@ using Random
 using LinearAlgebra
 using Adapt
 using CUDA, cuTENSOR
-using BlockTensorKit: SparseBlockTensorMap, SumSpace, eachspace, undef_blocks
+using BlockTensorKit: BlockTensorMap, SparseBlockTensorMap, SumSpace, eachspace, undef_blocks
 using KrylovKit
 using TensorKit
 using TensorOperations
@@ -640,7 +640,7 @@ end
         ext_cuda._unregister_all_host_ranges!()
         MPSKit._host_env_lru_reset!()
         try
-            Defaults.with_config(:host_env_drop_pages => :auto) do
+            Defaults.with_config(; host_env_drop_pages = :auto) do
                 h_sib_heap = randn(rng, ComplexF32, ℂ^128 ← ℂ^128)
                 h_sib_mmap = MPSKit._to_host_tensor(
                     MPSKit.DiskStorage(; dir = sib_dir),
