@@ -3,6 +3,7 @@ using Random
 using LinearAlgebra
 using Adapt
 using CUDA, cuTENSOR
+using BlockTensorKit: SparseBlockTensorMap, SumSpace, eachspace
 using KrylovKit
 using TensorKit
 using TensorOperations
@@ -343,6 +344,176 @@ end
             end
         end
         @test isempty(MPSKit._RECLAIM_PINNED_BUFFERS)
+        MPSKit.reclaim_gpu_caches!()
+        @test isempty(ext_cuda._HOST_ENV_DEV_CACHES)
+    end
+
+    @testset "Partial-slot reclaim, cleared guards, and OOM retry on slot writers" begin
+        ext_cuda = Base.get_extension(MPSKit, :MPSKitCUDAExt)
+        MPSKit.reclaim_gpu_caches!()
+        @test isempty(ext_cuda._HOST_ENV_DEV_CACHES)
+
+        storage = MPSKit.HostEnvStorage(; disk = false)
+        h_al = [TensorMap(Array(ψ_inf.AL[k].data), space(ψ_inf.AL[k])) for k in 1:2]
+        DT_al = typeof(ψ_inf.AL[1])
+
+        # 1. Partial single-slot reclaim (`p1 && !p2`): pin slot 1 only, leave slot 2 unpinned.
+        al1_cached = MPSKit._get_dev_slot(storage, h_al, 1, DT_al)
+        al2_cached = MPSKit._get_dev_slot(storage, h_al, 2, DT_al)
+        cache_al = ext_cuda._get_dev_cache(h_al, DT_al)
+        @test cache_al.ak1[] == cache_al.key1 && cache_al.ak2[] == cache_al.key2
+
+        MPSKit._with_reclaim_pins(al1_cached) do
+            st = MPSKit._current_reclaim_pin_stacks()
+            MPSKit._push_pin_stack!(st, 1)
+            try
+                MPSKit.reclaim_gpu_caches!()
+                @test !MPSKit._is_freed(al1_cached.data)
+                @test MPSKit._is_freed(al2_cached.data)
+                @test haskey(ext_cuda._HOST_ENV_DEV_CACHES, (cache_al.ctx_id, objectid(h_al), DT_al))
+                @test !cache_al.cleared
+                @test (cache_al.ak1[], cache_al.ak2[], cache_al.apk[]) ==
+                    (cache_al.key1, cache_al.key2, cache_al.pf_key)
+                @test (cache_al.key1 == 1 && cache_al.key2 == 0) ||
+                    (cache_al.key2 == 1 && cache_al.key1 == 0)
+            finally
+                MPSKit._push_pin_stack!(st, -1)
+            end
+        end
+        MPSKit.reclaim_gpu_caches!()
+        @test cache_al.cleared
+        @test isempty(ext_cuda._HOST_ENV_DEV_CACHES)
+
+        # 2. `cache.cleared` guards: _trim / _invalidate are no-ops, _get_dev_cache_impl replaces
+        #    a cleared entry in the map, and `_ensure_sync_pinned_locked!` returns nothing.
+        @test ext_cuda._trim_host_env_dev_cache_ext!(h_al; keep = nothing) === nothing
+        @test ext_cuda._invalidate_host_env_dev_slot_slow!(h_al, 1) === nothing
+        @test (@lock cache_al.lock ext_cuda._ensure_sync_pinned_locked!(cache_al, 4096)) === nothing
+        @test isnothing(cache_al.sync_pinned)
+
+        @lock ext_cuda._HOST_ENV_CACHE_LOCK begin
+            ext_cuda._HOST_ENV_DEV_CACHES[(cache_al.ctx_id, objectid(h_al), DT_al)] = cache_al
+            ext_cuda._sync_dev_caches_snapshot_locked!()
+        end
+        # _trim / _invalidate find `cache_al` in dict, hit `if c.cleared` early-exit cleanly
+        @test ext_cuda._trim_host_env_dev_cache_ext!(h_al; keep = 1) === nothing
+        @test ext_cuda._invalidate_host_env_dev_slot_slow!(h_al, 1) === nothing
+        cache_al_rep = ext_cuda._get_dev_cache(h_al, DT_al)
+        @test cache_al_rep !== cache_al
+        @test !cache_al_rep.cleared
+
+        # 3. Same-task OOM reclaim inside `_update_dev_slot!`: triggers OOM inside `_apply_inplace!`,
+        #    which clears `cache_u` mid-operation; verify `cache_u.users[] == 0`, no detached
+        #    `sync_pinned` buffer allocated on `cache_u`, and result matches reference.
+        MPSKit.reclaim_gpu_caches!()
+        h_u = [TensorMap(Array(x.data), space(x)), TensorMap(Array(x.data), space(x))]
+        DT_x = typeof(x)
+        x_u = MPSKit._get_dev_slot(storage, h_u, 1, DT_x)
+        cache_u = ext_cuda._get_dev_cache(h_u, DT_x)
+        tm_s1 = MPSKit.SingleTransferMatrix(
+            tm.tms[1].above, tm.tms[1].middle, tm.tms[1].below, tm.tms[1].isflipped, tm.tms[1].backend, alloc
+        )
+        y_u_ref = Array(tm_s1(x).data)
+        y_u = _e17_with_hook(
+            () -> MPSKit._update_dev_slot!(storage, h_u, 2, tm_s1, x_u),
+            _e17_oom_hook(:apply_inplace_tmp, 1),
+        )
+        @test cache_u.users[] == 0
+        @test cache_u.cleared
+        @test isnothing(cache_u.sync_pinned)
+        @test cache_u.staging_pinned_bytes[] == 0
+        @test isapprox(Array(y_u.data), y_u_ref; rtol = 1.0f-4, atol = 1.0f-5)
+        @test isapprox(Array(h_u[2].data), y_u_ref; rtol = 1.0f-4, atol = 1.0f-5)
+        MPSKit._free_temp_gpu_tensor!(y_u)
+        MPSKit.reclaim_gpu_caches!()
+
+        # Also test persistent OOM rethrow leaves `cache.users[] == 0`
+        h_f = [TensorMap(Array(x.data), space(x))]
+        x_f = MPSKit._get_dev_slot(storage, h_f, 1, DT_x)
+        cache_f = ext_cuda._get_dev_cache(h_f, DT_x)
+        err_u = try
+            _e17_with_hook(
+                () -> MPSKit._update_dev_slot!(storage, h_f, 1, tm_s1, x_f),
+                _e17_oom_hook(:apply_inplace_tmp, 2),
+            )
+            nothing
+        catch e
+            e
+        end
+        @test err_u isa CUDA.OutOfGPUMemoryError
+        @test cache_f.users[] == 0
+        MPSKit.reclaim_gpu_caches!()
+
+        # 4. `_set_dev_slot!` & `_zero_dev_slot!` when cache is cleared mid-op (simulate concurrent/same-task
+        #    reclaim after `_acquire_dev_cache`): write-through succeeds without re-populating cleared cache.
+        h_sz = [TensorMap(Array(x.data), space(x))]
+        cache_sz = ext_cuda._acquire_dev_cache(h_sz, DT_x)
+        try
+            @lock cache_sz.lock (cache_sz.cleared = true)
+            x_new_h = randn(MersenneTwister(909), ComplexF32, space(x))
+            x_new_g = adapt(_CuVecCF32_E17, x_new_h)
+            ret_s = MPSKit._set_dev_slot!(storage, h_sz, 1, x_new_g)
+            @test Array(h_sz[1].data) == Array(x_new_h.data)
+            @test isnothing(cache_sz.sync_pinned) && isnothing(cache_sz.val1)
+            MPSKit._free_temp_gpu_tensor!(ret_s)
+            ret_z = MPSKit._zero_dev_slot!(storage, h_sz, 1, DT_x)
+            @test isnothing(cache_sz.val1) && isnothing(cache_sz.val2)
+            MPSKit._free_temp_gpu_tensor!(ret_z)
+            MPSKit._free_temp_gpu_tensor!(x_new_g)
+        finally
+            ext_cuda._release_dev_cache!(cache_sz)
+        end
+        @test cache_sz.users[] == 0
+        MPSKit.reclaim_gpu_caches!()
+
+        # 5. Sparse `_get_dev_slot_sparse`: test hit/eviction + clean release (`users[] == 0`).
+        V_sum = SumSpace(ℂ^4, ℂ^4)
+        h_sp1 = SparseBlockTensorMap{typeof(randn(rng, ComplexF32, ℂ^4 ← ℂ^4))}(undef_blocks, V_sum ← V_sum)
+        h_sp1[1, 1] = randn(rng, ComplexF32, eachspace(h_sp1)[1, 1])
+        h_sp2 = SparseBlockTensorMap{typeof(h_sp1[1, 1])}(undef_blocks, V_sum ← V_sum)
+        h_sp2[2, 2] = randn(rng, ComplexF32, eachspace(h_sp2)[2, 2])
+        h_sp3 = SparseBlockTensorMap{typeof(h_sp1[1, 1])}(undef_blocks, V_sum ← V_sum)
+        h_sp3[1, 2] = randn(rng, ComplexF32, eachspace(h_sp3)[1, 2])
+        h_sp_slots = [h_sp1, h_sp2, h_sp3]
+        DT_sp = MPSKit._like_tensortype(typeof(h_sp1), _CuVecCF32_E17)
+        @test DT_sp <: ext_cuda._CuEnvSparseBlockTensorMap
+        sp1 = MPSKit._get_dev_slot(storage, h_sp_slots, 1, DT_sp)
+        @test Array(sp1[1, 1].data) == Array(h_sp1[1, 1].data)
+        cache_sp = ext_cuda._get_dev_cache(h_sp_slots, DT_sp)
+        @test cache_sp.users[] == 0
+        # Hit slot 1 + evict via slots 2, 3
+        sp1_hit = MPSKit._get_dev_slot(storage, h_sp_slots, 1, DT_sp)
+        @test sp1_hit === sp1
+        sp2 = MPSKit._get_dev_slot(storage, h_sp_slots, 2, DT_sp)
+        sp3 = MPSKit._get_dev_slot(storage, h_sp_slots, 3, DT_sp)
+        @test Array(sp2[2, 2].data) == Array(h_sp2[2, 2].data)
+        @test Array(sp3[1, 2].data) == Array(h_sp3[1, 2].data)
+        @test cache_sp.users[] == 0
+        MPSKit.reclaim_gpu_caches!()
+        @test isempty(ext_cuda._HOST_ENV_DEV_CACHES)
+
+        # 6. Per-owner teardown safety: dropping cache A for `owner` does NOT drop LRU or host
+        #    registrations of a live sibling cache B (`DT2`) for the same `owner`.
+        h_sib = [randn(rng, ComplexF32, ℂ^128 ← ℂ^128)]
+        DT_sib1 = typeof(adapt(_CuVecCF32_E17, h_sib[1]))
+        DT_sib2 = typeof(adapt(CuVector{Float32, CUDA.DeviceMemory}, TensorMap(zeros(Float32, 128, 128), ℂ^128 ← ℂ^128)))
+        s1 = MPSKit._get_dev_slot(storage, h_sib, 1, DT_sib1)
+        c_sib1 = ext_cuda._get_dev_cache(h_sib, DT_sib1)
+        # Hold sibling DT2 cache open via `_acquire_dev_cache` so reclaim skips DT2 and drops DT1
+        c_sib2 = ext_cuda._acquire_dev_cache(h_sib, DT_sib2)
+        try
+            c_sib1_pinned = ext_cuda._host_env_registered_count()
+            MPSKit.reclaim_gpu_caches!()
+            @test c_sib1.cleared
+            @test MPSKit._is_freed(s1.data)
+            @test !c_sib2.cleared
+            @test haskey(ext_cuda._HOST_ENV_DEV_CACHES, (c_sib2.ctx_id, objectid(h_sib), DT_sib2))
+            if c_sib1_pinned > 0
+                @test ext_cuda._host_env_registered_count() > 0
+            end
+        finally
+            ext_cuda._release_dev_cache!(c_sib2)
+        end
         MPSKit.reclaim_gpu_caches!()
         @test isempty(ext_cuda._HOST_ENV_DEV_CACHES)
     end

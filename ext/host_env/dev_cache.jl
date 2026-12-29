@@ -37,8 +37,10 @@ end
 #   from OOM reclaim until those tasks finish; finished tasks (`istaskdone`) are pruned lazily.
 # - `multi_task`: disables in-place reuse, immediate `unsafe_free!` on eviction, and async
 #   1-step prefetch while multiple live tasks share `c` (or when manually forced for testing).
-#   Automatically resets to `false` once `other_tasks` drains to empty; never blocks OOM reclaim
-#   after other tasks finish.
+#   Stays `true` across normal slot operations even if another task's CPU `Task` exited,
+#   and only resets to `false` once GPU context/stream completion is verified during a synced
+#   clear/reclaim (`_prune_done_tasks_after_sync_locked!`). Never blocks OOM reclaim after
+#   other tasks finish.
 mutable struct _DevSlotCache{DT}
     const ctx::CUDA.CuContext
     const ctx_id::UInt
@@ -86,8 +88,8 @@ end
 const _HOST_ENV_DEV_CACHES_SNAPSHOT = _DevCacheSnapshotRef(Any[])
 
 @inline function _sync_dev_caches_snapshot_locked!()::Nothing
-    _HOST_ENV_DEV_CACHES_COUNT[] = length(_HOST_ENV_DEV_CACHES)
     @atomic :release _HOST_ENV_DEV_CACHES_SNAPSHOT.caches = collect(values(_HOST_ENV_DEV_CACHES))
+    _HOST_ENV_DEV_CACHES_COUNT[] = length(_HOST_ENV_DEV_CACHES)
     return nothing
 end
 
@@ -143,34 +145,71 @@ end
     return n
 end
 
-@inline function _cache_in_use_by_other_task_locked(cache::_DevSlotCache)::Bool
-    cache.users[] > _current_task_cache_user_count(cache) && return true
+# Pure read-only live/done other-task scan (`cache.lock` must be held).
+# Returns `(live_busy::Bool, has_done_other::Bool)`:
+# - `live_busy`: true if another task is actively inside `_acquire_dev_cache` .. `_release_dev_cache!`
+#   OR a `!istaskdone` task !== `current_task()` is recorded in `(last_task, other_tasks)`.
+# - `has_done_other`: true if at least one `istaskdone` task !== `current_task()` is recorded in
+#   `(last_task, other_tasks)` (its async GPU streams may still be running until synced).
+@inline function _scan_other_tasks_locked(cache::_DevSlotCache)::Tuple{Bool, Bool}
+    cache.users[] > _current_task_cache_user_count(cache) && return (true, false)
     cur = current_task()
+    has_done = false
     prev = cache.last_task
-    if !isnothing(prev)
-        if istaskdone(prev)
-            cache.last_task = nothing
-        elseif prev !== cur
-            return true
-        end
+    if !isnothing(prev) && prev !== cur
+        istaskdone(prev) || return (true, false)
+        has_done = true
     end
     ot = cache.other_tasks
     if !isnothing(ot)
-        filter!(!istaskdone, ot)
-        if isempty(ot)
-            cache.other_tasks = nothing
-            cache.multi_task = false
-        else
-            for t in ot
-                t !== cur && return true
-            end
-            cache.last_task = cur
-            empty!(ot)
-            cache.other_tasks = nothing
-            cache.multi_task = false
+        @inbounds for i in eachindex(ot)
+            t = ot[i]
+            t === cur && continue
+            istaskdone(t) || return (true, false)
+            has_done = true
         end
     end
-    return false
+    return (false, has_done)
+end
+
+# Prune finished (`istaskdone`) other tasks and reset `multi_task` when `other_tasks` drains.
+# Caller MUST hold `cache.lock` AND have synchronized `cache.ctx` AFTER observing those tasks
+# to be `istaskdone`. Allocation-free compaction loop (no `Core.Box` / closure).
+@noinline function _prune_done_tasks_after_sync_locked!(cache::_DevSlotCache)::Nothing
+    cur = current_task()
+    prev = cache.last_task
+    if !isnothing(prev) && prev !== cur && istaskdone(prev)
+        cache.last_task = nothing
+    end
+    ot = cache.other_tasks
+    if !isnothing(ot)
+        w = 0
+        saw_cur = false
+        @inbounds for i in eachindex(ot)
+            t = ot[i]
+            if t === cur
+                saw_cur = true
+            elseif !istaskdone(t) && t !== cache.last_task
+                w += 1
+                ot[w] = t
+            end
+        end
+        if saw_cur && cache.last_task === nothing
+            cache.last_task = cur
+        end
+        if w == 0
+            cache.other_tasks = nothing
+            cache.multi_task = false
+        elseif w < length(ot)
+            resize!(ot, w)
+        end
+    end
+    return nothing
+end
+
+@inline function _cache_in_use_by_other_task_locked(cache::_DevSlotCache)::Bool
+    live_busy, _ = _scan_other_tasks_locked(cache)
+    return live_busy
 end
 
 @inline function _note_task_locked!(cache::_DevSlotCache)::Bool
@@ -185,31 +224,21 @@ end
 @noinline function _note_task_slow_locked!(
         cache::_DevSlotCache, cur::Task, prev::Union{Nothing, Task}
     )::Bool
-    if !isnothing(prev) && istaskdone(prev)
-        cache.last_task = nothing
-        prev = nothing
-    end
-    ot = cache.other_tasks
-    if !isnothing(ot)
-        filter!(t -> !istaskdone(t) && t !== cur && t !== prev, ot)
-        if isempty(ot)
-            cache.other_tasks = nothing
-            ot = nothing
-            cache.multi_task = false
-        end
-    end
     if prev === cur
         return cache.multi_task
     elseif isnothing(prev)
         cache.last_task = cur
-        if isnothing(ot)
+        if isnothing(cache.other_tasks)
             return cache.multi_task
         else
             cache.multi_task = true
             return true
         end
     else
-        ot_vec = isnothing(ot) ? (cache.other_tasks = Task[]) : ot
+        # Keep prior task (even if `istaskdone(prev)`) and keep `multi_task = true` until GPU
+        # context/stream completion is verified during a synced clear/reclaim; CPU task exit
+        # does not imply its async GPU kernels have completed.
+        ot_vec = isnothing(cache.other_tasks) ? (cache.other_tasks = Task[]) : cache.other_tasks::Vector{Task}
         if !(prev in ot_vec)
             push!(ot_vec, prev)
         end
@@ -304,9 +333,16 @@ function _clear_dev_slot_cache!(
         unregister_host::Bool = false, drop_lru::Bool = true,
         protect_other_tasks::Bool = false,
     )::Bool
+    sync_needed_for_done = false
     if protect_other_tasks
-        in_use = @lock c.lock _cache_in_use_by_other_task_locked(c)
+        in_use, has_done = @lock c.lock _scan_other_tasks_locked(c)
         in_use && return false
+        if free && has_done
+            cs_ok = _sync_host_env_copy_stream!(c.ctx)
+            ctx_ok = _sync_context!(c.ctx)
+            free = cs_ok && ctx_ok
+            sync_needed_for_done = true
+        end
     end
     # When `protect_other_tasks` is set, defer LRU/host-reg teardown until after `c.lock`
     # confirms no other live task owns `c` and its slots have been detached.
@@ -320,8 +356,12 @@ function _clear_dev_slot_cache!(
         end
     end
     v1, v2, pv, pp, sp, do_free = @lock c.lock begin
-        if protect_other_tasks && _cache_in_use_by_other_task_locked(c)
-            return false
+        if protect_other_tasks
+            in_use2, has_done2 = _scan_other_tasks_locked(c)
+            in_use2 && return false
+            if has_done2 && !sync_needed_for_done
+                free = false
+            end
         end
         synced = free
         if sync_pf && (c.pf_busy || c.pf_pinned_busy || c.pf_need_use_wait)
@@ -405,14 +445,12 @@ function _get_dev_cache_impl(
     ctx_id = _gemm_ctx_id(ctx)
     ckey = (ctx_id, objectid(owner), DT)
     stale = nothing
-    is_existing = false
     cache = @lock _HOST_ENV_CACHE_LOCK begin
         existing = get(_HOST_ENV_DEV_CACHES, ckey, nothing)
         if !isnothing(existing) && !existing.cleared &&
                 existing.owner_ref.value === owner &&
                 existing.ctx == ctx && _cuda_ctx_isvalid(existing.ctx)
             acquire_user && _enter_dev_cache_user!(existing)
-            is_existing = true
             existing
         else
             if !isnothing(existing)
@@ -448,14 +486,6 @@ function _get_dev_cache_impl(
             end
         catch
             acquire_user && _exit_dev_cache_user!(cache)
-            rethrow()
-        end
-    end
-    if acquire_user && is_existing
-        try
-            @lock cache.lock _note_task_locked!(cache)
-        catch
-            _exit_dev_cache_user!(cache)
             rethrow()
         end
     end

@@ -309,6 +309,7 @@ end
 end
 
 function _ensure_sync_pinned_locked!(cache::_DevSlotCache, need_bytes::Int)::Union{Nothing, _PinnedHostBuf{UInt8}}
+    cache.cleared && return nothing
     sp = cache.sync_pinned
     if isnothing(sp) || sp.freed || sp.ctx != cache.ctx || length(sp.data) < need_bytes
         if !isnothing(sp)

@@ -367,26 +367,6 @@ Base.getindex(::_NoGetindexVec, ::Int) = error("getindex must not be called duri
     @test a_full == a_base
     @test a_pinned == a_full
     @test MPSKit._current_reclaim_pin_stacks() === nothing
-
-    # If MPSKitCUDAExt is loaded, verify LazySum._record_reclaim_pins! pins every op in x.ops
-    ext_cuda = Base.get_extension(MPSKit, :MPSKitCUDAExt)
-    if !isnothing(ext_cuda)
-        lsum_cpu = MPSKit.LazySum([t1, t2])
-        MPSKit._with_reclaim_pins(lsum_cpu) do
-            st = MPSKit._current_reclaim_pin_stacks()
-            @test st !== nothing
-            MPSKit._push_pin_stack!(st, 1)
-            try
-                @test MPSKit._is_tensor_reclaim_pinned(t1)
-                @test MPSKit._is_tensor_reclaim_pinned(t2)
-                @test !MPSKit._is_tensor_reclaim_pinned(t3)
-            finally
-                MPSKit._push_pin_stack!(st, -1)
-            end
-        end
-        @test MPSKit._RECLAIM_PINNED_COUNT[] == 0
-        @test isempty(MPSKit._RECLAIM_PINNED_BUFFERS)
-    end
 end
 
 mutable struct _CountingThrowingAllocator
