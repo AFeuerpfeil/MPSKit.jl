@@ -762,4 +762,124 @@ const _fast_tests = @isdefined(fast_tests) ? fast_tests : false
             @test live_mappings() == base_mappings
         end
     end
+
+    @testset "Host-basis threading policy, atomic counters & safe task waiting (E19)" begin
+        # Include the pure-Julia scheduler/budgeting/task-wait block from
+        # `ext/host_basis/kernels.jl` in an isolated module so CPU CI verifies it under -t 1
+        # and -t 4 without requiring CUDA.
+        m_hs = Module(:_HostBasisThreadTest)
+        Core.eval(m_hs, :(using LinearAlgebra))
+        Core.eval(m_hs, :(const MPSKit = $(MPSKit)))
+        ksrc = read(joinpath(@__DIR__, "..", "..", "ext", "host_basis", "kernels.jl"), String)
+        i0 = findfirst("const _HS_THREAD_MIN_ROWS", ksrc)
+        i1 = findfirst("function _flush_hs_givens!", ksrc)
+        @test i0 !== nothing && i1 !== nothing
+        Base.include_string(m_hs, ksrc[first(i0):(first(i1) - 1)], "ext/host_basis/kernels.jl")
+
+        # 1. Data-size cap: tiny bases stay serial regardless of thread count / scheduler.
+        @test m_hs._hs_row_tasks(0) == 1
+        @test m_hs._hs_row_tasks(m_hs._HS_THREAD_MIN_ROWS) == 1
+        @test m_hs._hs_row_tasks(2 * m_hs._HS_THREAD_MIN_ROWS - 1) == 1
+
+        # 2. Scheduler compliance: SerialScheduler forces 1 task; ntasks caps parallelism.
+        had_sched = isassigned(MPSKit.Defaults.scheduler)
+        old_sched = had_sched ? MPSKit.Defaults.scheduler[] : nothing
+        big_n = 16 * m_hs._HS_THREAD_MIN_ROWS
+        try
+            MPSKit.Defaults.set_scheduler!(MPSKit.SerialScheduler())
+            @test m_hs._hs_scheduler_max_tasks() == 1
+            @test m_hs._hs_row_tasks(big_n) == 1
+
+            MPSKit.Defaults.set_scheduler!(MPSKit.DynamicScheduler(; ntasks = 2))
+            @test m_hs._hs_scheduler_max_tasks() == min(Threads.nthreads(), 2)
+            @test m_hs._hs_row_tasks(big_n) == min(Threads.nthreads(), 2)
+
+            MPSKit.Defaults.set_scheduler!(MPSKit.DynamicScheduler())
+            @test m_hs._hs_row_tasks(big_n) == Threads.nthreads()
+
+            # 3. Task budget under concurrent outer callers: max(1, max_t ÷ active_outer).
+            @test m_hs._hs_budget_tasks(8, 1) == 8
+            @test m_hs._hs_budget_tasks(8, 2) == 4
+            @test m_hs._hs_budget_tasks(8, 4) == 2
+            @test m_hs._hs_budget_tasks(8, 8) == 1
+            @test m_hs._hs_budget_tasks(8, 16) == 1
+            @test m_hs._hs_row_tasks(big_n; active_outer = Threads.nthreads()) == 1
+
+            # 4. Self-nesting guard inside _hs_foreach_rows workers.
+            nested_nt = Threads.Atomic{Int}(0)
+            ran = m_hs._hs_foreach_rows(big_n, min(Threads.nthreads(), 4)) do _, _, _
+                Threads.atomic_max!(nested_nt, m_hs._hs_row_tasks(big_n))
+            end
+            @test ran == min(Threads.nthreads(), 4)
+            @test nested_nt[] == 1
+            @test m_hs._HS_ACTIVE_ROW_SWEEPS[] == 0
+
+            # 4b. StaticScheduler / GreedyScheduler respect ntasks cap.
+            MPSKit.Defaults.set_scheduler!(MPSKit.StaticScheduler(; ntasks = 2))
+            @test m_hs._hs_row_tasks(big_n) == min(Threads.nthreads(), 2)
+            MPSKit.Defaults.set_scheduler!(MPSKit.GreedyScheduler(; ntasks = 2))
+            @test m_hs._hs_row_tasks(big_n) == min(Threads.nthreads(), 2)
+            MPSKit.Defaults.set_scheduler!(MPSKit.DynamicScheduler())
+
+            # 5. Concurrent outer sweeps share the thread budget (no nthreads^2 blowup).
+            if Threads.nthreads() >= 4
+                active_total = Threads.Atomic{Int}(0)
+                peak_total = Threads.Atomic{Int}(0)
+                ran_counts = Vector{Int}(undef, 2)
+                outer = Vector{Task}(undef, 2)
+                for j in 1:2
+                    outer[j] = Threads.@spawn begin
+                        ran_counts[j] = m_hs._hs_foreach_rows(big_n, Threads.nthreads()) do _, _, _
+                            cur = Threads.atomic_add!(active_total, 1) + 1
+                            Threads.atomic_max!(peak_total, cur)
+                            sleep(0.05)
+                            Threads.atomic_sub!(active_total, 1)
+                        end
+                    end
+                end
+                foreach(wait, outer)
+                # Note: peak across 2 staggered outer calls is bounded by `nthreads()` + `nthreads()/2`,
+                # strictly less than `2 * nthreads()` (and 1-caller budget drops as `active_outer` rises).
+                @test all(r -> 1 <= r <= Threads.nthreads(), ran_counts)
+                @test minimum(ran_counts) < Threads.nthreads() || peak_total[] <= Threads.nthreads()
+                @test m_hs._HS_ACTIVE_ROW_SWEEPS[] == 0
+            end
+
+            # 6. Wait-all-before-rethrow: sibling tasks complete before exception surfaces.
+            if Threads.nthreads() >= 2
+                sib_done = Threads.Atomic{Bool}(false)
+                caught = nothing
+                try
+                    m_hs._hs_foreach_rows(big_n, 2) do t, _, _
+                        if t == 1
+                            error("boom-task-1")
+                        else
+                            sleep(0.05)
+                            sib_done[] = true
+                        end
+                    end
+                catch err
+                    caught = err
+                end
+                @test caught isa TaskFailedException
+                @test caught.task.exception isa ErrorException
+                @test occursin("boom-task-1", caught.task.exception.msg)
+                @test sib_done[] === true
+                @test m_hs._HS_ACTIVE_ROW_SWEEPS[] == 0
+            end
+
+            # 7. Global E19 perf counters are atomic in `ext/host_basis/basis.jl`.
+            bsrc = read(joinpath(@__DIR__, "..", "..", "ext", "host_basis", "basis.jl"), String)
+            for cname in (
+                    "_HS_GIVENS_NS", "_HS_GIVENS_ROTS", "_HS_GIVENS_FLUSHES", "_HS_ORTH_NS",
+                    "_HS_H2D_BYTES", "_HS_D2H_BYTES", "_HS_MGS2_FALLBACK_COUNT",
+                )
+                @test occursin("const $cname = Threads.Atomic{", bsrc)
+            end
+        finally
+            if had_sched
+                MPSKit.Defaults.set_scheduler!(old_sched)
+            end
+        end
+    end
 end

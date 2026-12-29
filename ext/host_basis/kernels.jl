@@ -66,28 +66,122 @@ const _HS_GIVENS_BLOCK_BYTES = 1 << 18
 # Queue cap before an eager flush (bounds latency; GMRES chains are `krylovdim` long).
 const _HS_MAX_PENDING_ROT = 64
 
+# Task-local guard set while executing inside `_hs_foreach_rows` so nested host-basis calls
+# never spawn a second layer of row tasks.
+const _HS_IN_ROW_TASKS_KEY = :mpskit_hs_in_row_tasks
+
+# Number of concurrently active host-basis kernel calls (both outer callers and serial
+# fallbacks). Used to budget row tasks at `max(1, max_t ÷ max(1, active_outer))` so concurrent
+# bases (e.g. parallel VUMPS workers inside `tforeach`) never cause ~nthreads² task blowup
+# without requiring a nesting flag in `src/MPSKit.jl`.
+const _HS_ACTIVE_ROW_SWEEPS = Threads.Atomic{Int}(0)
+
+# Budgeted task count for a call given `active_outer` concurrent host-basis calls.
+@inline function _hs_budget_tasks(max_t::Int, active_outer::Int)::Int
+    return max(1, div(max_t, max(1, active_outer)))
+end
+
+@inline function _hs_in_row_tasks()::Bool
+    tls = current_task().storage
+    tls === nothing && return false
+    return get(tls, _HS_IN_ROW_TASKS_KEY, false) === true
+end
+
+# Extract the task cap configured on an `OhMyThreads` scheduler, or `1` for `SerialScheduler`.
+@inline function _hs_scheduler_max_tasks()::Int
+    isassigned(MPSKit.Defaults.scheduler) || return Threads.nthreads()
+    sched = MPSKit.Defaults.scheduler[]
+    sched isa MPSKit.SerialScheduler && return 1
+    nt = Threads.nthreads()
+    if hasfield(typeof(sched), :ntasks)
+        raw = getfield(sched, :ntasks)
+        if raw isa Integer && raw > 0
+            return min(nt, Int(raw))
+        end
+    end
+    if hasfield(typeof(sched), :chunking_args)
+        ca = getfield(sched, :chunking_args)
+        raw = hasfield(typeof(ca), :n) ? getfield(ca, :n) : nothing
+        if raw isa Integer && raw > 0
+            return min(nt, Int(raw))
+        end
+    end
+    return nt
+end
+
 # Number of row tasks for an `n`-row sweep (1 = run inline).
-@inline _hs_row_tasks(n::Int)::Int = min(Threads.nthreads(), max(1, div(n, _HS_THREAD_MIN_ROWS)))
+# Respects `Defaults.scheduler[]` (`SerialScheduler` -> 1; honors `ntasks` / `chunking_args.n`),
+# prevents self-nesting via the task-local `_HS_IN_ROW_TASKS_KEY` marker, budgets tasks across
+# concurrently active host-basis kernel calls as `max(1, max_t ÷ max(1, active_outer))` to avoid
+# ~nthreads² oversubscription inside `tforeach` / parallel VUMPS (no flag needed in `src/`),
+# and caps by data size (`_HS_THREAD_MIN_ROWS`) so tiny bases stay serial.
+@inline function _hs_row_tasks(n::Int; active_outer::Int = _HS_ACTIVE_ROW_SWEEPS[])::Int
+    n < 2 * _HS_THREAD_MIN_ROWS && return 1
+    _hs_in_row_tasks() && return 1
+    max_t = _hs_scheduler_max_tasks()
+    max_t <= 1 && return 1
+    budget = _hs_budget_tasks(max_t, active_outer)
+    budget <= 1 && return 1
+    return min(budget, max(1, div(n, _HS_THREAD_MIN_ROWS)))
+end
 
 # Threaded level-2 BLAS only when BLAS itself is single-threaded (e.g. `pin_blas_threads!`),
 # matching `mpskit_gpu_qr.jl`; otherwise let multi-threaded BLAS handle it (no oversubscription).
 @inline _hs_split_blas(n::Int)::Bool = _hs_row_tasks(n) > 1 && LinearAlgebra.BLAS.get_num_threads() == 1
 
 # Run `f(t, lo, hi)` over `nt` contiguous row ranges of `1:n` (task `t`) on the Julia thread pool.
-function _hs_foreach_rows(f::F, n::Int, nt::Int) where {F}
-    if nt <= 1
+# Tracks `_HS_ACTIVE_ROW_SWEEPS` so concurrent bases share the thread budget as
+# `max(1, max_t ÷ active_outer)`. Waits for ALL spawned tasks to finish before rethrowing the
+# first failure, so no sibling task continues mutating `host_mat` or `transform_buf` after an
+# exception unwinds the caller. Returns the actual number of tasks executed (`eff_nt`, which may
+# be smaller than `nt` if another host-basis sweep started concurrently).
+function _hs_foreach_rows(f::F, n::Int, nt::Int)::Int where {F}
+    if nt <= 1 || _hs_in_row_tasks()
         f(1, 1, n)
-        return nothing
+        return 1
     end
-    tasks = Vector{Task}(undef, nt)
-    for t in 1:nt
-        lo = div((t - 1) * n, nt) + 1
-        hi = div(t * n, nt)
-        # Config-inheriting spawn so `with_config` overrides propagate into worker tasks.
-        tasks[t] = MPSKit.Defaults._spawn_with_config(() -> f(t, lo, hi))
+    active = Threads.atomic_add!(_HS_ACTIVE_ROW_SWEEPS, 1) + 1
+    try
+        eff_nt = min(nt, _hs_budget_tasks(_hs_scheduler_max_tasks(), active))
+        if eff_nt <= 1
+            f(1, 1, n)
+            return 1
+        end
+        tasks = Vector{Task}(undef, eff_nt)
+        first_err = nothing
+        spawned = 0
+        try
+            for t in 1:eff_nt
+                lo = div((t - 1) * n, eff_nt) + 1
+                hi = div(t * n, eff_nt)
+                # Config-inheriting spawn so `with_config` overrides propagate into worker tasks,
+                # and set `_HS_IN_ROW_TASKS_KEY` inside each worker to prevent self-nesting.
+                tasks[t] = MPSKit.Defaults._spawn_with_config() do
+                    task_local_storage(_HS_IN_ROW_TASKS_KEY, true) do
+                        f(t, lo, hi)
+                    end
+                end
+                spawned = t
+            end
+        catch err
+            first_err = err
+        end
+        for t in 1:spawned
+            try
+                wait(tasks[t])
+            catch err
+                if first_err === nothing
+                    first_err = err
+                end
+            end
+        end
+        if first_err !== nothing
+            throw(first_err)
+        end
+        return eff_nt
+    finally
+        Threads.atomic_sub!(_HS_ACTIVE_ROW_SWEEPS, 1)
     end
-    foreach(wait, tasks)
-    return nothing
 end
 
 # Apply all queued rotations to rows `lo:hi`, one cache-sized row block at a time, so each
@@ -140,15 +234,17 @@ function _flush_hs_givens!(b::HostStagedBasis{T, S}) where {T, S}
             (_, lo, hi) -> _hs_apply_givens_rows!(hmat, rots, lo, hi, blk), n, _hs_row_tasks(n)
         )
     end
-    _HS_GIVENS_ROTS[] += length(rots)
-    _HS_GIVENS_FLUSHES[] += 1
+    Threads.atomic_add!(_HS_GIVENS_ROTS, length(rots))
+    Threads.atomic_add!(_HS_GIVENS_FLUSHES, 1)
     empty!(rots)
-    _HS_GIVENS_NS[] += time_ns() - t0
+    Threads.atomic_add!(_HS_GIVENS_NS, time_ns() - t0)
     return nothing
 end
 
 # `y = α V' x + β y` (`V` is `n × k`, `k` small): row-split partial products reduced in a fixed
-# order (deterministic) when `_hs_split_blas(n)`, plain BLAS gemv otherwise.
+# task order when `_hs_split_blas(n)`, plain BLAS gemv otherwise. Note: the reduction order
+# depends on the task count `nt` (so changing thread/scheduler count can shift results by
+# ~eps); for a fixed task count `nt` and row split, results are bitwise reproducible.
 function _hs_gemv_c!(
         y::AbstractVector{S}, V::AbstractMatrix{S}, x::AbstractVector{S}, α::S, β::S
     ) where {S}
@@ -159,12 +255,12 @@ function _hs_gemv_c!(
     end
     nt = _hs_row_tasks(n)
     P = Matrix{S}(undef, k, nt)
-    _hs_foreach_rows(n, nt) do t, lo, hi
+    actual_nt = _hs_foreach_rows(n, nt) do t, lo, hi
         mul!(view(P, :, t), view(V, lo:hi, :)', view(x, lo:hi))
     end
     @inbounds for j in 1:k
         acc = P[j, 1]
-        for t in 2:nt
+        for t in 2:actual_nt
             acc += P[j, t]
         end
         y[j] = iszero(β) ? α * acc : α * acc + β * y[j]
@@ -212,7 +308,7 @@ function KrylovKit.project!!(
                 Vr = view(b.host_mat, :, r)
                 t0 = time_ns()
                 _hs_gemv_c!(y, Vr, xh, convert(S, α), iszero(β) ? zero(S) : convert(S, β))
-                _HS_ORTH_NS[] += time_ns() - t0
+                Threads.atomic_add!(_HS_ORTH_NS, time_ns() - t0)
             else
                 # Float64 accumulation for Float32/ComplexF32 (and weighted SU(2) metrics).
                 @inbounds for j in 1:nr
@@ -257,7 +353,7 @@ function KrylovKit.unproject!!(
             Vr = view(b.host_mat, :, r)
             t0 = time_ns()
             _hs_gemv_n!(yh, Vr, x, convert(S, α), iszero(β) ? zero(S) : convert(S, β))
-            _HS_ORTH_NS[] += time_ns() - t0
+            Threads.atomic_add!(_HS_ORTH_NS, time_ns() - t0)
         end
         _hs_h2d_async!(_hs_data(y), b.scratch_vec, 1, b.n, b.scratch_event)
         return y
@@ -344,7 +440,7 @@ function KrylovKit.basistransform!(b::HostStagedBasis{T, S}, U::AbstractMatrix) 
             _hs_basistransform_rows!(hmat, nrows, m, n, U_S, tptr0 + (t - 1) * seg * sizeof(S), seg, lo, hi)
         end
     end
-    _HS_ORTH_NS[] += time_ns() - t0
+    Threads.atomic_add!(_HS_ORTH_NS, time_ns() - t0)
     # Leave b.k == m unchanged (KrylovKit B-2 contract).
     return b
 end
@@ -524,7 +620,7 @@ function _hs_cgs_pass_device!(
             GC.@preserve b begin
                 copyto!(cbuf, 1, b.host_mat, (c0 - 1) * n + 1, n * nc)
             end
-            _HS_TRACE_BYTES[] && (_HS_H2D_BYTES[] += n * nc * sizeof(S))
+            _HS_TRACE_BYTES[] && Threads.atomic_add!(_HS_H2D_BYTES, n * nc * sizeof(S))
             Vc = unsafe_wrap(CuArray, pointer(cbuf), (n, nc))
             sc = view(s_dev, 1:nc)
             mul!(sc, Vc', src_dev)
@@ -571,7 +667,7 @@ function _hs_cgs_pass!(
             end
         end
     end
-    _HS_ORTH_NS[] += time_ns() - t0
+    Threads.atomic_add!(_HS_ORTH_NS, time_ns() - t0)
     return s
 end
 
@@ -812,7 +908,7 @@ function KrylovKit.orthogonalize!!(
                 _hs_write_cgs2_coeffs!(x, s1, s)
             end
         else
-            _HS_MGS2_FALLBACK_COUNT[] += 1
+            Threads.atomic_add!(_HS_MGS2_FALLBACK_COUNT, 1)
             _hs_mgs_pass!(vh, b, x, false)
             _hs_mgs_pass!(vh, b, x, true)
         end

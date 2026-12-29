@@ -118,14 +118,15 @@ const _HS_TRANSFORM_SCRATCH_BYTES = 64 * 1024 * 1024
 # Test-only / diagnostic PCIe byte counters for HostStagedBasis (zero overhead when unused).
 const _HS_TRACE_BYTES = Ref{Bool}(false)
 # E19 host-tier performance counters (always on; `time_ns()` cost is negligible next to
-# multi-GB host sweeps). Reset by `_reset_hs_counters!`, read by `_hs_perf_snapshot`.
-const _HS_GIVENS_NS = Ref{UInt64}(0)       # wall time in fused Givens flushes
-const _HS_GIVENS_ROTS = Ref{Int}(0)        # number of Givens rotations applied
-const _HS_GIVENS_FLUSHES = Ref{Int}(0)     # number of fused flushes (≈ GMRES restarts)
-const _HS_ORTH_NS = Ref{UInt64}(0)         # wall time in host CGS/MGS/project/unproject/transform
-const _HS_H2D_BYTES = Ref{Int}(0)
-const _HS_D2H_BYTES = Ref{Int}(0)
-const _HS_MGS2_FALLBACK_COUNT = Ref{Int}(0)
+# multi-GB host sweeps). Atomic so concurrent bases update without data races.
+# Reset by `_reset_hs_counters!`, read by `_hs_perf_snapshot`.
+const _HS_GIVENS_NS = Threads.Atomic{UInt64}(UInt64(0))   # wall time in fused Givens flushes
+const _HS_GIVENS_ROTS = Threads.Atomic{Int}(0)            # number of Givens rotations applied
+const _HS_GIVENS_FLUSHES = Threads.Atomic{Int}(0)         # number of fused flushes (≈ GMRES restarts)
+const _HS_ORTH_NS = Threads.Atomic{UInt64}(UInt64(0))     # wall time in host CGS/MGS/project/unproject/transform
+const _HS_H2D_BYTES = Threads.Atomic{Int}(0)
+const _HS_D2H_BYTES = Threads.Atomic{Int}(0)
+const _HS_MGS2_FALLBACK_COUNT = Threads.Atomic{Int}(0)
 # Live host-memory counters for active `HostStagedBasis` instances (E2 MEMLOG `host_breakdown`).
 const _HS_LIVE_PINNED_BYTES = Threads.Atomic{Int64}(Int64(0))
 const _HS_LIVE_MMAP_BYTES = Threads.Atomic{Int64}(Int64(0))
@@ -139,10 +140,10 @@ function _reset_hs_counters!()
     _HS_H2D_BYTES[] = 0
     _HS_D2H_BYTES[] = 0
     _HS_MGS2_FALLBACK_COUNT[] = 0
-    _HS_GIVENS_NS[] = 0
+    _HS_GIVENS_NS[] = UInt64(0)
     _HS_GIVENS_ROTS[] = 0
     _HS_GIVENS_FLUSHES[] = 0
-    _HS_ORTH_NS[] = 0
+    _HS_ORTH_NS[] = UInt64(0)
     return nothing
 end
 
@@ -333,7 +334,7 @@ function _hs_d2h_async!(
         CUDA.record(b.d2h_event, copy_st)
         CUDA.wait(b.d2h_event, compute_st)
     end
-    _HS_TRACE_BYTES[] && (_HS_D2H_BYTES[] += n * sizeof(S))
+    _HS_TRACE_BYTES[] && Threads.atomic_add!(_HS_D2H_BYTES, n * sizeof(S))
     push!(b.pending_d2h_refs, src_dev)
     b.d2h_pending = true
     return nothing
@@ -389,7 +390,7 @@ function _hs_d2h_sync!(
         CUDA.record(ev, st)
         CUDA.synchronize(ev)
     end
-    _HS_TRACE_BYTES[] && (_HS_D2H_BYTES[] += n * sizeof(S))
+    _HS_TRACE_BYTES[] && Threads.atomic_add!(_HS_D2H_BYTES, n * sizeof(S))
     return nothing
 end
 
@@ -411,7 +412,7 @@ function _hs_h2d_async!(
         )
         CUDA.record(ev, st)
     end
-    _HS_TRACE_BYTES[] && (_HS_H2D_BYTES[] += n * sizeof(S))
+    _HS_TRACE_BYTES[] && Threads.atomic_add!(_HS_H2D_BYTES, n * sizeof(S))
     return nothing
 end
 
