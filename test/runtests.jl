@@ -57,6 +57,7 @@ elseif !_has_cutensor
         "gpu/cuda/residency_gpu",
         "gpu/cuda/residency_peak",
         "gpu/cuda/states",
+        "gpu/cuda/transfer_device_helpers",
         "gpu/cuda/vumps_stagnation_gpu",
     ))
     filter!(((k, _),) -> !(k in _cutensor_cuda_tests), testsuite)

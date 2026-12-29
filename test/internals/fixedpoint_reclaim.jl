@@ -523,10 +523,29 @@ end
         @test rt_alloc_tmp[1] === typeof(v_u1)
     end
 
-    # CPU runtime correctness: >= 4-site chains with matching and alternating bond spaces,
-    # lazy = true/false, outalloc = nothing / BufferAllocator(), heterogeneous Tuple / mixed eltype,
-    # plus parity through `_apply_buffered_impl`, `_apply_inplace_product_impl!`, `_alloc_transfer_buffered_out`,
-    # and `_alloc_transfer_tmp` (which dispatch straight to `f()` for host storage).
+    # Exact `Base.return_types` for 1-site & `BlockTensorMap` CPU `_apply_buffered_cpu`
+    rt_1site = Base.return_types(
+        MPSKit._apply_buffered_cpu,
+        (Vector{typeof(ptm_u1.tms[1])}, typeof(v_u1), typeof(buf_u1), Nothing, typeof(space(v_u1)), Type{ComplexF64}, Type{Vector{ComplexF64}}),
+    )
+    @test length(rt_1site) == 1
+    @test rt_1site[1] === typeof(v_u1)
+
+    ψ_btm = FiniteMPS(randn, ComplexF64, 4, ℂ^2, ℂ^5)
+    H_btm = transverse_field_ising(ComplexF64; g = 1.5, L = 4)
+    vR_btm_run = MPSKit.finite_rightstart(ψ_btm, H_btm, ψ_btm)
+    T_btm_run = MPSKit.TransferMatrix(ψ_btm.AL, H_btm[1:4], ψ_btm.AL; allocator = buf_u1)
+    rt_btm_cpu = Base.return_types(
+        MPSKit._apply_buffered_cpu,
+        (typeof(T_btm_run.tms), typeof(vR_btm_run), typeof(buf_u1), Nothing, typeof(space(vR_btm_run)), Type{ComplexF64}, Type{Vector{ComplexF64}}),
+    )
+    @test length(rt_btm_cpu) == 1
+    @test rt_btm_cpu[1] === typeof(vR_btm_run)
+
+    # CPU runtime correctness: 1-site, >= 4-site chains with matching and alternating bond spaces,
+    # BlockTensorMap + JordanMPOTensor, lazy = true/false, outalloc = nothing / BufferAllocator(),
+    # heterogeneous Tuple / mixed eltype, plus parity through `_apply_buffered_impl`,
+    # `_apply_inplace_product_impl!`, `_alloc_transfer_buffered_out`, and `_alloc_transfer_tmp`.
     V_match = Rep[U₁](0 => 3, 1 => 2, -1 => 2)
     A_m = randn(ComplexF64, V_match ⊗ P_u1 ← V_match)
     tm_m = MPSKit.TransferMatrix(A_m, A_m; allocator = buf_u1)
@@ -560,6 +579,8 @@ end
         for lazy_flag in (true, false)
             MPSKit._E1_LAZY_TRANSFER_OUT[] = lazy_flag
             for (tms_case, vec_case) in (
+                    ([tm_m], v_m),
+                    ((tm_m,), v_m),
                     ([tm_m, tm_m, tm_m, tm_m], v_m),
                     ([tm_a1, tm_a2, tm_a1, tm_a2], v_u1),
                     ((tm_m_f64, tm_m, tm_m_f64, tm_m), v_m_f64),
@@ -611,6 +632,15 @@ end
                     @test dst_impl ≈ ref rtol = 1.0e-12 atol = 1.0e-12
                 end
             end
+
+            # BlockTensorMap + JordanMPOTensor CPU parity check through `_apply_buffered` & `_apply_buffered_impl`
+            ref_btm = foldr((a, b) -> a(b), T_btm_run.tms; init = vR_btm_run)
+            y_btm = MPSKit._apply_buffered(T_btm_run.tms, vR_btm_run, buf_u1, nothing)
+            @test y_btm ≈ ref_btm rtol = 1.0e-12 atol = 1.0e-12
+            y_btm_impl = MPSKit._apply_buffered_impl(
+                T_btm_run.tms, vR_btm_run, buf_u1, nothing, space(ref_btm), ComplexF64, Vector{ComplexF64}
+            )
+            @test y_btm_impl ≈ ref_btm rtol = 1.0e-12 atol = 1.0e-12
         end
 
         # Direct CPU parity checks for `_alloc_transfer_buffered_out` and `_alloc_transfer_tmp`
@@ -742,6 +772,33 @@ end
         @test cnt_final_x.cp_count == 1 && cnt_final_x.reset_count == 1
         @test length(cnt_final_x.alloc_ids) == 3
         @test sort(cnt_final_x.free_ids) == sort(cnt_final_x.alloc_ids)
+
+        # Final-step (`y === dst`) inner-failure check for `_apply_inplace_product_cpu!`:
+        # caller-owned `dst_final` must NOT be freed via `allocator` while `x` IS freed once.
+        cnt_inp_fin_x = _CountingThrowingAllocator(0)
+        cnt_inp_fin_tm = _CountingThrowingAllocator(1)
+        tms_inp_final = [
+            MPSKit.TransferMatrix(A1_u1, A1_u1; allocator = cnt_inp_fin_tm),
+            tm_a2_def,
+            tm_a1_def,
+            tm_a2_def,
+        ]
+        dst_final = randn(ComplexF64, space(v_u1))
+        dst_final_orig = copy(dst_final)
+        v_orig_fin = copy(v_u1)
+        @test_throws "injected alloc failure" MPSKit._apply_inplace_product_cpu!(
+            dst_final, tms_inp_final, v_u1, cnt_inp_fin_x, ComplexF64, Vector{ComplexF64}
+        )
+        @test v_u1 == v_orig_fin
+        @test dst_final == dst_final_orig
+        @test !(objectid(dst_final.data) in cnt_inp_fin_x.free_ids)
+        @test isempty(cnt_inp_fin_tm.alloc_ids) && isempty(cnt_inp_fin_tm.free_ids)
+        @test cnt_inp_fin_x.cp_count == 1 && cnt_inp_fin_x.reset_count == 1
+        # Ping-pong `spare` reuses the first buffer at k = 2, so 2 distinct intermediates are
+        # allocated across k = 4, 3, 2; `old_spare` is freed pre-final step and `x` in `finally`.
+        @test length(cnt_inp_fin_x.alloc_ids) == 2
+        @test length(cnt_inp_fin_x.free_ids) == length(unique(cnt_inp_fin_x.free_ids))
+        @test sort(cnt_inp_fin_x.free_ids) == sort(cnt_inp_fin_x.alloc_ids)
 
         # Mid-loop exception sweep (`fail_at = 1:3`) across all 3 sites:
         # 1) `_apply_buffered`: lazy=true with non-BufferAllocator `outalloc = cnt` (fail_at=3 hits
@@ -940,35 +997,59 @@ end
     @test MPSKit._wait_all_rethrow_first(view(partial_tasks_ok, 1:1)) === nothing
     @test istaskdone(partial_tasks_ok[1])
 
-    # 5. Waiting task interrupted mid-wait: pre-warm Tuple{Task}, then use Base.Event
-    #    handshake so `t_slow5` cannot finish until after `schedule(waiter, InterruptException())`.
-    MPSKit._wait_all_rethrow_first((Threads.@spawn(nothing),))
-    t_started = Base.Event()
-    release_slow = Base.Event()
-    wait_entered = Threads.Atomic{Bool}(false)
-    sib5_done = Threads.Atomic{Bool}(false)
-    t_slow5 = Threads.@spawn begin
-        notify(t_started)
-        wait(release_slow)
-        sib5_done[] = true
-    end
-    caught_int = try
-        waiter = Threads.@spawn begin
-            wait_entered[] = true
-            MPSKit._wait_all_rethrow_first((t_slow5,))
-        end
-        wait(t_started)
-        while !wait_entered[]
+    # 5. Waiting task interrupted mid-wait: pre-warm Tuple{Task}, poll `target.donenotify`
+    #    until `waiter` is actually parked before interrupting, verify multi-task drain
+    #    `(t_slow5, t_slow6)`, and test error-precedence invariants.
+    function _wait_until_parked(waiter::Task, target::Task; timeout_s::Real = 5.0)::Bool
+        deadline = time() + timeout_s
+        while time() < deadline
+            dn = target.donenotify
+            if dn !== nothing
+                parked = lock(dn) do
+                    waiter in dn.waitq
+                end
+                parked && return true
+            end
+            istaskdone(waiter) && return false
             yield()
         end
-        sleep(0.01)
+        return false
+    end
+
+    MPSKit._wait_all_rethrow_first((Threads.@spawn(nothing),))
+    t5_started = Base.Event()
+    t6_started = Base.Event()
+    release_slow5 = Base.Event()
+    release_slow6 = Base.Event()
+    sib5_done = Threads.Atomic{Bool}(false)
+    sib6_done = Threads.Atomic{Bool}(false)
+    t_slow5 = Threads.@spawn begin
+        notify(t5_started)
+        wait(release_slow5)
+        sib5_done[] = true
+    end
+    t_slow6 = Threads.@spawn begin
+        notify(t6_started)
+        wait(release_slow6)
+        sib6_done[] = true
+    end
+    caught_int = try
+        waiter = Threads.@spawn MPSKit._wait_all_rethrow_first((t_slow5, t_slow6))
+        wait(t5_started)
+        wait(t6_started)
+        @test _wait_until_parked(waiter, t_slow5)
         schedule(waiter, InterruptException(); error = true)
-        yield()
-        sleep(0.02)
         yield()
         @test !istaskdone(waiter)
         @test !sib5_done[]
-        notify(release_slow)
+        @test !sib6_done[]
+        notify(release_slow5)
+        wait(t_slow5)
+        @test sib5_done[] === true
+        @test _wait_until_parked(waiter, t_slow6)
+        @test !istaskdone(waiter)
+        @test !sib6_done[]
+        notify(release_slow6)
         try
             wait(waiter)
             nothing
@@ -976,12 +1057,78 @@ end
             err
         end
     finally
-        notify(release_slow)
+        notify(release_slow5)
+        notify(release_slow6)
     end
     @test caught_int isa TaskFailedException
     @test caught_int.task.exception isa InterruptException
-    @test istaskdone(t_slow5)
-    @test sib5_done[] === true
+    @test istaskdone(t_slow5) && istaskdone(t_slow6)
+    @test sib5_done[] === true && sib6_done[] === true
+
+    # Precedence A: `first_err` wins over an async interrupt while still draining tasks
+    p1_started = Base.Event()
+    release_p1 = Base.Event()
+    p1_done = Threads.Atomic{Bool}(false)
+    spawn_err_p1 = ErrorException("first-err-wins-over-interrupt")
+    t_slow_p1 = Threads.@spawn begin
+        notify(p1_started)
+        wait(release_p1)
+        p1_done[] = true
+    end
+    caught_p1 = try
+        waiter_p1 = Threads.@spawn MPSKit._wait_all_rethrow_first((t_slow_p1,); first_err = spawn_err_p1)
+        wait(p1_started)
+        @test _wait_until_parked(waiter_p1, t_slow_p1)
+        schedule(waiter_p1, InterruptException(); error = true)
+        yield()
+        @test !istaskdone(waiter_p1)
+        notify(release_p1)
+        try
+            wait(waiter_p1)
+            nothing
+        catch err
+            err
+        end
+    finally
+        notify(release_p1)
+    end
+    @test caught_p1 isa TaskFailedException
+    @test caught_p1.task.exception === spawn_err_p1
+    @test istaskdone(t_slow_p1) && p1_done[] === true
+
+    # Precedence B: async interrupt on first task wins over a later `TaskFailedException`
+    p2_started = Base.Event()
+    release_p2 = Base.Event()
+    p2_done = Threads.Atomic{Bool}(false)
+    t_slow_p2 = Threads.@spawn begin
+        notify(p2_started)
+        wait(release_p2)
+        p2_done[] = true
+    end
+    t_fail_p2 = Threads.@spawn begin
+        wait(release_p2)
+        error("later-task-boom")
+    end
+    caught_p2 = try
+        waiter_p2 = Threads.@spawn MPSKit._wait_all_rethrow_first((t_slow_p2, t_fail_p2))
+        wait(p2_started)
+        @test _wait_until_parked(waiter_p2, t_slow_p2)
+        schedule(waiter_p2, InterruptException(); error = true)
+        yield()
+        @test !istaskdone(waiter_p2)
+        notify(release_p2)
+        try
+            wait(waiter_p2)
+            nothing
+        catch err
+            err
+        end
+    finally
+        notify(release_p2)
+    end
+    @test caught_p2 isa TaskFailedException
+    @test caught_p2.task.exception isa InterruptException
+    @test istaskdone(t_slow_p2) && istaskdone(t_fail_p2) && p2_done[] === true
 
     # 6. Passing `current_task()` rethrows deadlock error immediately instead of spinning
     @test_throws "deadlock" MPSKit._wait_all_rethrow_first((current_task(),))
@@ -1005,20 +1152,29 @@ end
         completed_mt = Threads.Atomic{Int}(0)
         failed_mt = Threads.Atomic{Bool}(false)
         sib_mt_ev = Base.Event()
+        fail_mt_ev = Base.Event()
         ext_caught = try
             cuda_ext._foreach_sector_mt!(descs) do _idx
                 if !Threads.atomic_cas!(failed_mt, false, true)
                     wait(sib_mt_ev)
-                    error("sector-boom")
+                    try
+                        error("sector-boom")
+                    finally
+                        notify(fail_mt_ev)
+                    end
                 end
                 Threads.atomic_add!(started_mt, 1)
                 notify(sib_mt_ev)
-                sleep(0.05)
+                wait(fail_mt_ev)
+                sleep(0.02)
                 Threads.atomic_add!(completed_mt, 1)
             end
             nothing
         catch err
             err
+        finally
+            notify(sib_mt_ev)
+            notify(fail_mt_ev)
         end
         @test ext_caught isa TaskFailedException
         @test occursin("sector-boom", sprint(showerror, ext_caught.task.exception))
@@ -1031,26 +1187,39 @@ end
             started_hs = Threads.Atomic{Int}(0)
             completed_hs = Threads.Atomic{Int}(0)
             sib_hs_ev = Base.Event()
+            fail_hs_ev = Base.Event()
             ext_hs_caught = try
                 cuda_ext._hs_foreach_rows(64, 2) do t, _lo, _hi
                     if t == 1
                         wait(sib_hs_ev)
-                        error("rows-boom")
+                        try
+                            error("rows-boom")
+                        finally
+                            notify(fail_hs_ev)
+                        end
                     end
                     Threads.atomic_add!(started_hs, 1)
                     notify(sib_hs_ev)
-                    sleep(0.05)
+                    wait(fail_hs_ev)
+                    sleep(0.02)
                     Threads.atomic_add!(completed_hs, 1)
                 end
                 nothing
             catch err
                 err
+            finally
+                notify(sib_hs_ev)
+                notify(fail_hs_ev)
             end
             @test ext_hs_caught isa TaskFailedException
             @test occursin("rows-boom", sprint(showerror, ext_hs_caught.task.exception))
             @test started_hs[] == 1
             @test completed_hs[] == started_hs[]
             @test cuda_ext._HS_ACTIVE_ROW_SWEEPS[] == prior_sweeps
+        else
+            @test_skip "_hs_foreach_rows requires scheduler_max_tasks >= 2"
         end
+    else
+        @test_skip "MPSKitCUDAExt _foreach_sector_mt! / _hs_foreach_rows require CUDA extension and Threads.nthreads() >= 2"
     end
 end
