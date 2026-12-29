@@ -54,10 +54,17 @@ function _foreach_sector_mt!(f::F, descs::Vector{_BlockDesc}) where {F}
         end
     end
     tasks = Vector{Task}(undef, nworkers)
-    for t in 1:nworkers
-        tasks[t] = MPSKit.Defaults._spawn_with_config(worker)
+    first_err = nothing
+    spawned = 0
+    try
+        for t in 1:nworkers
+            tasks[t] = MPSKit.Defaults._spawn_with_config(worker)
+            spawned = t
+        end
+    catch err
+        first_err = err
     end
-    foreach(wait, tasks)
+    MPSKit._wait_all_rethrow_first(view(tasks, 1:spawned); first_err)
     return nothing
 end
 

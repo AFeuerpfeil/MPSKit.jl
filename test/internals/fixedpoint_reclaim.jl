@@ -368,3 +368,99 @@ Base.getindex(::_NoGetindexVec, ::Int) = error("getindex must not be called duri
     @test a_pinned == a_full
     @test MPSKit._current_reclaim_pin_stacks() === nothing
 end
+
+@testset "Transfer hot-path methods have zero Core.Box & concrete return_types" begin
+    # Verify lowered ASTs of transfer hot-path methods (and ProductTransferMatrix _apply_inplace!)
+    # contain zero `Core.Box` cells (no boxed captures in closures).
+    function _ast_box_count(m::Method)
+        ci = Base.uncompressed_ast(m)
+        return count(s -> occursin("Core.Box", string(s)), ci.code)
+    end
+    for fn in (
+            MPSKit._apply_buffered,
+            MPSKit._apply_buffered_device,
+            MPSKit._apply_buffered_impl,
+            MPSKit._alloc_transfer_buffered_out,
+            MPSKit._alloc_transfer_tmp,
+            MPSKit._apply_chain,
+            MPSKit._apply_chain_device,
+            MPSKit._apply_inplace_product_device!,
+            MPSKit._apply_inplace_product_impl!,
+        )
+        for m in methods(fn)
+            @test _ast_box_count(m) == 0
+        end
+    end
+    for m in methods(KrylovKit._apply_inplace!, Tuple{Any, MPSKit.ProductTransferMatrix, Any})
+        @test _ast_box_count(m) == 0
+    end
+
+    # Concrete return_types for CPU _apply_buffered and KrylovKit._apply_inplace!
+    P_u1 = Rep[U₁](1 // 2 => 1, -1 // 2 => 1)
+    V1_u1 = Rep[U₁](0 => 4, 1 => 4, -1 => 4)
+    V2_u1 = Rep[U₁](1 // 2 => 4, -1 // 2 => 4)
+    A1_u1 = randn(ComplexF64, V1_u1 ⊗ P_u1 ← V2_u1)
+    A2_u1 = randn(ComplexF64, V2_u1 ⊗ P_u1 ← V1_u1)
+    ptm_u1 = MPSKit.ProductTransferMatrix([
+        MPSKit.TransferMatrix(A1_u1, A1_u1),
+        MPSKit.TransferMatrix(A2_u1, A2_u1),
+    ])
+    v_u1 = randn(ComplexF64, V1_u1 ← V1_u1)
+    rt_buf = Base.return_types(
+        MPSKit._apply_buffered,
+        (typeof(ptm_u1.tms), typeof(v_u1), typeof(MPSKit.DefaultAllocator())),
+    )
+    @test length(rt_buf) == 1
+    @test rt_buf[1] !== Any
+    @test Union{Nothing, typeof(v_u1)} <: rt_buf[1] || rt_buf[1] <: Union{Nothing, typeof(v_u1)}
+    @test !(Any === rt_buf[1])
+    @test Base.isconcretetype(typeof(v_u1))
+    @test rt_buf[1] <: Union{Nothing, typeof(v_u1)}
+
+    rt_inp = Base.return_types(
+        KrylovKit._apply_inplace!,
+        (typeof(v_u1), typeof(ptm_u1), typeof(v_u1)),
+    )
+    @test length(rt_inp) == 1
+    @test rt_inp[1] <: Union{Nothing, typeof(v_u1)}
+end
+
+@testset "_wait_all_rethrow_first waits for all tasks before rethrowing" begin
+    sib_done = Threads.Atomic{Bool}(false)
+    t_fail = Threads.@spawn error("waitall-boom")
+    t_slow = Threads.@spawn begin
+        sleep(0.08)
+        sib_done[] = true
+    end
+    caught = try
+        MPSKit._wait_all_rethrow_first((t_fail, t_slow))
+        nothing
+    catch err
+        err
+    end
+    @test caught isa TaskFailedException
+    @test caught.task === t_fail
+    @test caught.task.exception isa ErrorException
+    @test occursin("waitall-boom", caught.task.exception.msg)
+    @test istaskdone(t_fail)
+    @test istaskdone(t_slow)
+    @test sib_done[] === true
+
+    # Empty collection and spawn-time `first_err` with remaining tasks
+    @test MPSKit._wait_all_rethrow_first(Task[]) === nothing
+    sib2_done = Threads.Atomic{Bool}(false)
+    t_slow2 = Threads.@spawn begin
+        sleep(0.05)
+        sib2_done[] = true
+    end
+    spawn_err = ErrorException("spawn-boom")
+    caught2 = try
+        MPSKit._wait_all_rethrow_first((t_slow2,); first_err = spawn_err)
+        nothing
+    catch err
+        err
+    end
+    @test caught2 === spawn_err
+    @test istaskdone(t_slow2)
+    @test sib2_done[] === true
+end

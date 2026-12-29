@@ -151,27 +151,18 @@ _transfer_tensortype(W, ::Type{M}) where {M} =
 const _E1_LAZY_TRANSFER_OUT = Ref{Bool}(true)
 
 @inline function _alloc_transfer_buffered_out(
-        ::Type{M}, Vout, ::Type{Tout}, outalloc, tms, vec, x, spare
-    ) where {M, Tout}
-    if !_is_device_storage(M)
-        TT = _transfer_tensortype(Vout, M)
-        return isnothing(outalloc) ? TT(undef, Vout) :
-            TensorOperations.tensoralloc(TT, Vout, Val(true), outalloc)
-    end
-    return _with_transfer_alloc_retry(M, :apply_buffered_out, Vout, Tout, (tms, vec, x, spare)) do
-        TT = _transfer_tensortype(Vout, M)
+        ::Type{M}, ::Type{TT}, Vout, ::Type{Tout}, outalloc, pins::Tuple
+    ) where {M, TT, Tout}
+    return _with_transfer_alloc_retry(M, :apply_buffered_out, Vout, Tout, pins) do
         isnothing(outalloc) ? TT(undef, Vout) :
             TensorOperations.tensoralloc(TT, Vout, Val(true), outalloc)
     end
 end
 
 @inline function _alloc_transfer_tmp(
-        ::Type{M}, site::Symbol, W, ::Type{WT}, ::Type{T}, allocator, tms, vec, x, out, spare
+        ::Type{M}, site::Symbol, W, ::Type{WT}, ::Type{T}, allocator, pins::Tuple
     ) where {M, WT, T}
-    if !_is_device_storage(M)
-        return TensorOperations.tensoralloc(WT, W, Val(true), allocator)
-    end
-    return _with_transfer_alloc_retry(M, site, W, T, (tms, vec, x, out, spare)) do
+    return _with_transfer_alloc_retry(M, site, W, T, pins) do
         TensorOperations.tensoralloc(WT, W, Val(true), allocator)
     end
 end
@@ -208,23 +199,19 @@ function _apply_buffered(
     end
     T = TensorKit.promote_permute(T, sectortype(vec))
     M = TensorKit.similarstoragetype(storagetype(vec), T)
-    if !_is_device_storage(M)
-        return _apply_buffered_impl(tms, vec, allocator, outalloc, V, T, M)
+    if _is_device_storage(M)
+        return _apply_buffered_device(tms, vec, allocator, outalloc, V, T, M)
     end
-    return _apply_buffered_device(tms, vec, allocator, outalloc, V, T, M)
-end
 
-function _apply_buffered_impl(
-        tms::Union{AbstractVector, Tuple}, vec::Union{TensorMap, BlockTensorMap},
-        allocator, outalloc, Vout, ::Type{Tout}, ::Type{M}
-    ) where {Tout, M}
-    # When `outalloc isa BufferAllocator`, `out` is carved from the stack allocator and must
-    # outlive `allocator_reset!(allocator, cp)`, so allocate it before taking the checkpoint.
-    # Otherwise allocate `out` lazily on the last step (`k == firstindex(tms)`) so `out` never
-    # coexists with both intermediate buffers `x` and `y` (−1v peak).
+    # CPU path: single specialized loop with type-stable single-assignment locals (no indirection or Core.Box).
+    Vout = V
+    TT_out = _transfer_tensortype(Vout, M)
     lazy_mode = _E1_LAZY_TRANSFER_OUT[]
     lazy_out = lazy_mode && !(outalloc isa BufferAllocator)
-    out = lazy_out ? nothing : _alloc_transfer_buffered_out(M, Vout, Tout, outalloc, tms, vec, nothing, nothing)
+    out = lazy_out ? nothing : (
+        isnothing(outalloc) ? TT_out(undef, Vout) :
+            TensorOperations.tensoralloc(TT_out, Vout, Val(true), outalloc)
+    )
 
     cp = allocator_checkpoint!(allocator)
     x = vec
@@ -241,7 +228,90 @@ function _apply_buffered_impl(
                     TensorOperations.tensorfree!(old_spare, allocator)
                 end
                 if isnothing(out)
-                    out = _alloc_transfer_buffered_out(M, Vout, Tout, outalloc, tms, vec, x, spare)
+                    out = isnothing(outalloc) ? TT_out(undef, Vout) :
+                        TensorOperations.tensoralloc(TT_out, Vout, Val(true), outalloc)
+                end
+                y = out
+            else
+                W = _transfer_space(tm, space(x))
+                WT = _transfer_tensortype(W, M)
+                if lazy_mode && !isnothing(spare) && typeof(spare) === WT && space(spare) == W
+                    y = spare
+                    spare = nothing
+                else
+                    if !isnothing(spare)
+                        old_spare = spare
+                        spare = nothing
+                        TensorOperations.tensorfree!(old_spare, allocator)
+                    end
+                    y = TensorOperations.tensoralloc(WT, W, Val(true), allocator)
+                end
+            end
+            _apply_inplace!(y, tm, x)
+            if x !== vec
+                old = x
+                x = y
+                y = nothing
+                if lazy_mode && k != firstindex(tms)
+                    spare = old
+                else
+                    TensorOperations.tensorfree!(old, allocator)
+                end
+            else
+                x = y
+                y = nothing
+            end
+        end
+        returned = true
+        return out
+    finally
+        if !returned
+            if !isnothing(spare) && spare !== vec && spare !== out
+                TensorOperations.tensorfree!(spare, allocator)
+            end
+            if !isnothing(y) && y !== out && y !== vec && y !== spare
+                TensorOperations.tensorfree!(y, allocator)
+            end
+            if x !== vec && x !== out && x !== spare && x !== y
+                TensorOperations.tensorfree!(x, allocator)
+            end
+            if !isnothing(out) && !isnothing(outalloc)
+                TensorOperations.tensorfree!(out, outalloc)
+            end
+        end
+        allocator_reset!(allocator, cp)
+    end
+end
+
+function _apply_buffered_impl(
+        tms::Union{AbstractVector, Tuple}, vec::Union{TensorMap, BlockTensorMap},
+        allocator, outalloc, Vout, ::Type{Tout}, ::Type{M}
+    ) where {Tout, M}
+    TT_out = _transfer_tensortype(Vout, M)
+    # When `outalloc isa BufferAllocator`, `out` is carved from the stack allocator and must
+    # outlive `allocator_reset!(allocator, cp)`, so allocate it before taking the checkpoint.
+    # Otherwise allocate `out` lazily on the last step (`k == firstindex(tms)`) so `out` never
+    # coexists with both intermediate buffers `x` and `y` (−1v peak).
+    lazy_mode = _E1_LAZY_TRANSFER_OUT[]
+    lazy_out = lazy_mode && !(outalloc isa BufferAllocator)
+    out = lazy_out ? nothing : _alloc_transfer_buffered_out(M, TT_out, Vout, Tout, outalloc, (tms, vec))
+
+    cp = allocator_checkpoint!(allocator)
+    x = vec
+    y = nothing
+    spare = nothing
+    returned = false
+    try
+        for k in reverse(eachindex(tms))
+            tm = tms[k]
+            if k == firstindex(tms)
+                if !isnothing(spare)
+                    old_spare = spare
+                    spare = nothing
+                    TensorOperations.tensorfree!(old_spare, allocator)
+                end
+                if isnothing(out)
+                    out = _alloc_transfer_buffered_out(M, TT_out, Vout, Tout, outalloc, (tms, vec, x, spare))
                 end
                 y = out
             else
@@ -257,7 +327,7 @@ function _apply_buffered_impl(
                         TensorOperations.tensorfree!(old_spare, allocator)
                     end
                     y = _alloc_transfer_tmp(
-                        M, :apply_buffered_tmp, W, WT, Tout, allocator, tms, vec, x, out, spare
+                        M, :apply_buffered_tmp, W, WT, Tout, allocator, (tms, vec, x, out, spare)
                     )
                 end
             end
@@ -434,10 +504,68 @@ function KrylovKit._apply_inplace!(
 
     allocator = last(tms).allocator
     M = TensorKit.similarstoragetype(storagetype(vec), T)
-    if !_is_device_storage(M)
-        return _apply_inplace_product_impl!(dst, tms, vec, allocator, T, M)
+    if _is_device_storage(M)
+        return _apply_inplace_product_device!(dst, tms, vec, allocator, T, M)
     end
-    return _apply_inplace_product_device!(dst, tms, vec, allocator, T, M)
+
+    # CPU path: direct tensoralloc / tensorfree!, zero indirection
+    cp = allocator_checkpoint!(allocator)
+    x = vec
+    y = nothing
+    spare = nothing
+    try
+        for k in reverse(eachindex(tms))
+            tm = tms[k]
+            if k == firstindex(tms)
+                if !isnothing(spare)
+                    old_spare = spare
+                    spare = nothing
+                    TensorOperations.tensorfree!(old_spare, allocator)
+                end
+                y = dst
+            else
+                W = _transfer_space(tm, space(x))
+                WT = _transfer_tensortype(W, M)
+                if !isnothing(spare) && typeof(spare) === WT && space(spare) == W
+                    y = spare
+                    spare = nothing
+                else
+                    if !isnothing(spare)
+                        old_spare = spare
+                        spare = nothing
+                        TensorOperations.tensorfree!(old_spare, allocator)
+                    end
+                    y = TensorOperations.tensoralloc(WT, W, Val(true), allocator)
+                end
+            end
+            _apply_inplace!(y, tm, x)
+            if x !== vec
+                old = x
+                x = y
+                y = nothing
+                if k != firstindex(tms)
+                    spare = old
+                else
+                    TensorOperations.tensorfree!(old, allocator)
+                end
+            else
+                x = y
+                y = nothing
+            end
+        end
+        return dst
+    finally
+        if !isnothing(spare) && spare !== vec && spare !== dst
+            TensorOperations.tensorfree!(spare, allocator)
+        end
+        if !isnothing(y) && y !== dst && y !== vec && y !== spare
+            TensorOperations.tensorfree!(y, allocator)
+        end
+        if x !== vec && x !== dst && x !== spare && x !== y
+            TensorOperations.tensorfree!(x, allocator)
+        end
+        allocator_reset!(allocator, cp)
+    end
 end
 
 function _apply_inplace_product_impl!(
@@ -471,7 +599,7 @@ function _apply_inplace_product_impl!(
                         _free_temp_tensor!(old_spare, allocator)
                     end
                     y = _alloc_transfer_tmp(
-                        M, :apply_inplace_tmp, W, WT, T, allocator, tms, vec, dst, x, spare
+                        M, :apply_inplace_tmp, W, WT, T, allocator, (tms, vec, dst, x, spare)
                     )
                 end
             end

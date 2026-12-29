@@ -166,18 +166,7 @@ function _hs_foreach_rows(f::F, n::Int, nt::Int)::Int where {F}
         catch err
             first_err = err
         end
-        for t in 1:spawned
-            try
-                wait(tasks[t])
-            catch err
-                if first_err === nothing
-                    first_err = err
-                end
-            end
-        end
-        if first_err !== nothing
-            throw(first_err)
-        end
+        MPSKit._wait_all_rethrow_first(view(tasks, 1:spawned); first_err)
         return eff_nt
     finally
         Threads.atomic_sub!(_HS_ACTIVE_ROW_SWEEPS, 1)

@@ -567,3 +567,24 @@ function fuse_legs(x::TensorMap, ::Val{N₁}, ::Val{N₂}) where {N₁, N₂}
         x.data, cod ← dom
     )
 end
+
+"""
+    _wait_all_rethrow_first(tasks; first_err = nothing) -> Nothing
+
+Wait for every `Task` in `tasks` to finish before throwing the first exception encountered
+(or `first_err` if already non-`nothing`), preserving `TaskFailedException` semantics from
+`wait`. Prevents early unwind while sibling worker tasks still access shared scratch or
+output buffers.
+"""
+function _wait_all_rethrow_first(tasks; first_err = nothing)::Nothing
+    err1 = first_err
+    for t in tasks
+        try
+            wait(t)
+        catch err
+            err1 === nothing && (err1 = err)
+        end
+    end
+    err1 === nothing || throw(err1)
+    return nothing
+end
