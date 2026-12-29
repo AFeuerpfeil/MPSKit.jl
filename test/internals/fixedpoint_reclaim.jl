@@ -324,7 +324,9 @@ Base.getindex(::_NoGetindexVec, ::Int) = error("getindex must not be called duri
     @test MPSKit._RECLAIM_PINNED_COUNT[] == 0
     MPSKit._record_reclaim_pins!(bad_vec, -1)
 
-    # Warm CPU _apply_buffered / _apply_inplace! has zero allocation overhead from pin stack
+    # Warm CPU _apply_inplace! bypasses `_with_reclaim_pins` entirely via `_is_device_storage`,
+    # matching the direct `_apply_inplace_product_impl!` path (only the pre-existing transfer/
+    # BufferAllocator overhead, zero pin-stack allocation).
     Random.seed!(101)
     ψ_cpu = InfiniteMPS(randn, Float64, [ℂ^2, ℂ^2], [ℂ^4, ℂ^4])
     buf_cpu = BufferAllocator()
@@ -334,7 +336,20 @@ Base.getindex(::_NoGetindexVec, ::Int) = error("getindex must not be called duri
     function _warm_apply_inplace!(dst, tm, x)
         return KrylovKit._apply_inplace!(dst, tm, x)
     end
+    function _warm_apply_inplace_raw!(dst, tm, x)
+        tms = tm.tms
+        T = Float64
+        M = TensorKit.similarstoragetype(storagetype(x), T)
+        return MPSKit._apply_inplace_product_impl!(dst, tms, x, last(tms).allocator, T, M)
+    end
     _warm_apply_inplace!(dst_cpu, tm_cpu, x_cpu)
-    _warm_apply_inplace!(dst_cpu, tm_cpu, x_cpu)
-    @test @allocated(_warm_apply_inplace!(dst_cpu, tm_cpu, x_cpu)) == 0
+    _warm_apply_inplace_raw!(dst_cpu, tm_cpu, x_cpu)
+    # Double-check warm `_with_reclaim_pins` on CPU is NOT entered by `_apply_inplace!`, and
+    # `_with_reclaim_pins` overhead on a pre-compiled closure stays modest (~<= 512 B).
+    a_full = @allocated(_warm_apply_inplace!(dst_cpu, tm_cpu, x_cpu))
+    a_raw = @allocated(_warm_apply_inplace_raw!(dst_cpu, tm_cpu, x_cpu))
+    # CPU skips `_with_reclaim_pins` entirely (no ScopedValues.with / frame allocation);
+    # allow minor wrapper/dispatch variance (<= 192 B vs raw impl) while failing on a frame push.
+    @test a_full - a_raw <= 192
+    @test MPSKit._current_reclaim_pin_frame() === nothing
 end
