@@ -723,6 +723,11 @@ end
         Int128(_sumspace_size(domain(O)[1]))
 end
 
+@inline function _output_align_pad(side::Val, G, O, align::Int)::Float64
+    align <= 1 && return 0.0
+    return 2.0 * Float64(_output_block_count(side, G, O)) * Float64(align - 1)
+end
+
 # Shared alignment-padding helper used by both detailed (`_estimated_prepared_env_bytes`)
 # and fast (`_fast_ac*_prepare_upper_bytes`) estimators. Input padding uses actual nonzero
 # block counts (`nonzero_length`); output padding uses the product of `SumSpace` sizes over
@@ -730,15 +735,12 @@ end
 # temporaries (`GL_O`/`O_GR` and `Cnew`/`tdense`). Returns `(input_pad, output_pad)` as `Float64`.
 @inline function _prepare_align_pad_components(side::Val, G, O, align::Int)::Tuple{Float64, Float64}
     align <= 1 && return (0.0, 0.0)
-    a = Float64(align - 1)
     n_in = Float64(_input_block_count(G)) + Float64(_input_block_count(O))
-    n_out = Float64(_output_block_count(side, G, O))
-    return (n_in * a, 2.0 * n_out * a)
+    return (n_in * Float64(align - 1), _output_align_pad(side, G, O, align))
 end
 
 @inline function _prepared_output_align_pad(side::Val, G, O, align::Int)::Int
-    _, out_pad = _prepare_align_pad_components(side, G, O, align)
-    return ceil(Int, min(out_pad, Float64(typemax(Int) ÷ 4)))
+    return ceil(Int, min(_output_align_pad(side, G, O, align), Float64(typemax(Int) ÷ 4)))
 end
 
 @inline function _dense_tensor_bytes(t::TensorMap)::Int
@@ -1207,20 +1209,57 @@ function _scatter_prepare_chunk!(dst::TensorMap, env_k::TensorMap, offs, k::Int,
     return dst
 end
 
+function _fill_braiding_tensor!(O_id::TensorMap{TC}, Oij::BraidingTensor) where {TC}
+    fill!(O_id, zero(TC))
+    for (f₁, f₂) in fusiontrees(space(O_id))
+        r = TensorKit._braiding_factor(f₁, f₂, Oij.adjoint)
+        isnothing(r) && continue
+        TensorKit.fill_braidingsubblock!(TensorKit.subblock(O_id, (f₁, f₂)), convert(TC, r))
+    end
+    return O_id
+end
+
+function _materialize_braiding_cached!(
+        id_cache::Union{Nothing, Dict{Tuple{Any, Bool}, Any}},
+        Oij::BraidingTensor, ref_tensor, ::Type{TC}, allocator
+    ) where {TC}
+    id_cache === nothing && (id_cache = Dict{Tuple{Any, Bool}, Any}())
+    ckey = (space(Oij), Oij.adjoint)
+    O_mat = get(id_cache, ckey, nothing)
+    if isnothing(O_mat)
+        M_id = TensorKit.similarstoragetype(storagetype(ref_tensor), TC)
+        TT_id = TensorKit.tensormaptype(spacetype(Oij), 2, 2, M_id)
+        O_mat = TensorOperations.tensoralloc(TT_id, space(Oij), Val(true), allocator)
+        try
+            _fill_braiding_tensor!(O_mat, Oij)
+        catch
+            _free_prepare_tmp!(O_mat, allocator)
+            rethrow()
+        end
+        id_cache[ckey] = O_mat
+    end
+    return O_mat, id_cache
+end
+
 # Contract chunk `j` of the left prepare: `Σᵢ GL[1, i, 1] ⋅ O[i, 1, 1, j]`, then fuse and repartition.
 function _prepare_left_chunk(
         GL, O, keys_j::Vector{CartesianIndex{4}}, ::Type{TC}, backend, allocator
     ) where {TC}
     isempty(keys_j) && return nothing
     GL_O = nothing
+    id_cache = nothing
     try
-        for I in keys_j
-            GLi = _env_block_or_nothing(GL, CartesianIndex(1, I[1], 1))
-            isnothing(GLi) && continue
-            Oij, c = _jordan_entry(O, I)
-            iszero(c) && continue
-            O_mat = Oij isa BraidingTensor ? TensorMap(Oij) : Oij
-            try
+        try
+            for I in keys_j
+                GLi = _env_block_or_nothing(GL, CartesianIndex(1, I[1], 1))
+                isnothing(GLi) && continue
+                Oij, c = _jordan_entry(O, I)
+                iszero(c) && continue
+                if Oij isa BraidingTensor
+                    O_mat, id_cache = _materialize_braiding_cached!(id_cache, Oij, GLi, TC, allocator)
+                else
+                    O_mat = Oij
+                end
                 if isnothing(GL_O)
                     GL_O = TensorOperations.tensoralloc_contract(
                         TC,
@@ -1242,8 +1281,12 @@ function _prepare_left_chunk(
                         ((1, 3, 5), (2, 4)), c, One(), backend, allocator
                     )
                 end
-            finally
-                Oij isa BraidingTensor && _free_prepare_tmp!(O_mat, allocator)
+            end
+        finally
+            if !isnothing(id_cache)
+                for O_id in values(id_cache)
+                    _free_prepare_tmp!(O_id, allocator)
+                end
             end
         end
     catch
@@ -1260,14 +1303,19 @@ function _prepare_right_chunk(
     ) where {TC}
     isempty(keys_i) && return nothing
     O_GR = nothing
+    id_cache = nothing
     try
-        for I in keys_i
-            GRj = _env_block_or_nothing(GR, CartesianIndex(1, I[4], 1))
-            isnothing(GRj) && continue
-            Oij, c = _jordan_entry(O, I)
-            iszero(c) && continue
-            O_mat = Oij isa BraidingTensor ? TensorMap(Oij) : Oij
-            try
+        try
+            for I in keys_i
+                GRj = _env_block_or_nothing(GR, CartesianIndex(1, I[4], 1))
+                isnothing(GRj) && continue
+                Oij, c = _jordan_entry(O, I)
+                iszero(c) && continue
+                if Oij isa BraidingTensor
+                    O_mat, id_cache = _materialize_braiding_cached!(id_cache, Oij, GRj, TC, allocator)
+                else
+                    O_mat = Oij
+                end
                 if isnothing(O_GR)
                     O_GR = TensorOperations.tensoralloc_contract(
                         TC,
@@ -1289,8 +1337,12 @@ function _prepare_right_chunk(
                         ((4, 3), (5, 2, 1)), c, One(), backend, allocator
                     )
                 end
-            finally
-                Oij isa BraidingTensor && _free_prepare_tmp!(O_mat, allocator)
+            end
+        finally
+            if !isnothing(id_cache)
+                for O_id in values(id_cache)
+                    _free_prepare_tmp!(O_id, allocator)
+                end
             end
         end
     catch

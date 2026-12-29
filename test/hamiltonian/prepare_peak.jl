@@ -206,6 +206,15 @@ end
         @test norm(LJ_ch - LJ_un) <= 8 * eps(real(T)) * max(norm(LJ_un), 1)
         @test norm(RJ_ch - RJ_un) <= 8 * eps(real(T)) * max(norm(RJ_un), 1)
 
+        LJ_man, RJ_man = MPSKit.with_prepare_chunk_min_bytes(0) do
+            (
+                prepare_operator_left(Val(1), GL_full, W_j1, DefaultBackend(), TensorOperations.ManualAllocator()),
+                prepare_operator_right(Val(2), GR_full, W_j2, DefaultBackend(), TensorOperations.ManualAllocator()),
+            )
+        end
+        @test norm(LJ_man - LJ_un) <= 8 * eps(real(T)) * max(norm(LJ_un), 1)
+        @test norm(RJ_man - RJ_un) <= 8 * eps(real(T)) * max(norm(RJ_un), 1)
+
         # Real multi-block bosonic U1 FiniteMPOHamiltonian driving the production AC/AC2
         # chunked prepare path: `W.A` is a `SparseBlockTensorMap{<:TensorMap}` (identities
         # already materialized by `getproperty(:A)`), so the `TensorMap` branch runs.
@@ -224,9 +233,13 @@ end
         @test all(v -> !(v isa TensorKit.BraidingTensor), BlockTensorKit.nonzero_values(W3.A))
         @test size(W3.A, 4) > 1
         envs_real_raw = environments(ψ_real, H_real, ψ_real)
+        GL2 = MPSKit.leftenv(envs_real_raw, 2, ψ_real)
         GL3 = MPSKit.leftenv(envs_real_raw, 3, ψ_real)
+        GR3 = MPSKit.rightenv(envs_real_raw, 3, ψ_real)
         MPSKit.with_prepare_chunk_min_bytes(0) do
+            @test MPSKit._prepare_chunk_eligible(GL2[2:(end - 1)], H_real[2].A, 4, 0)
             @test MPSKit._prepare_chunk_eligible(GL3[2:(end - 1)], W3.A, 4, 0)
+            @test MPSKit._prepare_chunk_eligible(GR3[2:(end - 1)], W3.A, 1, 0)
         end
 
         envs_real_ch = environments(ψ_real, H_real, ψ_real)
@@ -238,6 +251,8 @@ end
             AC_hamiltonian(3, ψ_real, H_real, ψ_real, envs_real_un; prepare = :always)
         end
         Hac_real_ref = AC_hamiltonian(3, ψ_real, H_real, ψ_real, envs_real_raw; prepare = :never)
+        @test Hac_real_ch.A isa MPSKit.PrecomputedDerivative
+        @test Hac_real_un.A isa MPSKit.PrecomputedDerivative
         y_ch = Hac_real_ch(ψ_real.AC[3])
         y_un = Hac_real_un(ψ_real.AC[3])
         y_ref = Hac_real_ref(ψ_real.AC[3])
@@ -252,6 +267,8 @@ end
             AC2_hamiltonian(2, ψ_real, H_real, ψ_real, envs_real_un; prepare = :always)
         end
         Hac2_real_ref = AC2_hamiltonian(2, ψ_real, H_real, ψ_real, envs_real_raw; prepare = :never)
+        @test Hac2_real_ch.AA isa MPSKit.PrecomputedDerivative
+        @test Hac2_real_un.AA isa MPSKit.PrecomputedDerivative
         ac2_real = MPSKit._transpose_front(ψ_real.AC[2]) * MPSKit._transpose_tail(ψ_real.AR[3])
         y2_ch = Hac2_real_ch(ac2_real)
         y2_un = Hac2_real_un(ac2_real)
@@ -511,29 +528,41 @@ _fast_tests || @testset "Transient peak estimator, unknown-memory fail-closed, p
     end
 
     # 7. Non-Jordan shape (multi-block SumSpace on legs 1 & 3, and multi-block FiniteMPO operators):
-    # fast >= detailed >= CPU exact bytes, and shared padding helper handles full output block counts.
-    P_nj = U1Space(0 => 1, 1 => 1)
-    Vb1 = U1Space(-1 => 2, 0 => 3, 1 => 2)
-    Vb2 = U1Space(-1 => 1, 0 => 2, 1 => 1)
-    V_l1 = SumSpace(Vb1, Vb2)
-    V_l2 = SumSpace(Vb1, Vb2, Vb1)
-    V_l3 = SumSpace(Vb2, Vb1)
-    V_o1 = SumSpace(Vb1, Vb2)
-    V_o2 = SumSpace(P_nj, U1Space(0 => 1))
+    # pairwise-distinct SumSpace lengths (including a non-SumSpace leg and distinct contracted vs
+    # uncontracted legs), fast >= detailed >= CPU exact transient bytes, and shared padding helper.
+    P_nj = U1Space(0 => 1)
+    Vb1 = U1Space(0 => 1, 1 => 1)
+    Vb2 = U1Space(0 => 1)
+    mk_sum(n) = SumSpace(ntuple(i -> isodd(i) ? Vb1 : Vb2, n)...)
+    # Left legs: l1=2, l2=3 (contracted), l3=4, p1_in=1 (non-SumSpace), p1_out=5, o1=7
+    V_l1 = mk_sum(2)
+    V_l2 = mk_sum(3)
+    V_l3 = mk_sum(4)
+    V_p1_in = P_nj
+    V_p1_out = SumSpace(ntuple(_ -> P_nj, 5)...)
+    V_o1 = mk_sum(7)
+    # Right legs: r1=2, rc=5 (contracted), r3=4, o1=7, p2_in=1 (non-SumSpace), p2_out=3
+    V_r1 = mk_sum(2)
+    V_rc = mk_sum(5)
+    V_r3 = mk_sum(4)
+    V_p2_in = P_nj
+    V_p2_out = SumSpace(ntuple(_ -> P_nj, 3)...)
+
     GL_nj = BlockTensorMap(randn(rng, ComplexF64, V_l1 ⊗ V_l2' ← V_l3))
-    GR_nj = BlockTensorMap(randn(rng, ComplexF64, V_l3 ⊗ V_o1 ← V_l1))
-    O1_nj = BlockTensorMap(randn(rng, ComplexF64, V_l2 ⊗ V_o2 ← V_o2 ⊗ V_o1))
-    O2_nj = BlockTensorMap(randn(rng, ComplexF64, V_o1 ⊗ V_o2 ← V_o2 ⊗ V_o1))
+    O1_nj = BlockTensorMap(randn(rng, ComplexF64, V_l2 ⊗ V_p1_in ← V_p1_out ⊗ V_o1))
+    GR_ac_nj = BlockTensorMap(randn(rng, ComplexF64, V_r1 ⊗ V_o1 ← V_r3))
+    GR_nj = BlockTensorMap(randn(rng, ComplexF64, V_r1 ⊗ V_rc ← V_r3))
+    O2_nj = BlockTensorMap(randn(rng, ComplexF64, V_o1 ⊗ V_p2_in ← V_p2_out ⊗ V_rc))
 
-    # CPU alignment = 1 stays exact: zero alignment padding and exact left/right bytes
+    # CPU alignment = 1 stays exact: zero alignment padding and exact leg block counts
     @test MPSKit._prepare_align_pad_components(Val(:left), GL_nj, O1_nj, 1) == (0.0, 0.0)
+    @test MPSKit._prepare_align_pad_components(Val(:right), GR_nj, O2_nj, 1) == (0.0, 0.0)
     @test MPSKit._prepared_output_align_pad(Val(:left), GL_nj, O1_nj, 1) == 0
-    @test MPSKit._output_block_count(Val(:left), GL_nj, O1_nj) ==
-        Int128(size(GL_nj, 1) * size(GL_nj, 3) * size(O1_nj, 2) * size(O1_nj, 3) * size(O1_nj, 4))
-    @test MPSKit._output_block_count(Val(:right), GR_nj, O2_nj) ==
-        Int128(size(GR_nj, 1) * size(GR_nj, 3) * size(O2_nj, 1) * size(O2_nj, 2) * size(O2_nj, 3))
+    @test MPSKit._prepared_output_align_pad(Val(:right), GR_nj, O2_nj, 1) == 0
+    @test MPSKit._output_block_count(Val(:left), GL_nj, O1_nj) == Int128(2 * 4 * 1 * 5 * 7)
+    @test MPSKit._output_block_count(Val(:right), GR_nj, O2_nj) == Int128(2 * 4 * 7 * 1 * 3)
 
-    Hac_nj = MPSKit.MPO_AC_Hamiltonian(GL_nj, O1_nj, GR_nj, DefaultBackend(), DefaultAllocator())
+    Hac_nj = MPSKit.MPO_AC_Hamiltonian(GL_nj, O1_nj, GR_ac_nj, DefaultBackend(), DefaultAllocator())
     Hac2_nj = MPSKit.MPO_AC2_Hamiltonian(GL_nj, O1_nj, O2_nj, GR_nj, DefaultBackend(), DefaultAllocator())
     L_nj = prepare_operator_left(Val(1), GL_nj, O1_nj, DefaultBackend(), DefaultAllocator())
     R2_nj = prepare_operator_right(Val(2), GR_nj, O2_nj, DefaultBackend(), DefaultAllocator())
@@ -544,22 +573,61 @@ _fast_tests || @testset "Transient peak estimator, unknown-memory fail-closed, p
 
     est_nj_ac = _estimated_prepared_env_bytes(Hac_nj)
     est_nj_ac2 = _estimated_prepared_env_bytes(Hac2_nj)
-    fast_nj_ac = MPSKit._fast_ac_prepare_upper_bytes(GL_nj, O1_nj, GR_nj)
+    fast_nj_ac = MPSKit._fast_ac_prepare_upper_bytes(GL_nj, O1_nj, GR_ac_nj)
     fast_nj_ac2 = MPSKit._fast_ac2_prepare_upper_bytes(GL_nj, O1_nj, O2_nj, GR_nj)
-    cpu_meas_ac = 2 * L_nj_bytes + MPSKit._tensor_storage_bytes(GL_nj) + MPSKit._tensor_storage_bytes(O1_nj)
-    cpu_meas_ac2 = max(
+    R_copy_nj = MPSKit._needs_dense_copy(GR_ac_nj) ? MPSKit._dense_tensor_bytes(GR_ac_nj) : 0
+    cpu_transient_min_ac = max(
+        2 * L_nj_bytes + MPSKit._tensor_storage_bytes(GL_nj) + MPSKit._tensor_storage_bytes(O1_nj),
+        L_nj_bytes + R_copy_nj,
+    )
+    cpu_transient_min_ac2 = max(
         2 * L_nj_bytes + MPSKit._tensor_storage_bytes(GL_nj) + MPSKit._tensor_storage_bytes(O1_nj),
         L_nj_bytes + 2 * R2_nj_bytes + MPSKit._tensor_storage_bytes(GR_nj) + MPSKit._tensor_storage_bytes(O2_nj),
     )
-    @test fast_nj_ac >= est_nj_ac >= cpu_meas_ac
-    @test fast_nj_ac2 >= est_nj_ac2 >= cpu_meas_ac2
+    @test est_nj_ac == cpu_transient_min_ac
+    @test fast_nj_ac >= est_nj_ac >= cpu_transient_min_ac
+    @test fast_nj_ac2 >= est_nj_ac2 >= cpu_transient_min_ac2
+    cpu_alloc_left = @allocated prepare_operator_left(Val(1), GL_nj, O1_nj, DefaultBackend(), DefaultAllocator())
+    @test cpu_alloc_left >= L_nj_bytes
 
-    # Shared helper with device alignment = 512: fast padding dominates detailed alignment padding
+    # Shared helper with device alignment = 512 across Val(:left)/Val(:right), BlockTensorMap,
+    # TensorMap, mixed TensorMap+BlockTensorMap, SparseBlockTensorMap, and typemax clamp.
     align = MPSKit._GPU_ALLOC_ALIGN_BYTES
     in_pad_l, out_pad_l = MPSKit._prepare_align_pad_components(Val(:left), GL_nj, O1_nj, align)
     det_in_pad_l = (MPSKit._prepared_input_scratch_bytes(GL_nj, align) - MPSKit._tensor_storage_bytes(GL_nj)) +
         (MPSKit._prepared_input_scratch_bytes(O1_nj, align) - MPSKit._tensor_storage_bytes(O1_nj))
     @test in_pad_l >= det_in_pad_l
+    @test out_pad_l == MPSKit._output_align_pad(Val(:left), GL_nj, O1_nj, align)
     @test out_pad_l == MPSKit._prepared_output_align_pad(Val(:left), GL_nj, O1_nj, align)
-    @test out_pad_l == 2.0 * Float64(size(GL_nj, 1) * size(GL_nj, 3) * size(O1_nj, 2) * size(O1_nj, 3) * size(O1_nj, 4)) * (align - 1)
+    @test out_pad_l == 2.0 * Float64(2 * 4 * 1 * 5 * 7) * (align - 1)
+
+    in_pad_r, out_pad_r = MPSKit._prepare_align_pad_components(Val(:right), GR_nj, O2_nj, align)
+    det_in_pad_r = (MPSKit._prepared_input_scratch_bytes(GR_nj, align) - MPSKit._tensor_storage_bytes(GR_nj)) +
+        (MPSKit._prepared_input_scratch_bytes(O2_nj, align) - MPSKit._tensor_storage_bytes(O2_nj))
+    @test in_pad_r >= det_in_pad_r
+    @test out_pad_r == MPSKit._output_align_pad(Val(:right), GR_nj, O2_nj, align)
+    @test out_pad_r == MPSKit._prepared_output_align_pad(Val(:right), GR_nj, O2_nj, align)
+    @test out_pad_r == 2.0 * Float64(2 * 4 * 7 * 1 * 3) * (align - 1)
+
+    tm_GL = TensorMap(GL_nj)
+    tm_O1 = TensorMap(O1_nj)
+    tm_O2 = TensorMap(O2_nj)
+    @test MPSKit._prepare_align_pad_components(Val(:left), tm_GL, tm_O1, align) == (2.0 * (align - 1), 2.0 * (align - 1))
+    @test MPSKit._prepare_align_pad_components(Val(:left), tm_GL, O1_nj, align) ==
+        ((1 + BlockTensorKit.nonzero_length(O1_nj)) * Float64(align - 1), 2.0 * Float64(1 * 5 * 7) * (align - 1))
+    @test MPSKit._prepare_align_pad_components(Val(:right), GR_nj, tm_O2, align) ==
+        ((BlockTensorKit.nonzero_length(GR_nj) + 1) * Float64(align - 1), 2.0 * Float64(2 * 4) * (align - 1))
+
+    GL_sp = SparseBlockTensorMap{eltype(GL_nj)}(undef, space(GL_nj))
+    GL_sp[1, 1, 1] = GL_nj[1, 1, 1]
+    O1_sp = SparseBlockTensorMap{eltype(O1_nj)}(undef, space(O1_nj))
+    O1_sp[1, 1, 1, 1] = O1_nj[1, 1, 1, 1]
+    O1_sp[2, 1, 2, 3] = O1_nj[2, 1, 2, 3]
+    in_pad_sp, out_pad_sp = MPSKit._prepare_align_pad_components(Val(:left), GL_sp, O1_sp, align)
+    @test in_pad_sp == 3.0 * (align - 1)
+    @test in_pad_sp < Float64(length(GL_sp) + length(O1_sp)) * (align - 1)
+    @test out_pad_sp == out_pad_l
+
+    @test MPSKit._prepared_output_align_pad(Val(:left), GL_nj, O1_nj, typemax(Int) ÷ 2) ==
+        ceil(Int, Float64(typemax(Int) ÷ 4))
 end

@@ -346,23 +346,32 @@ end
         bk, al = MPSKit.DefaultBackend(), MPSKit.DefaultAllocator()
         Hac = MPSKit.MPO_AC_Hamiltonian(GL_g, O1_g, GR_g, bk, al)
         Hac2 = MPSKit.MPO_AC2_Hamiltonian(GL_g, O1_g, O2_g, GR_g, bk, al)
+        Hc = MPSKit.MPO_C_Hamiltonian(GL_g, GR_g, bk, al)
+        @test MPSKit._needs_dense_copy(GL_g) && MPSKit._needs_dense_copy(GR_g)
         est_ac = MPSKit._estimated_prepared_env_bytes(Hac)
         est_ac2 = MPSKit._estimated_prepared_env_bytes(Hac2)
+        est_c = MPSKit._estimated_prepared_env_bytes(Hc)
         fast_ac = MPSKit._fast_ac_prepare_upper_bytes(GL_g, O1_g, GR_g)
         fast_ac2 = MPSKit._fast_ac2_prepare_upper_bytes(GL_g, O1_g, O2_g, GR_g)
+        fast_c = MPSKit._fast_c_prepare_upper_bytes(GL_g, GR_g)
         @test fast_ac >= est_ac
         @test fast_ac2 >= est_ac2
+        @test fast_c >= est_c
 
-        # Warm up (compile) and verify parity with CPU prepare_operator_left/right
+        # Warm up (compile) and verify parity with CPU prepare_operator_left/right + TensorMap(GR_c)
         L_cpu = MPSKit.prepare_operator_left(Val(1), GL_c, O1_c, bk, al)
         R2_cpu = MPSKit.prepare_operator_right(Val(2), GR_c, O2_c, bk, al)
+        GR_dense_cpu = TensorMap(GR_c)
         Hac_w = MPSKit.prepare_operator!!(Hac)
         Hac2_w = MPSKit.prepare_operator!!(Hac2)
+        Hc_w = MPSKit.prepare_operator!!(Hc)
         @test norm(Array(Hac_w.leftenv.data) - L_cpu.data) <= 1e-11 * norm(L_cpu.data)
+        @test norm(Array(Hac_w.rightenv.data) - GR_dense_cpu.data) <= 1e-11 * norm(GR_dense_cpu.data)
         @test norm(Array(Hac2_w.rightenv.data) - R2_cpu.data) <= 1e-11 * norm(R2_cpu.data)
         MPSKit._free_prepared!(Hac_w, true)
         MPSKit._free_prepared!(Hac2_w, true)
-        Hac_w = nothing; Hac2_w = nothing
+        MPSKit._free_prepared!(Hc_w, true)
+        Hac_w = nothing; Hac2_w = nothing; Hc_w = nothing
 
         GC.gc(true); MPSKit.reclaim_gpu_caches!(); CUDA.reclaim(); CUDA.synchronize()
         base1 = _pp_get_pool_curr(); _pp_reset_pool_high!()
@@ -380,9 +389,54 @@ end
         MPSKit._free_prepared!(Hac2_p, true)
         Hac2_p = nothing
 
-        @printf("Non-Jordan GPU: AC peak=%d B est=%d B fast=%.0f B | AC2 peak=%d B est=%d B fast=%.0f B\n",
-            peak_ac, est_ac, fast_ac, peak_ac2, est_ac2, fast_ac2)
+        GC.gc(true); MPSKit.reclaim_gpu_caches!(); CUDA.reclaim(); CUDA.synchronize()
+        base_c = _pp_get_pool_curr(); _pp_reset_pool_high!()
+        Hc_p = MPSKit.prepare_operator!!(Hc)
+        CUDA.synchronize()
+        peak_c = _pp_get_pool_high() - base_c
+        MPSKit._free_prepared!(Hc_p, true)
+        Hc_p = nothing
+
+        # Skewed MPO_AC_Hamiltonian where `L_copy + R_copy` dominates `2*L_bytes + ...`
+        V_tiny = U1Space(0 => 2)
+        V_big1 = U1Space(-1 => 32, 0 => 64, 1 => 32)
+        V_big2 = U1Space(-1 => 16, 0 => 32, 1 => 16)
+        V_gr_l = SumSpace(V_big1, V_big2)
+        V_gr_r = SumSpace(V_big2, V_big1)
+        V_tiny_m = SumSpace(U1Space(0 => 1), U1Space(0 => 1))
+        GL_sk_c = BlockTensorMap(randn(rng, ComplexF64, V_tiny ⊗ V_tiny_m' ← V_tiny))
+        O_sk_c = BlockTensorMap(randn(rng, ComplexF64, V_tiny_m ⊗ P_nj ← P_nj ⊗ V_tiny_m))
+        GR_sk_c = BlockTensorMap(randn(rng, ComplexF64, V_gr_l ⊗ V_tiny_m ← V_gr_r))
+        GL_sk_g = Adapt.adapt(CuArray, GL_sk_c)
+        O_sk_g = Adapt.adapt(CuArray, O_sk_c)
+        GR_sk_g = Adapt.adapt(CuArray, GR_sk_c)
+        Hac_sk = MPSKit.MPO_AC_Hamiltonian(GL_sk_g, O_sk_g, GR_sk_g, bk, al)
+        align_g = MPSKit._GPU_ALLOC_ALIGN_BYTES
+        L_sk_bytes = MPSKit._estimated_prepared_left_bytes(GL_sk_g, O_sk_g)
+        L_copy_sk = MPSKit._align_up_bytes(L_sk_bytes, align_g)
+        R_copy_sk = MPSKit._align_up_bytes(MPSKit._dense_tensor_bytes(GR_sk_g), align_g)
+        est_sk = MPSKit._estimated_prepared_env_bytes(Hac_sk)
+        fast_sk = MPSKit._fast_ac_prepare_upper_bytes(GL_sk_g, O_sk_g, GR_sk_g)
+        @test MPSKit._needs_dense_copy(GR_sk_g)
+        @test est_sk == L_copy_sk + R_copy_sk
+        Hac_sk_w = MPSKit.prepare_operator!!(Hac_sk)
+        MPSKit._free_prepared!(Hac_sk_w, true); Hac_sk_w = nothing
+        GC.gc(true); MPSKit.reclaim_gpu_caches!(); CUDA.reclaim(); CUDA.synchronize()
+        base_sk = _pp_get_pool_curr(); _pp_reset_pool_high!()
+        Hac_sk_p = MPSKit.prepare_operator!!(Hac_sk)
+        CUDA.synchronize()
+        peak_sk = _pp_get_pool_high() - base_sk
+        MPSKit._free_prepared!(Hac_sk_p, true); Hac_sk_p = nothing
+
+        @printf("Non-Jordan GPU: AC peak=%d B est=%d B fast=%.0f B | AC2 peak=%d B est=%d B fast=%.0f B | C peak=%d B est=%d B fast=%.0f B | Skew AC peak=%d B est=%d B fast=%.0f B\n",
+            peak_ac, est_ac, fast_ac, peak_ac2, est_ac2, fast_ac2, peak_c, est_c, fast_c, peak_sk, est_sk, fast_sk)
+        @test peak_ac > 0
+        @test peak_ac2 > 0
+        @test peak_c > 0
+        @test peak_sk > 0
         @test fast_ac >= est_ac >= peak_ac
         @test fast_ac2 >= est_ac2 >= peak_ac2
+        @test fast_c >= est_c >= peak_c
+        @test fast_sk >= est_sk >= peak_sk
     end
 end
