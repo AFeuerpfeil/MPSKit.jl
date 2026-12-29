@@ -65,6 +65,51 @@ function _pp_dense_prepare_right_val2_ref(GR, O)
     return repartition(MPSKit.fuse_legs(tdense, 2, 1), 2, 2; copy = true)
 end
 
+struct _PPInjectedFault <: Exception end
+
+# Counting / fault-injecting allocator: tracks live temporary (`Val(true)`) arrays, their
+# high-water mark and foreign/double frees, and throws on the `fail_at`-th temporary alloc
+# requested directly by `mpo_derivatives.jl` (TensorKit contraction kernels are not
+# exception-safe w.r.t. their own scratch, so faults are not injected inside them).
+mutable struct _PPCountingAllocator
+    live::IdDict{Any, Nothing}
+    max_live::Int
+    nalloc::Int
+    nowned::Int
+    bad_free::Int
+    fail_at::Int
+end
+_PPCountingAllocator(fail_at::Int = 0) = _PPCountingAllocator(IdDict{Any, Nothing}(), 0, 0, 0, 0, fail_at)
+
+function _pp_alloc_owned_by_mpskit()::Bool
+    for sf in stacktrace()
+        sf.func in (:tensoralloc, :tensoralloc_add, :tensoralloc_contract, :_pp_alloc_owned_by_mpskit) && continue
+        f = String(sf.file)
+        endswith(f, "prepare_peak.jl") && continue
+        return endswith(f, "mpo_derivatives.jl")
+    end
+    return false
+end
+
+function TensorOperations.tensoralloc(
+        ::Type{A}, structure, ::Val{istemp}, a::_PPCountingAllocator
+    ) where {A <: AbstractArray, istemp}
+    istemp || return TensorOperations.tensoralloc(A, structure, Val(false))
+    a.nalloc += 1
+    if _pp_alloc_owned_by_mpskit()
+        a.nowned += 1
+        a.nowned == a.fail_at && throw(_PPInjectedFault())
+    end
+    x = TensorOperations.tensoralloc(A, structure, Val(false))
+    a.live[x] = nothing
+    a.max_live = max(a.max_live, length(a.live))
+    return x
+end
+function TensorOperations.tensorfree!(x::AbstractArray, a::_PPCountingAllocator)
+    haskey(a.live, x) ? delete!(a.live, x) : (a.bad_free += 1)
+    return nothing
+end
+
 @testset "CPU bitwise identity (==) of single-block fast path vs dense path" begin
     for T in (Float64, ComplexF64)
         rng = Random.MersenneTwister(77)
@@ -324,17 +369,23 @@ end
         R_ev_ref = _pp_dense_prepare_right_val2_ref(TensorMap(GR_nb), O_nb_ev_dense)
         @test norm(L_ev_ch - L_ev_ref) <= 8 * eps(real(T)) * max(norm(L_ev_ref), 1)
         @test norm(R_ev_ch - R_ev_ref) <= 8 * eps(real(T)) * max(norm(R_ev_ref), 1)
-        let man_alloc = TensorOperations.ManualAllocator()
+        let ca = _PPCountingAllocator()
             TT_id_ev = TensorKit.tensormaptype(typeof(P1_nb), 1, 1, Vector{T})
             V_id1 = P1_nb ← P1_nb
             V_id2 = P2_nb ← P2_nb
-            id1 = MPSKit._alloc_idP(V_id1, TT_id_ev, man_alloc)
+            id1 = MPSKit._alloc_idP(V_id1, TT_id_ev, ca)
             c_ev = MPSKit._SingleTensorCache(V_id1, id1)
-            @test MPSKit._update_idP_cache!(c_ev, V_id1, TT_id_ev, man_alloc) === id1
-            id2 = MPSKit._update_idP_cache!(c_ev, V_id2, TT_id_ev, man_alloc)
+            @test (@inferred MPSKit._update_idP_cache!(c_ev, V_id1, TT_id_ev, ca)) === id1
+            id2 = @inferred MPSKit._update_idP_cache!(c_ev, V_id2, TT_id_ev, ca)
             @test id2 !== id1 && c_ev.key == V_id2 && c_ev.has
-            MPSKit._free_single_cache!(c_ev, man_alloc)
-            @test !c_ev.has
+            @test ca.nalloc == 2 && ca.max_live == 1 && length(ca.live) == 1
+            MPSKit._free_single_cache!(c_ev, ca)
+            @test !c_ev.has && isempty(ca.live) && ca.bad_free == 0
+            # Injected throw on the eviction re-alloc: old entry already freed, cache left empty.
+            ca_f = _PPCountingAllocator(2)
+            c_f = MPSKit._SingleTensorCache(V_id1, MPSKit._alloc_idP(V_id1, TT_id_ev, ca_f))
+            @test_throws _PPInjectedFault MPSKit._update_idP_cache!(c_f, V_id2, TT_id_ev, ca_f)
+            @test !c_f.has && isempty(ca_f.live) && ca_f.bad_free == 0 && ca_f.max_live == 1
         end
 
         # Non-Bosonic (FermionParity) 4-leg BraidingTensor chunk materialization:
@@ -362,6 +413,84 @@ end
         R_f_ch = MPSKit._prepare_env_chunked(Val(:right), GR_f, O_f, DefaultBackend(), TensorOperations.ManualAllocator())
         @test norm(L_f_ch - L_f_ref) <= 8 * eps(real(T)) * max(norm(L_f_ref), 1)
         @test norm(R_f_ch - R_f_ref) <= 8 * eps(real(T)) * max(norm(R_f_ref), 1)
+
+        # Counting / fault-injecting allocator through the chunked idP (O_nb) and 4-leg O_mat
+        # (O_f) paths: no leaked or foreign-freed temporaries after completion or any injected throw.
+        for (G_c, O_c, sd) in (
+                (GL_nb, O_nb, Val(:left)), (GR_nb, O_nb, Val(:right)),
+                (GL_f, O_f, Val(:left)), (GR_f, O_f, Val(:right)),
+            )
+            ca = _PPCountingAllocator()
+            MPSKit._prepare_env_chunked(sd, G_c, O_c, DefaultBackend(), ca)
+            @test isempty(ca.live) && ca.bad_free == 0 && ca.nowned > 0
+            leak_free = map(1:ca.nowned) do k
+                ca_k = _PPCountingAllocator(k)
+                threw = try
+                    MPSKit._prepare_env_chunked(sd, G_c, O_c, DefaultBackend(), ca_k)
+                    false
+                catch e
+                    e isa _PPInjectedFault
+                end
+                threw && isempty(ca_k.live) && ca_k.bad_free == 0
+            end
+            @test findall(!, leak_free) == Int[]
+        end
+
+        # Deterministic chunk order: braiding-first (`GL_O_in === nothing`) vs dense-first.
+        let bk = DefaultBackend(), ca = _PPCountingAllocator()
+            kd, kb1, kb2 = CartesianIndex(1, 1, 1, 2), CartesianIndex(2, 1, 1, 2), CartesianIndex(3, 1, 1, 2)
+            for (G_c, O_c) in ((GL_nb, O_nb), (GL_f, O_f))
+                L_bf = MPSKit._prepare_left_chunk(G_c, O_c, [kb1, kb2, kd], T, bk, ca)
+                L_df = MPSKit._prepare_left_chunk(G_c, O_c, [kd, kb1, kb2], T, bk, ca)
+                @test norm(L_bf - L_df) <= 8 * eps(real(T)) * max(norm(L_df), 1)
+            end
+            kr_b, kr_d = CartesianIndex(3, 1, 1, 2), CartesianIndex(3, 1, 1, 5)
+            R_bf = MPSKit._prepare_right_chunk(GR_f, O_f, [kr_b, kr_d], T, bk, ca)
+            R_df = MPSKit._prepare_right_chunk(GR_f, O_f, [kr_d, kr_b], T, bk, ca)
+            @test norm(R_bf - R_df) <= 8 * eps(real(T)) * max(norm(R_df), 1)
+            # Type-stable 4-leg loop barrier, with eviction on the adjoint change at (4, 1, 1, 2).
+            GLi0 = MPSKit._env_block_or_nothing(GL_f, CartesianIndex(1, 2, 1))
+            O0, c0 = MPSKit._jordan_entry(O_f, kb1)
+            O4, _ = MPSKit._jordan_entry(O_f, CartesianIndex(4, 1, 1, 2))
+            TT4 = TensorKit.tensormaptype(spacetype(GLi0), 2, 2, TensorKit.similarstoragetype(storagetype(GLi0), T))
+            c_m = MPSKit._SingleTensorCache((space(O0), O0.adjoint), MPSKit._alloc_braiding_mat(O0, TT4, ca))
+            GL_O = MPSKit._alloc_contract_left(GLi0, c_m.val, c0, T, bk, ca)
+            keys_m = [kb2, CartesianIndex(4, 1, 1, 2), kd]
+            @test (@inferred MPSKit._prepare_left_chunk_braiding_mat_loop!(GL_O, GL_f, O_f, keys_m, 1, c_m, TT4, bk, ca)) === GL_O
+            @test c_m.has && c_m.key == (space(O4), true)
+            MPSKit._free_single_cache!(c_m, ca)
+            MPSKit._free_prepare_tmp!(GL_O, ca)
+            @test isempty(ca.live) && ca.bad_free == 0
+        end
+
+        # Braiding-cache estimator edge cases: align 1/512, scalar types, empty / braiding-free maps.
+        for O_e in (W_j1, O_nb, O_f)
+            d_p = Float64(dim(codomain(O_e)[2])) * Float64(dim(domain(O_e)[1]))
+            D_in, D_out = Float64(dim(codomain(O_e)[1])), Float64(dim(domain(O_e)[2]))
+            b1 = MPSKit._prepared_braiding_cache_bytes(O_e, T, 1)
+            for al in (1, 512)
+                b = @inferred MPSKit._prepared_braiding_cache_bytes(O_e, T, al)
+                f = @inferred MPSKit._fast_braiding_cache_upper_bytes(O_e, d_p, D_in, D_out, Float64(sizeof(T)), al)
+                @test b == MPSKit._align_up_bytes(b1, al)
+                @test f >= b > 0
+            end
+            b64 = MPSKit._prepared_braiding_cache_bytes(O_e, Float64, 1)
+            @test 2 * MPSKit._prepared_braiding_cache_bytes(O_e, Float32, 1) == b64
+            @test MPSKit._prepared_braiding_cache_bytes(O_e, ComplexF64, 1) == 2 * b64
+        end
+        W_e = MPSKit.JordanMPOTensor{T}(undef, V_sum ⊗ P ← P ⊗ V_sum)
+        W_e[1, 1, 1, 2] = 0.02 * randn(rng, T, V_triv ⊗ P ← P ⊗ Vc)
+        empty!(W_e.scalars) # drop the constructor's corner identities
+        @test isempty(W_e.scalars) && MPSKit._prepared_braiding_cache_bytes(W_e, T, 512) == 0
+        O_nobr = SparseBlockTensorMap{AbstractTensorMap{T, typeof(P1_nb), 2, 2}}(undef, V_nb ⊗ P1_nb ← P1_nb ⊗ V_nb)
+        O_nobr[1, 1, 1, 2] = TensorMap(randn(rng, T, V_triv ⊗ P1_nb ← P1_nb ⊗ Vc))
+        @test MPSKit._may_contain_braiding(O_nobr) && MPSKit._prepared_braiding_cache_bytes(O_nobr, T, 512) == 0
+        for (G_l, O_c, G_r) in ((GL_f, O_f, GR_f), (GL_nb, O_nb, GR_nb), (complex(GL_nb), O_nb, GR_nb))
+            @test MPSKit._fast_ac_prepare_upper_bytes(G_l, O_c, G_r) >=
+                _estimated_prepared_env_bytes(MPSKit.MPO_AC_Hamiltonian(G_l, O_c, G_r, DefaultBackend(), DefaultAllocator()))
+            @test MPSKit._fast_ac2_prepare_upper_bytes(G_l, O_c, O_c, G_r) >=
+                _estimated_prepared_env_bytes(MPSKit.MPO_AC2_Hamiltonian(G_l, O_c, O_c, G_r, DefaultBackend(), DefaultAllocator()))
+        end
 
         # Real multi-block bosonic U1 FiniteMPOHamiltonian driving the production AC/AC2
         # chunked prepare path: `W.A` is a `SparseBlockTensorMap{<:TensorMap}` (identities

@@ -49,6 +49,19 @@ function _pp_get_pool_curr()::Int64
     return Int64(CUDA.attribute(UInt64, pool, _PP_ATTR_CURR))
 end
 
+# Warm up `run`, then return `(peak, residual)` pool bytes of a measured `run()` relative to
+# the pre-run baseline (`residual` is measured after `release` of the result).
+function _pp_peak_and_residual(run, release)::Tuple{Int64, Int64}
+    release(run())
+    GC.gc(true); MPSKit.reclaim_gpu_caches!(); CUDA.reclaim()
+    base = _pp_get_pool_curr(); _pp_reset_pool_high!()
+    out = run()
+    peak = _pp_get_pool_high() - base
+    release(out); out = nothing
+    GC.gc(true); MPSKit.reclaim_gpu_caches!(); CUDA.reclaim()
+    return peak, _pp_get_pool_curr() - base
+end
+
 function _pp_make_sumspace_u1(; D::Int = 64, chi::Int = 128, L::Int = 2, T = ComplexF64, n_mid_blocks::Int = 1)
     P = U1Space(0 => 1, 1 => 1)
     sec_dims = Dict(
@@ -365,9 +378,9 @@ end
         Hac_w = MPSKit.prepare_operator!!(Hac)
         Hac2_w = MPSKit.prepare_operator!!(Hac2)
         Hc_w = MPSKit.prepare_operator!!(Hc)
-        @test norm(Array(Hac_w.leftenv.data) - L_cpu.data) <= 1e-11 * norm(L_cpu.data)
-        @test norm(Array(Hac_w.rightenv.data) - GR_dense_cpu.data) <= 1e-11 * norm(GR_dense_cpu.data)
-        @test norm(Array(Hac2_w.rightenv.data) - R2_cpu.data) <= 1e-11 * norm(R2_cpu.data)
+        @test norm(Array(Hac_w.leftenv.data) - L_cpu.data) <= 8 * eps(Float64) * norm(L_cpu.data)
+        @test norm(Array(Hac_w.rightenv.data) - GR_dense_cpu.data) <= 8 * eps(Float64) * norm(GR_dense_cpu.data)
+        @test norm(Array(Hac2_w.rightenv.data) - R2_cpu.data) <= 8 * eps(Float64) * norm(R2_cpu.data)
         MPSKit._free_prepared!(Hac_w, true)
         MPSKit._free_prepared!(Hac2_w, true)
         MPSKit._free_prepared!(Hc_w, true)
@@ -438,6 +451,11 @@ end
         Hac2_sk = MPSKit.MPO_AC2_Hamiltonian(GL_sk_g, O_sk_g, O2_sk_g, GR_sk2_g, bk, al)
         est_ac2_sk = MPSKit._estimated_prepared_env_bytes(Hac2_sk)
         fast_ac2_sk = MPSKit._fast_ac2_prepare_upper_bytes(GL_sk_g, O_sk_g, O2_sk_g, GR_sk2_g)
+        step1_ac2_sk = 2 * L_sk_bytes + MPSKit._prepared_input_scratch_bytes(GL_sk_g, align_g) +
+            MPSKit._prepared_input_scratch_bytes(O_sk_g, align_g) +
+            MPSKit._prepared_braiding_cache_bytes(O_sk_g, ComplexF64, align_g) +
+            MPSKit._prepared_output_align_pad(Val(:left), GL_sk_g, O_sk_g, align_g)
+        @test est_ac2_sk > step1_ac2_sk # step 2 dominates step 1
         Hac2_sk_w = MPSKit.prepare_operator!!(Hac2_sk)
         MPSKit._free_prepared!(Hac2_sk_w, true); Hac2_sk_w = nothing
         GC.gc(true); MPSKit.reclaim_gpu_caches!(); CUDA.reclaim(); CUDA.synchronize()
@@ -485,8 +503,12 @@ end
 
 @testset "GPU Jordan + braiding chunked prepare under allowscalar(false)" begin
     if CUDA.functional()
+        gac = parentmodule(CUDA.allowscalar)
+        old_req = gac.requested_scalar_indexing[]
+        old_tls = get(task_local_storage(), :ScalarIndexing, nothing)
         CUDA.allowscalar(false)
-        let
+        try
+            let
             rng = Random.MersenneTwister(31415)
             P = U1Space(0 => 1, 1 => 1)
             V = U1Space(-1 => 4, 0 => 6, 1 => 4)
@@ -653,6 +675,41 @@ end
             @test norm(Array(L_f_g.data) - L_f_ref.data) <= 8 * eps(Float64) * max(norm(L_f_ref.data), 1)
             @test norm(Array(R_f_g.data) - R_f_ref.data) <= 8 * eps(Float64) * max(norm(R_f_ref.data), 1)
             CUDA.unsafe_free!(L_f_g.data); CUDA.unsafe_free!(R_f_g.data)
+
+            # Measured pool peak vs detailed/fast estimates, and post-free return to baseline.
+            al_d = MPSKit.DefaultAllocator()
+            free_h = Hp -> MPSKit._free_prepared!(Hp, true)
+            free_t = t -> CUDA.unsafe_free!(t.data)
+            for (G_l, O_c, G_r) in ((GL_g, W1_g, GR_g), (GL_nb_g, O_nb_g, GR_nb_g))
+                Hac_m = MPSKit.MPO_AC_Hamiltonian(G_l, O_c, G_r, bk, al_d)
+                Hac2_m = MPSKit.MPO_AC2_Hamiltonian(G_l, O_c, O_c, G_r, bk, al_d)
+                est_m, est2_m = MPSKit._estimated_prepared_env_bytes(Hac_m), MPSKit._estimated_prepared_env_bytes(Hac2_m)
+                fast_m = MPSKit._fast_ac_prepare_upper_bytes(G_l, O_c, G_r)
+                fast2_m = MPSKit._fast_ac2_prepare_upper_bytes(G_l, O_c, O_c, G_r)
+                pk, res = MPSKit.with_prepare_chunk_min_bytes(0) do
+                    _pp_peak_and_residual(() -> MPSKit.prepare_operator!!(Hac_m), free_h)
+                end
+                pk2, res2 = MPSKit.with_prepare_chunk_min_bytes(0) do
+                    _pp_peak_and_residual(() -> MPSKit.prepare_operator!!(Hac2_m), free_h)
+                end
+                @test fast_m >= est_m >= pk > 0
+                @test fast2_m >= est2_m >= pk2 > 0
+                @test res <= 0 && res2 <= 0
+            end
+            # FermionParity (chunking-ineligible): direct chunked left vs AC step, right vs AC2 step 2.
+            Hac_f = MPSKit.MPO_AC_Hamiltonian(GL_f_g, O_f_g, GR_f_g, bk, al_d)
+            Hac2_f = MPSKit.MPO_AC2_Hamiltonian(GL_f_g, O_f_g, O_f_g, GR_f_g, bk, al_d)
+            est_f, est2_f = MPSKit._estimated_prepared_env_bytes(Hac_f), MPSKit._estimated_prepared_env_bytes(Hac2_f)
+            pk_fl, res_fl = _pp_peak_and_residual(() -> MPSKit._prepare_env_chunked(Val(:left), GL_f_g, O_f_g, bk, al_d), free_t)
+            pk_fr, res_fr = _pp_peak_and_residual(() -> MPSKit._prepare_env_chunked(Val(:right), GR_f_g, O_f_g, bk, al_d), free_t)
+            @test MPSKit._fast_ac_prepare_upper_bytes(GL_f_g, O_f_g, GR_f_g) >= est_f >= pk_fl > 0
+            @test MPSKit._fast_ac2_prepare_upper_bytes(GL_f_g, O_f_g, O_f_g, GR_f_g) >= est2_f >= pk_fr > 0
+            @test res_fl <= 0 && res_fr <= 0
+            end
+        finally
+            gac.requested_scalar_indexing[] = old_req
+            isnothing(old_tls) ? delete!(task_local_storage(), :ScalarIndexing) :
+                task_local_storage(:ScalarIndexing, old_tls)
         end
     end
 end

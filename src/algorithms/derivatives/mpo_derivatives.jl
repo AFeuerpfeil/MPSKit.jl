@@ -1495,6 +1495,9 @@ function _prepare_left_chunk_braiding_id_loop!(
                 idP = _update_idP_cache!(id_cache, V_id, TT_id1, allocator)
                 _accum_contract_left_id!(GL_O, GLi, idP, c, backend, allocator)
             else
+                # Unreachable via `_prepare_env_chunked` (requires UniqueFusion + Bosonic, where
+                # every braiding is trivial); free `idP` first to keep the 1-entry cache bound.
+                _free_single_cache!(id_cache, allocator)
                 TT_id4 = TensorKit.tensormaptype(spacetype(Oij), 2, 2, M_id)
                 O_mat = _alloc_braiding_mat(Oij, TT_id4, allocator)
                 try
@@ -1668,6 +1671,9 @@ function _prepare_right_chunk_braiding_id_loop!(
                 idP = _update_idP_cache!(id_cache, V_id, TT_id1, allocator)
                 _accum_contract_right_id!(O_GR, GRj, idP, c, backend, allocator)
             else
+                # Unreachable via `_prepare_env_chunked` (requires UniqueFusion + Bosonic, where
+                # every braiding is trivial); free `idP` first to keep the 1-entry cache bound.
+                _free_single_cache!(id_cache, allocator)
                 TT_id4 = TensorKit.tensormaptype(spacetype(Oij), 2, 2, M_id)
                 O_mat = _alloc_braiding_mat(Oij, TT_id4, allocator)
                 try
@@ -1841,6 +1847,8 @@ function _prepare_env_chunked(side::Val{S}, G, O, backend, allocator) where {S}
     end
     dst = nothing
     try
+        # Braiding/idP caches are scoped per chunk (freed before `_fuse_env`, below the
+        # `allocator_reset!` checkpoint); re-filling a `d_p^2` idP per chunk is negligible.
         for k in 1:nchunks
             keys_k = buckets[k]
             isempty(keys_k) && continue
