@@ -48,14 +48,14 @@ function _foreach_sector_mt!(f::F, descs::Vector{_BlockDesc}) where {F}
     next = Threads.Atomic{Int}(1)
     nworkers = min(Threads.nthreads(), nb)
     worker = function ()
-        while true
-            k = Threads.atomic_add!(next, 1); k > nb && break
-            try
+        try
+            while true
+                k = Threads.atomic_add!(next, 1); k > nb && break
                 f(@inbounds order[k])
-            catch
-                next[] = nb + 1
-                rethrow()
             end
+        catch
+            next[] = nb + 1
+            rethrow()
         end
     end
     tasks = Vector{Task}(undef, nworkers)

@@ -217,7 +217,14 @@ function _apply_buffered_cpu(
             TensorOperations.tensoralloc(TT_out, Vout, Val(true), outalloc)
     )
 
-    cp = allocator_checkpoint!(allocator)
+    cp = try
+        allocator_checkpoint!(allocator)
+    catch
+        if !isnothing(out) && !isnothing(outalloc)
+            TensorOperations.tensorfree!(out, outalloc)
+        end
+        rethrow()
+    end
     x = vec
     y = nothing
     spare = nothing
@@ -301,7 +308,18 @@ function _apply_buffered_impl(
     lazy_out = lazy_mode && !(outalloc isa BufferAllocator)
     out = lazy_out ? nothing : _alloc_transfer_buffered_out(M, TT_out, Vout, Tout, outalloc, (tms, vec))
 
-    cp = allocator_checkpoint!(allocator)
+    cp = try
+        allocator_checkpoint!(allocator)
+    catch
+        if !isnothing(out)
+            if isnothing(outalloc)
+                _is_device_storage(storagetype(out)) && _free_temp_gpu_tensor!(out)
+            else
+                TensorOperations.tensorfree!(out, outalloc)
+            end
+        end
+        rethrow()
+    end
     x = vec
     y = nothing
     spare = nothing

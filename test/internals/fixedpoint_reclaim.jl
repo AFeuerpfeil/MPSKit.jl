@@ -406,6 +406,9 @@ function MPSKit.TensorOperations.tensorfree!(obj::AbstractArray, a::_CountingThr
     return nothing
 end
 
+struct _ThrowCheckpointAllocator end
+MPSKit.allocator_checkpoint!(::_ThrowCheckpointAllocator) = error("injected checkpoint failure")
+
 @testset "Transfer hot-path methods: zero Core.Box, concrete return_types, CPU loop correctness" begin
     # Verify lowered ASTs of transfer hot-path methods (and ProductTransferMatrix _apply_inplace!)
     # contain zero `Core.Box` cells (no boxed captures in closures).
@@ -896,6 +899,24 @@ end
         @test cnt_buf_in.reset_cps == [1]
         @test length(cnt_buf_in.alloc_ids) == 1
         @test sort(cnt_buf_in.free_ids) == sort(cnt_buf_in.alloc_ids)
+
+        # If `allocator_checkpoint!(allocator)` throws after eager `out` allocation from `outalloc`,
+        # `out` must be freed via `outalloc` before rethrowing (both `_apply_buffered_cpu` and `_apply_buffered_impl`).
+        MPSKit._E1_LAZY_TRANSFER_OUT[] = false
+        cnt_cp_out_cpu = _CountingThrowingAllocator(0)
+        @test_throws "injected checkpoint failure" MPSKit._apply_buffered(
+            tms_alt_def, v_u1, _ThrowCheckpointAllocator(), cnt_cp_out_cpu
+        )
+        @test length(cnt_cp_out_cpu.alloc_ids) == 1
+        @test cnt_cp_out_cpu.free_ids == cnt_cp_out_cpu.alloc_ids
+
+        cnt_cp_out_impl = _CountingThrowingAllocator(0)
+        @test_throws "injected checkpoint failure" MPSKit._apply_buffered_impl(
+            tms_alt_def, v_u1, _ThrowCheckpointAllocator(), cnt_cp_out_impl,
+            space(v_u1), ComplexF64, Vector{ComplexF64},
+        )
+        @test length(cnt_cp_out_impl.alloc_ids) == 1
+        @test cnt_cp_out_impl.free_ids == cnt_cp_out_impl.alloc_ids
     finally
         MPSKit._E1_LAZY_TRANSFER_OUT[] = old_lazy
     end
