@@ -322,3 +322,67 @@ end
         @test est_ac >= u[3]
     end
 end
+
+@testset "Non-Jordan multi-block prepare estimate >= GPU measured" begin
+    if CUDA.functional()
+        rng = Random.MersenneTwister(2026)
+        P_nj = U1Space(0 => 1, 1 => 1)
+        Vb1 = U1Space(-1 => 4, 0 => 6, 1 => 4)
+        Vb2 = U1Space(-1 => 2, 0 => 4, 1 => 2)
+        V_l1 = SumSpace(Vb1, Vb2)
+        V_l2 = SumSpace(Vb1, Vb2, Vb1)
+        V_l3 = SumSpace(Vb2, Vb1)
+        V_o1 = SumSpace(Vb1, Vb2)
+        V_o2 = SumSpace(P_nj, U1Space(0 => 1))
+        GL_c = BlockTensorMap(randn(rng, ComplexF64, V_l1 ⊗ V_l2' ← V_l3))
+        GR_c = BlockTensorMap(randn(rng, ComplexF64, V_l3 ⊗ V_o1 ← V_l1))
+        O1_c = BlockTensorMap(randn(rng, ComplexF64, V_l2 ⊗ V_o2 ← V_o2 ⊗ V_o1))
+        O2_c = BlockTensorMap(randn(rng, ComplexF64, V_o1 ⊗ V_o2 ← V_o2 ⊗ V_o1))
+        GL_g = Adapt.adapt(CuArray, GL_c)
+        GR_g = Adapt.adapt(CuArray, GR_c)
+        O1_g = Adapt.adapt(CuArray, O1_c)
+        O2_g = Adapt.adapt(CuArray, O2_c)
+
+        bk, al = MPSKit.DefaultBackend(), MPSKit.DefaultAllocator()
+        Hac = MPSKit.MPO_AC_Hamiltonian(GL_g, O1_g, GR_g, bk, al)
+        Hac2 = MPSKit.MPO_AC2_Hamiltonian(GL_g, O1_g, O2_g, GR_g, bk, al)
+        est_ac = MPSKit._estimated_prepared_env_bytes(Hac)
+        est_ac2 = MPSKit._estimated_prepared_env_bytes(Hac2)
+        fast_ac = MPSKit._fast_ac_prepare_upper_bytes(GL_g, O1_g, GR_g)
+        fast_ac2 = MPSKit._fast_ac2_prepare_upper_bytes(GL_g, O1_g, O2_g, GR_g)
+        @test fast_ac >= est_ac
+        @test fast_ac2 >= est_ac2
+
+        # Warm up (compile) and verify parity with CPU prepare_operator_left/right
+        L_cpu = MPSKit.prepare_operator_left(Val(1), GL_c, O1_c, bk, al)
+        R2_cpu = MPSKit.prepare_operator_right(Val(2), GR_c, O2_c, bk, al)
+        Hac_w = MPSKit.prepare_operator!!(Hac)
+        Hac2_w = MPSKit.prepare_operator!!(Hac2)
+        @test norm(Array(Hac_w.leftenv.data) - L_cpu.data) <= 1e-11 * norm(L_cpu.data)
+        @test norm(Array(Hac2_w.rightenv.data) - R2_cpu.data) <= 1e-11 * norm(R2_cpu.data)
+        MPSKit._free_prepared!(Hac_w, true)
+        MPSKit._free_prepared!(Hac2_w, true)
+        Hac_w = nothing; Hac2_w = nothing
+
+        GC.gc(true); MPSKit.reclaim_gpu_caches!(); CUDA.reclaim(); CUDA.synchronize()
+        base1 = _pp_get_pool_curr(); _pp_reset_pool_high!()
+        Hac_p = MPSKit.prepare_operator!!(Hac)
+        CUDA.synchronize()
+        peak_ac = _pp_get_pool_high() - base1
+        MPSKit._free_prepared!(Hac_p, true)
+        Hac_p = nothing
+
+        GC.gc(true); MPSKit.reclaim_gpu_caches!(); CUDA.reclaim(); CUDA.synchronize()
+        base2 = _pp_get_pool_curr(); _pp_reset_pool_high!()
+        Hac2_p = MPSKit.prepare_operator!!(Hac2)
+        CUDA.synchronize()
+        peak_ac2 = _pp_get_pool_high() - base2
+        MPSKit._free_prepared!(Hac2_p, true)
+        Hac2_p = nothing
+
+        @printf("Non-Jordan GPU: AC peak=%d B est=%d B fast=%.0f B | AC2 peak=%d B est=%d B fast=%.0f B\n",
+            peak_ac, est_ac, fast_ac, peak_ac2, est_ac2, fast_ac2)
+        @test fast_ac >= est_ac >= peak_ac
+        @test fast_ac2 >= est_ac2 >= peak_ac2
+    end
+end

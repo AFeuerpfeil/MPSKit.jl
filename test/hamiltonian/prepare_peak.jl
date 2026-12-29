@@ -175,7 +175,8 @@ end
 
         # Direct JordanMPOTensor with scalar identity entries in `W.scalars`
         # (including diagonal corners and interior identity scalars): must match unchunked
-        # within 8*eps without materializing dense identity tensors.
+        # within 8*eps. Note: in production, `AC_hamiltonian`/`AC2_hamiltonian` pass `W.A`
+        # (a `SparseBlockTensorMap` with materialized identities).
         W1_id = MPSKit.JordanMPOTensor{T}(undef, V_sum ⊗ P ← P ⊗ V_sum)
         h_id = randn(rng, T, P ← P)
         W1_id[1, 1, 1, 5] = MPSKit.add_util_leg(0.05 * (h_id + h_id'))
@@ -204,6 +205,60 @@ end
         end
         @test norm(LJ_ch - LJ_un) <= 8 * eps(real(T)) * max(norm(LJ_un), 1)
         @test norm(RJ_ch - RJ_un) <= 8 * eps(real(T)) * max(norm(RJ_un), 1)
+
+        # Real multi-block bosonic U1 FiniteMPOHamiltonian driving the production AC/AC2
+        # chunked prepare path: `W.A` is a `SparseBlockTensorMap{<:TensorMap}` (identities
+        # already materialized by `getproperty(:A)`), so the `TensorMap` branch runs.
+        h_nn = TestSetup.S_plus_S_min(T, U1Irrep; spin = 1) + TestSetup.S_min_S_plus(T, U1Irrep; spin = 1)
+        P_spin = space(h_nn, 1)
+        L_real = 6
+        H_real = FiniteMPOHamiltonian(
+            fill(P_spin, L_real),
+            ((i, i + 1) => h_nn for i in 1:(L_real - 1))...,
+            (1, 4) => h_nn, (2, 5) => h_nn, (3, 6) => h_nn,
+            (1, 5) => h_nn, (2, 6) => h_nn,
+        )
+        ψ_real = FiniteMPS(randn, T, L_real, P_spin, V)
+        W3 = H_real[3]
+        @test W3.A isa SparseBlockTensorMap
+        @test all(v -> !(v isa TensorKit.BraidingTensor), BlockTensorKit.nonzero_values(W3.A))
+        @test size(W3.A, 4) > 1
+        envs_real_raw = environments(ψ_real, H_real, ψ_real)
+        GL3 = MPSKit.leftenv(envs_real_raw, 3, ψ_real)
+        MPSKit.with_prepare_chunk_min_bytes(0) do
+            @test MPSKit._prepare_chunk_eligible(GL3[2:(end - 1)], W3.A, 4, 0)
+        end
+
+        envs_real_ch = environments(ψ_real, H_real, ψ_real)
+        envs_real_un = environments(ψ_real, H_real, ψ_real)
+        Hac_real_ch = MPSKit.with_prepare_chunk_min_bytes(0) do
+            AC_hamiltonian(3, ψ_real, H_real, ψ_real, envs_real_ch; prepare = :always)
+        end
+        Hac_real_un = MPSKit.with_prepare_chunk_min_bytes(typemax(Int)) do
+            AC_hamiltonian(3, ψ_real, H_real, ψ_real, envs_real_un; prepare = :always)
+        end
+        Hac_real_ref = AC_hamiltonian(3, ψ_real, H_real, ψ_real, envs_real_raw; prepare = :never)
+        y_ch = Hac_real_ch(ψ_real.AC[3])
+        y_un = Hac_real_un(ψ_real.AC[3])
+        y_ref = Hac_real_ref(ψ_real.AC[3])
+        tol_real = 8 * eps(real(T)) * max(norm(y_ref), 1)
+        @test norm(y_ch - y_un) <= tol_real
+        @test norm(y_ch - y_ref) <= tol_real
+
+        Hac2_real_ch = MPSKit.with_prepare_chunk_min_bytes(0) do
+            AC2_hamiltonian(2, ψ_real, H_real, ψ_real, envs_real_ch; prepare = :always)
+        end
+        Hac2_real_un = MPSKit.with_prepare_chunk_min_bytes(typemax(Int)) do
+            AC2_hamiltonian(2, ψ_real, H_real, ψ_real, envs_real_un; prepare = :always)
+        end
+        Hac2_real_ref = AC2_hamiltonian(2, ψ_real, H_real, ψ_real, envs_real_raw; prepare = :never)
+        ac2_real = MPSKit._transpose_front(ψ_real.AC[2]) * MPSKit._transpose_tail(ψ_real.AR[3])
+        y2_ch = Hac2_real_ch(ac2_real)
+        y2_un = Hac2_real_un(ac2_real)
+        y2_ref = Hac2_real_ref(ac2_real)
+        tol2_real = 8 * eps(real(T)) * max(norm(y2_ref), 1)
+        @test norm(y2_ch - y2_un) <= tol2_real
+        @test norm(y2_ch - y2_ref) <= tol2_real
     end
 end
 
@@ -454,4 +509,57 @@ _fast_tests || @testset "Transient peak estimator, unknown-memory fail-closed, p
         @test AC_hamiltonian(2, ψ_fib, H_fib_ham, ψ_fib, envs_fib; prepare = :auto) !== nothing
         @test AC2_hamiltonian(2, ψ_fib, H_fib_ham, ψ_fib, envs_fib; prepare = :auto) !== nothing
     end
+
+    # 7. Non-Jordan shape (multi-block SumSpace on legs 1 & 3, and multi-block FiniteMPO operators):
+    # fast >= detailed >= CPU exact bytes, and shared padding helper handles full output block counts.
+    P_nj = U1Space(0 => 1, 1 => 1)
+    Vb1 = U1Space(-1 => 2, 0 => 3, 1 => 2)
+    Vb2 = U1Space(-1 => 1, 0 => 2, 1 => 1)
+    V_l1 = SumSpace(Vb1, Vb2)
+    V_l2 = SumSpace(Vb1, Vb2, Vb1)
+    V_l3 = SumSpace(Vb2, Vb1)
+    V_o1 = SumSpace(Vb1, Vb2)
+    V_o2 = SumSpace(P_nj, U1Space(0 => 1))
+    GL_nj = BlockTensorMap(randn(rng, ComplexF64, V_l1 ⊗ V_l2' ← V_l3))
+    GR_nj = BlockTensorMap(randn(rng, ComplexF64, V_l3 ⊗ V_o1 ← V_l1))
+    O1_nj = BlockTensorMap(randn(rng, ComplexF64, V_l2 ⊗ V_o2 ← V_o2 ⊗ V_o1))
+    O2_nj = BlockTensorMap(randn(rng, ComplexF64, V_o1 ⊗ V_o2 ← V_o2 ⊗ V_o1))
+
+    # CPU alignment = 1 stays exact: zero alignment padding and exact left/right bytes
+    @test MPSKit._prepare_align_pad_components(Val(:left), GL_nj, O1_nj, 1) == (0.0, 0.0)
+    @test MPSKit._prepared_output_align_pad(Val(:left), GL_nj, O1_nj, 1) == 0
+    @test MPSKit._output_block_count(Val(:left), GL_nj, O1_nj) ==
+        Int128(size(GL_nj, 1) * size(GL_nj, 3) * size(O1_nj, 2) * size(O1_nj, 3) * size(O1_nj, 4))
+    @test MPSKit._output_block_count(Val(:right), GR_nj, O2_nj) ==
+        Int128(size(GR_nj, 1) * size(GR_nj, 3) * size(O2_nj, 1) * size(O2_nj, 2) * size(O2_nj, 3))
+
+    Hac_nj = MPSKit.MPO_AC_Hamiltonian(GL_nj, O1_nj, GR_nj, DefaultBackend(), DefaultAllocator())
+    Hac2_nj = MPSKit.MPO_AC2_Hamiltonian(GL_nj, O1_nj, O2_nj, GR_nj, DefaultBackend(), DefaultAllocator())
+    L_nj = prepare_operator_left(Val(1), GL_nj, O1_nj, DefaultBackend(), DefaultAllocator())
+    R2_nj = prepare_operator_right(Val(2), GR_nj, O2_nj, DefaultBackend(), DefaultAllocator())
+    L_nj_bytes = length(L_nj.data) * sizeof(ComplexF64)
+    R2_nj_bytes = length(R2_nj.data) * sizeof(ComplexF64)
+    @test MPSKit._estimated_prepared_left_bytes(GL_nj, O1_nj) == L_nj_bytes
+    @test MPSKit._estimated_prepared_right_bytes(GR_nj, O2_nj) == R2_nj_bytes
+
+    est_nj_ac = _estimated_prepared_env_bytes(Hac_nj)
+    est_nj_ac2 = _estimated_prepared_env_bytes(Hac2_nj)
+    fast_nj_ac = MPSKit._fast_ac_prepare_upper_bytes(GL_nj, O1_nj, GR_nj)
+    fast_nj_ac2 = MPSKit._fast_ac2_prepare_upper_bytes(GL_nj, O1_nj, O2_nj, GR_nj)
+    cpu_meas_ac = 2 * L_nj_bytes + MPSKit._tensor_storage_bytes(GL_nj) + MPSKit._tensor_storage_bytes(O1_nj)
+    cpu_meas_ac2 = max(
+        2 * L_nj_bytes + MPSKit._tensor_storage_bytes(GL_nj) + MPSKit._tensor_storage_bytes(O1_nj),
+        L_nj_bytes + 2 * R2_nj_bytes + MPSKit._tensor_storage_bytes(GR_nj) + MPSKit._tensor_storage_bytes(O2_nj),
+    )
+    @test fast_nj_ac >= est_nj_ac >= cpu_meas_ac
+    @test fast_nj_ac2 >= est_nj_ac2 >= cpu_meas_ac2
+
+    # Shared helper with device alignment = 512: fast padding dominates detailed alignment padding
+    align = MPSKit._GPU_ALLOC_ALIGN_BYTES
+    in_pad_l, out_pad_l = MPSKit._prepare_align_pad_components(Val(:left), GL_nj, O1_nj, align)
+    det_in_pad_l = (MPSKit._prepared_input_scratch_bytes(GL_nj, align) - MPSKit._tensor_storage_bytes(GL_nj)) +
+        (MPSKit._prepared_input_scratch_bytes(O1_nj, align) - MPSKit._tensor_storage_bytes(O1_nj))
+    @test in_pad_l >= det_in_pad_l
+    @test out_pad_l == MPSKit._prepared_output_align_pad(Val(:left), GL_nj, O1_nj, align)
+    @test out_pad_l == 2.0 * Float64(size(GL_nj, 1) * size(GL_nj, 3) * size(O1_nj, 2) * size(O1_nj, 3) * size(O1_nj, 4)) * (align - 1)
 end

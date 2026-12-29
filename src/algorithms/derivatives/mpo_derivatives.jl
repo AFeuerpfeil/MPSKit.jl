@@ -677,8 +677,12 @@ end
 end
 @inline _tensor_storage_bytes(::Any) = 0
 
-# Align each tensor/block allocation upward to CUDA's mempool granularity (512 B) on device
-# so transient-peak estimates account for per-block pool rounding without inflating host estimates.
+# CUDA.jl passes `bytesize` unrounded to `cuMemAllocFromPoolAsync`
+# (`CUDACore/lib/cudadrv/memory.jl`), and on NVIDIA A100-SXM4-40GB (driver 12.4.0,
+# `stream_ordered = true`) `MEMPOOL_ATTR_USED_MEM_CURRENT`/`_HIGH` report 1 B deltas
+# (measured for 1, 100, 256, 257, 512, 513, 1000, 1024, 1025 B allocations). Keep a
+# conservative 512 B per-block alignment margin on device to absorb driver suballocation /
+# pointer alignment (256-512 B) without inflating host estimates (`align = 1` on CPU).
 const _GPU_ALLOC_ALIGN_BYTES = 512
 @inline _align_up_bytes(n::Int, align::Int)::Int = n <= 0 ? 0 : ((n + align - 1) & ~(align - 1))
 
@@ -703,11 +707,38 @@ end
     return align <= 1 ? _tensor_storage_bytes(t) : _tensor_aligned_bytes(t, align)
 end
 
-@inline function _prepared_output_align_pad(G, O, align::Int)::Int
-    (align <= 1 || !(G isa AbstractBlockTensorMap && O isa AbstractBlockTensorMap)) && return 0
-    # Each block in `GL_O` / `O_GR` and its `Cnew` temporary can be rounded up by at most `align - 1`.
-    # Bounding by `max(size(G, 2), size(O, ...))` blocks is conservative and allocation-free.
-    return max(size(G, 2), size(O, 1), size(O, 4)) * (align - 1)
+@inline _sumspace_size(s)::Int = s isa SumSpace ? length(s) : 1
+@inline _input_block_count(t::AbstractBlockTensorMap)::Int = BlockTensorKit.nonzero_length(t)
+@inline _input_block_count(::TensorMap)::Int = 1
+@inline _input_block_count(::Any)::Int = 0
+
+@inline function _output_block_count(::Val{:left}, GL, O)::Int128
+    return Int128(_sumspace_size(codomain(GL)[1])) * Int128(_sumspace_size(domain(GL)[1])) *
+        Int128(_sumspace_size(codomain(O)[2])) * Int128(_sumspace_size(domain(O)[1])) *
+        Int128(_sumspace_size(domain(O)[2]))
+end
+@inline function _output_block_count(::Val{:right}, GR, O)::Int128
+    return Int128(_sumspace_size(codomain(GR)[1])) * Int128(_sumspace_size(domain(GR)[1])) *
+        Int128(_sumspace_size(codomain(O)[1])) * Int128(_sumspace_size(codomain(O)[2])) *
+        Int128(_sumspace_size(domain(O)[1]))
+end
+
+# Shared alignment-padding helper used by both detailed (`_estimated_prepared_env_bytes`)
+# and fast (`_fast_ac*_prepare_upper_bytes`) estimators. Input padding uses actual nonzero
+# block counts (`nonzero_length`); output padding uses the product of `SumSpace` sizes over
+# the output legs of `GL_O` (left) or `O_GR` (right), accounting for `2×` concurrent output
+# temporaries (`GL_O`/`O_GR` and `Cnew`/`tdense`). Returns `(input_pad, output_pad)` as `Float64`.
+@inline function _prepare_align_pad_components(side::Val, G, O, align::Int)::Tuple{Float64, Float64}
+    align <= 1 && return (0.0, 0.0)
+    a = Float64(align - 1)
+    n_in = Float64(_input_block_count(G)) + Float64(_input_block_count(O))
+    n_out = Float64(_output_block_count(side, G, O))
+    return (n_in * a, 2.0 * n_out * a)
+end
+
+@inline function _prepared_output_align_pad(side::Val, G, O, align::Int)::Int
+    _, out_pad = _prepare_align_pad_components(side, G, O, align)
+    return ceil(Int, min(out_pad, Float64(typemax(Int) ÷ 4)))
 end
 
 @inline function _dense_tensor_bytes(t::TensorMap)::Int
@@ -795,11 +826,12 @@ end
     O isa AbstractTensorMap || return 0
     align = _prepared_alloc_align(H.leftenv)
     L_bytes = _estimated_prepared_left_bytes(H.leftenv, O)
-    R_copy = _needs_dense_copy(H.rightenv) ? _dense_tensor_bytes(H.rightenv) : 0
+    L_copy = _align_up_bytes(L_bytes, align)
+    R_copy = _needs_dense_copy(H.rightenv) ? _align_up_bytes(_dense_tensor_bytes(H.rightenv), align) : 0
     gl_bytes = _prepared_input_scratch_bytes(H.leftenv, align)
     o_bytes = _prepared_input_scratch_bytes(O, align)
-    out_pad = 2 * _prepared_output_align_pad(H.leftenv, O, align)
-    return max(2 * L_bytes + gl_bytes + o_bytes + out_pad, L_bytes + R_copy)
+    out_pad = _prepared_output_align_pad(Val(:left), H.leftenv, O, align)
+    return max(2 * L_bytes + gl_bytes + o_bytes + out_pad, L_copy + R_copy)
 end
 @inline function _estimated_prepared_env_bytes(H::MPO_AC2_Hamiltonian)::Int
     # Step 1 (`prepare_operator_left`): peaks at `2 * L_bytes + |GL| + |O1|`, leaves `L_bytes` live.
@@ -809,23 +841,25 @@ end
     (O1 isa AbstractTensorMap && O2 isa AbstractTensorMap) || return 0
     align = _prepared_alloc_align(H.leftenv)
     L_bytes = _estimated_prepared_left_bytes(H.leftenv, O1)
+    L_live = _align_up_bytes(L_bytes, align)
     R_bytes = _estimated_prepared_right_bytes(H.rightenv, O2)
     gl_bytes = _prepared_input_scratch_bytes(H.leftenv, align)
     gr_bytes = _prepared_input_scratch_bytes(H.rightenv, align)
     o1_bytes = _prepared_input_scratch_bytes(O1, align)
     o2_bytes = _prepared_input_scratch_bytes(O2, align)
-    pad_l = 2 * _prepared_output_align_pad(H.leftenv, O1, align)
-    pad_r = 2 * _prepared_output_align_pad(H.rightenv, O2, align)
+    pad_l = _prepared_output_align_pad(Val(:left), H.leftenv, O1, align)
+    pad_r = _prepared_output_align_pad(Val(:right), H.rightenv, O2, align)
     return max(
         2 * L_bytes + gl_bytes + o1_bytes + pad_l,
-        L_bytes + 2 * R_bytes + gr_bytes + o2_bytes + pad_r,
+        L_live + 2 * R_bytes + gr_bytes + o2_bytes + pad_r,
     )
 end
 @inline function _estimated_prepared_env_bytes(H::MPO_C_Hamiltonian)::Int
     H.leftenv isa MPSTensor || return 0
-    L_dense = _dense_tensor_bytes(H.leftenv)
+    align = _prepared_alloc_align(H.leftenv)
+    L_dense = _align_up_bytes(_dense_tensor_bytes(H.leftenv), align)
     L_copy = _needs_dense_copy(H.leftenv) ? L_dense : 0
-    R_copy = _needs_dense_copy(H.rightenv) ? _dense_tensor_bytes(H.rightenv) : 0
+    R_copy = _needs_dense_copy(H.rightenv) ? _align_up_bytes(_dense_tensor_bytes(H.rightenv), align) : 0
     return max(L_copy + L_dense, L_dense + R_copy)
 end
 @inline _estimated_prepared_env_bytes(::PrecomputedDerivative)::Int = 0
@@ -841,7 +875,9 @@ end
     sz_r = Float64(sizeof(scalartype(GR)))
     L_max = Float64(dim(codomain(GL)[1])) * Float64(dim(codomain(GL)[2])) * Float64(dim(domain(GL)[1])) * sz_l
     R_max = Float64(dim(codomain(GR)[1])) * Float64(dim(codomain(GR)[2])) * Float64(dim(domain(GR)[1])) * sz_r
-    return max(2.0 * L_max, L_max + R_max)
+    align = _prepared_alloc_align(GL)
+    pad = align > 1 ? 2.0 * Float64(align - 1) : 0.0
+    return max(2.0 * L_max, L_max + R_max) + pad
 end
 @inline function _fast_ac_prepare_upper_bytes(GL, O, GR)::Float64
     (GL isa AbstractTensorMap && O isa AbstractTensorMap && GR isa AbstractTensorMap) || return 0.0
@@ -855,16 +891,11 @@ end
     GL_max = d_l * D_in * sz
     GR_max = d_r * D_out * sz
     O_max = D_in * D_out * d_p * sz
-    pad = if _is_device_storage(TensorKit.storagetype(GL)) && GL isa AbstractBlockTensorMap && O isa AbstractBlockTensorMap
-        n_gl = Float64(size(GL, 2))
-        n_o = Float64(size(O, 1)) * Float64(size(O, 4))
-        n_out = Float64(max(size(GL, 2), size(O, 1), size(O, 4)))
-        (n_gl + n_o + 2.0 * n_out) * Float64(_GPU_ALLOC_ALIGN_BYTES - 1)
-    else
-        0.0
-    end
+    align = _prepared_alloc_align(GL)
+    in_pad, out_pad = _prepare_align_pad_components(Val(:left), GL, O, align)
+    pad_r_copy = align > 1 ? 2.0 * Float64(align - 1) : 0.0
     perm_max = d_r * d_p * sz
-    return max(2.0 * L_max + GL_max + O_max + pad, L_max + GR_max) + perm_max
+    return max(2.0 * L_max + GL_max + O_max + in_pad + out_pad, L_max + GR_max + pad_r_copy) + perm_max
 end
 @inline function _fast_ac2_prepare_upper_bytes(GL, O1, O2, GR)::Float64
     (
@@ -885,20 +916,15 @@ end
     GR_max = d_r * D2_out * sz
     O1_max = D1_in * D_mid * d_p1 * sz
     O2_max = D_mid * D2_out * d_p2 * sz
-    pad_l = if _is_device_storage(TensorKit.storagetype(GL)) && GL isa AbstractBlockTensorMap && O1 isa AbstractBlockTensorMap
-        (Float64(size(GL, 2)) + Float64(size(O1, 1)) * Float64(size(O1, 4)) +
-            2.0 * Float64(max(size(GL, 2), size(O1, 1), size(O1, 4)))) * Float64(_GPU_ALLOC_ALIGN_BYTES - 1)
-    else
-        0.0
-    end
-    pad_r = if _is_device_storage(TensorKit.storagetype(GR)) && GR isa AbstractBlockTensorMap && O2 isa AbstractBlockTensorMap
-        (Float64(size(GR, 2)) + Float64(size(O2, 1)) * Float64(size(O2, 4)) +
-            2.0 * Float64(max(size(GR, 2), size(O2, 1), size(O2, 4)))) * Float64(_GPU_ALLOC_ALIGN_BYTES - 1)
-    else
-        0.0
-    end
+    align = _prepared_alloc_align(GL)
+    in_pad_l, out_pad_l = _prepare_align_pad_components(Val(:left), GL, O1, align)
+    in_pad_r, out_pad_r = _prepare_align_pad_components(Val(:right), GR, O2, align)
+    pad_l_live = align > 1 ? Float64(align - 1) : 0.0
     perm_max = (d_r + d_l) * d_p1 * d_p2 * sz
-    return max(2.0 * L_max + GL_max + O1_max + pad_l, L_max + 2.0 * R_max + GR_max + O2_max + pad_r) + perm_max
+    return max(
+        2.0 * L_max + GL_max + O1_max + in_pad_l + out_pad_l,
+        L_max + pad_l_live + 2.0 * R_max + GR_max + O2_max + in_pad_r + out_pad_r,
+    ) + perm_max
 end
 
 @inline function _halves_cached(n::Val{N}, site::Int, envs::FiniteEnvironments, GL, GR)::Bool where {N}
@@ -1187,78 +1213,42 @@ function _prepare_left_chunk(
     ) where {TC}
     isempty(keys_j) && return nothing
     GL_O = nothing
-    idP = nothing
-    V_id_cached = nothing
     try
         for I in keys_j
             GLi = _env_block_or_nothing(GL, CartesianIndex(1, I[1], 1))
             isnothing(GLi) && continue
             Oij, c = _jordan_entry(O, I)
             iszero(c) && continue
-            if Oij isa BraidingTensor && BraidingStyle(sectortype(Oij)) isa Bosonic
-                V_id = codomain(Oij)[2] ← domain(Oij)[1]
-                if isnothing(idP) || V_id_cached != V_id
-                    isnothing(idP) || _free_prepare_tmp!(idP, allocator)
-                    M_id = TensorKit.similarstoragetype(storagetype(GLi), TC)
-                    TT_id = TensorKit.tensormaptype(spacetype(GLi), 1, 1, M_id)
-                    idP = TensorKit.id!(TensorOperations.tensoralloc(TT_id, V_id, Val(true), allocator))
-                    V_id_cached = V_id
-                end
+            O_mat = Oij isa BraidingTensor ? TensorMap(Oij) : Oij
+            try
                 if isnothing(GL_O)
                     GL_O = TensorOperations.tensoralloc_contract(
                         TC,
-                        GLi, ((1, 2, 3), ()), false,
-                        idP, ((), (1, 2)), false,
-                        ((1, 4, 2), (3, 5)), Val(true), allocator
+                        GLi, ((1, 3), (2,)), false,
+                        O_mat, ((1,), (2, 3, 4)), false,
+                        ((1, 3, 5), (2, 4)), Val(true), allocator
                     )
                     TensorOperations.tensorcontract!(
                         GL_O,
-                        GLi, ((1, 2, 3), ()), false,
-                        idP, ((), (1, 2)), false,
-                        ((1, 4, 2), (3, 5)), c, Zero(), backend, allocator
+                        GLi, ((1, 3), (2,)), false,
+                        O_mat, ((1,), (2, 3, 4)), false,
+                        ((1, 3, 5), (2, 4)), c, Zero(), backend, allocator
                     )
                 else
                     TensorOperations.tensorcontract!(
                         GL_O,
-                        GLi, ((1, 2, 3), ()), false,
-                        idP, ((), (1, 2)), false,
-                        ((1, 4, 2), (3, 5)), c, One(), backend, allocator
+                        GLi, ((1, 3), (2,)), false,
+                        O_mat, ((1,), (2, 3, 4)), false,
+                        ((1, 3, 5), (2, 4)), c, One(), backend, allocator
                     )
                 end
-            else
-                O_mat = Oij isa BraidingTensor ? TensorMap(Oij) : Oij
-                try
-                    if isnothing(GL_O)
-                        GL_O = TensorOperations.tensoralloc_contract(
-                            TC,
-                            GLi, ((1, 3), (2,)), false,
-                            O_mat, ((1,), (2, 3, 4)), false,
-                            ((1, 3, 5), (2, 4)), Val(true), allocator
-                        )
-                        TensorOperations.tensorcontract!(
-                            GL_O,
-                            GLi, ((1, 3), (2,)), false,
-                            O_mat, ((1,), (2, 3, 4)), false,
-                            ((1, 3, 5), (2, 4)), c, Zero(), backend, allocator
-                        )
-                    else
-                        TensorOperations.tensorcontract!(
-                            GL_O,
-                            GLi, ((1, 3), (2,)), false,
-                            O_mat, ((1,), (2, 3, 4)), false,
-                            ((1, 3, 5), (2, 4)), c, One(), backend, allocator
-                        )
-                    end
-                finally
-                    Oij isa BraidingTensor && _free_prepare_tmp!(O_mat, allocator)
-                end
+            finally
+                Oij isa BraidingTensor && _free_prepare_tmp!(O_mat, allocator)
             end
         end
     catch
         isnothing(GL_O) || _free_prepare_tmp!(GL_O, allocator)
         rethrow()
-    finally
-        isnothing(idP) || _free_prepare_tmp!(idP, allocator)
     end
     isnothing(GL_O) && return nothing
     return _fuse_env(GL_O, 1, 2, backend, allocator; free_src = true)
@@ -1270,78 +1260,42 @@ function _prepare_right_chunk(
     ) where {TC}
     isempty(keys_i) && return nothing
     O_GR = nothing
-    idP = nothing
-    V_id_cached = nothing
     try
         for I in keys_i
             GRj = _env_block_or_nothing(GR, CartesianIndex(1, I[4], 1))
             isnothing(GRj) && continue
             Oij, c = _jordan_entry(O, I)
             iszero(c) && continue
-            if Oij isa BraidingTensor && BraidingStyle(sectortype(Oij)) isa Bosonic
-                V_id = domain(Oij)[1]' ← codomain(Oij)[2]'
-                if isnothing(idP) || V_id_cached != V_id
-                    isnothing(idP) || _free_prepare_tmp!(idP, allocator)
-                    M_id = TensorKit.similarstoragetype(storagetype(GRj), TC)
-                    TT_id = TensorKit.tensormaptype(spacetype(GRj), 1, 1, M_id)
-                    idP = TensorKit.id!(TensorOperations.tensoralloc(TT_id, V_id, Val(true), allocator))
-                    V_id_cached = V_id
-                end
+            O_mat = Oij isa BraidingTensor ? TensorMap(Oij) : Oij
+            try
                 if isnothing(O_GR)
                     O_GR = TensorOperations.tensoralloc_contract(
                         TC,
-                        GRj, ((1, 2, 3), ()), false,
-                        idP, ((), (1, 2)), false,
-                        ((1, 4), (3, 5, 2)), Val(true), allocator
+                        O_mat, ((1, 2, 3), (4,)), false,
+                        GRj, ((2,), (1, 3)), false,
+                        ((4, 3), (5, 2, 1)), Val(true), allocator
                     )
                     TensorOperations.tensorcontract!(
                         O_GR,
-                        GRj, ((1, 2, 3), ()), false,
-                        idP, ((), (1, 2)), false,
-                        ((1, 4), (3, 5, 2)), c, Zero(), backend, allocator
+                        O_mat, ((1, 2, 3), (4,)), false,
+                        GRj, ((2,), (1, 3)), false,
+                        ((4, 3), (5, 2, 1)), c, Zero(), backend, allocator
                     )
                 else
                     TensorOperations.tensorcontract!(
                         O_GR,
-                        GRj, ((1, 2, 3), ()), false,
-                        idP, ((), (1, 2)), false,
-                        ((1, 4), (3, 5, 2)), c, One(), backend, allocator
+                        O_mat, ((1, 2, 3), (4,)), false,
+                        GRj, ((2,), (1, 3)), false,
+                        ((4, 3), (5, 2, 1)), c, One(), backend, allocator
                     )
                 end
-            else
-                O_mat = Oij isa BraidingTensor ? TensorMap(Oij) : Oij
-                try
-                    if isnothing(O_GR)
-                        O_GR = TensorOperations.tensoralloc_contract(
-                            TC,
-                            O_mat, ((1, 2, 3), (4,)), false,
-                            GRj, ((2,), (1, 3)), false,
-                            ((4, 3), (5, 2, 1)), Val(true), allocator
-                        )
-                        TensorOperations.tensorcontract!(
-                            O_GR,
-                            O_mat, ((1, 2, 3), (4,)), false,
-                            GRj, ((2,), (1, 3)), false,
-                            ((4, 3), (5, 2, 1)), c, Zero(), backend, allocator
-                        )
-                    else
-                        TensorOperations.tensorcontract!(
-                            O_GR,
-                            O_mat, ((1, 2, 3), (4,)), false,
-                            GRj, ((2,), (1, 3)), false,
-                            ((4, 3), (5, 2, 1)), c, One(), backend, allocator
-                        )
-                    end
-                finally
-                    Oij isa BraidingTensor && _free_prepare_tmp!(O_mat, allocator)
-                end
+            finally
+                Oij isa BraidingTensor && _free_prepare_tmp!(O_mat, allocator)
             end
         end
     catch
         isnothing(O_GR) || _free_prepare_tmp!(O_GR, allocator)
         rethrow()
-    finally
-        isnothing(idP) || _free_prepare_tmp!(idP, allocator)
     end
     isnothing(O_GR) && return nothing
     return _fuse_env(O_GR, 2, 1, backend, allocator; free_src = true)
