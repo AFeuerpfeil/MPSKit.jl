@@ -240,7 +240,7 @@ end
         # 3. Normal slot ops after Task B exits MUST keep `multi_task == true` until synced reclaim!
         MPSKit.leftenv(envs, 1, ψ_gpu)
         @test (@lock cache.lock cache.multi_task)
-        @test (@lock cache.lock !isnothing(cache.other_tasks))
+        @test (@lock cache.lock cache.has_done_other && isnothing(cache.other_tasks))
         MPSKit.reclaim_device_memory!(; gc = false)
         MPSKit.reclaim_gpu_caches!()
         @test !haskey(ext_cuda._HOST_ENV_DEV_CACHES, (cache.ctx_id, objectid(envs.GLs), DT))
@@ -313,7 +313,7 @@ end
         MPSKit.reclaim_gpu_caches!()
         @test isempty(ext_cuda._HOST_ENV_DEV_CACHES)
 
-        # 3d. Bounded `other_tasks`: N sequential short-lived tasks keep `length(other_tasks) <= live`
+        # 3d. Bounded `other_tasks`: N sequential short-lived tasks keep only live tasks (`!istaskdone`)
         MPSKit.leftenv(envs, 1, ψ_gpu)
         c_seq = ext_cuda._get_dev_cache(envs.GLs, DT)
         for _ in 1:20
@@ -322,6 +322,11 @@ end
         @lock c_seq.lock begin
             @test c_seq.has_done_other
             @test c_seq.multi_task
+            @test isnothing(c_seq.other_tasks) || all(!istaskdone, c_seq.other_tasks)
+            @test isnothing(c_seq.other_tasks) || length(c_seq.other_tasks) <= 1
+        end
+        MPSKit.leftenv(envs, 1, ψ_gpu)
+        @lock c_seq.lock begin
             @test isnothing(c_seq.other_tasks) || isempty(c_seq.other_tasks)
         end
         seq_ready = Channel{Nothing}(1)
@@ -338,12 +343,19 @@ end
                 wait(Threads.@spawn MPSKit.leftenv(envs, 4, ψ_gpu))
             end
             @lock c_seq.lock begin
-                @test isnothing(c_seq.other_tasks) || length(c_seq.other_tasks) <= 1
+                @test !isnothing(c_seq.other_tasks)
+                @test all(!istaskdone, c_seq.other_tasks)
+                @test length(c_seq.other_tasks) <= 2
+                @test t_seq_live in c_seq.other_tasks
             end
         finally
             put!(seq_done, nothing)
         end
         wait(t_seq_live)
+        MPSKit.leftenv(envs, 1, ψ_gpu)
+        @lock c_seq.lock begin
+            @test isnothing(c_seq.other_tasks) || isempty(c_seq.other_tasks)
+        end
         MPSKit.reclaim_gpu_caches!()
         @test isempty(ext_cuda._HOST_ENV_DEV_CACHES)
 

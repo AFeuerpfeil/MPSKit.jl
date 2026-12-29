@@ -439,22 +439,32 @@ end
             MPSKit.reclaim_gpu_caches!()
 
             # Also test persistent OOM rethrow on `SingleTransferMatrix` leaves `cache.users[] == 0`
-            h_f = [randn(rng, ComplexF32, V_u ⊗ W_u' ← V_u)]
-            MPSKit._get_dev_slot(storage, h_f, 1, DT_mpo)
-            cache_f = ext_cuda._get_dev_cache(h_f, DT_mpo)
+            # (`SU2Space` is `Bosonic` so `:transfer_left_dense` fires, but non-`UniqueFusion` so
+            # blockwise fallback is ineligible and `CUDA.OutOfGPUMemoryError` is rethrown directly).
+            P_su2 = SU2Space(1 // 2 => 1)
+            V_su2 = SU2Space(0 => 2, 1 // 2 => 2)
+            W_su2 = SU2Space(0 => 2)
+            ψ_su2 = adapt(_CuVecCF32_E17, InfiniteMPS(randn, ComplexF32, [P_su2, P_su2], [V_su2, V_su2]))
+            O_su2 = adapt(_CuVecCF32_E17, randn(rng, ComplexF32, W_su2 ⊗ P_su2 ← P_su2 ⊗ W_su2))
+            tm_su2 = MPSKit.SingleTransferMatrix(ψ_su2.AL[1], O_su2, ψ_su2.AL[1], true, bk_u, alloc_u)
+            x_su2 = adapt(_CuVecCF32_E17, randn(rng, ComplexF32, V_su2 ⊗ W_su2' ← V_su2))
+            DT_su2 = typeof(x_su2)
+            h_f = [randn(rng, ComplexF32, V_su2 ⊗ W_su2' ← V_su2)]
+            MPSKit._get_dev_slot(storage, h_f, 1, DT_su2)
+            cache_f = ext_cuda._get_dev_cache(h_f, DT_su2)
             err_u = try
-                Defaults.with_config(:transfer_blockwise_vram_budget_bytes => 0) do
-                    _e17_with_hook(
-                        () -> MPSKit._update_dev_slot!(storage, h_f, 1, tm_s1, x_mpo),
-                        _e17_oom_hook(:transfer_left_dense, 1),
-                    )
-                end
+                _e17_with_hook(
+                    () -> MPSKit._update_dev_slot!(storage, h_f, 1, tm_su2, x_su2),
+                    _e17_oom_hook(:transfer_left_dense, 1),
+                )
                 nothing
             catch e
                 e
             end
             @test err_u isa CUDA.OutOfGPUMemoryError
             @test cache_f.users[] == 0
+            MPSKit._free_temp_gpu_tensor!(x_su2)
+            MPSKit._free_temp_gpu_tensor!(O_su2)
         finally
             Defaults.set_transfer_blockwise!(old_bw_u)
         end
@@ -470,8 +480,13 @@ end
         cache_sz = ext_cuda._get_dev_cache(h_sz, DT_x)
         x_new_h = randn(MersenneTwister(909), ComplexF32, space(x))
         x_new_g = adapt(_CuVecCF32_E17, x_new_h)
-        ext_cuda._DEV_ALLOC_OOM_HOOK[] = (attempt, DT, V) ->
-            attempt == 1 && throw(CUDA.OutOfGPUMemoryError(1024))
+        ext_cuda._DEV_ALLOC_OOM_HOOK[] = (attempt, DT, V) -> begin
+            if attempt == 1
+                MPSKit.reclaim_gpu_caches!()
+                throw(CUDA.OutOfGPUMemoryError(1024))
+            end
+            return nothing
+        end
         ret_s = try
             Defaults._with_test_hooks() do
                 MPSKit._set_dev_slot!(storage, h_sz, 2, x_new_g)
@@ -491,8 +506,13 @@ end
         h_z = [TensorMap(Array(x.data), space(x)), TensorMap(Array(x.data), space(x))]
         MPSKit._get_dev_slot(storage, h_z, 1, DT_x)
         cache_z = ext_cuda._get_dev_cache(h_z, DT_x)
-        ext_cuda._DEV_ALLOC_OOM_HOOK[] = (attempt, DT, V) ->
-            attempt == 1 && throw(CUDA.OutOfGPUMemoryError(1024))
+        ext_cuda._DEV_ALLOC_OOM_HOOK[] = (attempt, DT, V) -> begin
+            if attempt == 1
+                MPSKit.reclaim_gpu_caches!()
+                throw(CUDA.OutOfGPUMemoryError(1024))
+            end
+            return nothing
+        end
         ret_z = try
             Defaults._with_test_hooks() do
                 MPSKit._zero_dev_slot!(storage, h_z, 2, DT_x)
@@ -509,29 +529,36 @@ end
         MPSKit.reclaim_gpu_caches!()
 
         # 4b. `_update_qp_right_dev_slot!` normal + mid-op `cache.cleared` OOM safety
+        MPSKit._free_temp_gpu_tensor!(x_mpo)
         h_qp = [randn(rng, ComplexF32, V_u ⊗ W_u ← V_u) for _ in 1:2]
-        DT_mpo = typeof(x_mpo)
-        gr_mpo = adapt(_CuVecCF32_E17, randn(rng, ComplexF32, V_u ⊗ W_u' ← V_u))
+        DT_qp = typeof(adapt(_CuVecCF32_E17, h_qp[1]))
+        gbr_mpo = adapt(_CuVecCF32_E17, randn(rng, ComplexF32, V_u ⊗ W_u ← V_u))
+        gr_mpo = adapt(_CuVecCF32_E17, randn(rng, ComplexF32, V_u ⊗ W_u ← V_u))
         α_qp = ComplexF32(0.5)
         ref_qp = MPSKit._qp_transfer_right(
-            x_mpo, gr_mpo, O_u_g, ψ_u.AL[1], ψ_u.AL[1], ψ_u.AL[1], α_qp;
+            gbr_mpo, gr_mpo, O_u_g, ψ_u.AL[1], ψ_u.AL[1], ψ_u.AL[1], α_qp;
             backend = bk_u, allocator = alloc_u,
         )
         ref_qp_h = Array(ref_qp.data)
         MPSKit._free_temp_gpu_tensor!(ref_qp)
         MPSKit._update_qp_right_dev_slot!(
-            storage, h_qp, 1, x_mpo, gr_mpo, O_u_g, ψ_u.AL[1], ψ_u.AL[1], ψ_u.AL[1], α_qp;
+            storage, h_qp, 1, gbr_mpo, gr_mpo, O_u_g, ψ_u.AL[1], ψ_u.AL[1], ψ_u.AL[1], α_qp;
             backend = bk_u, allocator = alloc_u,
         )
-        cache_qp = ext_cuda._get_dev_cache(h_qp, DT_mpo)
+        cache_qp = ext_cuda._get_dev_cache(h_qp, DT_qp)
         @test cache_qp.users[] == 0
         @test isapprox(Array(h_qp[1].data), ref_qp_h; rtol = 1.0f-4, atol = 1.0f-5)
-        ext_cuda._DEV_ALLOC_OOM_HOOK[] = (attempt, DT, V) ->
-            attempt == 1 && throw(CUDA.OutOfGPUMemoryError(1024))
+        ext_cuda._DEV_ALLOC_OOM_HOOK[] = (attempt, DT, V) -> begin
+            if attempt == 1
+                MPSKit.reclaim_gpu_caches!()
+                throw(CUDA.OutOfGPUMemoryError(1024))
+            end
+            return nothing
+        end
         ret_qp = try
             Defaults._with_test_hooks() do
                 MPSKit._update_qp_right_dev_slot!(
-                    storage, h_qp, 2, x_mpo, gr_mpo, O_u_g, ψ_u.AL[1], ψ_u.AL[1], ψ_u.AL[1], α_qp;
+                    storage, h_qp, 2, gbr_mpo, gr_mpo, O_u_g, ψ_u.AL[1], ψ_u.AL[1], ψ_u.AL[1], α_qp;
                     backend = bk_u, allocator = alloc_u,
                 )
             end
@@ -542,7 +569,7 @@ end
         @test isapprox(Array(h_qp[2].data), ref_qp_h; rtol = 1.0f-4, atol = 1.0f-5)
         MPSKit._free_temp_gpu_tensor!(ret_qp)
         MPSKit._free_temp_gpu_tensor!(gr_mpo)
-        MPSKit._free_temp_gpu_tensor!(x_mpo)
+        MPSKit._free_temp_gpu_tensor!(gbr_mpo)
         MPSKit.reclaim_gpu_caches!()
 
         # 4c. `_set_dev_slot_block_ext!` & `_zero_dev_slot_block_ext!`: `users[] == 0` + cleared safety
