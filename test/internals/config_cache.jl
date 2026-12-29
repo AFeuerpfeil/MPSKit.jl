@@ -10,6 +10,7 @@ using MPSKit
 using MPSKit: Defaults
 using TensorKit
 using TensorKit: ℙ
+using LinearAlgebra: dot
 
 const _fast_tests = @isdefined(fast_tests) ? fast_tests : false
 
@@ -605,15 +606,23 @@ end
             @test fetch(t2) === :always
             @test Defaults.prepare_mode() === :auto
 
-            # End-to-end multi-threaded VUMPS & GradientGrassmann under DynamicScheduler + with_config
+            # End-to-end multi-threaded VUMPS, GradientGrassmann & Infinite TDVP under DynamicScheduler + with_config
             H_inf = repeat(transverse_field_ising(; g = 1.5), 2)
             ψ0 = InfiniteMPS(fill(ℂ^2, 2), fill(ℂ^2, 2))
+            ψ_tdvp_serial, _ = with_scheduler(MPSKit.SerialScheduler()) do
+                Defaults.with_config(; prepare = :never) do
+                    timestep(ψ0, H_inf, 0.0, 0.05, TDVP())
+                end
+            end
             with_scheduler(MPSKit.DynamicScheduler()) do
                 Defaults.with_config(; prepare = :never, vumps_tol_schedule = :legacy) do
                     ψ1, envs1, _ = find_groundstate(ψ0, H_inf, VUMPS(; maxiter = 1, verbosity = 0))
                     @test isfinite(real(expectation_value(ψ1, H_inf, envs1)))
                     ψ2, envs2, _ = find_groundstate(ψ1, H_inf, GradientGrassmann(; maxiter = 1, verbosity = 0), envs1)
                     @test isfinite(real(expectation_value(ψ2, H_inf, envs2)))
+                    ψ3, envs3 = timestep(ψ0, H_inf, 0.0, 0.05, TDVP())
+                    @test isfinite(real(expectation_value(ψ3, H_inf, envs3)))
+                    @test abs(dot(ψ3, ψ_tdvp_serial)) ≈ 1 atol = 1.0e-8
                 end
             end
             @test Defaults._ACTIVE_CONFIG_OVERRIDES[] == 0

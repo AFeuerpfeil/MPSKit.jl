@@ -199,10 +199,18 @@ function localupdate_step!(alg::TDVP, state::TimeStepState)
         c_sweep!()
     else
         # the AC and C sweeps are independent, so run them concurrently with each other too
-        @sync begin
-            Defaults._spawn_with_config(ac_sweep!)
-            Defaults._spawn_with_config(c_sweep!)
+        t1 = Defaults._spawn_with_config(ac_sweep!)
+        t2 = Defaults._spawn_with_config(c_sweep!)
+        try
+            wait(t1)
+        catch err
+            try
+                wait(t2)
+            catch
+            end
+            rethrow(err)
         end
+        wait(t2)
     end
     return temp_ACs, temp_Cs
 end
