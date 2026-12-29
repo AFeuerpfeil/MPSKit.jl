@@ -875,6 +875,9 @@ function _maybe_prefetch_next!(
                                 cache.pf_pinned = target_pinned
                                 _sync_cache_staging_pinned_bytes_locked!(cache)
                             end
+                            # Publish `next_k` as active before packing and `_host_env_after_read!`
+                            # so concurrent LRU eviction keeps the target slot warm while staging.
+                            cache.apk[] = next_k
                             try
                                 copy_stream = _get_host_env_copy_stream(cache.ctx, cache.ctx_id)
                                 t_pf0 = time_ns()
@@ -894,15 +897,16 @@ function _maybe_prefetch_next!(
                                 CUDA.record(ev, copy_stream)
                                 _record_host_env_h2d!(nbytes, time_ns() - t_pf0, 0)
                                 cache.pf_key = next_k
-                                cache.apk[] = next_k
                                 cache.pf_busy = true
                                 cache.pf_pinned_busy = true
                                 cache.pf_launches += 1
                                 cache.epoch += UInt64(1)
                                 (free_v, free_p)
                             catch err
-                                err isa InterruptException && rethrow()
-                                _is_host_env_alloc_err(err) || rethrow()
+                                if err isa InterruptException || !_is_host_env_alloc_err(err)
+                                    cache.apk[] = 0
+                                    rethrow()
+                                end
                                 synced_cs = _sync_host_env_copy_stream!(cache.ctx)
                                 cache.pf_key = 0
                                 cache.apk[] = 0

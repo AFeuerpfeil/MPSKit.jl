@@ -397,8 +397,14 @@ end
             ext_cuda._sync_dev_caches_snapshot_locked!()
         end
         # _trim / _invalidate find `cache_al` in dict, hit `if c.cleared` early-exit cleanly
+        # without mutating `epoch`, `task_gen`, `last_task`, or `last_key`.
+        ep0, gen0 = cache_al.epoch, cache_al.task_gen
         @test ext_cuda._trim_host_env_dev_cache_ext!(h_al; keep = 1) === nothing
+        @test cache_al.epoch == ep0 && cache_al.task_gen == gen0 &&
+            isnothing(cache_al.last_task) && cache_al.last_key == 0
         @test ext_cuda._invalidate_host_env_dev_slot_slow!(h_al, 1) === nothing
+        @test cache_al.epoch == ep0 && cache_al.task_gen == gen0 &&
+            isnothing(cache_al.last_task) && cache_al.last_key == 0
         cache_al_rep = ext_cuda._get_dev_cache(h_al, DT_al)
         @test cache_al_rep !== cache_al
         @test !cache_al_rep.cleared
@@ -471,18 +477,18 @@ end
         MPSKit.reclaim_gpu_caches!()
 
         # 4. Trigger same-task OOM reclaim mid-operation inside `_acquire_dev_dst!` via
-        #    `_DEV_ALLOC_OOM_HOOK` so `_set_dev_slot!` and `_zero_dev_slot!` actually execute their
-        #    `if cache.cleared` branches inside Lock 2, plus `_update_qp_right_dev_slot!`,
-        #    `_set_dev_slot_block_ext!`, and `_zero_dev_slot_block_ext!` safety.
+        #    `_DEV_ALLOC_OOM_HOOK` (without manual `reclaim_gpu_caches!()`) so `_alloc_dev_tensor_oom`
+        #    itself reclaims `cache_sz` and Lock-2 retries under a fresh live cache.
         DT_x = typeof(x)
         h_sz = [TensorMap(Array(x.data), space(x)), TensorMap(Array(x.data), space(x))]
         MPSKit._get_dev_slot(storage, h_sz, 1, DT_x)
         cache_sz = ext_cuda._get_dev_cache(h_sz, DT_x)
         x_new_h = randn(MersenneTwister(909), ComplexF32, space(x))
         x_new_g = adapt(_CuVecCF32_E17, x_new_h)
+        sz_fired = Ref(false)
         ext_cuda._DEV_ALLOC_OOM_HOOK[] = (attempt, DT, V) -> begin
-            if attempt == 1
-                MPSKit.reclaim_gpu_caches!()
+            if attempt == 1 && !sz_fired[]
+                sz_fired[] = true
                 throw(CUDA.OutOfGPUMemoryError(1024))
             end
             return nothing
@@ -494,21 +500,23 @@ end
         finally
             ext_cuda._DEV_ALLOC_OOM_HOOK[] = nothing
         end
-        @test cache_sz.cleared
+        @test sz_fired[]
+        @test !cache_sz.cleared
         @test cache_sz.users[] == 0
-        @test isnothing(cache_sz.sync_pinned) && isnothing(cache_sz.val1) && isnothing(cache_sz.val2)
         @test Array(h_sz[2].data) == Array(x_new_h.data)
-        @test !haskey(ext_cuda._HOST_ENV_DEV_CACHES, (cache_sz.ctx_id, objectid(h_sz), DT_x))
-        MPSKit._free_temp_gpu_tensor!(ret_s)
+        @test Array(MPSKit._get_dev_slot(storage, h_sz, 2, DT_x).data) == Array(x_new_h.data)
         MPSKit._free_temp_gpu_tensor!(x_new_g)
         MPSKit.reclaim_gpu_caches!()
 
+        # Also test `attempt <= 2` OOM (exercising `include_shared_caches = true` -> `attempt == 3`
+        # fallback in `_alloc_dev_tensor_oom` with no manual `reclaim_gpu_caches!()`).
         h_z = [TensorMap(Array(x.data), space(x)), TensorMap(Array(x.data), space(x))]
         MPSKit._get_dev_slot(storage, h_z, 1, DT_x)
         cache_z = ext_cuda._get_dev_cache(h_z, DT_x)
+        z_attempts = Ref(0)
         ext_cuda._DEV_ALLOC_OOM_HOOK[] = (attempt, DT, V) -> begin
-            if attempt == 1
-                MPSKit.reclaim_gpu_caches!()
+            z_attempts[] = max(z_attempts[], attempt)
+            if attempt <= 2
                 throw(CUDA.OutOfGPUMemoryError(1024))
             end
             return nothing
@@ -520,12 +528,39 @@ end
         finally
             ext_cuda._DEV_ALLOC_OOM_HOOK[] = nothing
         end
-        @test cache_z.cleared
+        @test z_attempts[] == 3
+        @test !cache_z.cleared
         @test cache_z.users[] == 0
-        @test isnothing(cache_z.val1) && isnothing(cache_z.val2)
         @test maximum(abs, Array(ret_z.data)) == 0
-        @test !haskey(ext_cuda._HOST_ENV_DEV_CACHES, (cache_z.ctx_id, objectid(h_z), DT_x))
-        MPSKit._free_temp_gpu_tensor!(ret_z)
+        MPSKit.reclaim_gpu_caches!()
+
+        # `_get_dev_slot` Lock-2 `cache.cleared` retry path via `_alloc_dev_tensor_oom` reclaim.
+        h_g = [TensorMap(Array(x.data), space(x)), TensorMap(Array(x_new_h.data), space(x))]
+        MPSKit._get_dev_slot(storage, h_g, 1, DT_x)
+        cache_g = ext_cuda._get_dev_cache(h_g, DT_x)
+        g_fired = Ref(false)
+        ext_cuda._DEV_ALLOC_OOM_HOOK[] = (attempt, DT, V) -> begin
+            if attempt == 1 && !g_fired[]
+                g_fired[] = true
+                MPSKit.reclaim_gpu_caches!()
+                throw(CUDA.OutOfGPUMemoryError(1024))
+            end
+            return nothing
+        end
+        ret_g = try
+            Defaults._with_test_hooks() do
+                MPSKit._get_dev_slot(storage, h_g, 2, DT_x)
+            end
+        finally
+            ext_cuda._DEV_ALLOC_OOM_HOOK[] = nothing
+        end
+        @test g_fired[]
+        @test cache_g.cleared
+        @test cache_g.users[] == 0
+        @test isnothing(cache_g.sync_pinned)
+        @test Array(ret_g.data) == Array(h_g[2].data)
+        cache_g_new = ext_cuda._get_dev_cache(h_g, DT_x)
+        @test cache_g_new !== cache_g && !cache_g_new.cleared
         MPSKit.reclaim_gpu_caches!()
 
         # 4b. `_update_qp_right_dev_slot!` normal + mid-op `cache.cleared` OOM safety
@@ -567,7 +602,8 @@ end
         end
         @test cache_qp.cleared && cache_qp.users[] == 0
         @test isapprox(Array(h_qp[2].data), ref_qp_h; rtol = 1.0f-4, atol = 1.0f-5)
-        MPSKit._free_temp_gpu_tensor!(ret_qp)
+        cache_qp_new = ext_cuda._get_dev_cache(h_qp, DT_qp)
+        @test cache_qp_new !== cache_qp && !cache_qp_new.cleared
         MPSKit._free_temp_gpu_tensor!(gr_mpo)
         MPSKit._free_temp_gpu_tensor!(gbr_mpo)
         MPSKit.reclaim_gpu_caches!()
@@ -590,23 +626,58 @@ end
         ext_cuda._zero_dev_slot_block_ext!(storage, h_blk, 1, 1, dev_b1)
         @test cache_blk.users[] == 0
         @test maximum(abs, Array(h_blk[1][1].data)) == 0
-        # Cleared-cache replacement + write-through safety on block helpers
-        @lock cache_blk.lock (cache_blk.cleared = true)
+        # `_get_dev_cache_impl` replacement when `cleared = true` is already set before acquire.
+        @lock cache_blk.lock (@atomic cache_blk.cleared = true)
         ext_cuda._set_dev_slot_block_ext!(storage, h_blk, 2, 1, x_blk_g)
         cache_blk_rep = ext_cuda._get_dev_cache(h_blk, DT_blk)
         @test cache_blk_rep !== cache_blk && !cache_blk_rep.cleared && cache_blk_rep.users[] == 0
         @test Array(h_blk[2][1].data) == Array(x_blk_h.data)
         dev_b2 = adapt(_CuVecCF32_E17, h_blk[2])
-        @lock cache_blk_rep.lock (cache_blk_rep.cleared = true)
+        @lock cache_blk_rep.lock (@atomic cache_blk_rep.cleared = true)
         ext_cuda._zero_dev_slot_block_ext!(storage, h_blk, 2, 1, dev_b2)
         cache_blk_rep2 = ext_cuda._get_dev_cache(h_blk, DT_blk)
         @test cache_blk_rep2 !== cache_blk_rep && cache_blk_rep2.users[] == 0
         @test maximum(abs, Array(h_blk[2][1].data)) == 0
+
+        # In-lock `cache.cleared` retry branch for `_set_dev_slot_block_ext!` and `_zero_dev_slot_block_ext!`
+        # (Task B passes `_acquire_dev_cache`, blocks on `cache.lock`, Task A marks `cleared = true`).
+        b_go1 = Channel{Nothing}(1)
+        t_sb = nothing
+        @lock cache_blk_rep2.lock begin
+            t_sb = Threads.@spawn begin
+                put!(b_go1, nothing)
+                ext_cuda._set_dev_slot_block_ext!(storage, h_blk, 2, 1, x_blk_g)
+            end
+            take!(b_go1)
+            sleep(0.05)
+            @atomic cache_blk_rep2.cleared = true
+        end
+        wait(t_sb)
+        cache_blk_rep3 = ext_cuda._get_dev_cache(h_blk, DT_blk)
+        @test cache_blk_rep3 !== cache_blk_rep2 && !cache_blk_rep3.cleared && cache_blk_rep3.users[] == 0
+        @test Array(h_blk[2][1].data) == Array(x_blk_h.data)
+
+        b_go2 = Channel{Nothing}(1)
+        t_zb = nothing
+        @lock cache_blk_rep3.lock begin
+            t_zb = Threads.@spawn begin
+                put!(b_go2, nothing)
+                ext_cuda._zero_dev_slot_block_ext!(storage, h_blk, 2, 1, dev_b2)
+            end
+            take!(b_go2)
+            sleep(0.05)
+            @atomic cache_blk_rep3.cleared = true
+        end
+        wait(t_zb)
+        cache_blk_rep4 = ext_cuda._get_dev_cache(h_blk, DT_blk)
+        @test cache_blk_rep4 !== cache_blk_rep3 && !cache_blk_rep4.cleared && cache_blk_rep4.users[] == 0
+        @test maximum(abs, Array(h_blk[2][1].data)) == 0
+
         MPSKit._free_temp_gpu_tensor!(dev_b2)
         MPSKit._free_temp_gpu_tensor!(x_blk_g)
         MPSKit.reclaim_gpu_caches!()
 
-        # 5. Sparse `_get_dev_slot_sparse`: test hit/eviction + clean release (`users[] == 0`).
+        # 5. Sparse `_get_dev_slot_sparse`: test hit/eviction + OOM retry + rethrow (`users[] == 0`).
         V_sum = SumSpace(ℂ^4, ℂ^4)
         h_sp1 = SparseBlockTensorMap{typeof(randn(rng, ComplexF32, ℂ^4 ← ℂ^4))}(undef_blocks, V_sum ← V_sum)
         h_sp1[1, 1] = randn(rng, ComplexF32, eachspace(h_sp1)[1, 1])
@@ -629,6 +700,39 @@ end
         @test Array(sp2[2, 2].data) == Array(h_sp2[2, 2].data)
         @test Array(sp3[1, 2].data) == Array(h_sp3[1, 2].data)
         @test cache_sp.users[] == 0
+        # OOM retry on sparse miss (`attempt == 1` throws, `attempt == 2` succeeds)
+        sp_attempts = Ref(0)
+        ext_cuda._DEV_ALLOC_OOM_HOOK[] = (attempt, DT, V) -> begin
+            sp_attempts[] = max(sp_attempts[], attempt)
+            attempt == 1 && throw(CUDA.OutOfGPUMemoryError(1024))
+            return nothing
+        end
+        sp1_retry = try
+            Defaults._with_test_hooks() do
+                MPSKit._get_dev_slot(storage, h_sp_slots, 1, DT_sp)
+            end
+        finally
+            ext_cuda._DEV_ALLOC_OOM_HOOK[] = nothing
+        end
+        @test sp_attempts[] == 2
+        @test Array(sp1_retry[1, 1].data) == Array(h_sp1[1, 1].data)
+        @test !cache_sp.cleared && cache_sp.users[] == 0
+        cache_sp_r = ext_cuda._get_dev_cache(h_sp_slots, DT_sp)
+        @test cache_sp_r.users[] == 0
+        # Persistent OOM rethrow on sparse miss leaves `users[] == 0`
+        ext_cuda._DEV_ALLOC_OOM_HOOK[] = (attempt, DT, V) -> throw(CUDA.OutOfGPUMemoryError(1024))
+        err_sp = try
+            Defaults._with_test_hooks() do
+                MPSKit._get_dev_slot(storage, h_sp_slots, 2, DT_sp)
+            end
+            nothing
+        catch e
+            e
+        finally
+            ext_cuda._DEV_ALLOC_OOM_HOOK[] = nothing
+        end
+        @test err_sp isa CUDA.OutOfGPUMemoryError
+        @test cache_sp_r.users[] == 0
         MPSKit.reclaim_gpu_caches!()
         @test isempty(ext_cuda._HOST_ENV_DEV_CACHES)
 

@@ -289,7 +289,8 @@ end
         MPSKit.reclaim_gpu_caches!()
         @test isempty(ext_cuda._HOST_ENV_DEV_CACHES)
 
-        # 3c. `_clear_dev_slot_cache!(c; protect_other_tasks=true)`: rejects live task, syncs+clears done task
+        # 3c. `_clear_dev_slot_cache!(c; protect_other_tasks=true)`: rejects live task, syncs+clears
+        #     done task, handles `:clear` -> `:clear_resync`, and aborts on attempt-2 mismatch.
         MPSKit.leftenv(envs, 1, ψ_gpu)
         c_clr = ext_cuda._get_dev_cache(envs.GLs, DT)
         clr_ready = Channel{Nothing}(1)
@@ -310,6 +311,64 @@ end
         wait(t_clr)
         @test ext_cuda._clear_dev_slot_cache!(c_clr; protect_other_tasks = true)
         @test c_clr.cleared && !c_clr.multi_task && !c_clr.has_done_other
+        MPSKit.reclaim_gpu_caches!()
+        @test isempty(ext_cuda._HOST_ENV_DEV_CACHES)
+
+        # Attempt 1 `:clear` -> `:clear_resync` succeeds once second sync matches `task_gen`.
+        MPSKit.leftenv(envs, 1, ψ_gpu)
+        c_clr2 = ext_cuda._get_dev_cache(envs.GLs, DT)
+        wait(Threads.@spawn MPSKit.leftenv(envs, 2, ψ_gpu))
+        clr_phases1 = Symbol[]
+        ext_cuda._RECLAIM_AFTER_SYNC_HOOK[] = (c_h, phase) -> begin
+            if c_h === c_clr2
+                push!(clr_phases1, phase)
+                if phase === :clear
+                    wait(Threads.@spawn MPSKit.leftenv(envs, 1, ψ_gpu))
+                end
+            end
+            return nothing
+        end
+        clr2_ok = try
+            MPSKit.Defaults._with_test_hooks() do
+                ext_cuda._clear_dev_slot_cache!(c_clr2; protect_other_tasks = true)
+            end
+        finally
+            ext_cuda._RECLAIM_AFTER_SYNC_HOOK[] = nothing
+        end
+        @test :clear in clr_phases1
+        @test :clear_resync in clr_phases1
+        @test clr2_ok
+        @test c_clr2.cleared && !c_clr2.multi_task && !c_clr2.has_done_other
+        MPSKit.reclaim_gpu_caches!()
+        @test isempty(ext_cuda._HOST_ENV_DEV_CACHES)
+
+        # Attempt 2 mismatch after `:clear_resync` aborts cleanly without clearing.
+        MPSKit.leftenv(envs, 1, ψ_gpu)
+        c_clr3 = ext_cuda._get_dev_cache(envs.GLs, DT)
+        wait(Threads.@spawn MPSKit.leftenv(envs, 2, ψ_gpu))
+        clr_phases2 = Symbol[]
+        ext_cuda._RECLAIM_AFTER_SYNC_HOOK[] = (c_h, phase) -> begin
+            if c_h === c_clr3
+                push!(clr_phases2, phase)
+                if phase === :clear || phase === :clear_resync
+                    wait(Threads.@spawn MPSKit.leftenv(envs, 1, ψ_gpu))
+                end
+            end
+            return nothing
+        end
+        clr3_ok = try
+            MPSKit.Defaults._with_test_hooks() do
+                ext_cuda._clear_dev_slot_cache!(c_clr3; protect_other_tasks = true)
+            end
+        finally
+            ext_cuda._RECLAIM_AFTER_SYNC_HOOK[] = nothing
+        end
+        @test :clear in clr_phases2
+        @test :clear_resync in clr_phases2
+        @test !clr3_ok
+        @test !c_clr3.cleared
+        @test (@lock c_clr3.lock c_clr3.has_done_other)
+        @test (@lock c_clr3.lock c_clr3.multi_task)
         MPSKit.reclaim_gpu_caches!()
         @test isempty(ext_cuda._HOST_ENV_DEV_CACHES)
 
@@ -511,11 +570,14 @@ end
 
         # Concurrent deadlock regression test: Task A holds `c1.lock` and calls
         # `_collect_host_env_active_keys!` + `_host_env_pinned_staging_bytes()`, while Task B
-        # runs `_reclaim_host_env_dev_caches!()` and drops `c2` (synchronized via Channel so
-        # `t_reclaim` definitely starts and blocks on `c1.lock` while Task A holds `c1.lock`).
+        # runs `_reclaim_host_env_dev_caches!()` and drops `c2`. Wait up to 5 s until
+        # `_HOST_ENV_CACHE_LOCK` is actually observed held so the test cannot pass vacuously.
         @lock c2.lock (c2.last_task = nothing)
         b_entered = Channel{Nothing}(1)
         t_reclaim = nothing
+        saw_cache_lock_held = false
+        all_nonneg = true
+        reclaim_still_running = false
         @lock c1.lock begin
             t_reclaim = Threads.@spawn begin
                 put!(b_entered, nothing)
@@ -523,13 +585,24 @@ end
             end
             take!(b_entered)
             t0 = time()
-            while time() - t0 < 0.05
-                ext_cuda._collect_host_env_active_keys!(Set{Tuple{UInt, Int}}())
-                @test ext_cuda._host_env_pinned_staging_bytes() >= 0
+            saw_at = 0.0
+            while time() - t0 < 5.0
+                if islocked(ext_cuda._HOST_ENV_CACHE_LOCK)
+                    if !saw_cache_lock_held
+                        saw_cache_lock_held = true
+                        saw_at = time()
+                    end
+                    ext_cuda._collect_host_env_active_keys!(Set{Tuple{UInt, Int}}())
+                    all_nonneg &= (ext_cuda._host_env_pinned_staging_bytes() >= 0)
+                    time() - saw_at >= 0.02 && break
+                end
                 yield()
             end
-            @test !istaskdone(t_reclaim)
+            reclaim_still_running = !istaskdone(t_reclaim)
         end
+        @test saw_cache_lock_held
+        @test all_nonneg
+        @test reclaim_still_running
         wait(t_reclaim)
         @test c2.cleared && !haskey(ext_cuda._HOST_ENV_DEV_CACHES, (c2.ctx_id, objectid(envs2.GLs), DT))
 
@@ -538,6 +611,135 @@ end
         @test isempty(ext_cuda._HOST_ENV_DEV_CACHES)
         @test isempty(@atomic :acquire ext_cuda._HOST_ENV_DEV_CACHES_SNAPSHOT.caches)
         @test ext_cuda._host_env_pinned_staging_bytes() == 0
+    end
+
+    @testset "Host-range preservation across failed syncs" begin
+        MPSKit.reclaim_gpu_caches!()
+        @test isempty(ext_cuda._HOST_ENV_DEV_CACHES)
+        rng = MersenneTwister(919)
+        old_reg_ov = ext_cuda._HOST_ENV_REGISTER_MODE_OVERRIDE[]
+        ext_cuda._HOST_ENV_REGISTER_MODE_OVERRIDE[] = true
+        ext_cuda._unregister_all_host_ranges!()
+        storage = HostEnvStorage(; disk = false)
+        try
+            # 1. `_clear_dev_slot_cache!(c; free = false, unregister_host = true)` preserves
+            #    registered host ranges and leaves `val1.data` unfreed for both `protect_other_tasks`.
+            for protect in (false, true)
+                h_r = [randn(rng, ComplexF32, ℂ^128 ← ℂ^128), randn(rng, ComplexF32, ℂ^128 ← ℂ^128)]
+                DT_r = MPSKit._like_tensortype(typeof(h_r[1]), CuVecCF32)
+                s1 = MPSKit._get_dev_slot(storage, h_r, 1, DT_r)
+                c_r = ext_cuda._get_dev_cache(h_r, DT_r)
+                reg0 = ext_cuda._host_env_registered_count()
+                @test reg0 > 0
+                @lock ext_cuda._HOST_ENV_CACHE_LOCK begin
+                    delete!(ext_cuda._HOST_ENV_DEV_CACHES, (c_r.ctx_id, objectid(h_r), DT_r))
+                    ext_cuda._sync_dev_caches_snapshot_locked!()
+                end
+                @test ext_cuda._clear_dev_slot_cache!(
+                    c_r; free = false, unregister_host = true, protect_other_tasks = protect
+                )
+                @test c_r.cleared
+                @test !MPSKit._is_freed(s1.data)
+                @test ext_cuda._host_env_registered_count() == reg0
+                ext_cuda._unregister_all_host_ranges!()
+            end
+
+            # 2. `_clear_host_env_dev_caches_ext!` skips unregistering when context sync fails.
+            h_ce = [randn(rng, ComplexF32, ℂ^128 ← ℂ^128), randn(rng, ComplexF32, ℂ^128 ← ℂ^128)]
+            DT_ce = MPSKit._like_tensortype(typeof(h_ce[1]), CuVecCF32)
+            s_ce = MPSKit._get_dev_slot(storage, h_ce, 1, DT_ce)
+            reg_ce = ext_cuda._host_env_registered_count()
+            @test reg_ce > 0
+            ext_cuda._HOST_ENV_SYNC_FAIL_HOOK[] = _ -> true
+            try
+                MPSKit.Defaults._with_test_hooks() do
+                    ext_cuda._clear_host_env_dev_caches_ext!(Any[(h_ce, :left)]; unregister_host = true)
+                end
+            finally
+                ext_cuda._HOST_ENV_SYNC_FAIL_HOOK[] = nothing
+            end
+            @test isempty(ext_cuda._HOST_ENV_DEV_CACHES)
+            @test !MPSKit._is_freed(s_ce.data)
+            @test ext_cuda._host_env_registered_count() == reg_ce
+            # Subsequent reclaim with sync succeeding clears the persistent unsynced marker and unregisters.
+            MPSKit.reclaim_gpu_caches!()
+            @test ext_cuda._host_env_registered_count() == 0
+
+            # 3. `_reclaim_host_env_dev_caches!()` persists unsynced drop state across subsequent
+            #    reclaims when `_HOST_ENV_DEV_CACHES` is empty.
+            h_rc = [randn(rng, ComplexF32, ℂ^128 ← ℂ^128), randn(rng, ComplexF32, ℂ^128 ← ℂ^128)]
+            DT_rc = MPSKit._like_tensortype(typeof(h_rc[1]), CuVecCF32)
+            s_rc = MPSKit._get_dev_slot(storage, h_rc, 1, DT_rc)
+            reg_rc = ext_cuda._host_env_registered_count()
+            @test reg_rc > 0
+            ext_cuda._HOST_ENV_SYNC_FAIL_HOOK[] = _ -> true
+            try
+                MPSKit.Defaults._with_test_hooks() do
+                    ext_cuda._reclaim_host_env_dev_caches!()
+                    @test isempty(ext_cuda._HOST_ENV_DEV_CACHES)
+                    @test !MPSKit._is_freed(s_rc.data)
+                    @test ext_cuda._host_env_registered_count() == reg_rc
+                    # Second reclaim sees empty `_HOST_ENV_DEV_CACHES` but sync still fails.
+                    ext_cuda._reclaim_host_env_dev_caches!()
+                    @test ext_cuda._host_env_registered_count() == reg_rc
+                end
+            finally
+                ext_cuda._HOST_ENV_SYNC_FAIL_HOOK[] = nothing
+            end
+            # Third reclaim succeeds and unregisters cleanly.
+            ext_cuda._reclaim_host_env_dev_caches!()
+            @test ext_cuda._host_env_registered_count() == 0
+
+            # 4. Same-task reclaim during active owner cache + `_HOST_ENV_TEARDOWN_COND` wakeup:
+            #    reclaiming while the same task holds a cache completes teardown and allows
+            #    immediate `_acquire_dev_cache` without deadlock; a concurrent waiter blocked on
+            #    `_HOST_ENV_UNREGISTERING_OWNERS[oid]` wakes cleanly when teardown releases.
+            h_td = [randn(rng, ComplexF32, ℂ^128 ← ℂ^128), randn(rng, ComplexF32, ℂ^128 ← ℂ^128)]
+            DT_td = MPSKit._like_tensortype(typeof(h_td[1]), CuVecCF32)
+            oid_td = objectid(h_td)
+            c_td = ext_cuda._acquire_dev_cache(h_td, DT_td)
+            try
+                MPSKit._get_dev_slot(storage, h_td, 1, DT_td)
+                ext_cuda._reclaim_host_env_dev_caches!()
+                @test c_td.cleared
+                c_td_new = ext_cuda._acquire_dev_cache(h_td, DT_td)
+                try
+                    @test c_td_new !== c_td && !c_td_new.cleared
+                finally
+                    ext_cuda._release_dev_cache!(c_td_new)
+                end
+            finally
+                ext_cuda._release_dev_cache!(c_td)
+            end
+            ext_cuda._reclaim_host_env_dev_caches!()
+            @test isempty(ext_cuda._HOST_ENV_DEV_CACHES)
+
+            td_started = Channel{Nothing}(1)
+            @lock ext_cuda._HOST_ENV_CACHE_LOCK begin
+                ext_cuda._HOST_ENV_UNREGISTERING_OWNERS[oid_td] = 1
+            end
+            t_wait = Threads.@spawn begin
+                put!(td_started, nothing)
+                c_w = ext_cuda._acquire_dev_cache(h_td, DT_td)
+                ext_cuda._release_dev_cache!(c_w)
+                return c_w
+            end
+            take!(td_started)
+            sleep(0.02)
+            @test !istaskdone(t_wait)
+            ext_cuda._release_teardown_reservations!(UInt[oid_td], false)
+            c_w = fetch(t_wait)
+            @test !c_w.cleared
+            ext_cuda._reclaim_host_env_dev_caches!()
+            @test isempty(ext_cuda._HOST_ENV_DEV_CACHES)
+            @test isempty(ext_cuda._HOST_ENV_UNREGISTERING_OWNERS)
+            @test ext_cuda._HOST_ENV_UNREGISTERING_ALL[] == 0
+        finally
+            ext_cuda._HOST_ENV_SYNC_FAIL_HOOK[] = nothing
+            ext_cuda._HOST_ENV_REGISTER_MODE_OVERRIDE[] = old_reg_ov
+            ext_cuda._unregister_all_host_ranges!()
+            MPSKit.reclaim_gpu_caches!()
+        end
     end
 
 end
