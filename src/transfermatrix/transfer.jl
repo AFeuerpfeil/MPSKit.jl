@@ -264,6 +264,14 @@ end
     return true
 end
 
+@inline function _collect_pin_ids!(st::_ReclaimPinStacks, x::JordanMPOTensor)::Nothing
+    tensors = x.tensors
+    for i in eachindex(tensors)
+        _collect_pin_ids!(st, @inbounds(tensors[i]))
+    end
+    return nothing
+end
+
 function _record_reclaim_pins!(x::JordanMPOTensor, delta::Int)::Nothing
     _record_reclaim_pins!(x.tensors, delta)
     return nothing

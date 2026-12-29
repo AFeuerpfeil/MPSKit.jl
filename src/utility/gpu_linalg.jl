@@ -441,54 +441,158 @@ const _RECLAIM_PIN_LOCK = ReentrantLock()
 const _RECLAIM_PINNED_BUFFERS = Dict{UInt, Int}()
 const _RECLAIM_PINNED_COUNT = Threads.Atomic{Int}(0)
 
-abstract type _AbstractReclaimPinFrame end
-struct _ReclaimPinFrame{P, N <: Union{Nothing, _AbstractReclaimPinFrame}} <: _AbstractReclaimPinFrame
-    pins::P
-    prev::N
-end
-
-const _ACTIVE_RECLAIM_PIN_SCOPES = Threads.Atomic{Int}(0)
 const _RECLAIM_PIN_KEY = :mpskit_reclaim_pins
 
-@static if isdefined(Base, :ScopedValues)
-    const _RECLAIM_PIN_SCOPED = Base.ScopedValues.ScopedValue{Union{Nothing, _AbstractReclaimPinFrame}}(nothing)
+# Per-task lazy pin stacks stored in TLS (created once per task):
+# - `ids::Vector{UInt}` stores buffer `dataids` directly on hot device transfer paths (0 B steady-state,
+#   zero boxing of immutable `TensorMap`/`SingleTransferMatrix` structs).
+# - `objs::Vector{Any}` stores composite containers (`envs`, `DerivativeOperator`, etc.) on colder
+#   prepare/reclaim paths so `HostEnvStorage` cache slots are resolved at reclaim time.
+struct _ReclaimPinStacks
+    ids::Vector{UInt}
+    objs::Vector{Any}
+end
 
-    @inline function _current_reclaim_pin_frame()::Union{Nothing, _AbstractReclaimPinFrame}
-        return _RECLAIM_PIN_SCOPED[]
+@inline function _get_reclaim_pin_stacks()::_ReclaimPinStacks
+    tls = current_task().storage
+    if tls === nothing
+        st = _ReclaimPinStacks(sizehint!(UInt[], 64), sizehint!(Any[], 16))
+        task_local_storage(_RECLAIM_PIN_KEY, st)
+        return st
     end
+    st = get(tls, _RECLAIM_PIN_KEY, nothing)
+    if st === nothing
+        st_new = _ReclaimPinStacks(sizehint!(UInt[], 64), sizehint!(Any[], 16))
+        tls[_RECLAIM_PIN_KEY] = st_new
+        return st_new
+    end
+    return st::_ReclaimPinStacks
+end
 
-    @inline function _install_reclaim_pin_frame(f::F, frame::_AbstractReclaimPinFrame) where {F}
-        return Base.ScopedValues.with(f, _RECLAIM_PIN_SCOPED => frame)
-    end
-else
-    @inline function _current_reclaim_pin_frame()::Union{Nothing, _AbstractReclaimPinFrame}
-        _ACTIVE_RECLAIM_PIN_SCOPES[] == 0 && return nothing
-        tls = current_task().storage
-        tls === nothing && return nothing
-        frame = get(tls, _RECLAIM_PIN_KEY, nothing)
-        frame === nothing && return nothing
-        return frame::_AbstractReclaimPinFrame
-    end
+@inline function _current_reclaim_pin_stacks()::Union{Nothing, _ReclaimPinStacks}
+    tls = current_task().storage
+    tls === nothing && return nothing
+    st = get(tls, _RECLAIM_PIN_KEY, nothing)
+    st === nothing && return nothing
+    sv = st::_ReclaimPinStacks
+    (isempty(sv.ids) && isempty(sv.objs)) && return nothing
+    return sv
+end
 
-    @inline function _install_reclaim_pin_frame(f::F, frame::_AbstractReclaimPinFrame) where {F}
-        Threads.atomic_add!(_ACTIVE_RECLAIM_PIN_SCOPES, 1)
-        try
-            return task_local_storage(f, _RECLAIM_PIN_KEY, frame)
-        finally
-            Threads.atomic_sub!(_ACTIVE_RECLAIM_PIN_SCOPES, 1)
-        end
+@inline function _pop_to!(v::Vector, mark::Int)::Nothing
+    while length(v) > mark
+        pop!(v)
     end
+    return nothing
+end
+
+# Zero-alloc recursive `UInt` dataid collectors for hot device tensor/transfer types.
+@inline _collect_pin_ids!(::_ReclaimPinStacks, ::Nothing)::Nothing = nothing
+@inline _collect_pin_ids!(::_ReclaimPinStacks, ::Missing)::Nothing = nothing
+@inline function _collect_pin_ids!(st::_ReclaimPinStacks, x::TensorMap)::Nothing
+    ids = st.ids
+    for id in _buffer_dataids(x.data)
+        push!(ids, id)
+    end
+    return nothing
+end
+@inline function _collect_pin_ids!(st::_ReclaimPinStacks, x::DiagonalTensorMap)::Nothing
+    ids = st.ids
+    for id in _buffer_dataids(x.data)
+        push!(ids, id)
+    end
+    return nothing
+end
+@inline _collect_pin_ids!(st::_ReclaimPinStacks, x::TensorKit.AdjointTensorMap)::Nothing =
+    _collect_pin_ids!(st, parent(x))
+@inline function _collect_pin_ids!(st::_ReclaimPinStacks, x::AbstractBlockTensorMap)::Nothing
+    for b in BlockTensorKit.nonzero_values(x)
+        _collect_pin_ids!(st, b)
+    end
+    return nothing
+end
+@inline _collect_pin_ids!(::_ReclaimPinStacks, ::AbstractTensorMap)::Nothing = nothing
+const _PinArray = Union{
+    DenseArray{<:Number}, SubArray{<:Number}, Base.ReshapedArray{<:Number},
+    Base.ReinterpretArray{<:Number}, PermutedDimsArray{<:Number},
+    LinearAlgebra.Adjoint{<:Number}, LinearAlgebra.Transpose{<:Number},
+}
+@inline function _collect_pin_ids!(st::_ReclaimPinStacks, x::_PinArray)::Nothing
+    ids = st.ids
+    for id in _buffer_dataids(x)
+        push!(ids, id)
+    end
+    return nothing
+end
+@inline function _collect_pin_ids!(st::_ReclaimPinStacks, x::Tuple)::Nothing
+    for el in x
+        _collect_pin_ids!(st, el)
+    end
+    return nothing
+end
+@inline function _collect_pin_ids!(st::_ReclaimPinStacks, x)::Nothing
+    push!(st.objs, x)
+    return nothing
 end
 
 @inline function _with_reclaim_pins(f::F, pins) where {F}
     (isnothing(pins) || (pins isa Tuple && isempty(pins))) && return f()
-    return _with_reclaim_pins_slow(f, pins)
+    st = _get_reclaim_pin_stacks()
+    id_mark = length(st.ids)
+    obj_mark = length(st.objs)
+    _collect_pin_ids!(st, pins)
+    try
+        return f()
+    finally
+        _pop_to!(st.ids, id_mark)
+        _pop_to!(st.objs, obj_mark)
+    end
 end
 
-@noinline function _with_reclaim_pins_slow(f::F, pins::P) where {F, P}
-    prev = _current_reclaim_pin_frame()
-    frame = _ReclaimPinFrame{P, typeof(prev)}(pins, prev)
-    return _install_reclaim_pin_frame(f, frame)
+@inline function _with_reclaim_pins(f::F, a, b) where {F}
+    st = _get_reclaim_pin_stacks()
+    id_mark = length(st.ids)
+    obj_mark = length(st.objs)
+    _collect_pin_ids!(st, a)
+    _collect_pin_ids!(st, b)
+    try
+        return f()
+    finally
+        _pop_to!(st.ids, id_mark)
+        _pop_to!(st.objs, obj_mark)
+    end
+end
+
+@inline function _with_reclaim_pins(f::F, a, b, c) where {F}
+    st = _get_reclaim_pin_stacks()
+    id_mark = length(st.ids)
+    obj_mark = length(st.objs)
+    _collect_pin_ids!(st, a)
+    _collect_pin_ids!(st, b)
+    _collect_pin_ids!(st, c)
+    try
+        return f()
+    finally
+        _pop_to!(st.ids, id_mark)
+        _pop_to!(st.objs, obj_mark)
+    end
+end
+
+@inline function _with_reclaim_pins(f::F, a, b, c, d, e) where {F}
+    st = _get_reclaim_pin_stacks()
+    id_mark = length(st.ids)
+    obj_mark = length(st.objs)
+    _collect_pin_ids!(st, a)
+    _collect_pin_ids!(st, b)
+    _collect_pin_ids!(st, c)
+    _collect_pin_ids!(st, d)
+    _collect_pin_ids!(st, e)
+    try
+        return f()
+    finally
+        _pop_to!(st.ids, id_mark)
+        _pop_to!(st.objs, obj_mark)
+    end
 end
 
 @inline function _record_reclaim_pin_id!(id::UInt, delta::Int)::Nothing
@@ -526,12 +630,6 @@ function _record_reclaim_pins!(x::AbstractBlockTensorMap, delta::Int)::Nothing
     end
     return nothing
 end
-const _PinArray = Union{
-    DenseArray{<:Number}, SubArray{<:Number}, Base.ReshapedArray{<:Number},
-    Base.ReinterpretArray{<:Number}, PermutedDimsArray{<:Number},
-    LinearAlgebra.Adjoint{<:Number}, LinearAlgebra.Transpose{<:Number},
-}
-
 _record_reclaim_pins!(::AbstractTensorMap, ::Int)::Nothing = nothing
 function _record_reclaim_pins!(x::_PinArray, delta::Int)::Nothing
     for id in _buffer_dataids(x)
@@ -547,11 +645,15 @@ function _record_reclaim_pins!(x::Tuple, delta::Int)::Nothing
 end
 _record_reclaim_pins!(x, ::Int)::Nothing = nothing
 
-@noinline function _push_pin_stack!(frame::Union{Nothing, _AbstractReclaimPinFrame}, delta::Int)::Nothing
-    cur = frame
-    while cur !== nothing
-        _record_reclaim_pins!(cur.pins, delta)
-        cur = cur.prev
+@noinline function _push_pin_stack!(st::Union{Nothing, _ReclaimPinStacks}, delta::Int)::Nothing
+    st === nothing && return nothing
+    ids = st.ids
+    for i in eachindex(ids)
+        _record_reclaim_pin_id!(@inbounds(ids[i]), delta)
+    end
+    objs = st.objs
+    for i in eachindex(objs)
+        _record_reclaim_pins!(@inbounds(objs[i]), delta)
     end
     return nothing
 end
@@ -670,8 +772,8 @@ function reclaim_device_memory!(;
     )::Nothing
     b = active_device_backend()
     is_capturing(b) && return nothing
-    frame = _current_reclaim_pin_frame()
-    frame === nothing || _push_pin_stack!(frame, 1)
+    st = _current_reclaim_pin_stacks()
+    st === nothing || _push_pin_stack!(st, 1)
     try
         gc && GC.gc(true)
         device_reclaim_caches!(b; include_pinned)
@@ -684,7 +786,7 @@ function reclaim_device_memory!(;
         gc && GC.gc(false)
         device_reclaim_pool!(b)
     finally
-        frame === nothing || _push_pin_stack!(frame, -1)
+        st === nothing || _push_pin_stack!(st, -1)
     end
     return nothing
 end

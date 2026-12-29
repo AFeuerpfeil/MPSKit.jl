@@ -247,7 +247,7 @@ Base.size(v::_NoGetindexVec) = (v.n,)
 Base.getindex(::_NoGetindexVec, ::Int) = error("getindex must not be called during pin traversal")
 
 @testset "Reclaim pin stack (_with_reclaim_pins) & concrete dispatch" begin
-    @test MPSKit._current_reclaim_pin_frame() === nothing
+    @test MPSKit._current_reclaim_pin_stacks() === nothing
     @test isempty(MPSKit._RECLAIM_PINNED_BUFFERS)
     @test MPSKit._RECLAIM_PINNED_COUNT[] == 0
 
@@ -259,24 +259,24 @@ Base.getindex(::_NoGetindexVec, ::Int) = error("getindex must not be called duri
     tm_prod = MPSKit.ProductTransferMatrix([tm1, tm1])
     tm_reg = MPSKit.RegTransferMatrix(tm_prod, t1, t2)
 
-    # Empty tuple fast path does not push a frame
+    # Empty tuple fast path does not allocate or populate the pin stack
     MPSKit._with_reclaim_pins(()) do
-        @test MPSKit._current_reclaim_pin_frame() === nothing
+        @test MPSKit._current_reclaim_pin_stacks() === nothing
     end
 
     # Nesting, unioning via _push_pin_stack!, and exception cleanup
-    MPSKit._with_reclaim_pins((t1,)) do
-        f1 = MPSKit._current_reclaim_pin_frame()
-        @test f1 !== nothing
-        @test f1.pins === (t1,)
-        @test f1.prev === nothing
+    MPSKit._with_reclaim_pins(t1) do
+        s1 = MPSKit._current_reclaim_pin_stacks()
+        @test s1 !== nothing
+        n1 = length(s1.ids)
+        @test n1 > 0 && isempty(s1.objs)
 
-        MPSKit._with_reclaim_pins((t2, tm_reg)) do
-            f2 = MPSKit._current_reclaim_pin_frame()
-            @test f2 !== nothing
-            @test f2.prev === f1
+        MPSKit._with_reclaim_pins(t2, tm_reg) do
+            s2 = MPSKit._current_reclaim_pin_stacks()
+            @test s2 === s1
+            @test length(s2.ids) > n1 && isempty(s2.objs)
             @test MPSKit._is_tensor_reclaim_pinned(t1) == false
-            MPSKit._push_pin_stack!(f2, 1)
+            MPSKit._push_pin_stack!(s2, 1)
             try
                 @test MPSKit._RECLAIM_PINNED_COUNT[] > 0
                 @test MPSKit._is_tensor_reclaim_pinned(t1)
@@ -284,37 +284,26 @@ Base.getindex(::_NoGetindexVec, ::Int) = error("getindex must not be called duri
                 @test MPSKit._is_tensor_reclaim_pinned(A_mps)
                 @test !MPSKit._is_tensor_reclaim_pinned(t3)
             finally
-                MPSKit._push_pin_stack!(f2, -1)
+                MPSKit._push_pin_stack!(s2, -1)
             end
             @test MPSKit._RECLAIM_PINNED_COUNT[] == 0
             @test isempty(MPSKit._RECLAIM_PINNED_BUFFERS)
 
-            # Task inheritance across Threads.@spawn (ScopedValue on Julia 1.11+)
-            @static if isdefined(Base, :ScopedValues)
-                child_res = fetch(Threads.@spawn begin
-                    fc = MPSKit._current_reclaim_pin_frame()
-                    fc === nothing && return (false, false)
-                    MPSKit._push_pin_stack!(fc, 1)
-                    try
-                        return (
-                            MPSKit._is_tensor_reclaim_pinned(t1),
-                            MPSKit._is_tensor_reclaim_pinned(t2),
-                        )
-                    finally
-                        MPSKit._push_pin_stack!(fc, -1)
-                    end
-                end)
-                @test child_res == (true, true)
-            end
+            # Separate spawned task has its own isolated pin stack (concurrent dev-cache
+            # protection handles cross-task safety for shared HostEnvStorage caches).
+            child_empty = fetch(Threads.@spawn MPSKit._current_reclaim_pin_stacks() === nothing)
+            @test child_empty
         end
 
-        @test MPSKit._current_reclaim_pin_frame() === f1
-        @test_throws ErrorException MPSKit._with_reclaim_pins((t3,)) do
+        s_after = MPSKit._current_reclaim_pin_stacks()
+        @test s_after === s1 && length(s_after.ids) == n1 && isempty(s_after.objs)
+        @test_throws ErrorException MPSKit._with_reclaim_pins(t3) do
             error("boom")
         end
-        @test MPSKit._current_reclaim_pin_frame() === f1
+        s_after_err = MPSKit._current_reclaim_pin_stacks()
+        @test s_after_err === s1 && length(s_after_err.ids) == n1 && isempty(s_after_err.objs)
     end
-    @test MPSKit._current_reclaim_pin_frame() === nothing
+    @test MPSKit._current_reclaim_pin_stacks() === nothing
     @test MPSKit._RECLAIM_PINNED_COUNT[] == 0
     @test isempty(MPSKit._RECLAIM_PINNED_BUFFERS)
 
@@ -324,9 +313,21 @@ Base.getindex(::_NoGetindexVec, ::Int) = error("getindex must not be called duri
     @test MPSKit._RECLAIM_PINNED_COUNT[] == 0
     MPSKit._record_reclaim_pins!(bad_vec, -1)
 
-    # Warm CPU _apply_inplace! bypasses `_with_reclaim_pins` entirely via `_is_device_storage`,
-    # matching the direct `_apply_inplace_product_impl!` path (only the pre-existing transfer/
-    # BufferAllocator overhead, zero pin-stack allocation).
+    # Steady-state `_with_reclaim_pins` on a warmed task stack allocates EXACTLY 0 B
+    # (stores UInt dataids in `Vector{UInt}`, zero boxing of immutable TensorMap/TransferMatrix).
+    function _warm_pin_noop(a, b, c)
+        return MPSKit._with_reclaim_pins(a, b, c) do
+            return 1
+        end
+    end
+    _warm_pin_noop(tm_prod, t1, t2)
+    _warm_pin_noop(tm_prod, t1, t2)
+    @test @allocated(_warm_pin_noop(tm_prod, t1, t2)) == 0
+    @test MPSKit._current_reclaim_pin_stacks() === nothing
+
+    # Verify warm CPU `_apply_inplace!` skips `_with_reclaim_pins` (exact 0 B over raw
+    # check+impl baseline: 0dc0733f baseline = 976 B), and wrapping in `_with_reclaim_pins`
+    # (simulating the device branch) adds EXACTLY 0 B steady state.
     Random.seed!(101)
     ψ_cpu = InfiniteMPS(randn, Float64, [ℂ^2, ℂ^2], [ℂ^4, ℂ^4])
     buf_cpu = BufferAllocator()
@@ -336,20 +337,34 @@ Base.getindex(::_NoGetindexVec, ::Int) = error("getindex must not be called duri
     function _warm_apply_inplace!(dst, tm, x)
         return KrylovKit._apply_inplace!(dst, tm, x)
     end
-    function _warm_apply_inplace_raw!(dst, tm, x)
-        tms = tm.tms
-        T = Float64
-        M = TensorKit.similarstoragetype(storagetype(x), T)
-        return MPSKit._apply_inplace_product_impl!(dst, tms, x, last(tms).allocator, T, M)
+    function _warm_apply_inplace_with_pins!(dst, tm, x)
+        return MPSKit._with_reclaim_pins(tm.tms, x, dst) do
+            KrylovKit._apply_inplace!(dst, tm, x)
+        end
+    end
+    function _warm_check_and_raw!(d, t, v)
+        tms = t.tms
+        T = scalartype(v)
+        V = space(v)
+        for k in reverse(eachindex(tms))
+            tm_k = tms[k]
+            V = MPSKit._transfer_space(tm_k, V)
+            isnothing(V) && return nothing
+            T = promote_type(
+                T, scalartype(tm_k.above), scalartype(tm_k.below), MPSKit._scalartype(tm_k.middle)
+            )
+        end
+        T = TensorKit.promote_permute(T, sectortype(v))
+        (space(d) == V && scalartype(d) === T) || return nothing
+        return MPSKit._apply_inplace_product_impl!(d, tms, v, last(tms).allocator, T, TensorKit.similarstoragetype(storagetype(v), T))
     end
     _warm_apply_inplace!(dst_cpu, tm_cpu, x_cpu)
-    _warm_apply_inplace_raw!(dst_cpu, tm_cpu, x_cpu)
-    # Verify warm CPU `_apply_inplace!` skips `_with_reclaim_pins` (no frame pushed,
-    # no `ScopedValues.with` allocation beyond the pre-existing transfer/wrapper overhead).
+    _warm_apply_inplace_with_pins!(dst_cpu, tm_cpu, x_cpu)
+    _warm_check_and_raw!(dst_cpu, tm_cpu, x_cpu)
     a_full = @allocated(_warm_apply_inplace!(dst_cpu, tm_cpu, x_cpu))
-    a_raw = @allocated(_warm_apply_inplace_raw!(dst_cpu, tm_cpu, x_cpu))
-    # CPU skips `_with_reclaim_pins` entirely (no ScopedValues.with / frame allocation);
-    # allow minor wrapper/dispatch variance (<= 192 B vs raw impl) while failing on a frame push.
-    @test a_full - a_raw <= 192
-    @test MPSKit._current_reclaim_pin_frame() === nothing
+    a_base = @allocated(_warm_check_and_raw!(dst_cpu, tm_cpu, x_cpu))
+    a_pinned = @allocated(_warm_apply_inplace_with_pins!(dst_cpu, tm_cpu, x_cpu))
+    @test a_full == a_base
+    @test a_pinned == a_full
+    @test MPSKit._current_reclaim_pin_stacks() === nothing
 end

@@ -45,6 +45,31 @@ TensorKit.flip(tm::RegTransferMatrix) = RegTransferMatrix(flip(tm.tm), tm.rvec, 
 Base.:*(tm::AbstractTransferMatrix, vec) = tm(vec);
 Base.:*(vec, tm::AbstractTransferMatrix) = flip(tm)(vec);
 
+@inline function _collect_pin_ids!(st::_ReclaimPinStacks, x::SingleTransferMatrix)::Nothing
+    _collect_pin_ids!(st, x.above)
+    _collect_pin_ids!(st, x.middle)
+    _collect_pin_ids!(st, x.below)
+    return nothing
+end
+@inline function _collect_pin_ids!(st::_ReclaimPinStacks, x::RegTransferMatrix)::Nothing
+    _collect_pin_ids!(st, x.tm)
+    _collect_pin_ids!(st, x.lvec)
+    _collect_pin_ids!(st, x.rvec)
+    return nothing
+end
+@inline function _collect_pin_ids!(st::_ReclaimPinStacks, x::ProductTransferMatrix)::Nothing
+    for tm in x.tms
+        _collect_pin_ids!(st, tm)
+    end
+    return nothing
+end
+@inline function _collect_pin_ids!(st::_ReclaimPinStacks, x::Vector{<:AbstractTransferMatrix})::Nothing
+    for i in eachindex(x)
+        _collect_pin_ids!(st, @inbounds(x[i]))
+    end
+    return nothing
+end
+
 function _record_reclaim_pins!(x::SingleTransferMatrix, delta::Int)::Nothing
     _record_reclaim_pins!(x.above, delta)
     _record_reclaim_pins!(x.middle, delta)
@@ -78,7 +103,7 @@ function _apply_chain(tms, vec)
     if !_is_device_tensor(vec)
         return foldr((a, b) -> a(b), tms; init = vec)
     end
-    return _with_reclaim_pins((tms, vec)) do
+    return _with_reclaim_pins(tms, vec) do
         _apply_chain_device(tms, vec)
     end
 end
@@ -125,16 +150,28 @@ _transfer_tensortype(W, ::Type{M}) where {M} =
 # intermediate buffers when spaces match.
 const _E1_LAZY_TRANSFER_OUT = Ref{Bool}(true)
 
-@inline function _alloc_transfer_buffered_out(::Type{M}, Vout, ::Type{Tout}, outalloc, pins::Tuple) where {M, Tout}
-    return _with_transfer_alloc_retry(M, :apply_buffered_out, Vout, Tout, pins) do
+@inline function _alloc_transfer_buffered_out(
+        ::Type{M}, Vout, ::Type{Tout}, outalloc, tms, vec, x, spare
+    ) where {M, Tout}
+    if !_is_device_storage(M)
+        TT = _transfer_tensortype(Vout, M)
+        return isnothing(outalloc) ? TT(undef, Vout) :
+            TensorOperations.tensoralloc(TT, Vout, Val(true), outalloc)
+    end
+    return _with_transfer_alloc_retry(M, :apply_buffered_out, Vout, Tout, (tms, vec, x, spare)) do
         TT = _transfer_tensortype(Vout, M)
         isnothing(outalloc) ? TT(undef, Vout) :
             TensorOperations.tensoralloc(TT, Vout, Val(true), outalloc)
     end
 end
 
-@inline function _alloc_transfer_tmp(::Type{M}, site::Symbol, W, ::Type{WT}, ::Type{T}, allocator, pins::Tuple) where {M, WT, T}
-    return _with_transfer_alloc_retry(M, site, W, T, pins) do
+@inline function _alloc_transfer_tmp(
+        ::Type{M}, site::Symbol, W, ::Type{WT}, ::Type{T}, allocator, tms, vec, x, out, spare
+    ) where {M, WT, T}
+    if !_is_device_storage(M)
+        return TensorOperations.tensoralloc(WT, W, Val(true), allocator)
+    end
+    return _with_transfer_alloc_retry(M, site, W, T, (tms, vec, x, out, spare)) do
         TensorOperations.tensoralloc(WT, W, Val(true), allocator)
     end
 end
@@ -144,6 +181,15 @@ end
 # The final result is a regular allocation, unless `outalloc` is given, in which case it is a
 # temporary of that allocator which the caller releases. Falls back to the out-of-place
 # application whenever no in-place transfer is available.
+@noinline function _apply_buffered_device(
+        tms::Union{AbstractVector, Tuple}, vec::Union{TensorMap, BlockTensorMap},
+        allocator, outalloc, Vout, ::Type{Tout}, ::Type{M}
+    ) where {Tout, M}
+    return _with_reclaim_pins(tms, vec) do
+        _apply_buffered_impl(tms, vec, allocator, outalloc, Vout, Tout, M)
+    end
+end
+
 function _apply_buffered(
         tms::Union{AbstractVector, Tuple}, vec::Union{TensorMap, BlockTensorMap}, allocator, outalloc = nothing
     )
@@ -165,9 +211,7 @@ function _apply_buffered(
     if !_is_device_storage(M)
         return _apply_buffered_impl(tms, vec, allocator, outalloc, V, T, M)
     end
-    return _with_reclaim_pins((tms, vec)) do
-        _apply_buffered_impl(tms, vec, allocator, outalloc, V, T, M)
-    end
+    return _apply_buffered_device(tms, vec, allocator, outalloc, V, T, M)
 end
 
 function _apply_buffered_impl(
@@ -180,7 +224,7 @@ function _apply_buffered_impl(
     # coexists with both intermediate buffers `x` and `y` (−1v peak).
     lazy_mode = _E1_LAZY_TRANSFER_OUT[]
     lazy_out = lazy_mode && !(outalloc isa BufferAllocator)
-    out = lazy_out ? nothing : _alloc_transfer_buffered_out(M, Vout, Tout, outalloc, (tms, vec))
+    out = lazy_out ? nothing : _alloc_transfer_buffered_out(M, Vout, Tout, outalloc, tms, vec, nothing, nothing)
 
     cp = allocator_checkpoint!(allocator)
     x = vec
@@ -197,7 +241,7 @@ function _apply_buffered_impl(
                     TensorOperations.tensorfree!(old_spare, allocator)
                 end
                 if isnothing(out)
-                    out = _alloc_transfer_buffered_out(M, Vout, Tout, outalloc, (tms, vec, x, spare))
+                    out = _alloc_transfer_buffered_out(M, Vout, Tout, outalloc, tms, vec, x, spare)
                 end
                 y = out
             else
@@ -213,7 +257,7 @@ function _apply_buffered_impl(
                         TensorOperations.tensorfree!(old_spare, allocator)
                     end
                     y = _alloc_transfer_tmp(
-                        M, :apply_buffered_tmp, W, WT, Tout, allocator, (tms, vec, x, out, spare)
+                        M, :apply_buffered_tmp, W, WT, Tout, allocator, tms, vec, x, out, spare
                     )
                 end
             end
@@ -276,7 +320,7 @@ function apply_into_scratch(d::RegTransferMatrix, x::Union{TensorMap, BlockTenso
     if !_is_device_tensor(x)
         return regularize!(apply_into_scratch(d.tm, x, scratch), d.lvec, d.rvec; allocator = scratch)
     end
-    return _with_reclaim_pins((d.lvec, d.rvec)) do
+    return _with_reclaim_pins(d.lvec, d.rvec) do
         regularize!(apply_into_scratch(d.tm, x, scratch), d.lvec, d.rvec; allocator = scratch)
     end
 end
@@ -357,6 +401,15 @@ function KrylovKit._supports_inplace_apply(
     end
     return true
 end
+@noinline function _apply_inplace_product_device!(
+        dst::Union{TensorMap, BlockTensorMap}, tms, vec::Union{TensorMap, BlockTensorMap},
+        allocator, ::Type{T}, ::Type{M}
+    ) where {T, M}
+    return _with_reclaim_pins(tms, vec, dst) do
+        _apply_inplace_product_impl!(dst, tms, vec, allocator, T, M)
+    end
+end
+
 function KrylovKit._apply_inplace!(
         dst::Union{TensorMap, BlockTensorMap}, d::ProductTransferMatrix, vec::Union{TensorMap, BlockTensorMap}
     )
@@ -384,9 +437,7 @@ function KrylovKit._apply_inplace!(
     if !_is_device_storage(M)
         return _apply_inplace_product_impl!(dst, tms, vec, allocator, T, M)
     end
-    return _with_reclaim_pins((tms, vec, dst)) do
-        _apply_inplace_product_impl!(dst, tms, vec, allocator, T, M)
-    end
+    return _apply_inplace_product_device!(dst, tms, vec, allocator, T, M)
 end
 
 function _apply_inplace_product_impl!(
@@ -420,7 +471,7 @@ function _apply_inplace_product_impl!(
                         _free_temp_tensor!(old_spare, allocator)
                     end
                     y = _alloc_transfer_tmp(
-                        M, :apply_inplace_tmp, W, WT, T, allocator, (tms, vec, dst, x, spare)
+                        M, :apply_inplace_tmp, W, WT, T, allocator, tms, vec, dst, x, spare
                     )
                 end
             end
@@ -468,7 +519,7 @@ function KrylovKit._apply_inplace!(
         y::Union{TensorMap, BlockTensorMap}, d::RegTransferMatrix, x::Union{TensorMap, BlockTensorMap}
     )
     _is_device_tensor(x) || return _apply_inplace_reg!(y, d, x)
-    return _with_reclaim_pins((d.lvec, d.rvec)) do
+    return _with_reclaim_pins(d.lvec, d.rvec) do
         _apply_inplace_reg!(y, d, x)
     end
 end
@@ -483,7 +534,7 @@ function (d::RegTransferMatrix)(vec)
     if !_is_device_tensor(vec)
         return regularize!(d.tm * vec, d.lvec, d.rvec; allocator = _operator_allocator(d.tm))
     end
-    return _with_reclaim_pins((d.lvec, d.rvec)) do
+    return _with_reclaim_pins(d.lvec, d.rvec) do
         regularize!(d.tm * vec, d.lvec, d.rvec; allocator = _operator_allocator(d.tm))
     end
 end

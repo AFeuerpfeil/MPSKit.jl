@@ -557,28 +557,28 @@ function transfer_left!(
             return is_dev ?
                 _with_reclaim_pins(
                     () -> _jordan_transfer_general!(Val(:left), y, x, O, A, Ab, α, β, backend_eff, allocator),
-                    (y, x, O, A, Ab),
+                    y, x, O, A, Ab,
                 ) :
                 _jordan_transfer_general!(Val(:left), y, x, O, A, Ab, α, β, backend_eff, allocator)
         end
         if !is_dev || Defaults.transfer_blockwise_mode() === :off
             return _jordan_transfer_bosonic!(Val(:left), y, x, O, A, Ab, α, β, backend_eff, allocator)
         end
-        return _with_reclaim_pins((y, x, O, A, Ab)) do
-            try
-                return _jordan_transfer_bosonic!(Val(:left), y, x, O, A, Ab, α, β, backend_eff, allocator)
-            catch err
-                if _is_oom_error(err) && _iszero_scalar(β) && _transfer_oom_reclaim!()
-                    return _jordan_transfer_general!(Val(:left), y, x, O, A, Ab, α, β, backend_eff, allocator)
-                end
-                rethrow()
+    return _with_reclaim_pins(y, x, O, A, Ab) do
+        try
+            return _jordan_transfer_bosonic!(Val(:left), y, x, O, A, Ab, α, β, backend_eff, allocator)
+        catch err
+            if _is_oom_error(err) && _iszero_scalar(β) && _transfer_oom_reclaim!()
+                return _jordan_transfer_general!(Val(:left), y, x, O, A, Ab, α, β, backend_eff, allocator)
             end
+            rethrow()
         end
+    end
     else
         return is_dev ?
             _with_reclaim_pins(
                 () -> _jordan_transfer_general!(Val(:left), y, x, O, A, Ab, α, β, backend_eff, allocator),
-                (y, x, O, A, Ab),
+                y, x, O, A, Ab,
             ) :
             _jordan_transfer_general!(Val(:left), y, x, O, A, Ab, α, β, backend_eff, allocator)
     end
@@ -598,28 +598,28 @@ function transfer_right!(
             return is_dev ?
                 _with_reclaim_pins(
                     () -> _jordan_transfer_general!(Val(:right), y, x, O, A, Ab, α, β, backend_eff, allocator),
-                    (y, x, O, A, Ab),
+                    y, x, O, A, Ab,
                 ) :
                 _jordan_transfer_general!(Val(:right), y, x, O, A, Ab, α, β, backend_eff, allocator)
         end
         if !is_dev || Defaults.transfer_blockwise_mode() === :off
             return _jordan_transfer_bosonic!(Val(:right), y, x, O, A, Ab, α, β, backend_eff, allocator)
         end
-        return _with_reclaim_pins((y, x, O, A, Ab)) do
-            try
-                return _jordan_transfer_bosonic!(Val(:right), y, x, O, A, Ab, α, β, backend_eff, allocator)
-            catch err
-                if _is_oom_error(err) && _iszero_scalar(β) && _transfer_oom_reclaim!()
-                    return _jordan_transfer_general!(Val(:right), y, x, O, A, Ab, α, β, backend_eff, allocator)
-                end
-                rethrow()
+    return _with_reclaim_pins(y, x, O, A, Ab) do
+        try
+            return _jordan_transfer_bosonic!(Val(:right), y, x, O, A, Ab, α, β, backend_eff, allocator)
+        catch err
+            if _is_oom_error(err) && _iszero_scalar(β) && _transfer_oom_reclaim!()
+                return _jordan_transfer_general!(Val(:right), y, x, O, A, Ab, α, β, backend_eff, allocator)
             end
+            rethrow()
         end
+    end
     else
         return is_dev ?
             _with_reclaim_pins(
                 () -> _jordan_transfer_general!(Val(:right), y, x, O, A, Ab, α, β, backend_eff, allocator),
-                (y, x, O, A, Ab),
+                y, x, O, A, Ab,
             ) :
             _jordan_transfer_general!(Val(:right), y, x, O, A, Ab, α, β, backend_eff, allocator)
     end
