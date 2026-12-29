@@ -377,9 +377,10 @@ mutable struct _CountingThrowingAllocator
     cp_count::Int
     reset_count::Int
     reset_cps::Vector{Int}
+    keepalive::Vector{Any}
 end
 _CountingThrowingAllocator(fail_at::Int = 0) =
-    _CountingThrowingAllocator(fail_at, 0, UInt[], UInt[], 0, 0, Int[])
+    _CountingThrowingAllocator(fail_at, 0, UInt[], UInt[], 0, 0, Int[], Any[])
 
 function MPSKit.TensorOperations.allocator_checkpoint!(a::_CountingThrowingAllocator)
     a.cp_count += 1
@@ -396,6 +397,7 @@ function MPSKit.TensorOperations.tensoralloc(
     a.alloc_count += 1
     a.alloc_count == a.fail_at && error("injected alloc failure at $(a.alloc_count)")
     obj = MPSKit.TensorOperations.tensoralloc(A, structure, Val(istemp), MPSKit.DefaultAllocator())
+    push!(a.keepalive, obj)
     push!(a.alloc_ids, objectid(obj))
     return obj
 end
@@ -576,12 +578,22 @@ end
 
                 cp_out = MPSKit.allocator_checkpoint!(buf_u1)
                 y_buf = MPSKit._apply_buffered(tms_case, vec_case, buf_u1, buf_u1)
+                probe_buf = MPSKit.TensorOperations.tensoralloc(
+                    typeof(y_buf), space(y_buf), Val(true), buf_u1
+                )
+                fill!(probe_buf.data, convert(T_case, -999.0))
                 @test y_buf ≈ ref rtol = 1.0e-12 atol = 1.0e-12
+                MPSKit.TensorOperations.tensorfree!(probe_buf, buf_u1)
                 MPSKit.TensorOperations.tensorfree!(y_buf, buf_u1)
                 y_impl_buf = MPSKit._apply_buffered_impl(
                     tms_case, vec_case, buf_u1, buf_u1, space(ref), T_case, M_case
                 )
+                probe_impl = MPSKit.TensorOperations.tensoralloc(
+                    typeof(y_impl_buf), space(y_impl_buf), Val(true), buf_u1
+                )
+                fill!(probe_impl.data, convert(T_case, -999.0))
                 @test y_impl_buf ≈ ref rtol = 1.0e-12 atol = 1.0e-12
+                MPSKit.TensorOperations.tensorfree!(probe_impl, buf_u1)
                 MPSKit.TensorOperations.tensorfree!(y_impl_buf, buf_u1)
                 MPSKit.allocator_reset!(buf_u1, cp_out)
 
@@ -952,6 +964,10 @@ end
         sleep(0.01)
         schedule(waiter, InterruptException(); error = true)
         yield()
+        sleep(0.02)
+        yield()
+        @test !istaskdone(waiter)
+        @test !sib5_done[]
         notify(release_slow)
         try
             wait(waiter)
@@ -983,16 +999,20 @@ end
     # which is only loaded when CUDA is loaded; guard on extension presence and `nthreads() >= 2`.
     cuda_ext = Base.get_extension(MPSKit, :MPSKitCUDAExt)
     if cuda_ext !== nothing && Threads.nthreads() >= 2
-        descs = [cuda_ext._BlockDesc(i, 1, 1, 1, 0, 1) for i in 1:4]
+        nsectors_mt = max(6, 2 * Threads.nthreads() + 2)
+        descs = [cuda_ext._BlockDesc(i, 1, 1, 1, 0, 1) for i in 1:nsectors_mt]
         started_mt = Threads.Atomic{Int}(0)
         completed_mt = Threads.Atomic{Int}(0)
         failed_mt = Threads.Atomic{Bool}(false)
+        sib_mt_ev = Base.Event()
         ext_caught = try
             cuda_ext._foreach_sector_mt!(descs) do _idx
                 if !Threads.atomic_cas!(failed_mt, false, true)
+                    wait(sib_mt_ev)
                     error("sector-boom")
                 end
                 Threads.atomic_add!(started_mt, 1)
+                notify(sib_mt_ev)
                 sleep(0.05)
                 Threads.atomic_add!(completed_mt, 1)
             end
@@ -1002,18 +1022,23 @@ end
         end
         @test ext_caught isa TaskFailedException
         @test occursin("sector-boom", sprint(showerror, ext_caught.task.exception))
+        @test started_mt[] >= 1
         @test completed_mt[] == started_mt[]
+        @test started_mt[] + 1 < length(descs)
 
         if cuda_ext._hs_scheduler_max_tasks() >= 2
             prior_sweeps = cuda_ext._HS_ACTIVE_ROW_SWEEPS[]
             started_hs = Threads.Atomic{Int}(0)
             completed_hs = Threads.Atomic{Int}(0)
+            sib_hs_ev = Base.Event()
             ext_hs_caught = try
                 cuda_ext._hs_foreach_rows(64, 2) do t, _lo, _hi
                     if t == 1
+                        wait(sib_hs_ev)
                         error("rows-boom")
                     end
                     Threads.atomic_add!(started_hs, 1)
+                    notify(sib_hs_ev)
                     sleep(0.05)
                     Threads.atomic_add!(completed_hs, 1)
                 end
@@ -1023,6 +1048,7 @@ end
             end
             @test ext_hs_caught isa TaskFailedException
             @test occursin("rows-boom", sprint(showerror, ext_hs_caught.task.exception))
+            @test started_hs[] == 1
             @test completed_hs[] == started_hs[]
             @test cuda_ext._HS_ACTIVE_ROW_SWEEPS[] == prior_sweeps
         end
