@@ -251,10 +251,10 @@ Base.getindex(::_NoGetindexVec, ::Int) = error("getindex must not be called duri
     @test isempty(MPSKit._RECLAIM_PINNED_BUFFERS)
     @test MPSKit._RECLAIM_PINNED_COUNT[] == 0
 
-    t1 = TensorMap(randn, Float64, ℂ^2, ℂ^2)
-    t2 = TensorMap(randn, Float64, ℂ^3, ℂ^3)
-    t3 = TensorMap(randn, Float64, ℂ^4, ℂ^4)
-    A_mps = TensorMap(randn, Float64, ℂ^2 ⊗ ℂ^2 ← ℂ^2)
+    t1 = randn(Float64, ℂ^2 ← ℂ^2)
+    t2 = randn(Float64, ℂ^3 ← ℂ^3)
+    t3 = randn(Float64, ℂ^4 ← ℂ^4)
+    A_mps = randn(Float64, ℂ^2 ⊗ ℂ^2 ← ℂ^2)
     tm1 = MPSKit.SingleTransferMatrix(A_mps, nothing, A_mps, false, MPSKit.DefaultBackend(), MPSKit.DefaultAllocator())
     tm_prod = MPSKit.ProductTransferMatrix([tm1, tm1])
     tm_reg = MPSKit.RegTransferMatrix(tm_prod, t1, t2)
