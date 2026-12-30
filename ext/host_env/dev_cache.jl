@@ -738,7 +738,7 @@ function _get_dev_cache_impl(
         end
         existing = get(_HOST_ENV_DEV_CACHES, ckey, nothing)
         live = false
-        if !isnothing(existing) && existing.owner_ref.value === owner &&
+        if existing isa _DevSlotCache{DT} && existing.owner_ref.value === owner &&
                 existing.ctx == ctx && _cuda_ctx_isvalid(existing.ctx)
             if acquire_user
                 if !existing.cleared
@@ -911,11 +911,17 @@ function _clear_host_env_dev_caches_ext!(
     @lock _HOST_ENV_CACHE_LOCK begin
         for (k, c) in collect(_HOST_ENV_DEV_CACHES)
             if (k[2] in ids) || isnothing(c.owner_ref.value) || !_cuda_ctx_isvalid(c.ctx)
+                oid_k = k[2]
+                push!(evicted, (c, oid_k))
                 delete!(_HOST_ENV_DEV_CACHES, k)
                 _HOST_ENV_INFLIGHT_SYNC_GLOBAL[] += 1
-                oid_k = k[2]
-                oid_k != UInt(0) && _inc_inflight_owner_locked!(oid_k)
-                push!(evicted, (c, oid_k))
+                try
+                    oid_k != UInt(0) && _inc_inflight_owner_locked!(oid_k)
+                catch
+                    _HOST_ENV_INFLIGHT_SYNC_GLOBAL[] -= 1
+                    pop!(evicted)
+                    rethrow()
+                end
             end
         end
         !isempty(evicted) && _sync_dev_caches_snapshot_locked!()
@@ -925,7 +931,7 @@ function _clear_host_env_dev_caches_ext!(
     if !isempty(evicted)
         ctxs = CUDA.CuContext[]
         synced = Dict{CUDA.CuContext, Bool}()
-        inflight_finalized = false
+        finalized_count = 0
         try
             _collect_valid_ctxs!(ctxs, (p[1] for p in evicted))
             for ctx in ctxs
@@ -946,33 +952,47 @@ function _clear_host_env_dev_caches_ext!(
                 _clear_dev_slot_cache!(c; free = c_synced, unregister_host = false, drop_lru = false)
             end
             @lock _HOST_ENV_CACHE_LOCK begin
-                for (c, oid_k) in evicted
+                for idx in eachindex(evicted)
+                    c, oid_k = @inbounds evicted[idx]
                     if !get(synced, c.ctx, false)
                         owner = c.owner_ref.value
                         _record_unsynced_ctx_locked!(owner === nothing ? oid_k : objectid(owner), c.ctx)
                     end
                     _HOST_ENV_INFLIGHT_SYNC_GLOBAL[] -= 1
                     oid_k != UInt(0) && _dec_inflight_owner_locked!(oid_k)
+                    finalized_count = idx
                 end
-                inflight_finalized = true
                 if unregister_host
+                    live_owners = nothing
+                    if length(ids) > 1
+                        live_owners = Set{UInt}()
+                        for (k, _) in _HOST_ENV_DEV_CACHES
+                            push!(live_owners, k[2])
+                        end
+                    end
                     for oid in ids
                         (unsynced_oids !== nothing && (oid in unsynced_oids)) && continue
                         haskey(_HOST_ENV_UNSYNCED_OWNER_CTXS, oid) && continue
                         haskey(_HOST_ENV_INFLIGHT_SYNC_OWNERS, oid) && continue
-                        _owner_has_live_cache_locked(oid) && continue
-                        if get(_HOST_ENV_UNREGISTERING_OWNERS, oid, 0) == 0
-                            _HOST_ENV_UNREGISTERING_OWNERS[oid] = 1
+                        if live_owners !== nothing
+                            oid in live_owners && continue
+                        else
+                            _owner_has_live_cache_locked(oid) && continue
+                        end
+                        if get(_HOST_ENV_UNREGISTERING_OWNERS, oid, 0) == 0 &&
+                                _HOST_ENV_UNREGISTERING_ALL[] == 0
                             unreg_oids === nothing && (unreg_oids = UInt[])
                             push!(unreg_oids, oid)
+                            _HOST_ENV_UNREGISTERING_OWNERS[oid] = 1
                         end
                     end
                 end
             end
         finally
-            if !inflight_finalized
+            if finalized_count < length(evicted)
                 @lock _HOST_ENV_CACHE_LOCK begin
-                    for (c, oid_k) in evicted
+                    for idx in (finalized_count + 1):length(evicted)
+                        c, oid_k = @inbounds evicted[idx]
                         if !get(synced, c.ctx, false)
                             owner = c.owner_ref.value
                             _record_unsynced_ctx_locked!(owner === nothing ? oid_k : objectid(owner), c.ctx)
@@ -985,14 +1005,26 @@ function _clear_host_env_dev_caches_ext!(
         end
     elseif unregister_host
         @lock _HOST_ENV_CACHE_LOCK begin
+            live_owners = nothing
+            if length(ids) > 1
+                live_owners = Set{UInt}()
+                for (k, _) in _HOST_ENV_DEV_CACHES
+                    push!(live_owners, k[2])
+                end
+            end
             for oid in ids
                 haskey(_HOST_ENV_UNSYNCED_OWNER_CTXS, oid) && continue
                 haskey(_HOST_ENV_INFLIGHT_SYNC_OWNERS, oid) && continue
-                _owner_has_live_cache_locked(oid) && continue
-                if get(_HOST_ENV_UNREGISTERING_OWNERS, oid, 0) == 0
-                    _HOST_ENV_UNREGISTERING_OWNERS[oid] = 1
+                if live_owners !== nothing
+                    oid in live_owners && continue
+                else
+                    _owner_has_live_cache_locked(oid) && continue
+                end
+                if get(_HOST_ENV_UNREGISTERING_OWNERS, oid, 0) == 0 &&
+                        _HOST_ENV_UNREGISTERING_ALL[] == 0
                     unreg_oids === nothing && (unreg_oids = UInt[])
                     push!(unreg_oids, oid)
+                    _HOST_ENV_UNREGISTERING_OWNERS[oid] = 1
                 end
             end
         end

@@ -568,11 +568,43 @@ end
         ext_cuda._invalidate_host_env_dev_slot_slow!(envs1.GLs, 2)
         @test (c1.ak1[], c1.ak2[], c1.apk[]) == (0, 0, 0)
 
-        # Concurrent deadlock regression test: Task A holds `c1.lock` and calls
+        # Concurrent deadlock / non-blocking reclaim check:
+        # (a) Task A holds `c1.lock` while actively owning a cache user count (`_acquire_dev_cache`);
+        #     `_reclaim_host_env_dev_caches!()` must skip `c1` lock-free without stalling
+        #     `_HOST_ENV_CACHE_LOCK` and still drop `c2`.
+        @lock c2.lock (c2.last_task = nothing)
+        c1_held_ready = Channel{Nothing}(1)
+        c1_held_release = Channel{Nothing}(1)
+        t_c1_active = Threads.@spawn begin
+            c_act = ext_cuda._acquire_dev_cache(envs1.GLs, DT)
+            try
+                @lock c_act.lock begin
+                    put!(c1_held_ready, nothing)
+                    take!(c1_held_release)
+                end
+            finally
+                ext_cuda._release_dev_cache!(c_act)
+            end
+        end
+        take!(c1_held_ready)
+        try
+            # Must complete immediately without waiting for `c1.lock`, skipping `c1` and dropping `c2`.
+            ext_cuda._reclaim_host_env_dev_caches!()
+            @test !c1.cleared && haskey(ext_cuda._HOST_ENV_DEV_CACHES, (c1.ctx_id, objectid(envs1.GLs), DT))
+            @test c2.cleared && !haskey(ext_cuda._HOST_ENV_DEV_CACHES, (c2.ctx_id, objectid(envs2.GLs), DT))
+        finally
+            put!(c1_held_release, nothing)
+        end
+        wait(t_c1_active)
+        # Re-populate `c2` for the raw-lock concurrency check below.
+        MPSKit.leftenv(envs2, 1, ψ_gpu)
+        c2 = ext_cuda._get_dev_cache(envs2.GLs, DT)
+        @lock c2.lock (c2.last_task = nothing)
+
+        # (b) Task A holds raw `c1.lock` (no active user count) and calls
         # `_collect_host_env_active_keys!` + `_host_env_pinned_staging_bytes()`, while Task B
         # runs `_reclaim_host_env_dev_caches!()` and drops `c2`. Wait up to 5 s until
         # `_HOST_ENV_CACHE_LOCK` is actually observed held so the test cannot pass vacuously.
-        @lock c2.lock (c2.last_task = nothing)
         b_entered = Channel{Nothing}(1)
         t_reclaim = nothing
         saw_cache_lock_held = false
@@ -690,11 +722,96 @@ end
             @test ex_caught isa ErrorException
             @test ext_cuda._HOST_ENV_INFLIGHT_SYNC_GLOBAL[] == 0
             @test isempty(ext_cuda._HOST_ENV_INFLIGHT_SYNC_OWNERS)
+            @test !isempty(ext_cuda._HOST_ENV_UNSYNCED_GLOBAL_CTXS)
+            @test haskey(ext_cuda._HOST_ENV_UNSYNCED_OWNER_CTXS, objectid(h_ex))
             @test ext_cuda._host_env_registered_count() == reg_ex
             MPSKit.reclaim_gpu_caches!()
             @test ext_cuda._host_env_registered_count() == 0
             @test ext_cuda._HOST_ENV_INFLIGHT_SYNC_GLOBAL[] == 0
             @test isempty(ext_cuda._HOST_ENV_INFLIGHT_SYNC_OWNERS)
+            @test isempty(ext_cuda._HOST_ENV_UNSYNCED_GLOBAL_CTXS)
+            @test isempty(ext_cuda._HOST_ENV_UNSYNCED_OWNER_CTXS)
+
+            # 2c. Exception inside `_HOST_ENV_SYNC_FAIL_HOOK` during `_reclaim_host_env_dev_caches!()`
+            #     must roll back inflight counters in `finally` and record unsynced markers.
+            h_rex = [randn(rng, ComplexF32, ℂ^128 ← ℂ^128), randn(rng, ComplexF32, ℂ^128 ← ℂ^128)]
+            DT_rex = MPSKit._like_tensortype(typeof(h_rex[1]), CuVecCF32)
+            MPSKit._get_dev_slot(storage, h_rex, 1, DT_rex)
+            reg_rex = ext_cuda._host_env_registered_count()
+            @test reg_rex > 0
+            ext_cuda._HOST_ENV_SYNC_FAIL_HOOK[] = _ -> error("synthetic reclaim sync failure")
+            rex_caught = try
+                MPSKit.Defaults._with_test_hooks() do
+                    ext_cuda._reclaim_host_env_dev_caches!()
+                end
+                nothing
+            catch e
+                e
+            finally
+                ext_cuda._HOST_ENV_SYNC_FAIL_HOOK[] = nothing
+            end
+            @test rex_caught isa ErrorException
+            @test isempty(ext_cuda._HOST_ENV_DEV_CACHES)
+            @test ext_cuda._HOST_ENV_INFLIGHT_SYNC_GLOBAL[] == 0
+            @test isempty(ext_cuda._HOST_ENV_INFLIGHT_SYNC_OWNERS)
+            @test !isempty(ext_cuda._HOST_ENV_UNSYNCED_GLOBAL_CTXS)
+            @test haskey(ext_cuda._HOST_ENV_UNSYNCED_OWNER_CTXS, objectid(h_rex))
+            @test ext_cuda._host_env_registered_count() == reg_rex
+            MPSKit.reclaim_gpu_caches!()
+            @test ext_cuda._host_env_registered_count() == 0
+            @test ext_cuda._HOST_ENV_INFLIGHT_SYNC_GLOBAL[] == 0
+            @test isempty(ext_cuda._HOST_ENV_INFLIGHT_SYNC_OWNERS)
+            @test isempty(ext_cuda._HOST_ENV_UNSYNCED_GLOBAL_CTXS)
+            @test isempty(ext_cuda._HOST_ENV_UNSYNCED_OWNER_CTXS)
+
+            # 2d. `_HOST_ENV_UNSYNCED_GEN` ABA guard: a newer unsynced failure recorded on the
+            #     same `CuContext` after `pending_ctxs` (`cap_gen`) is captured must NOT be pruned.
+            h_aba1 = [randn(rng, ComplexF32, ℂ^128 ← ℂ^128), randn(rng, ComplexF32, ℂ^128 ← ℂ^128)]
+            h_aba2 = [randn(rng, ComplexF32, ℂ^128 ← ℂ^128), randn(rng, ComplexF32, ℂ^128 ← ℂ^128)]
+            DT_aba = MPSKit._like_tensortype(typeof(h_aba1[1]), CuVecCF32)
+            oid_aba1 = objectid(h_aba1)
+            oid_aba2 = objectid(h_aba2)
+            MPSKit._get_dev_slot(storage, h_aba1, 1, DT_aba)
+            reg_aba = ext_cuda._host_env_registered_count()
+            @test reg_aba > 0
+            ext_cuda._HOST_ENV_SYNC_FAIL_HOOK[] = _ -> true
+            try
+                MPSKit.Defaults._with_test_hooks() do
+                    ext_cuda._reclaim_host_env_dev_caches!()
+                end
+            finally
+                ext_cuda._HOST_ENV_SYNC_FAIL_HOOK[] = nothing
+            end
+            ctx_aba = first(keys(ext_cuda._HOST_ENV_UNSYNCED_GLOBAL_CTXS))
+            gen1 = ext_cuda._HOST_ENV_UNSYNCED_GLOBAL_CTXS[ctx_aba]
+            gen2_ref = Ref(UInt64(0))
+            bumped_once = Ref(false)
+            ext_cuda._HOST_ENV_SYNC_FAIL_HOOK[] = ctx_arg -> begin
+                if !bumped_once[] && ctx_arg == ctx_aba
+                    bumped_once[] = true
+                    @lock ext_cuda._HOST_ENV_CACHE_LOCK begin
+                        ext_cuda._record_unsynced_ctx_locked!(oid_aba2, ctx_arg)
+                        gen2_ref[] = ext_cuda._HOST_ENV_UNSYNCED_GLOBAL_CTXS[ctx_arg]
+                    end
+                end
+                return false
+            end
+            try
+                MPSKit.Defaults._with_test_hooks() do
+                    ext_cuda._reclaim_host_env_dev_caches!()
+                end
+            finally
+                ext_cuda._HOST_ENV_SYNC_FAIL_HOOK[] = nothing
+            end
+            @test bumped_once[]
+            @test gen2_ref[] > gen1
+            @test get(ext_cuda._HOST_ENV_UNSYNCED_GLOBAL_CTXS, ctx_aba, UInt64(0)) == gen2_ref[]
+            @test haskey(ext_cuda._HOST_ENV_UNSYNCED_OWNER_CTXS, oid_aba2)
+            @test !haskey(ext_cuda._HOST_ENV_UNSYNCED_OWNER_CTXS, oid_aba1)
+            @test ext_cuda._host_env_registered_count() == reg_aba
+            # Clean subsequent reclaim clears gen2 and unregisters cleanly.
+            ext_cuda._reclaim_host_env_dev_caches!()
+            @test ext_cuda._host_env_registered_count() == 0
             @test isempty(ext_cuda._HOST_ENV_UNSYNCED_GLOBAL_CTXS)
             @test isempty(ext_cuda._HOST_ENV_UNSYNCED_OWNER_CTXS)
 
@@ -815,6 +932,7 @@ end
             td_parked = Channel{Nothing}(1)
             old_td_to = ext_cuda._HOST_ENV_TEARDOWN_TIMEOUT_SEC[]
             ext_cuda._HOST_ENV_TEARDOWN_WAIT_HOOK[] = _ -> (isready(td_parked) || put!(td_parked, nothing))
+            td_owner_released = Ref(false)
             @lock ext_cuda._HOST_ENV_CACHE_LOCK begin
                 ext_cuda._HOST_ENV_UNREGISTERING_OWNERS[oid_td] = 1
             end
@@ -829,6 +947,7 @@ end
                 isready(td_parked) && take!(td_parked)
                 @test !istaskdone(t_wait)
                 ext_cuda._release_teardown_reservations!(UInt[oid_td], false)
+                td_owner_released[] = true
                 st_w = timedwait(() -> istaskdone(t_wait), 15.0)
                 @test st_w === :ok
                 c_w = fetch(t_wait)
@@ -853,7 +972,58 @@ end
                 c_after_to = ext_cuda._acquire_dev_cache(h_td, DT_td)
                 ext_cuda._release_dev_cache!(c_after_to)
                 @test !c_after_to.cleared
+
+                # 4c. Global `_HOST_ENV_UNREGISTERING_ALL` wait/wakeup path.
+                ext_cuda._HOST_ENV_TEARDOWN_TIMEOUT_SEC[] = old_td_to
+                @lock ext_cuda._HOST_ENV_CACHE_LOCK begin
+                    ext_cuda._HOST_ENV_UNREGISTERING_ALL[] += 1
+                end
+                td_all_released = Ref(false)
+                try
+                    # Same-task `_clear_host_env_dev_caches_ext!` must skip unregister without blocking.
+                    ext_cuda._clear_host_env_dev_caches_ext!(Any[(h_td, :left)]; unregister_host = true)
+                    t_wait_all = Threads.@spawn MPSKit.Defaults._with_test_hooks() do
+                        c_wa = ext_cuda._acquire_dev_cache(h_td, DT_td)
+                        ext_cuda._release_dev_cache!(c_wa)
+                        return c_wa
+                    end
+                    st_pa = timedwait(() -> isready(td_parked) || istaskdone(t_wait_all), 15.0)
+                    @test st_pa === :ok && isready(td_parked)
+                    isready(td_parked) && take!(td_parked)
+                    @test !istaskdone(t_wait_all)
+                    ext_cuda._release_teardown_reservations!(nothing, true)
+                    td_all_released[] = true
+                    st_wa = timedwait(() -> istaskdone(t_wait_all), 15.0)
+                    @test st_wa === :ok
+                    c_wa = fetch(t_wait_all)
+                    @test !c_wa.cleared
+                finally
+                    td_all_released[] || ext_cuda._release_teardown_reservations!(nothing, true)
+                end
+
+                # 4d. Same-task `_clear_host_env_dev_caches_ext!(...; unregister_host = true)` with an
+                #     existing per-owner unregister reservation skips without blocking or leaking.
+                h_st = [randn(rng, ComplexF32, ℂ^128 ← ℂ^128), randn(rng, ComplexF32, ℂ^128 ← ℂ^128)]
+                DT_st = MPSKit._like_tensortype(typeof(h_st[1]), CuVecCF32)
+                oid_st = objectid(h_st)
+                MPSKit._get_dev_slot(storage, h_st, 1, DT_st)
+                reg_st = ext_cuda._host_env_registered_count()
+                @test reg_st > 0
+                @lock ext_cuda._HOST_ENV_CACHE_LOCK begin
+                    ext_cuda._HOST_ENV_UNREGISTERING_OWNERS[oid_st] = 1
+                end
+                try
+                    ext_cuda._clear_host_env_dev_caches_ext!(Any[(h_st, :left)]; unregister_host = true)
+                    @test ext_cuda._host_env_registered_count() == reg_st
+                    @test get(ext_cuda._HOST_ENV_UNREGISTERING_OWNERS, oid_st, 0) == 1
+                finally
+                    ext_cuda._release_teardown_reservations!(UInt[oid_st], false)
+                end
+                @test isempty(ext_cuda._HOST_ENV_UNREGISTERING_OWNERS)
+                ext_cuda._reclaim_host_env_dev_caches!()
+                @test ext_cuda._host_env_registered_count() == 0
             finally
+                td_owner_released[] || ext_cuda._release_teardown_reservations!(UInt[oid_td], false)
                 ext_cuda._HOST_ENV_TEARDOWN_WAIT_HOOK[] = nothing
                 ext_cuda._HOST_ENV_TEARDOWN_TIMEOUT_SEC[] = old_td_to
             end

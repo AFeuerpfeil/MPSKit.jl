@@ -241,10 +241,17 @@ MPSKit._record_reclaim_pins!(x::Base.Fix2, delta::Int)::Nothing =
 
 function _reclaim_host_env_dev_caches!()::Nothing
     CUDA.functional() && _is_host_env_capturing() && return nothing
-    caches = nothing
     pending_ctxs = nothing
     early_unreg_all = false
     early_exit = false
+    # Single-pass scan under `_HOST_ENV_CACHE_LOCK` BEFORE syncing so live-busy-only contexts
+    # are never synced and each eligible context is synced exactly once outside locks.
+    dropped_owners = nothing
+    dropped_list = nothing
+    partial_candidates = nothing
+    ctxs_to_sync = nothing
+    any_has_done = false
+    cur_stack = _current_task_dev_cache_stack()
     @lock _HOST_ENV_CACHE_LOCK begin
         pending_ctxs = _collect_pending_unsynced_ctxs_locked!(nothing)
         if isempty(_HOST_ENV_DEV_CACHES)
@@ -254,9 +261,84 @@ function _reclaim_host_env_dev_caches!()::Nothing
                     early_unreg_all = true
                 end
                 early_exit = true
+            else
+                ctxs_to_sync = Set{CUDA.CuContext}(keys(pending_ctxs))
             end
         else
+            # Single-pass scan under `_HOST_ENV_CACHE_LOCK` BEFORE syncing.
+            ctxs_local = pending_ctxs === nothing ? nothing : Set{CUDA.CuContext}(keys(pending_ctxs))
             caches = collect(pairs(_HOST_ENV_DEV_CACHES))
+            snap_dirty = false
+            dlist = nothing
+            downers = nothing
+            pcands = nothing
+            any_done = false
+            try
+                for (ckey, c) in caches
+                    # Skip caches actively held by another task without blocking `_HOST_ENV_CACHE_LOCK`
+                    # behind slow DMA/sync/mmap I/O under `c.lock`; same-task reclaim still proceeds.
+                    own_users = 0
+                    if cur_stack !== nothing
+                        @inbounds for si in eachindex(cur_stack)
+                            cur_stack[si] === c && (own_users += 1)
+                        end
+                    end
+                    c.users[] > own_users && continue
+                    @lock c.lock begin
+                        live_busy, has_done = _scan_other_tasks_locked(c)
+                        if !live_busy
+                            gen = c.task_gen
+                            if _cuda_ctx_isvalid(c.ctx)
+                                ctxs_local === nothing && (ctxs_local = Set{CUDA.CuContext}())
+                                push!(ctxs_local, c.ctx)
+                            end
+                            has_done && (any_done = true)
+                            p1 = !isnothing(c.val1) && MPSKit._is_tensor_reclaim_pinned(c.val1)
+                            p2 = !isnothing(c.val2) && MPSKit._is_tensor_reclaim_pinned(c.val2)
+                            pp = !isnothing(c.pf_val) && MPSKit._is_tensor_reclaim_pinned(c.pf_val)
+                            if !(p1 || p2 || pp)
+                                # Delete from `_HOST_ENV_DEV_CACHES` and mark `cleared = true` while
+                                # holding `_HOST_ENV_CACHE_LOCK` -> `c.lock` after confirming `c` is not
+                                # in use by another live task, so no concurrent `_get_dev_cache` /
+                                # `_acquire_dev_cache` can hand `c` out and orphan it. Track in-flight
+                                # sync persistently until finalization so concurrent reclaims cannot
+                                # unregister host ranges before sync finishes.
+                                oid_k = ckey[2]
+                                owner = c.owner_ref.value
+                                dlist === nothing && (dlist = Tuple{Any, Bool, UInt}[])
+                                if owner !== nothing
+                                    downers === nothing && (downers = Dict{UInt, Any}())
+                                    downers[oid_k] = owner
+                                end
+                                push!(dlist, (c, has_done, oid_k))
+                                delete!(_HOST_ENV_DEV_CACHES, ckey)
+                                snap_dirty = true
+                                @atomic c.cleared = true
+                                _HOST_ENV_INFLIGHT_SYNC_GLOBAL[] += 1
+                                if oid_k != UInt(0)
+                                    try
+                                        _inc_inflight_owner_locked!(oid_k)
+                                    catch
+                                        _HOST_ENV_INFLIGHT_SYNC_GLOBAL[] -= 1
+                                        pop!(dlist)
+                                        rethrow()
+                                    end
+                                end
+                            else
+                                pcands === nothing && (pcands = Tuple{Any, Bool, UInt64}[])
+                                push!(pcands, (c, has_done, gen))
+                            end
+                        end
+                    end
+                end
+            finally
+                snap_dirty && _sync_dev_caches_snapshot_locked!()
+            end
+            ctxs_to_sync = ctxs_local
+            dropped_list = dlist
+            dropped_owners = downers
+            partial_candidates = pcands
+            any_has_done = any_done
         end
     end
     if early_exit
@@ -269,62 +351,8 @@ function _reclaim_host_env_dev_caches!()::Nothing
         end
         return nothing
     end
-    # Single-pass scan under `_HOST_ENV_CACHE_LOCK` BEFORE syncing so live-busy-only contexts
-    # are never synced and each eligible context is synced exactly once outside locks.
-    snapshot_dirty = false
-    dropped_owners = nothing
-    dropped_list = nothing
-    partial_candidates = nothing
-    ctxs_to_sync = pending_ctxs === nothing ? nothing : Set{CUDA.CuContext}(keys(pending_ctxs))
-    any_has_done = false
-    if caches !== nothing
-        @lock _HOST_ENV_CACHE_LOCK begin
-            for (ckey, c) in caches
-                get(_HOST_ENV_DEV_CACHES, ckey, nothing) === c || continue
-                @lock c.lock begin
-                    live_busy, has_done = _scan_other_tasks_locked(c)
-                    if !live_busy
-                        gen = c.task_gen
-                        if _cuda_ctx_isvalid(c.ctx)
-                            ctxs_to_sync === nothing && (ctxs_to_sync = Set{CUDA.CuContext}())
-                            push!(ctxs_to_sync, c.ctx)
-                        end
-                        has_done && (any_has_done = true)
-                        p1 = !isnothing(c.val1) && MPSKit._is_tensor_reclaim_pinned(c.val1)
-                        p2 = !isnothing(c.val2) && MPSKit._is_tensor_reclaim_pinned(c.val2)
-                        pp = !isnothing(c.pf_val) && MPSKit._is_tensor_reclaim_pinned(c.pf_val)
-                        if !(p1 || p2 || pp)
-                            # Delete from `_HOST_ENV_DEV_CACHES` and mark `cleared = true` while
-                            # holding `_HOST_ENV_CACHE_LOCK` -> `c.lock` after confirming `c` is not
-                            # in use by another live task, so no concurrent `_get_dev_cache` /
-                            # `_acquire_dev_cache` can hand `c` out and orphan it. Track in-flight
-                            # sync persistently until finalization so concurrent reclaims cannot
-                            # unregister host ranges before sync finishes.
-                            delete!(_HOST_ENV_DEV_CACHES, ckey)
-                            snapshot_dirty = true
-                            @atomic c.cleared = true
-                            _HOST_ENV_INFLIGHT_SYNC_GLOBAL[] += 1
-                            oid_k = ckey[2]
-                            oid_k != UInt(0) && _inc_inflight_owner_locked!(oid_k)
-                            owner = c.owner_ref.value
-                            if owner !== nothing
-                                dropped_owners === nothing && (dropped_owners = Dict{UInt, Any}())
-                                dropped_owners[oid_k] = owner
-                            end
-                            dropped_list === nothing && (dropped_list = Tuple{Any, Bool, UInt}[])
-                            push!(dropped_list, (c, has_done, oid_k))
-                        else
-                            partial_candidates === nothing && (partial_candidates = Tuple{Any, Bool, UInt64}[])
-                            push!(partial_candidates, (c, has_done, gen))
-                        end
-                    end
-                end
-            end
-            snapshot_dirty && _sync_dev_caches_snapshot_locked!()
-        end
-    end
     synced_ctxs = Dict{CUDA.CuContext, Bool}()
-    inflight_finalized = false
+    finalized_count = 0
     lru_drop_owners = nothing
     unreg_oids = nothing
     do_unreg_all = false
@@ -445,20 +473,22 @@ function _reclaim_host_env_dev_caches!()::Nothing
             end
         end
         # Finalize persistent sync markers and reserve per-owner / global teardown inside `try`
-        # so `finally` rolls back inflight counters strictly on unwinding exceptions and there is
-        # no unlocked gap between decrementing inflight counts and reserving teardown.
+        # so `finally` rolls back only unfinalized inflight counters on unwinding exceptions and
+        # there is no unlocked gap between decrementing inflight counts and reserving teardown.
         @lock _HOST_ENV_CACHE_LOCK begin
             cleared_oids = _prune_synced_unsynced_ctxs_locked!(synced_ctxs, pending_ctxs)
             if dropped_list !== nothing
-                for (c, _, oid_k) in dropped_list
+                for idx in eachindex(dropped_list)
+                    c, _, oid_k = @inbounds dropped_list[idx]
                     if !get(synced_ctxs, c.ctx, false)
                         _record_unsynced_ctx_locked!(oid_k, c.ctx)
                     end
                     _HOST_ENV_INFLIGHT_SYNC_GLOBAL[] -= 1
                     oid_k != UInt(0) && _dec_inflight_owner_locked!(oid_k)
+                    finalized_count = idx
                 end
-                inflight_finalized = true
             end
+            no_unsynced_global = isempty(_HOST_ENV_UNSYNCED_GLOBAL_CTXS)
             if dropped_owners !== nothing
                 for (k, _) in _HOST_ENV_DEV_CACHES
                     delete!(dropped_owners, k[2])
@@ -468,29 +498,41 @@ function _reclaim_host_env_dev_caches!()::Nothing
                     haskey(_HOST_ENV_INFLIGHT_SYNC_OWNERS, oid) && continue
                     lru_drop_owners === nothing && (lru_drop_owners = Any[])
                     push!(lru_drop_owners, owner)
-                    if !haskey(_HOST_ENV_UNSYNCED_OWNER_CTXS, oid) &&
+                    if no_unsynced_global &&
+                            !haskey(_HOST_ENV_UNSYNCED_OWNER_CTXS, oid) &&
                             get(_HOST_ENV_UNREGISTERING_OWNERS, oid, 0) == 0
-                        _HOST_ENV_UNREGISTERING_OWNERS[oid] = 1
                         unreg_oids === nothing && (unreg_oids = UInt[])
                         push!(unreg_oids, oid)
+                        _HOST_ENV_UNREGISTERING_OWNERS[oid] = 1
                     end
                 end
             end
-            if cleared_oids !== nothing
+            if cleared_oids !== nothing && no_unsynced_global
+                live_cleared = nothing
+                if length(cleared_oids) > 1
+                    live_cleared = Set{UInt}()
+                    for (k, _) in _HOST_ENV_DEV_CACHES
+                        push!(live_cleared, k[2])
+                    end
+                end
                 for oid in cleared_oids
                     haskey(_HOST_ENV_INFLIGHT_SYNC_OWNERS, oid) && continue
                     haskey(_HOST_ENV_UNSYNCED_OWNER_CTXS, oid) && continue
-                    _owner_has_live_cache_locked(oid) && continue
+                    if live_cleared !== nothing
+                        oid in live_cleared && continue
+                    else
+                        _owner_has_live_cache_locked(oid) && continue
+                    end
                     if get(_HOST_ENV_UNREGISTERING_OWNERS, oid, 0) == 0
-                        _HOST_ENV_UNREGISTERING_OWNERS[oid] = 1
                         unreg_oids === nothing && (unreg_oids = UInt[])
                         push!(unreg_oids, oid)
+                        _HOST_ENV_UNREGISTERING_OWNERS[oid] = 1
                     end
                 end
             end
             if isempty(_HOST_ENV_DEV_CACHES) &&
                     _HOST_ENV_INFLIGHT_SYNC_GLOBAL[] == 0 &&
-                    isempty(_HOST_ENV_UNSYNCED_GLOBAL_CTXS) &&
+                    no_unsynced_global &&
                     isempty(_HOST_ENV_UNSYNCED_OWNER_CTXS) &&
                     _HOST_ENV_UNREGISTERING_ALL[] == 0
                 _HOST_ENV_UNREGISTERING_ALL[] += 1
@@ -498,9 +540,10 @@ function _reclaim_host_env_dev_caches!()::Nothing
             end
         end
     finally
-        if !inflight_finalized && dropped_list !== nothing
+        if dropped_list !== nothing && finalized_count < length(dropped_list)
             @lock _HOST_ENV_CACHE_LOCK begin
-                for (c, _, oid_k) in dropped_list
+                for idx in (finalized_count + 1):length(dropped_list)
+                    c, _, oid_k = @inbounds dropped_list[idx]
                     if !get(synced_ctxs, c.ctx, false)
                         _record_unsynced_ctx_locked!(oid_k, c.ctx)
                     end

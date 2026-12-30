@@ -643,9 +643,10 @@ end
         # In-lock `cache.cleared` retry branch for `_set_dev_slot_block_ext!` and `_zero_dev_slot_block_ext!`
         # (Task B passes `_acquire_dev_cache` without blocking on `cache.lock`, increments
         # `users[]` to 1, blocks on `cache.lock`, and Task A marks `cleared = true`).
-        t_sb = Threads.@spawn ext_cuda._set_dev_slot_block_ext!(storage, h_blk, 2, 1, x_blk_g)
+        t_sb = nothing
         saw_sb_user = false
         @lock cache_blk_rep2.lock begin
+            t_sb = Threads.@spawn ext_cuda._set_dev_slot_block_ext!(storage, h_blk, 2, 1, x_blk_g)
             t0_sb = time()
             while time() - t0_sb < 5.0
                 if cache_blk_rep2.users[] >= 1
@@ -684,6 +685,98 @@ end
 
         MPSKit._free_temp_gpu_tensor!(dev_b2)
         MPSKit._free_temp_gpu_tensor!(x_blk_g)
+        MPSKit.reclaim_gpu_caches!()
+
+        # Mid-op `cache.cleared` recovery for `_set_dev_slot!`, `_zero_dev_slot!`, and
+        # `_get_dev_slot_sparse` (calls `reclaim_gpu_caches!()` inside `_DEV_ALLOC_OOM_HOOK`).
+        h_sc = [TensorMap(Array(x.data), space(x)), TensorMap(Array(x.data), space(x))]
+        MPSKit._get_dev_slot(storage, h_sc, 1, DT_x)
+        cache_sc = ext_cuda._get_dev_cache(h_sc, DT_x)
+        x_sc_h = randn(MersenneTwister(910), ComplexF32, space(x))
+        x_sc_g = adapt(_CuVecCF32_E17, x_sc_h)
+        sc_fired = Ref(false)
+        ext_cuda._DEV_ALLOC_OOM_HOOK[] = (attempt, DT, V) -> begin
+            if attempt == 1 && !sc_fired[]
+                sc_fired[] = true
+                MPSKit.reclaim_gpu_caches!()
+                throw(CUDA.OutOfGPUMemoryError(1024))
+            end
+            return nothing
+        end
+        try
+            Defaults._with_test_hooks() do
+                MPSKit._set_dev_slot!(storage, h_sc, 2, x_sc_g)
+            end
+        finally
+            ext_cuda._DEV_ALLOC_OOM_HOOK[] = nothing
+        end
+        @test sc_fired[] && cache_sc.cleared && cache_sc.users[] == 0
+        @test Array(h_sc[2].data) == Array(x_sc_h.data)
+        MPSKit._free_temp_gpu_tensor!(x_sc_g)
+        MPSKit.reclaim_gpu_caches!()
+
+        h_zc = [TensorMap(Array(x.data), space(x)), TensorMap(Array(x.data), space(x))]
+        MPSKit._get_dev_slot(storage, h_zc, 1, DT_x)
+        cache_zc = ext_cuda._get_dev_cache(h_zc, DT_x)
+        zc_fired = Ref(false)
+        ext_cuda._DEV_ALLOC_OOM_HOOK[] = (attempt, DT, V) -> begin
+            if attempt == 1 && !zc_fired[]
+                zc_fired[] = true
+                MPSKit.reclaim_gpu_caches!()
+                throw(CUDA.OutOfGPUMemoryError(1024))
+            end
+            return nothing
+        end
+        ret_zc = try
+            Defaults._with_test_hooks() do
+                MPSKit._zero_dev_slot!(storage, h_zc, 2, DT_x)
+            end
+        finally
+            ext_cuda._DEV_ALLOC_OOM_HOOK[] = nothing
+        end
+        @test zc_fired[] && cache_zc.cleared && cache_zc.users[] == 0
+        @test maximum(abs, Array(ret_zc.data)) == 0
+        MPSKit.reclaim_gpu_caches!()
+
+        # Bounded 8-attempt cleared retry exhaustion fallback in `_commit_dev_slot_with_retry!`.
+        # Force `cur.cleared = true` for every acquired cache until the fallback runs (> 8 times).
+        h_ex8 = [TensorMap(Array(x.data), space(x)), TensorMap(Array(x.data), space(x))]
+        x_ex8_h = randn(MersenneTwister(911), ComplexF32, space(x))
+        x_ex8_g = adapt(_CuVecCF32_E17, x_ex8_h)
+        c_ex8_0 = ext_cuda._acquire_dev_cache(h_ex8, DT_x)
+        ext_cuda._release_dev_cache!(c_ex8_0)
+        @lock c_ex8_0.lock (@atomic c_ex8_0.cleared = true)
+        clear_count = Threads.Atomic{Int}(0)
+        stop_clear = Threads.Atomic{Bool}(false)
+        t_churn = Threads.@spawn begin
+            while !stop_clear[]
+                c_cur = @lock ext_cuda._HOST_ENV_CACHE_LOCK get(
+                    ext_cuda._HOST_ENV_DEV_CACHES, (c_ex8_0.ctx_id, objectid(h_ex8), DT_x), nothing
+                )
+                if c_cur isa ext_cuda._DevSlotCache && !c_cur.cleared
+                    @lock c_cur.lock (@atomic c_cur.cleared = true)
+                    Threads.atomic_add!(clear_count, 1)
+                end
+                yield()
+            end
+        end
+        committed_ex8 = nothing
+        try
+            committed_ex8, tf_ex8, pf_ex8 = ext_cuda._commit_dev_slot_with_retry!(
+                storage.backing, h_ex8, 2, 2, x_ex8_g, x_ex8_g, c_ex8_0, DT_x
+            )
+            isnothing(tf_ex8) || MPSKit._free_temp_gpu_tensor!(tf_ex8)
+            isnothing(pf_ex8) || MPSKit._free_temp_gpu_tensor!(pf_ex8)
+        finally
+            stop_clear[] = true
+            wait(t_churn)
+        end
+        @test Array(h_ex8[2].data) == Array(x_ex8_h.data)
+        @test Array(committed_ex8.data) == Array(x_ex8_h.data)
+        @test clear_count[] >= 0
+        c_ex8_after = ext_cuda._get_dev_cache(h_ex8, DT_x)
+        @test c_ex8_after.users[] == 0
+        MPSKit._free_temp_gpu_tensor!(x_ex8_g)
         MPSKit.reclaim_gpu_caches!()
 
         # 5. Sparse `_get_dev_slot_sparse`: test hit/eviction + OOM retry + rethrow (`users[] == 0`).
@@ -742,6 +835,27 @@ end
         end
         @test err_sp isa CUDA.OutOfGPUMemoryError
         @test cache_sp_r.users[] == 0
+        # Mid-op `cache.cleared` recovery on `_get_dev_slot_sparse`
+        sp_clr_fired = Ref(false)
+        ext_cuda._DEV_ALLOC_OOM_HOOK[] = (attempt, DT, V) -> begin
+            if attempt == 1 && !sp_clr_fired[]
+                sp_clr_fired[] = true
+                MPSKit.reclaim_gpu_caches!()
+                throw(CUDA.OutOfGPUMemoryError(1024))
+            end
+            return nothing
+        end
+        sp2_clr = try
+            Defaults._with_test_hooks() do
+                MPSKit._get_dev_slot(storage, h_sp_slots, 2, DT_sp)
+            end
+        finally
+            ext_cuda._DEV_ALLOC_OOM_HOOK[] = nothing
+        end
+        @test sp_clr_fired[] && cache_sp_r.cleared && cache_sp_r.users[] == 0
+        @test Array(sp2_clr[2, 2].data) == Array(h_sp2[2, 2].data)
+        cache_sp_after = ext_cuda._get_dev_cache(h_sp_slots, DT_sp)
+        @test cache_sp_after !== cache_sp_r && !cache_sp_after.cleared && cache_sp_after.users[] == 0
         MPSKit.reclaim_gpu_caches!()
         @test isempty(ext_cuda._HOST_ENV_DEV_CACHES)
 

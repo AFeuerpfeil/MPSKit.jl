@@ -875,8 +875,11 @@ function _maybe_prefetch_next!(
                                 cache.pf_pinned = target_pinned
                                 _sync_cache_staging_pinned_bytes_locked!(cache)
                             end
+                            # Clear `pf_key` before overwriting `pf_val` / launching DMA so a
+                            # non-alloc error or interrupt never leaves a stale prefetch hit.
                             # Publish `next_k` as active before packing and `_host_env_after_read!`
                             # so concurrent LRU eviction keeps the target slot warm while staging.
+                            cache.pf_key = 0
                             cache.apk[] = next_k
                             try
                                 copy_stream = _get_host_env_copy_stream(cache.ctx, cache.ctx_id)
@@ -904,6 +907,7 @@ function _maybe_prefetch_next!(
                                 (free_v, free_p)
                             catch err
                                 if err isa InterruptException || !_is_host_env_alloc_err(err)
+                                    cache.pf_key = 0
                                     cache.apk[] = 0
                                     rethrow()
                                 end
