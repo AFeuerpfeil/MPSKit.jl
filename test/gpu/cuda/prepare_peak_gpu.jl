@@ -63,15 +63,25 @@ function _pp_peak_and_residual(run, release)::Tuple{Int64, Int64}
 end
 
 function _pp_make_sumspace_u1(; D::Int = 64, chi::Int = 128, L::Int = 2, T = ComplexF64, n_mid_blocks::Int = 1)
-    P = U1Space(0 => 1, 1 => 1)
-    sec_dims = Dict(
+    # Use a balanced half-integer physical space P = (-1/2, +1/2) with alternating virtual
+    # spaces so the transfer matrix is primitive (non-degenerate dominant eigenvalue).
+    # With P = (0, 1) and identical V on every site, A is block upper-triangular in U(1)
+    # charge and uniform_rightorth! can stall on near-degenerate transfer-matrix eigenvalues.
+    P = U1Space(-1 // 2 => 1, 1 // 2 => 1)
+    V_even = U1Space(
         U1Irrep(-2) => max(1, chi ÷ 16),
         U1Irrep(-1) => max(1, chi ÷ 5),
         U1Irrep(0)  => max(1, chi ÷ 3),
         U1Irrep(1)  => max(1, chi ÷ 5),
         U1Irrep(2)  => max(1, chi ÷ 16),
     )
-    V = U1Space(sec_dims)
+    V_odd = U1Space(
+        U1Irrep(-3 // 2) => max(1, chi ÷ 8),
+        U1Irrep(-1 // 2) => max(1, chi ÷ 3),
+        U1Irrep(1 // 2)  => max(1, chi ÷ 3),
+        U1Irrep(3 // 2)  => max(1, chi ÷ 8),
+    )
+    Vs = iseven(L) ? [isodd(i) ? V_odd : V_even for i in 1:L] : fill(V_even, L)
     V_triv = U1Space(0 => 1)
     mid_spaces = map(1:n_mid_blocks) do _
         Db = D ÷ n_mid_blocks
@@ -99,7 +109,8 @@ function _pp_make_sumspace_u1(; D::Int = 64, chi::Int = 128, L::Int = 2, T = Com
         W
     end
     H_cpu = InfiniteMPOHamiltonian(Ws)
-    ψ_cpu = InfiniteMPS(randn, T, fill(P, L), fill(V, L))
+    ψ_rng = Random.MersenneTwister(42)
+    ψ_cpu = InfiniteMPS((t, s) -> randn(ψ_rng, t, s), T, fill(P, L), Vs)
     return ψ_cpu, H_cpu
 end
 
@@ -525,7 +536,7 @@ end
             W1[3, 1, 1, 3] = -0.25 + 0.0im
             W1[3, 1, 1, 4] = 0.02 * randn(rng, ComplexF64, Vc ⊗ P ← P ⊗ V_triv)
             H_j = InfiniteMPOHamiltonian([W1, copy(W1)])
-            ψ_j = InfiniteMPS(randn, ComplexF64, [P, P], [V, V])
+            ψ_j = InfiniteMPS((t, s) -> randn(rng, t, s), ComplexF64, [P, P], [V, V])
             envs_j = environments(ψ_j, H_j, ψ_j; krylovdim = 6)
 
             GL_cpu = envs_j.GLs[1]

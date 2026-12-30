@@ -770,7 +770,7 @@ const _fast_tests = @isdefined(fast_tests) ? fast_tests : false
         m_hs = Module(:_HostBasisThreadTest)
         Core.eval(m_hs, :(using LinearAlgebra))
         Core.eval(m_hs, :(const MPSKit = $(MPSKit)))
-        ksrc = read(joinpath(@__DIR__, "..", "..", "ext", "host_basis", "kernels.jl"), String)
+        ksrc = read(joinpath(something(pkgdir(MPSKit), normpath(joinpath(@__DIR__, "..", ".."))), "ext", "host_basis", "kernels.jl"), String)
         i0 = findfirst("const _HS_THREAD_MIN_ROWS", ksrc)
         i1 = findfirst("function _flush_hs_givens!", ksrc)
         @test i0 !== nothing && i1 !== nothing
@@ -869,7 +869,7 @@ const _fast_tests = @isdefined(fast_tests) ? fast_tests : false
             end
 
             # 7. Global E19 perf counters are atomic in `ext/host_basis/basis.jl`.
-            bsrc = read(joinpath(@__DIR__, "..", "..", "ext", "host_basis", "basis.jl"), String)
+            bsrc = read(joinpath(something(pkgdir(MPSKit), normpath(joinpath(@__DIR__, "..", ".."))), "ext", "host_basis", "basis.jl"), String)
             for cname in (
                     "_HS_GIVENS_NS", "_HS_GIVENS_ROTS", "_HS_GIVENS_FLUSHES", "_HS_ORTH_NS",
                     "_HS_H2D_BYTES", "_HS_D2H_BYTES", "_HS_MGS2_FALLBACK_COUNT",
