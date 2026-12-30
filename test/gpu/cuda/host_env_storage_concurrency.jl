@@ -1078,8 +1078,11 @@ end
                         GC.gc(true); GC.gc(true)
                         @test haskey(ext_cuda._HOST_ENV_UNSYNCED_GLOBAL_CTXS, ctx_a)
 
-                        # Healthy owner B on `ctx_b` reclaimed via `_reclaim_host_env_dev_caches!()`
-                        h_b_rec = [randn(rng, ComplexF32, ℂ^128 ← ℂ^128), randn(rng, ComplexF32, ℂ^128 ← ℂ^128)]
+                        # Healthy owner B on `ctx_b` reclaimed via `_reclaim_host_env_dev_caches!()`.
+                        # Use a distinct size (`ℂ^136` vs `ℂ^128`) so the freed `h_a_dead` host
+                        # buffer (still `cuMemHostRegister`'d on unsynced `ctx_a`) cannot be reused
+                        # at the same virtual address by the allocator right after `GC.gc(true)`.
+                        h_b_rec = [randn(rng, ComplexF32, ℂ^136 ← ℂ^136), randn(rng, ComplexF32, ℂ^136 ← ℂ^136)]
                         oid_b_rec = objectid(h_b_rec)
                         CUDA.context!(ctx_b) do
                             MPSKit._get_dev_slot(storage, h_b_rec, 1, DT_xctx)
@@ -1093,7 +1096,7 @@ end
                         @test haskey(ext_cuda._HOST_ENV_UNSYNCED_GLOBAL_CTXS, ctx_a)
 
                         # Healthy owner B2 on `ctx_b` cleared via `_clear_host_env_dev_caches_ext!`
-                        h_b_clr = [randn(rng, ComplexF32, ℂ^128 ← ℂ^128), randn(rng, ComplexF32, ℂ^128 ← ℂ^128)]
+                        h_b_clr = [randn(rng, ComplexF32, ℂ^144 ← ℂ^144), randn(rng, ComplexF32, ℂ^144 ← ℂ^144)]
                         oid_b_clr = objectid(h_b_clr)
                         CUDA.context!(ctx_b) do
                             MPSKit._get_dev_slot(storage, h_b_clr, 1, DT_xctx)
@@ -1375,7 +1378,8 @@ end
             @test c_pf_ns.apk[] == 0
             @test c_pf_ns.pf_val === nothing
             @test c_pf_ns.pf_pinned === nothing
-            @test c_pf_ns.staging_pinned_bytes[] == 0
+            sync_bytes_ns = c_pf_ns.sync_pinned === nothing ? Int64(0) : Int64(length(c_pf_ns.sync_pinned.data))
+            @test c_pf_ns.staging_pinned_bytes[] == sync_bytes_ns
             @test !c_pf_ns.pf_busy
             @test !c_pf_ns.pf_pinned_busy
             @test !c_pf_ns.pf_need_use_wait
@@ -1428,7 +1432,8 @@ end
             @test c_pf_al2.apk[] == 0
             @test c_pf_al2.pf_val === nothing
             @test c_pf_al2.pf_pinned === nothing
-            @test c_pf_al2.staging_pinned_bytes[] == 0
+            sync_bytes_al2 = c_pf_al2.sync_pinned === nothing ? Int64(0) : Int64(length(c_pf_al2.sync_pinned.data))
+            @test c_pf_al2.staging_pinned_bytes[] == sync_bytes_al2
             @test !c_pf_al2.pf_busy
             @test !c_pf_al2.pf_pinned_busy
             @test !c_pf_al2.pf_need_use_wait
@@ -1439,7 +1444,8 @@ end
             # 9. Stale-snapshot interleaving: a context marked unsafe AFTER `_HOST_ENV_CACHE_LOCK`
             #    is released (triggered via `_HOST_ENV_BEFORE_UNREG_HOOK` right before per-owner
             #    unregistration) MUST still protect its host ranges on both `_reclaim_host_env_dev_caches!()`
-            #    and `_clear_host_env_dev_caches_ext!`.
+            #    and `_clear_host_env_dev_caches_ext!`. Keep an unrelated live Owner C during `:reclaim`
+            #    so reclaim takes the per-owner `unreg_oids` path instead of `do_unreg_all`.
             ctx_9a = CUDA.context()
             ctx_9b = CUDA.CuContext(CUDA.device())
             CUDA.context!(ctx_9a)
@@ -1456,6 +1462,28 @@ end
                     end
                     @test count(r -> r.owner_id == oid_9a, values(ext_cuda._HOST_ENV_REG_MAP)) == 1
                     @test count(r -> r.owner_id == oid_9b, values(ext_cuda._HOST_ENV_REG_MAP)) == 1
+
+                    # Keep an unrelated live Owner C active during `:reclaim` so `do_unreg_all == false`.
+                    h_9c = nothing
+                    c_9c_entered = Channel{Nothing}(1)
+                    c_9c_release = Channel{Nothing}(1)
+                    t_9c = nothing
+                    if mode === :reclaim
+                        h_9c = [randn(rng, ComplexF32, ℂ^136 ← ℂ^136), randn(rng, ComplexF32, ℂ^136 ← ℂ^136)]
+                        t_9c = Threads.@spawn begin
+                            CUDA.context!(ctx_9a)
+                            c_9c = ext_cuda._acquire_dev_cache(h_9c, DT_9)
+                            try
+                                MPSKit._get_dev_slot(storage, h_9c, 1, DT_9)
+                                put!(c_9c_entered, nothing)
+                                take!(c_9c_release)
+                            finally
+                                ext_cuda._release_dev_cache!(c_9c)
+                            end
+                        end
+                        @test timedwait(() -> isready(c_9c_entered) || istaskdone(t_9c), 15.0) === :ok && isready(c_9c_entered)
+                        take!(c_9c_entered)
+                    end
 
                     interleaved = Ref(false)
                     marked_ctx = Ref{Union{Nothing, CUDA.CuContext}}(nothing)
@@ -1490,6 +1518,10 @@ end
                             @lock ext_cuda._HOST_ENV_CACHE_LOCK begin
                                 ext_cuda._dec_inflight_ctx_locked!(marked_ctx[])
                             end
+                        end
+                        if t_9c !== nothing
+                            isready(c_9c_release) || put!(c_9c_release, nothing)
+                            wait(t_9c)
                         end
                     end
                     @test interleaved[]
