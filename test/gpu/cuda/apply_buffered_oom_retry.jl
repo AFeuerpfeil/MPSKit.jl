@@ -747,7 +747,9 @@ end
         c_ex8_0 = ext_cuda._acquire_dev_cache(h_ex8, DT_x)
         ext_cuda._release_dev_cache!(c_ex8_0)
         clear_count = Threads.Atomic{Int}(0)
+        seen_caches = Any[]
         ext_cuda._HOST_ENV_COMMIT_RETRY_HOOK[] = (c_cur, attempt) -> begin
+            push!(seen_caches, c_cur)
             if attempt <= 9 && !c_cur.cleared
                 @lock c_cur.lock (@atomic c_cur.cleared = true)
                 Threads.atomic_add!(clear_count, 1)
@@ -768,9 +770,43 @@ end
         end
         @test Array(h_ex8[2].data) == Array(x_ex8_h.data)
         @test Array(committed_ex8.data) == Array(x_ex8_h.data)
-        @test clear_count[] >= 8
+        @test clear_count[] == 9
+        @test all(c -> c.users[] == 0, seen_caches)
         c_ex8_after = ext_cuda._get_dev_cache(h_ex8, DT_x)
         @test c_ex8_after.users[] == 0
+
+        # Throwing from `_HOST_ENV_COMMIT_RETRY_HOOK` at attempt 2 releases `users` cleanly.
+        h_th2 = [TensorMap(Array(x.data), space(x)), TensorMap(Array(x.data), space(x))]
+        x_th2_g = adapt(_CuVecCF32_E17, x_ex8_h)
+        c_th2_0 = ext_cuda._acquire_dev_cache(h_th2, DT_x)
+        ext_cuda._release_dev_cache!(c_th2_0)
+        th2_seen = Any[]
+        ext_cuda._HOST_ENV_COMMIT_RETRY_HOOK[] = (c_cur, attempt) -> begin
+            push!(th2_seen, c_cur)
+            if attempt == 1
+                @lock c_cur.lock (@atomic c_cur.cleared = true)
+            elseif attempt == 2
+                error("synthetic commit retry hook throw at attempt 2")
+            end
+            return nothing
+        end
+        th2_err = try
+            MPSKit.Defaults._with_test_hooks() do
+                ext_cuda._commit_dev_slot_with_retry!(
+                    storage.backing, h_th2, 2, 2, x_th2_g, x_th2_g, c_th2_0, DT_x
+                )
+            end
+            nothing
+        catch e
+            e
+        finally
+            ext_cuda._HOST_ENV_COMMIT_RETRY_HOOK[] = nothing
+        end
+        @test th2_err isa ErrorException
+        @test length(th2_seen) == 2
+        @test all(c -> c.users[] == 0, th2_seen)
+        @test isempty(something(ext_cuda._current_task_dev_cache_stack(), Any[]))
+        MPSKit._free_temp_gpu_tensor!(x_th2_g)
         MPSKit._free_temp_gpu_tensor!(x_ex8_g)
         MPSKit.reclaim_gpu_caches!()
 

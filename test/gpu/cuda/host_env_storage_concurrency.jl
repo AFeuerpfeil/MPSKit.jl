@@ -1314,6 +1314,64 @@ end
             MPSKit.reclaim_gpu_caches!()
             ext_cuda._unregister_all_host_ranges!()
             @test ext_cuda._HOST_ENV_REG_COUNT[] == 0 && ext_cuda._HOST_ENV_REG_TOTAL_BYTES[] == 0
+
+            # 17. 2-entry LRU eviction ordering (snapshot `last_touch` under lock).
+            d_ord1 = randn(rng, ComplexF32, 16384)
+            d_ord2 = randn(rng, ComplexF32, 16384)
+            d_ord3 = randn(rng, ComplexF32, 16384)
+            nb_ord = sizeof(d_ord1)
+            ext_cuda._HOST_ENV_MAX_REGISTERED_BYTES_OVERRIDE[] = Int64(2 * nb_ord)
+            try
+                r_ord1 = ext_cuda._try_register_host_vector!(d_ord1, UInt(710), ctx_p, ctx_p_id)
+                r_ord2 = ext_cuda._try_register_host_vector!(d_ord2, UInt(710), ctx_p, ctx_p_id)
+                @test r_ord1 !== nothing && r_ord2 !== nothing
+                ext_cuda._unpin_host_reg!(r_ord1)
+                ext_cuda._unpin_host_reg!(r_ord2)
+                # Touch `d_ord1` so `d_ord2` becomes the least recently used entry.
+                r_ord1_hit = ext_cuda._try_register_host_vector!(d_ord1, UInt(710), ctx_p, ctx_p_id)
+                @test r_ord1_hit === r_ord1
+                ext_cuda._unpin_host_reg!(r_ord1_hit)
+                @test r_ord2.last_touch < r_ord1.last_touch
+                r_ord3 = ext_cuda._try_register_host_vector!(d_ord3, UInt(710), ctx_p, ctx_p_id)
+                @test r_ord3 !== nothing
+                ext_cuda._unpin_host_reg!(r_ord3)
+                @test r_ord2.unregistered
+                @test !r_ord1.unregistered
+                @test !r_ord3.unregistered
+                @test ext_cuda._host_env_registered_count() == 2
+                @test ext_cuda._unregister_all_host_ranges!() == 2
+                @test ext_cuda._HOST_ENV_REG_COUNT[] == 0 && ext_cuda._HOST_ENV_REG_TOTAL_BYTES[] == 0
+            finally
+                ext_cuda._HOST_ENV_MAX_REGISTERED_BYTES_OVERRIDE[] = old_max_reg_ov
+                ext_cuda._unregister_all_host_ranges!()
+            end
+
+            # 18. Non-`CuError` throw from `_HOST_ENV_UNREGISTER_FAIL_HOOK` re-arms `_HOST_ENV_REG_RETIRED_FLAG`.
+            d_nc1 = randn(rng, ComplexF32, 16384)
+            d_nc2 = randn(rng, ComplexF32, 16384)
+            r_nc1 = ext_cuda._try_register_host_vector!(d_nc1, UInt(720), ctx_p, ctx_p_id)
+            r_nc2 = ext_cuda._try_register_host_vector!(d_nc2, UInt(720), ctx_p, ctx_p_id)
+            @test r_nc1 !== nothing && r_nc2 !== nothing
+            ext_cuda._unpin_host_reg!(r_nc1)
+            ext_cuda._unpin_host_reg!(r_nc2)
+            ext_cuda._HOST_ENV_UNREGISTER_FAIL_HOOK[] = r -> (r === r_nc1 && error("synthetic non-CuError"))
+            nc_err = try
+                MPSKit.Defaults._with_test_hooks() do
+                    ext_cuda._unregister_all_host_ranges!()
+                end
+                nothing
+            catch e
+                e
+            finally
+                ext_cuda._HOST_ENV_UNREGISTER_FAIL_HOOK[] = nothing
+            end
+            @test nc_err isa ErrorException
+            @test ext_cuda._HOST_ENV_REG_RETIRED_FLAG[]
+            @test !r_nc1.unregistered
+            @test ext_cuda._drain_retired_host_registrations!() <= 2
+            @test ext_cuda._unregister_all_host_ranges!() >= 0
+            @test r_nc1.unregistered && r_nc2.unregistered
+            @test ext_cuda._HOST_ENV_REG_COUNT[] == 0 && ext_cuda._HOST_ENV_REG_TOTAL_BYTES[] == 0
         finally
             ext_cuda._HOST_ENV_SYNC_FAIL_HOOK[] = nothing
             ext_cuda._HOST_ENV_DMA_BEFORE_SYNC_HOOK[] = nothing
