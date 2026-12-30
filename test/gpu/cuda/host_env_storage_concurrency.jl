@@ -905,7 +905,7 @@ end
             @test reg_cap.users == 0
             cap_st = CUDA.CuStream(; flags = CUDA.STREAM_NON_BLOCKING)
             cap_res_ref = Ref(-1)
-            ext_cuda._cuda_capture(cap_st, CUDA.CU_STREAM_CAPTURE_MODE_THREAD_LOCAL) do
+            ext_cuda._cuda_capture(cap_st, CUDA.STREAM_CAPTURE_MODE_RELAXED) do
                 cap_res_ref[] = ext_cuda._unregister_all_host_ranges!()
             end
             @test cap_res_ref[] == 0
