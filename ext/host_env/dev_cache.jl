@@ -117,16 +117,49 @@ const _HOST_ENV_DEV_CACHES_COUNT = Threads.Atomic{Int}(0)
 # Persistent cross-reclaim tracking of dropped caches whose context sync is in flight or failed,
 # plus active `cuMemHostUnregister` teardown reservations. All guarded by `_HOST_ENV_CACHE_LOCK`.
 const _HOST_ENV_INFLIGHT_SYNC_OWNERS = Dict{UInt, Int}()
+const _HOST_ENV_INFLIGHT_SYNC_CTXS = Dict{CUDA.CuContext, Int}()
 const _HOST_ENV_INFLIGHT_SYNC_GLOBAL = Ref{Int}(0)
 const _HOST_ENV_UNSYNCED_GEN = Ref{UInt64}(0)
 const _HOST_ENV_UNSYNCED_OWNER_CTXS = Dict{UInt, Dict{CUDA.CuContext, UInt64}}()
 const _HOST_ENV_UNSYNCED_GLOBAL_CTXS = Dict{CUDA.CuContext, UInt64}()
+const _HOST_ENV_DEFERRED_UNREG_OWNERS = Set{UInt}()
 const _HOST_ENV_UNREGISTERING_OWNERS = Dict{UInt, Int}()
 const _HOST_ENV_UNREGISTERING_ALL = Ref{Int}(0)
 const _HOST_ENV_TEARDOWN_TIMEOUT_SEC = Ref{Float64}(30.0)
 const _HOST_ENV_TEARDOWN_WAIT_HOOK = Ref{Any}(nothing)
+const _HOST_ENV_INC_INFLIGHT_HOOK = Ref{Any}(nothing)
+
+mutable struct _UnsafeCtxsSnapshotRef
+    @atomic ctxs::Set{CUDA.CuContext}
+end
+const _HOST_ENV_UNSAFE_CTXS_EMPTY = Set{CUDA.CuContext}()
+const _HOST_ENV_UNSAFE_CTXS_SNAPSHOT = _UnsafeCtxsSnapshotRef(_HOST_ENV_UNSAFE_CTXS_EMPTY)
+
+@inline function _sync_unsafe_ctxs_snapshot_locked!()::Set{CUDA.CuContext}
+    if isempty(_HOST_ENV_UNSYNCED_GLOBAL_CTXS) && isempty(_HOST_ENV_INFLIGHT_SYNC_CTXS)
+        @atomic :release _HOST_ENV_UNSAFE_CTXS_SNAPSHOT.ctxs = _HOST_ENV_UNSAFE_CTXS_EMPTY
+        return _HOST_ENV_UNSAFE_CTXS_EMPTY
+    end
+    s = Set{CUDA.CuContext}()
+    for (ctx, _) in _HOST_ENV_UNSYNCED_GLOBAL_CTXS
+        push!(s, ctx)
+    end
+    for (ctx, _) in _HOST_ENV_INFLIGHT_SYNC_CTXS
+        push!(s, ctx)
+    end
+    @atomic :release _HOST_ENV_UNSAFE_CTXS_SNAPSHOT.ctxs = s
+    return s
+end
+
+@inline function _current_unsafe_ctxs()::Set{CUDA.CuContext}
+    return @atomic :acquire _HOST_ENV_UNSAFE_CTXS_SNAPSHOT.ctxs
+end
 
 @inline function _inc_inflight_owner_locked!(oid::UInt)::Nothing
+    if MPSKit.Defaults._test_hooks_enabled()
+        hook = _HOST_ENV_INC_INFLIGHT_HOOK[]
+        isnothing(hook) || hook(oid)
+    end
     _HOST_ENV_INFLIGHT_SYNC_OWNERS[oid] = get(_HOST_ENV_INFLIGHT_SYNC_OWNERS, oid, 0) + 1
     return nothing
 end
@@ -141,6 +174,27 @@ end
     return nothing
 end
 
+@inline function _inc_inflight_ctx_locked!(ctx::CUDA.CuContext)::Nothing
+    _cuda_ctx_isvalid(ctx) || return nothing
+    prev = get(_HOST_ENV_INFLIGHT_SYNC_CTXS, ctx, 0)
+    _HOST_ENV_INFLIGHT_SYNC_CTXS[ctx] = prev + 1
+    prev == 0 && _sync_unsafe_ctxs_snapshot_locked!()
+    return nothing
+end
+
+@inline function _dec_inflight_ctx_locked!(ctx::CUDA.CuContext)::Bool
+    prev = get(_HOST_ENV_INFLIGHT_SYNC_CTXS, ctx, 0)
+    prev <= 0 && return false
+    if prev == 1
+        delete!(_HOST_ENV_INFLIGHT_SYNC_CTXS, ctx)
+        _sync_unsafe_ctxs_snapshot_locked!()
+        return true
+    else
+        _HOST_ENV_INFLIGHT_SYNC_CTXS[ctx] = prev - 1
+        return false
+    end
+end
+
 @inline function _record_unsynced_ctx_locked!(oid::UInt, ctx::CUDA.CuContext)::Nothing
     _cuda_ctx_isvalid(ctx) || return nothing
     gen = (_HOST_ENV_UNSYNCED_GEN[] += UInt64(1))
@@ -153,6 +207,7 @@ end
         end
         d[ctx] = gen
     end
+    _sync_unsafe_ctxs_snapshot_locked!()
     return nothing
 end
 
@@ -183,12 +238,16 @@ function _prune_synced_unsynced_ctxs_locked!(
         pending_ctxs::Union{Nothing, Dict{CUDA.CuContext, UInt64}}
     )::Union{Nothing, Vector{UInt}}
     pending_ctxs === nothing && return nothing
+    global_changed = false
     for (ctx, cap_gen) in pending_ctxs
         if !_cuda_ctx_isvalid(ctx)
-            delete!(_HOST_ENV_UNSYNCED_GLOBAL_CTXS, ctx)
+            haskey(_HOST_ENV_UNSYNCED_GLOBAL_CTXS, ctx) && (delete!(_HOST_ENV_UNSYNCED_GLOBAL_CTXS, ctx); global_changed = true)
         elseif get(synced_ctxs, ctx, false)
             cur_gen = get(_HOST_ENV_UNSYNCED_GLOBAL_CTXS, ctx, UInt64(0))
-            cur_gen != UInt64(0) && cur_gen <= cap_gen && delete!(_HOST_ENV_UNSYNCED_GLOBAL_CTXS, ctx)
+            if cur_gen != UInt64(0) && cur_gen <= cap_gen
+                delete!(_HOST_ENV_UNSYNCED_GLOBAL_CTXS, ctx)
+                global_changed = true
+            end
         end
     end
     cleared_oids = nothing
@@ -209,13 +268,15 @@ function _prune_synced_unsynced_ctxs_locked!(
             end
         end
     end
+    global_changed && _sync_unsafe_ctxs_snapshot_locked!()
     return cleared_oids
 end
 
 function _release_teardown_reservations!(
-        unreg_oids::Union{Nothing, Vector{UInt}}, do_unreg_all::Bool
+        unreg_oids::Union{Nothing, Vector{UInt}}, do_unreg_all::Bool,
+        deferred_oids::Union{Nothing, Vector{UInt}} = nothing,
     )::Nothing
-    (unreg_oids === nothing && !do_unreg_all) && return nothing
+    (unreg_oids === nothing && !do_unreg_all && deferred_oids === nothing) && return nothing
     @lock _HOST_ENV_CACHE_LOCK begin
         if unreg_oids !== nothing
             for oid in unreg_oids
@@ -225,6 +286,12 @@ function _release_teardown_reservations!(
                 else
                     _HOST_ENV_UNREGISTERING_OWNERS[oid] = n
                 end
+            end
+        end
+        if deferred_oids !== nothing
+            for oid in deferred_oids
+                haskey(_HOST_ENV_INFLIGHT_SYNC_OWNERS, oid) && continue
+                _owner_has_live_cache_locked(oid) || push!(_HOST_ENV_DEFERRED_UNREG_OWNERS, oid)
             end
         end
         if do_unreg_all && _HOST_ENV_UNREGISTERING_ALL[] > 0
@@ -736,6 +803,7 @@ function _get_dev_cache_impl(
                 get(_HOST_ENV_UNREGISTERING_OWNERS, oid, 0) > 0)
             _wait_teardown_clear_locked!(oid)
         end
+        isempty(_HOST_ENV_DEFERRED_UNREG_OWNERS) || delete!(_HOST_ENV_DEFERRED_UNREG_OWNERS, oid)
         existing = get(_HOST_ENV_DEV_CACHES, ckey, nothing)
         live = false
         if existing isa _DevSlotCache{DT} && existing.owner_ref.value === owner &&
@@ -907,33 +975,57 @@ function _clear_host_env_dev_caches_ext!(
         end
     end
     isempty(ids) && return nothing
-    evicted = Tuple{Any, UInt}[]
+    evicted = Tuple{Tuple{UInt, UInt, DataType}, Any, UInt}[]
     @lock _HOST_ENV_CACHE_LOCK begin
-        for (k, c) in collect(_HOST_ENV_DEV_CACHES)
-            if (k[2] in ids) || isnothing(c.owner_ref.value) || !_cuda_ctx_isvalid(c.ctx)
-                oid_k = k[2]
-                push!(evicted, (c, oid_k))
-                delete!(_HOST_ENV_DEV_CACHES, k)
-                _HOST_ENV_INFLIGHT_SYNC_GLOBAL[] += 1
-                try
-                    oid_k != UInt(0) && _inc_inflight_owner_locked!(oid_k)
-                catch
-                    _HOST_ENV_INFLIGHT_SYNC_GLOBAL[] -= 1
-                    pop!(evicted)
-                    rethrow()
+        snap_dirty = false
+        try
+            for (k, c) in collect(_HOST_ENV_DEV_CACHES)
+                if (k[2] in ids) || isnothing(c.owner_ref.value) || !_cuda_ctx_isvalid(c.ctx)
+                    oid_k = k[2]
+                    did_ctx = false
+                    did_owner = false
+                    did_push = false
+                    try
+                        _inc_inflight_ctx_locked!(c.ctx)
+                        did_ctx = true
+                        if oid_k != UInt(0)
+                            _inc_inflight_owner_locked!(oid_k)
+                            did_owner = true
+                        end
+                        push!(evicted, (k, c, oid_k))
+                        did_push = true
+                        _HOST_ENV_INFLIGHT_SYNC_GLOBAL[] += 1
+                    catch
+                        did_push && pop!(evicted)
+                        did_owner && _dec_inflight_owner_locked!(oid_k)
+                        did_ctx && _dec_inflight_ctx_locked!(c.ctx)
+                        rethrow()
+                    end
+                    delete!(_HOST_ENV_DEV_CACHES, k)
+                    snap_dirty = true
                 end
             end
+        catch
+            for (ek, ec, eoid) in evicted
+                _HOST_ENV_DEV_CACHES[ek] = ec
+                _HOST_ENV_INFLIGHT_SYNC_GLOBAL[] -= 1
+                eoid != UInt(0) && _dec_inflight_owner_locked!(eoid)
+                _dec_inflight_ctx_locked!(ec.ctx)
+            end
+            rethrow()
+        finally
+            snap_dirty && _sync_dev_caches_snapshot_locked!()
         end
-        !isempty(evicted) && _sync_dev_caches_snapshot_locked!()
     end
     unsynced_oids = nothing
     unreg_oids = nothing
+    unsafe_ctxs = _HOST_ENV_UNSAFE_CTXS_EMPTY
     if !isempty(evicted)
         ctxs = CUDA.CuContext[]
         synced = Dict{CUDA.CuContext, Bool}()
         finalized_count = 0
         try
-            _collect_valid_ctxs!(ctxs, (p[1] for p in evicted))
+            _collect_valid_ctxs!(ctxs, (p[2] for p in evicted))
             for ctx in ctxs
                 synced[ctx] = _sync_host_env_ctx!(ctx)
             end
@@ -941,7 +1033,7 @@ function _clear_host_env_dev_caches_ext!(
             # pending kernel or async DMA still uses them; caches on contexts that did not sync are only
             # unlinked, and their buffers left to the garbage collector. Never unregister host ranges
             # for any owner that had an unsynced evicted cache (even across synced sibling caches).
-            for (c, oid_k) in evicted
+            for (_, c, oid_k) in evicted
                 c_synced = get(synced, c.ctx, false)
                 if !c_synced
                     owner = c.owner_ref.value
@@ -953,13 +1045,14 @@ function _clear_host_env_dev_caches_ext!(
             end
             @lock _HOST_ENV_CACHE_LOCK begin
                 for idx in eachindex(evicted)
-                    c, oid_k = @inbounds evicted[idx]
+                    _, c, oid_k = @inbounds evicted[idx]
                     if !get(synced, c.ctx, false)
                         owner = c.owner_ref.value
                         _record_unsynced_ctx_locked!(owner === nothing ? oid_k : objectid(owner), c.ctx)
                     end
                     _HOST_ENV_INFLIGHT_SYNC_GLOBAL[] -= 1
                     oid_k != UInt(0) && _dec_inflight_owner_locked!(oid_k)
+                    _dec_inflight_ctx_locked!(c.ctx)
                     finalized_count = idx
                 end
                 if unregister_host
@@ -984,21 +1077,24 @@ function _clear_host_env_dev_caches_ext!(
                             unreg_oids === nothing && (unreg_oids = UInt[])
                             push!(unreg_oids, oid)
                             _HOST_ENV_UNREGISTERING_OWNERS[oid] = 1
+                            isempty(_HOST_ENV_DEFERRED_UNREG_OWNERS) || delete!(_HOST_ENV_DEFERRED_UNREG_OWNERS, oid)
                         end
                     end
                 end
+                unsafe_ctxs = _sync_unsafe_ctxs_snapshot_locked!()
             end
         finally
             if finalized_count < length(evicted)
                 @lock _HOST_ENV_CACHE_LOCK begin
                     for idx in (finalized_count + 1):length(evicted)
-                        c, oid_k = @inbounds evicted[idx]
+                        _, c, oid_k = @inbounds evicted[idx]
                         if !get(synced, c.ctx, false)
                             owner = c.owner_ref.value
                             _record_unsynced_ctx_locked!(owner === nothing ? oid_k : objectid(owner), c.ctx)
                         end
                         _HOST_ENV_INFLIGHT_SYNC_GLOBAL[] -= 1
                         oid_k != UInt(0) && _dec_inflight_owner_locked!(oid_k)
+                        _dec_inflight_ctx_locked!(c.ctx)
                     end
                 end
             end
@@ -1025,17 +1121,24 @@ function _clear_host_env_dev_caches_ext!(
                     unreg_oids === nothing && (unreg_oids = UInt[])
                     push!(unreg_oids, oid)
                     _HOST_ENV_UNREGISTERING_OWNERS[oid] = 1
+                    isempty(_HOST_ENV_DEFERRED_UNREG_OWNERS) || delete!(_HOST_ENV_DEFERRED_UNREG_OWNERS, oid)
                 end
             end
+            unsafe_ctxs = _sync_unsafe_ctxs_snapshot_locked!()
         end
     end
     if unreg_oids !== nothing
+        deferred_oids = nothing
         try
             for oid in unreg_oids
-                _unregister_host_ranges_for_owner!(oid)
+                _, skipped_owner = _unregister_host_ranges_for_owner_checked!(oid, unsafe_ctxs)
+                if skipped_owner
+                    deferred_oids === nothing && (deferred_oids = UInt[])
+                    push!(deferred_oids, oid)
+                end
             end
         finally
-            _release_teardown_reservations!(unreg_oids, false)
+            _release_teardown_reservations!(unreg_oids, false, deferred_oids)
         end
     end
     return nothing

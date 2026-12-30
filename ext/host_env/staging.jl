@@ -780,6 +780,8 @@ function _copy_dev_to_host_sync_locked_impl!(cache::_DevSlotCache, dst_host, src
     return r
 end
 
+const _HOST_ENV_PREFETCH_HOOK = Ref{Any}(nothing)
+
 # Speculative 1-step-ahead async H2D prefetch on a dedicated non-blocking copy stream.
 # Speculative OOM or CUDA allocation errors NEVER crash the caller.
 function _maybe_prefetch_next!(
@@ -881,6 +883,7 @@ function _maybe_prefetch_next!(
                             # so concurrent LRU eviction keeps the target slot warm while staging.
                             cache.pf_key = 0
                             cache.apk[] = next_k
+                            dma_launched = false
                             try
                                 copy_stream = _get_host_env_copy_stream(cache.ctx, cache.ctx_id)
                                 t_pf0 = time_ns()
@@ -896,8 +899,13 @@ function _maybe_prefetch_next!(
                                     CUDA.wait(cache.pf_use_event, copy_stream)
                                     cache.pf_need_use_wait = false
                                 end
+                                dma_launched = true
                                 _dma_h2d_bytes!(target_val, target_pinned, 1, copy_stream, true)
                                 CUDA.record(ev, copy_stream)
+                                if MPSKit.Defaults._test_hooks_enabled()
+                                    hook = _HOST_ENV_PREFETCH_HOOK[]
+                                    isnothing(hook) || hook(cache, next_k, copy_stream)
+                                end
                                 _record_host_env_h2d!(nbytes, time_ns() - t_pf0, 0)
                                 cache.pf_key = next_k
                                 cache.pf_busy = true
@@ -909,6 +917,20 @@ function _maybe_prefetch_next!(
                                 if err isa InterruptException || !_is_host_env_alloc_err(err)
                                     cache.pf_key = 0
                                     cache.apk[] = 0
+                                    if dma_launched
+                                        synced_cs = _sync_host_env_copy_stream!(cache.ctx)
+                                        if synced_cs
+                                            cache.pf_busy = false
+                                            cache.pf_pinned_busy = false
+                                        else
+                                            cache.pf_val = nothing
+                                            cache.pf_pinned = nothing
+                                            _sync_cache_staging_pinned_bytes_locked!(cache)
+                                            cache.pf_busy = false
+                                            cache.pf_pinned_busy = false
+                                            cache.pf_need_use_wait = false
+                                        end
+                                    end
                                     rethrow()
                                 end
                                 synced_cs = _sync_host_env_copy_stream!(cache.ctx)

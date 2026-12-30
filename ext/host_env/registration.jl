@@ -155,13 +155,23 @@ function _unregister_host_range!(reg::_RegisteredHostRange)::Nothing
     return nothing
 end
 
-function _drain_retired_host_registrations!()::Int
+@inline _is_ctx_unsafe(ctx::CUDA.CuContext, unsafe_ctxs::Union{Nothing, Set{CUDA.CuContext}})::Bool =
+    unsafe_ctxs !== nothing && !isempty(unsafe_ctxs) && _cuda_ctx_isvalid(ctx) && (ctx in unsafe_ctxs)
+
+function _drain_retired_host_registrations!(
+        unsafe_ctxs::Union{Nothing, Set{CUDA.CuContext}} = _current_unsafe_ctxs(),
+    )::Int
     Threads.atomic_xchg!(_HOST_ENV_REG_RETIRED_FLAG, false) || return 0
     to_unreg = _RegisteredHostRange[]
+    skipped_unsafe = false
     @lock _HOST_ENV_REG_LOCK begin
         for (_, reg) in _HOST_ENV_REG_MAP
-            if (@atomic reg.retired) || reg.data_ref.value === nothing
-                push!(to_unreg, reg)
+            if (@atomic reg.retired) || reg.data_ref.value === nothing || !_cuda_ctx_isvalid(reg.ctx)
+                if _is_ctx_unsafe(reg.ctx, unsafe_ctxs)
+                    skipped_unsafe = true
+                else
+                    push!(to_unreg, reg)
+                end
             end
         end
         for reg in to_unreg
@@ -170,21 +180,41 @@ function _drain_retired_host_registrations!()::Int
             if cur === reg
                 delete!(_HOST_ENV_REG_MAP, key)
                 Threads.atomic_sub!(_HOST_ENV_REG_TOTAL_BYTES, Int64(reg.nbytes))
+                arr = reg.data_ref.value
+                if arr !== nothing
+                    box = get(_HOST_ENV_REG_FINALIZED, arr, nothing)
+                    if box !== nothing && (@atomic box.reg) === reg
+                        @atomic box.reg = nothing
+                    end
+                end
             end
         end
     end
+    skipped_unsafe && (_HOST_ENV_REG_RETIRED_FLAG[] = true)
     for reg in to_unreg
         _unregister_host_range!(reg)
     end
     return length(to_unreg)
 end
 
-function _unregister_host_ranges_for_owner!(owner_id::UInt)::Int
-    _drain_retired_host_registrations!()
+function _unregister_host_ranges_for_owner_checked!(
+        owner_id::UInt,
+        unsafe_ctxs::Union{Nothing, Set{CUDA.CuContext}} = _current_unsafe_ctxs(),
+    )::Tuple{Int, Bool}
+    _drain_retired_host_registrations!(unsafe_ctxs)
     evicted = _RegisteredHostRange[]
+    skipped_unsafe_retired = false
+    skipped_owner = false
     @lock _HOST_ENV_REG_LOCK begin
         for (k, reg) in collect(_HOST_ENV_REG_MAP)
-            if reg.owner_id == owner_id || (@atomic reg.retired) || reg.data_ref.value === nothing || !_cuda_ctx_isvalid(reg.ctx)
+            is_retired = (@atomic reg.retired) || reg.data_ref.value === nothing
+            is_dead_ctx = !_cuda_ctx_isvalid(reg.ctx)
+            if reg.owner_id == owner_id || is_retired || is_dead_ctx
+                if _is_ctx_unsafe(reg.ctx, unsafe_ctxs)
+                    is_retired && (skipped_unsafe_retired = true)
+                    reg.owner_id == owner_id && (skipped_owner = true)
+                    continue
+                end
                 delete!(_HOST_ENV_REG_MAP, k)
                 Threads.atomic_sub!(_HOST_ENV_REG_TOTAL_BYTES, Int64(reg.nbytes))
                 arr = reg.data_ref.value
@@ -198,10 +228,18 @@ function _unregister_host_ranges_for_owner!(owner_id::UInt)::Int
             end
         end
     end
+    skipped_unsafe_retired && (_HOST_ENV_REG_RETIRED_FLAG[] = true)
     for reg in evicted
         _unregister_host_range!(reg)
     end
-    return length(evicted)
+    return (length(evicted), skipped_owner)
+end
+
+@inline function _unregister_host_ranges_for_owner!(
+        owner_id::UInt,
+        unsafe_ctxs::Union{Nothing, Set{CUDA.CuContext}} = _current_unsafe_ctxs(),
+    )::Int
+    return _unregister_host_ranges_for_owner_checked!(owner_id, unsafe_ctxs)[1]
 end
 
 function _unregister_all_host_ranges!()::Int
@@ -230,10 +268,17 @@ end
 function _unregister_host_vector!(d::Vector{T})::Nothing where {T}
     isempty(_HOST_ENV_REG_MAP) && return nothing
     ptr = GC.@preserve d UInt(pointer(d))
+    unsafe_ctxs = _current_unsafe_ctxs()
     evicted = nothing
+    skipped_unsafe = false
     @lock _HOST_ENV_REG_LOCK begin
         for (k, reg) in collect(_HOST_ENV_REG_MAP)
             if k[2] == ptr && reg.data_ref.value === d
+                if _is_ctx_unsafe(reg.ctx, unsafe_ctxs)
+                    @atomic reg.retired = true
+                    skipped_unsafe = true
+                    continue
+                end
                 delete!(_HOST_ENV_REG_MAP, k)
                 Threads.atomic_sub!(_HOST_ENV_REG_TOTAL_BYTES, Int64(reg.nbytes))
                 box = get(_HOST_ENV_REG_FINALIZED, d, nothing)
@@ -245,6 +290,7 @@ function _unregister_host_vector!(d::Vector{T})::Nothing where {T}
             end
         end
     end
+    skipped_unsafe && (_HOST_ENV_REG_RETIRED_FLAG[] = true)
     if evicted !== nothing
         for reg in evicted
             _unregister_host_range!(reg)
@@ -282,10 +328,12 @@ function _try_register_host_vector!(
     # Never attempt `cuMemHostRegister` on `MmapStorage` file-backed `MAP_SHARED` ranges.
     MPSKit._is_registered_mmap_range(ptr, nb) && return false
 
-    _HOST_ENV_REG_RETIRED_FLAG[] && _drain_retired_host_registrations!()
+    unsafe_ctxs = _current_unsafe_ctxs()
+    _HOST_ENV_REG_RETIRED_FLAG[] && _drain_retired_host_registrations!(unsafe_ctxs)
 
     key = (ctx_id, ptr)
     evicted = nothing
+    blocked_unsafe = false
     hit = @lock _HOST_ENV_REG_LOCK begin
         cur = get(_HOST_ENV_REG_MAP, key, nothing)
         if cur !== nothing
@@ -293,6 +341,9 @@ function _try_register_host_vector!(
                 _HOST_ENV_REG_TICK[] += UInt64(1)
                 cur.last_touch = _HOST_ENV_REG_TICK[]
                 true
+            elseif _is_ctx_unsafe(cur.ctx, unsafe_ctxs)
+                blocked_unsafe = true
+                false
             else
                 delete!(_HOST_ENV_REG_MAP, key)
                 Threads.atomic_sub!(_HOST_ENV_REG_TOTAL_BYTES, Int64(cur.nbytes))
@@ -304,13 +355,19 @@ function _try_register_host_vector!(
         end
     end
     hit && return true
+    blocked_unsafe && return false
 
     # Evict LRU entries if adding `nb` would exceed the registered-host budget.
     if _HOST_ENV_REG_TOTAL_BYTES[] + Int64(nb) > max_reg
+        skipped_unsafe_retired = false
         @lock _HOST_ENV_REG_LOCK begin
             # Prune dead entries first
             for (k, r) in collect(_HOST_ENV_REG_MAP)
                 if (@atomic r.retired) || r.data_ref.value === nothing || !_cuda_ctx_isvalid(r.ctx)
+                    if _is_ctx_unsafe(r.ctx, unsafe_ctxs)
+                        ((@atomic r.retired) || r.data_ref.value === nothing) && (skipped_unsafe_retired = true)
+                        continue
+                    end
                     delete!(_HOST_ENV_REG_MAP, k)
                     Threads.atomic_sub!(_HOST_ENV_REG_TOTAL_BYTES, Int64(r.nbytes))
                     evicted === nothing && (evicted = _RegisteredHostRange[])
@@ -320,7 +377,8 @@ function _try_register_host_vector!(
             if _HOST_ENV_REG_TOTAL_BYTES[] + Int64(nb) > max_reg
                 cands = _RegisteredHostRange[]
                 for (_, r) in _HOST_ENV_REG_MAP
-                    if protected_ptrs !== nothing && (r.ptr in protected_ptrs)
+                    if (protected_ptrs !== nothing && (r.ptr in protected_ptrs)) ||
+                            _is_ctx_unsafe(r.ctx, unsafe_ctxs)
                         continue
                     end
                     push!(cands, r)
@@ -345,6 +403,7 @@ function _try_register_host_vector!(
                 end
             end
         end
+        skipped_unsafe_retired && (_HOST_ENV_REG_RETIRED_FLAG[] = true)
     end
 
     if evicted !== nothing
@@ -367,7 +426,7 @@ function _try_register_host_vector!(
             err isa InterruptException && rethrow()
             if err isa CUDA.CuError
                 # Drain any retired registrations that might have held an overlapping address and retry once.
-                if _drain_retired_host_registrations!() > 0
+                if _drain_retired_host_registrations!(unsafe_ctxs) > 0
                     try
                         _with_valid_ctx(ctx) do
                             CUDA.register(

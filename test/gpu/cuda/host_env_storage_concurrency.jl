@@ -766,14 +766,18 @@ end
 
             # 2d. `_HOST_ENV_UNSYNCED_GEN` ABA guard: a newer unsynced failure recorded on the
             #     same `CuContext` after `pending_ctxs` (`cap_gen`) is captured must NOT be pruned.
+            #     Both `h_aba1` and `h_aba2` are registered; while `ctx_aba` remains unsynced at
+            #     `gen2`, both reclaim and `_clear_host_env_dev_caches_ext!(h_aba1)` must keep
+            #     `reg_aba` intact.
             h_aba1 = [randn(rng, ComplexF32, ℂ^128 ← ℂ^128), randn(rng, ComplexF32, ℂ^128 ← ℂ^128)]
             h_aba2 = [randn(rng, ComplexF32, ℂ^128 ← ℂ^128), randn(rng, ComplexF32, ℂ^128 ← ℂ^128)]
             DT_aba = MPSKit._like_tensortype(typeof(h_aba1[1]), CuVecCF32)
             oid_aba1 = objectid(h_aba1)
             oid_aba2 = objectid(h_aba2)
             MPSKit._get_dev_slot(storage, h_aba1, 1, DT_aba)
+            MPSKit._get_dev_slot(storage, h_aba2, 1, DT_aba)
             reg_aba = ext_cuda._host_env_registered_count()
-            @test reg_aba > 0
+            @test reg_aba >= 2
             ext_cuda._HOST_ENV_SYNC_FAIL_HOOK[] = _ -> true
             try
                 MPSKit.Defaults._with_test_hooks() do
@@ -809,11 +813,15 @@ end
             @test haskey(ext_cuda._HOST_ENV_UNSYNCED_OWNER_CTXS, oid_aba2)
             @test !haskey(ext_cuda._HOST_ENV_UNSYNCED_OWNER_CTXS, oid_aba1)
             @test ext_cuda._host_env_registered_count() == reg_aba
+            # Explicit clear of `h_aba1` while `ctx_aba` is still globally unsynced preserves `reg_aba`.
+            ext_cuda._clear_host_env_dev_caches_ext!(Any[(h_aba1, :left)]; unregister_host = true)
+            @test ext_cuda._host_env_registered_count() == reg_aba
             # Clean subsequent reclaim clears gen2 and unregisters cleanly.
             ext_cuda._reclaim_host_env_dev_caches!()
             @test ext_cuda._host_env_registered_count() == 0
             @test isempty(ext_cuda._HOST_ENV_UNSYNCED_GLOBAL_CTXS)
             @test isempty(ext_cuda._HOST_ENV_UNSYNCED_OWNER_CTXS)
+            @test isempty(ext_cuda._HOST_ENV_DEFERRED_UNREG_OWNERS)
 
             # 3. `_reclaim_host_env_dev_caches!()` persists unsynced drop state across subsequent
             #    reclaims when `_HOST_ENV_DEV_CACHES` is empty.
@@ -1033,10 +1041,309 @@ end
             @test ext_cuda._HOST_ENV_UNREGISTERING_ALL[] == 0
             @test ext_cuda._HOST_ENV_INFLIGHT_SYNC_GLOBAL[] == 0
             @test isempty(ext_cuda._HOST_ENV_INFLIGHT_SYNC_OWNERS)
+            @test isempty(ext_cuda._HOST_ENV_INFLIGHT_SYNC_CTXS)
             @test isempty(ext_cuda._HOST_ENV_UNSYNCED_GLOBAL_CTXS)
             @test isempty(ext_cuda._HOST_ENV_UNSYNCED_OWNER_CTXS)
+            @test isempty(ext_cuda._HOST_ENV_DEFERRED_UNREG_OWNERS)
+
+            # 5. Cross-context ctx-aware unregistration:
+            #    Owner A on failing `ctx_a` (with both live and retired/dead registrations),
+            #    Owner B on healthy `ctx_b`: both `reclaim` AND `clear(B)` unregister B's ranges
+            #    while keeping A's (including A's retired/dead registrations) until `ctx_a` syncs.
+            @noinline function _reg_dead_host_owner!(st_arg, DT_arg, rng_arg)
+                h_d = [randn(rng_arg, ComplexF32, ℂ^128 ← ℂ^128), randn(rng_arg, ComplexF32, ℂ^128 ← ℂ^128)]
+                MPSKit._get_dev_slot(st_arg, h_d, 1, DT_arg)
+                return objectid(h_d)
+            end
+            ctx_a = CUDA.context()
+            ctx_b = CUDA.CuContext(CUDA.device())
+            CUDA.context!(ctx_a)
+            try
+                h_a_live = [randn(rng, ComplexF32, ℂ^128 ← ℂ^128), randn(rng, ComplexF32, ℂ^128 ← ℂ^128)]
+                DT_xctx = MPSKit._like_tensortype(typeof(h_a_live[1]), CuVecCF32)
+                oid_a_live = objectid(h_a_live)
+                MPSKit._get_dev_slot(storage, h_a_live, 1, DT_xctx)
+                oid_a_dead = _reg_dead_host_owner!(storage, DT_xctx, rng)
+                @test count(r -> r.owner_id == oid_a_live, values(ext_cuda._HOST_ENV_REG_MAP)) == 1
+                @test count(r -> r.owner_id == oid_a_dead, values(ext_cuda._HOST_ENV_REG_MAP)) == 1
+
+                ext_cuda._HOST_ENV_SYNC_FAIL_HOOK[] = ctx_arg -> (ctx_arg == ctx_a)
+                try
+                    MPSKit.Defaults._with_test_hooks() do
+                        ext_cuda._reclaim_host_env_dev_caches!()
+                        GC.gc(true); GC.gc(true)
+                        @test haskey(ext_cuda._HOST_ENV_UNSYNCED_GLOBAL_CTXS, ctx_a)
+
+                        # Healthy owner B on `ctx_b` reclaimed via `_reclaim_host_env_dev_caches!()`
+                        h_b_rec = [randn(rng, ComplexF32, ℂ^128 ← ℂ^128), randn(rng, ComplexF32, ℂ^128 ← ℂ^128)]
+                        oid_b_rec = objectid(h_b_rec)
+                        CUDA.context!(ctx_b) do
+                            MPSKit._get_dev_slot(storage, h_b_rec, 1, DT_xctx)
+                        end
+                        @test count(r -> r.owner_id == oid_b_rec, values(ext_cuda._HOST_ENV_REG_MAP)) == 1
+
+                        ext_cuda._reclaim_host_env_dev_caches!()
+                        @test count(r -> r.owner_id == oid_b_rec, values(ext_cuda._HOST_ENV_REG_MAP)) == 0
+                        @test count(r -> r.owner_id == oid_a_live, values(ext_cuda._HOST_ENV_REG_MAP)) == 1
+                        @test count(r -> r.owner_id == oid_a_dead, values(ext_cuda._HOST_ENV_REG_MAP)) == 1
+                        @test haskey(ext_cuda._HOST_ENV_UNSYNCED_GLOBAL_CTXS, ctx_a)
+
+                        # Healthy owner B2 on `ctx_b` cleared via `_clear_host_env_dev_caches_ext!`
+                        h_b_clr = [randn(rng, ComplexF32, ℂ^128 ← ℂ^128), randn(rng, ComplexF32, ℂ^128 ← ℂ^128)]
+                        oid_b_clr = objectid(h_b_clr)
+                        CUDA.context!(ctx_b) do
+                            MPSKit._get_dev_slot(storage, h_b_clr, 1, DT_xctx)
+                        end
+                        @test count(r -> r.owner_id == oid_b_clr, values(ext_cuda._HOST_ENV_REG_MAP)) == 1
+
+                        ext_cuda._clear_host_env_dev_caches_ext!(Any[(h_b_clr, :left)]; unregister_host = true)
+                        @test count(r -> r.owner_id == oid_b_clr, values(ext_cuda._HOST_ENV_REG_MAP)) == 0
+                        @test count(r -> r.owner_id == oid_a_live, values(ext_cuda._HOST_ENV_REG_MAP)) == 1
+                        @test count(r -> r.owner_id == oid_a_dead, values(ext_cuda._HOST_ENV_REG_MAP)) == 1
+                    end
+                finally
+                    ext_cuda._HOST_ENV_SYNC_FAIL_HOOK[] = nothing
+                end
+                # Once `ctx_a` syncs cleanly, all of A's live & retired/dead ranges unregister.
+                ext_cuda._reclaim_host_env_dev_caches!()
+                @test ext_cuda._host_env_registered_count() == 0
+                @test isempty(ext_cuda._HOST_ENV_UNSYNCED_GLOBAL_CTXS)
+                @test isempty(ext_cuda._HOST_ENV_UNSYNCED_OWNER_CTXS)
+                @test isempty(ext_cuda._HOST_ENV_INFLIGHT_SYNC_CTXS)
+                @test isempty(ext_cuda._HOST_ENV_DEFERRED_UNREG_OWNERS)
+
+                # 6. Owner B clear while Owner A's sync is in flight (cross-ctx AND same-ctx):
+                # 6a. Cross-ctx: B on `ctx_b` unregisters while A on `ctx_a` is blocked in sync;
+                #     A's live & dead registrations on `ctx_a` stay intact until A's sync finishes.
+                h_a_inf = [randn(rng, ComplexF32, ℂ^128 ← ℂ^128), randn(rng, ComplexF32, ℂ^128 ← ℂ^128)]
+                oid_a_inf = objectid(h_a_inf)
+                wait(Threads.@spawn (CUDA.context!(ctx_a); MPSKit._get_dev_slot(storage, h_a_inf, 1, DT_xctx)))
+                oid_a_inf_dead = fetch(Threads.@spawn (CUDA.context!(ctx_a); _reg_dead_host_owner!(storage, DT_xctx, rng)))
+                GC.gc(true); GC.gc(true)
+                @test count(r -> r.owner_id == oid_a_inf, values(ext_cuda._HOST_ENV_REG_MAP)) == 1
+                @test count(r -> r.owner_id == oid_a_inf_dead, values(ext_cuda._HOST_ENV_REG_MAP)) == 1
+
+                inf_entered = Channel{Nothing}(1)
+                inf_gate = Channel{Nothing}(1)
+                inf_once = Threads.Atomic{Bool}(false)
+                ext_cuda._HOST_ENV_SYNC_FAIL_HOOK[] = ctx_arg -> begin
+                    if ctx_arg == ctx_a && !Threads.atomic_cas!(inf_once, false, true)
+                        put!(inf_entered, nothing)
+                        take!(inf_gate)
+                    end
+                    return false
+                end
+                inf_entered_ok = false
+                inf_done_ok = false
+                b_cnt_during = -1
+                a_live_during = -1
+                a_dead_during = -1
+                try
+                    MPSKit.Defaults._with_test_hooks() do
+                        t_inf_a = Threads.@spawn ext_cuda._reclaim_host_env_dev_caches!()
+                        st_ie = timedwait(() -> isready(inf_entered) || istaskdone(t_inf_a), 15.0)
+                        inf_entered_ok = (st_ie === :ok && isready(inf_entered))
+                        if inf_entered_ok
+                            take!(inf_entered)
+                            h_b_inf = [randn(rng, ComplexF32, ℂ^128 ← ℂ^128), randn(rng, ComplexF32, ℂ^128 ← ℂ^128)]
+                            oid_b_inf = objectid(h_b_inf)
+                            CUDA.context!(ctx_b) do
+                                MPSKit._get_dev_slot(storage, h_b_inf, 1, DT_xctx)
+                            end
+                            ext_cuda._clear_host_env_dev_caches_ext!(Any[(h_b_inf, :left)]; unregister_host = true)
+                            b_cnt_during = count(r -> r.owner_id == oid_b_inf, values(ext_cuda._HOST_ENV_REG_MAP))
+                            a_live_during = count(r -> r.owner_id == oid_a_inf, values(ext_cuda._HOST_ENV_REG_MAP))
+                            a_dead_during = count(r -> r.owner_id == oid_a_inf_dead, values(ext_cuda._HOST_ENV_REG_MAP))
+                        end
+                        isready(inf_gate) || put!(inf_gate, nothing)
+                        st_id = timedwait(() -> istaskdone(t_inf_a), 15.0)
+                        inf_done_ok = (st_id === :ok)
+                        inf_done_ok && wait(t_inf_a)
+                    end
+                finally
+                    isready(inf_gate) || put!(inf_gate, nothing)
+                    ext_cuda._HOST_ENV_SYNC_FAIL_HOOK[] = nothing
+                end
+                @test inf_entered_ok
+                @test inf_done_ok
+                @test b_cnt_during == 0
+                @test a_live_during == 1
+                @test a_dead_during == 1
+                @test ext_cuda._host_env_registered_count() == 0
+                @test ext_cuda._HOST_ENV_INFLIGHT_SYNC_GLOBAL[] == 0
+                @test isempty(ext_cuda._HOST_ENV_INFLIGHT_SYNC_CTXS)
+
+                # 6b. Same-ctx: B on `ctx_a` cleared while A's sync on `ctx_a` is in flight;
+                #     both A's and B's ranges stay protected until A finishes syncing `ctx_a`.
+                h_a_sc = [randn(rng, ComplexF32, ℂ^128 ← ℂ^128), randn(rng, ComplexF32, ℂ^128 ← ℂ^128)]
+                oid_a_sc = objectid(h_a_sc)
+                wait(Threads.@spawn (CUDA.context!(ctx_a); MPSKit._get_dev_slot(storage, h_a_sc, 1, DT_xctx)))
+                sc_entered = Channel{Nothing}(1)
+                sc_gate = Channel{Nothing}(1)
+                sc_once = Threads.Atomic{Bool}(false)
+                ext_cuda._HOST_ENV_SYNC_FAIL_HOOK[] = ctx_arg -> begin
+                    if ctx_arg == ctx_a && !Threads.atomic_cas!(sc_once, false, true)
+                        put!(sc_entered, nothing)
+                        take!(sc_gate)
+                    end
+                    return false
+                end
+                sc_entered_ok = false
+                sc_done_ok = false
+                sc_a_during = -1
+                sc_b_during = -1
+                try
+                    MPSKit.Defaults._with_test_hooks() do
+                        t_sc_a = Threads.@spawn ext_cuda._reclaim_host_env_dev_caches!()
+                        st_se = timedwait(() -> isready(sc_entered) || istaskdone(t_sc_a), 15.0)
+                        sc_entered_ok = (st_se === :ok && isready(sc_entered))
+                        if sc_entered_ok
+                            take!(sc_entered)
+                            h_b_sc = [randn(rng, ComplexF32, ℂ^128 ← ℂ^128), randn(rng, ComplexF32, ℂ^128 ← ℂ^128)]
+                            oid_b_sc = objectid(h_b_sc)
+                            MPSKit._get_dev_slot(storage, h_b_sc, 1, DT_xctx)
+                            ext_cuda._clear_host_env_dev_caches_ext!(Any[(h_b_sc, :left)]; unregister_host = true)
+                            sc_a_during = count(r -> r.owner_id == oid_a_sc, values(ext_cuda._HOST_ENV_REG_MAP))
+                            sc_b_during = count(r -> r.owner_id == oid_b_sc, values(ext_cuda._HOST_ENV_REG_MAP))
+                        end
+                        isready(sc_gate) || put!(sc_gate, nothing)
+                        st_sd = timedwait(() -> istaskdone(t_sc_a), 15.0)
+                        sc_done_ok = (st_sd === :ok)
+                        sc_done_ok && wait(t_sc_a)
+                    end
+                finally
+                    isready(sc_gate) || put!(sc_gate, nothing)
+                    ext_cuda._HOST_ENV_SYNC_FAIL_HOOK[] = nothing
+                end
+                @test sc_entered_ok
+                @test sc_done_ok
+                @test sc_a_during == 1
+                @test sc_b_during == 1
+                ext_cuda._reclaim_host_env_dev_caches!()
+                @test ext_cuda._host_env_registered_count() == 0
+                @test isempty(ext_cuda._HOST_ENV_DEFERRED_UNREG_OWNERS)
+                @test isempty(ext_cuda._HOST_ENV_INFLIGHT_SYNC_CTXS)
+            finally
+                CUDA.context!(ctx_a)
+                CUDA.unsafe_destroy!(ctx_b)
+            end
+
+            # 7. Partial-eviction exception rollback in both `_reclaim_host_env_dev_caches!()`
+            #    and `_clear_host_env_dev_caches_ext!`: counters return to 0 and caches remain intact.
+            h_pe1 = [randn(rng, ComplexF32, ℂ^128 ← ℂ^128), randn(rng, ComplexF32, ℂ^128 ← ℂ^128)]
+            h_pe2 = [randn(rng, ComplexF32, ℂ^128 ← ℂ^128), randn(rng, ComplexF32, ℂ^128 ← ℂ^128)]
+            h_pe3 = [randn(rng, ComplexF32, ℂ^128 ← ℂ^128), randn(rng, ComplexF32, ℂ^128 ← ℂ^128)]
+            DT_pe = MPSKit._like_tensortype(typeof(h_pe1[1]), CuVecCF32)
+            MPSKit._get_dev_slot(storage, h_pe1, 1, DT_pe)
+            MPSKit._get_dev_slot(storage, h_pe2, 1, DT_pe)
+            MPSKit._get_dev_slot(storage, h_pe3, 1, DT_pe)
+            @test length(ext_cuda._HOST_ENV_DEV_CACHES) == 3
+
+            pe_calls = Ref(0)
+            ext_cuda._HOST_ENV_INC_INFLIGHT_HOOK[] = _ -> begin
+                pe_calls[] += 1
+                pe_calls[] == 2 && error("synthetic inflight increment failure")
+                return nothing
+            end
+            pe_reclaim_err = try
+                MPSKit.Defaults._with_test_hooks() do
+                    ext_cuda._reclaim_host_env_dev_caches!()
+                end
+                nothing
+            catch e
+                e
+            finally
+                ext_cuda._HOST_ENV_INC_INFLIGHT_HOOK[] = nothing
+            end
+            @test pe_reclaim_err isa ErrorException
+            @test length(ext_cuda._HOST_ENV_DEV_CACHES) == 3
+            @test length(@atomic :acquire ext_cuda._HOST_ENV_DEV_CACHES_SNAPSHOT.caches) == 3
+            @test ext_cuda._HOST_ENV_DEV_CACHES_COUNT[] == 3
+            @test all(c -> !c.cleared, values(ext_cuda._HOST_ENV_DEV_CACHES))
+            @test ext_cuda._HOST_ENV_INFLIGHT_SYNC_GLOBAL[] == 0
+            @test isempty(ext_cuda._HOST_ENV_INFLIGHT_SYNC_OWNERS)
+            @test isempty(ext_cuda._HOST_ENV_INFLIGHT_SYNC_CTXS)
+            @test isempty(ext_cuda._HOST_ENV_UNSYNCED_GLOBAL_CTXS)
+            @test isempty(ext_cuda._HOST_ENV_UNSYNCED_OWNER_CTXS)
+
+            pe_calls[] = 0
+            ext_cuda._HOST_ENV_INC_INFLIGHT_HOOK[] = _ -> begin
+                pe_calls[] += 1
+                pe_calls[] == 2 && error("synthetic clear inflight increment failure")
+                return nothing
+            end
+            pe_clear_err = try
+                MPSKit.Defaults._with_test_hooks() do
+                    ext_cuda._clear_host_env_dev_caches_ext!(
+                        Any[(h_pe1, :left), (h_pe2, :left), (h_pe3, :left)];
+                        unregister_host = true,
+                    )
+                end
+                nothing
+            catch e
+                e
+            finally
+                ext_cuda._HOST_ENV_INC_INFLIGHT_HOOK[] = nothing
+            end
+            @test pe_clear_err isa ErrorException
+            @test length(ext_cuda._HOST_ENV_DEV_CACHES) == 3
+            @test length(@atomic :acquire ext_cuda._HOST_ENV_DEV_CACHES_SNAPSHOT.caches) == 3
+            @test ext_cuda._HOST_ENV_DEV_CACHES_COUNT[] == 3
+            @test all(c -> !c.cleared, values(ext_cuda._HOST_ENV_DEV_CACHES))
+            @test ext_cuda._HOST_ENV_INFLIGHT_SYNC_GLOBAL[] == 0
+            @test isempty(ext_cuda._HOST_ENV_INFLIGHT_SYNC_OWNERS)
+            @test isempty(ext_cuda._HOST_ENV_INFLIGHT_SYNC_CTXS)
+            @test isempty(ext_cuda._HOST_ENV_UNSYNCED_GLOBAL_CTXS)
+            @test isempty(ext_cuda._HOST_ENV_UNSYNCED_OWNER_CTXS)
+            ext_cuda._reclaim_host_env_dev_caches!()
+            @test isempty(ext_cuda._HOST_ENV_DEV_CACHES)
+            @test ext_cuda._host_env_registered_count() == 0
+
+            # 8. Exception inside `_maybe_prefetch_next!` after `_dma_h2d_bytes!` resets `pf_key`,
+            #    `apk[]`, busy flags, and syncs `copy_stream`.
+            h_pf = [
+                randn(rng, ComplexF32, ℂ^32 ← ℂ^32),
+                randn(rng, ComplexF32, ℂ^32 ← ℂ^32),
+                randn(rng, ComplexF32, ℂ^32 ← ℂ^32),
+            ]
+            DT_pf = MPSKit._like_tensortype(typeof(h_pf[1]), CuVecCF32)
+            MPSKit._get_dev_slot(storage, h_pf, 1, DT_pf)
+            c_pf = ext_cuda._get_dev_cache(h_pf, DT_pf)
+            probe_ev = CUDA.CuEvent(CUDA.EVENT_DISABLE_TIMING)
+            pf_hook_called = Ref(false)
+            ext_cuda._HOST_ENV_PREFETCH_HOOK[] = (c_arg, nk_arg, cs_arg) -> begin
+                if c_arg === c_pf && nk_arg == 3
+                    pf_hook_called[] = true
+                    CUDA.record(probe_ev, cs_arg)
+                    error("synthetic prefetch exception")
+                end
+                return nothing
+            end
+            pf_err = try
+                MPSKit.Defaults._with_test_hooks() do
+                    MPSKit._get_dev_slot(storage, h_pf, 2, DT_pf)
+                end
+                nothing
+            catch e
+                e
+            finally
+                ext_cuda._HOST_ENV_PREFETCH_HOOK[] = nothing
+            end
+            @test pf_hook_called[]
+            @test pf_err isa ErrorException
+            @test c_pf.pf_key == 0
+            @test c_pf.apk[] == 0
+            @test !c_pf.pf_busy
+            @test !c_pf.pf_pinned_busy
+            @test CUDA.isdone(probe_ev)
+            @test Array(MPSKit._get_dev_slot(storage, h_pf, 3, DT_pf).data) == Array(h_pf[3].data)
+            ext_cuda._reclaim_host_env_dev_caches!()
+            @test isempty(ext_cuda._HOST_ENV_DEV_CACHES)
+            @test ext_cuda._host_env_registered_count() == 0
         finally
             ext_cuda._HOST_ENV_SYNC_FAIL_HOOK[] = nothing
+            ext_cuda._HOST_ENV_INC_INFLIGHT_HOOK[] = nothing
+            ext_cuda._HOST_ENV_PREFETCH_HOOK[] = nothing
             ext_cuda._HOST_ENV_REGISTER_MODE_OVERRIDE[] = old_reg_ov
             ext_cuda._unregister_all_host_ranges!()
             MPSKit.reclaim_gpu_caches!()

@@ -305,25 +305,33 @@ function _reclaim_host_env_dev_caches!()::Nothing
                                 # unregister host ranges before sync finishes.
                                 oid_k = ckey[2]
                                 owner = c.owner_ref.value
-                                dlist === nothing && (dlist = Tuple{Any, Bool, UInt}[])
+                                dlist === nothing && (dlist = Tuple{Tuple{UInt, UInt, DataType}, Any, Bool, UInt}[])
                                 if owner !== nothing
                                     downers === nothing && (downers = Dict{UInt, Any}())
                                     downers[oid_k] = owner
                                 end
-                                push!(dlist, (c, has_done, oid_k))
+                                did_ctx = false
+                                did_owner = false
+                                did_push = false
+                                try
+                                    _inc_inflight_ctx_locked!(c.ctx)
+                                    did_ctx = true
+                                    if oid_k != UInt(0)
+                                        _inc_inflight_owner_locked!(oid_k)
+                                        did_owner = true
+                                    end
+                                    push!(dlist, (ckey, c, has_done, oid_k))
+                                    did_push = true
+                                    _HOST_ENV_INFLIGHT_SYNC_GLOBAL[] += 1
+                                catch
+                                    did_push && pop!(dlist)
+                                    did_owner && _dec_inflight_owner_locked!(oid_k)
+                                    did_ctx && _dec_inflight_ctx_locked!(c.ctx)
+                                    rethrow()
+                                end
                                 delete!(_HOST_ENV_DEV_CACHES, ckey)
                                 snap_dirty = true
                                 @atomic c.cleared = true
-                                _HOST_ENV_INFLIGHT_SYNC_GLOBAL[] += 1
-                                if oid_k != UInt(0)
-                                    try
-                                        _inc_inflight_owner_locked!(oid_k)
-                                    catch
-                                        _HOST_ENV_INFLIGHT_SYNC_GLOBAL[] -= 1
-                                        pop!(dlist)
-                                        rethrow()
-                                    end
-                                end
                             else
                                 pcands === nothing && (pcands = Tuple{Any, Bool, UInt64}[])
                                 push!(pcands, (c, has_done, gen))
@@ -331,6 +339,17 @@ function _reclaim_host_env_dev_caches!()::Nothing
                         end
                     end
                 end
+            catch
+                if dlist !== nothing
+                    for (ekey, ec, _, eoid) in dlist
+                        _HOST_ENV_DEV_CACHES[ekey] = ec
+                        @atomic ec.cleared = false
+                        _HOST_ENV_INFLIGHT_SYNC_GLOBAL[] -= 1
+                        eoid != UInt(0) && _dec_inflight_owner_locked!(eoid)
+                        _dec_inflight_ctx_locked!(ec.ctx)
+                    end
+                end
+                rethrow()
             finally
                 snap_dirty && _sync_dev_caches_snapshot_locked!()
             end
@@ -356,6 +375,8 @@ function _reclaim_host_env_dev_caches!()::Nothing
     lru_drop_owners = nothing
     unreg_oids = nothing
     do_unreg_all = false
+    any_ctx_became_safe = false
+    unsafe_ctxs = _HOST_ENV_UNSAFE_CTXS_EMPTY
     try
         if ctxs_to_sync !== nothing
             for ctx in ctxs_to_sync
@@ -364,7 +385,7 @@ function _reclaim_host_env_dev_caches!()::Nothing
             any_has_done && _maybe_reclaim_after_sync_hook!(nothing, :reclaim_done)
         end
         if dropped_list !== nothing
-            for (c, _, _) in dropped_list
+            for (_, c, _, _) in dropped_list
                 ctx_synced = get(synced_ctxs, c.ctx, false)
                 _clear_dev_slot_cache!(
                     c; free = ctx_synced, unregister_host = false, drop_lru = false,
@@ -476,15 +497,20 @@ function _reclaim_host_env_dev_caches!()::Nothing
         # so `finally` rolls back only unfinalized inflight counters on unwinding exceptions and
         # there is no unlocked gap between decrementing inflight counts and reserving teardown.
         @lock _HOST_ENV_CACHE_LOCK begin
+            n_unsynced_before = length(_HOST_ENV_UNSYNCED_GLOBAL_CTXS)
             cleared_oids = _prune_synced_unsynced_ctxs_locked!(synced_ctxs, pending_ctxs)
+            length(_HOST_ENV_UNSYNCED_GLOBAL_CTXS) < n_unsynced_before && (any_ctx_became_safe = true)
             if dropped_list !== nothing
                 for idx in eachindex(dropped_list)
-                    c, _, oid_k = @inbounds dropped_list[idx]
+                    _, c, _, oid_k = @inbounds dropped_list[idx]
                     if !get(synced_ctxs, c.ctx, false)
                         _record_unsynced_ctx_locked!(oid_k, c.ctx)
                     end
                     _HOST_ENV_INFLIGHT_SYNC_GLOBAL[] -= 1
                     oid_k != UInt(0) && _dec_inflight_owner_locked!(oid_k)
+                    if _dec_inflight_ctx_locked!(c.ctx) && !haskey(_HOST_ENV_UNSYNCED_GLOBAL_CTXS, c.ctx)
+                        any_ctx_became_safe = true
+                    end
                     finalized_count = idx
                 end
             end
@@ -498,16 +524,17 @@ function _reclaim_host_env_dev_caches!()::Nothing
                     haskey(_HOST_ENV_INFLIGHT_SYNC_OWNERS, oid) && continue
                     lru_drop_owners === nothing && (lru_drop_owners = Any[])
                     push!(lru_drop_owners, owner)
-                    if no_unsynced_global &&
-                            !haskey(_HOST_ENV_UNSYNCED_OWNER_CTXS, oid) &&
-                            get(_HOST_ENV_UNREGISTERING_OWNERS, oid, 0) == 0
+                    if !haskey(_HOST_ENV_UNSYNCED_OWNER_CTXS, oid) &&
+                            get(_HOST_ENV_UNREGISTERING_OWNERS, oid, 0) == 0 &&
+                            _HOST_ENV_UNREGISTERING_ALL[] == 0
                         unreg_oids === nothing && (unreg_oids = UInt[])
                         push!(unreg_oids, oid)
                         _HOST_ENV_UNREGISTERING_OWNERS[oid] = 1
+                        isempty(_HOST_ENV_DEFERRED_UNREG_OWNERS) || delete!(_HOST_ENV_DEFERRED_UNREG_OWNERS, oid)
                     end
                 end
             end
-            if cleared_oids !== nothing && no_unsynced_global
+            if cleared_oids !== nothing
                 live_cleared = nothing
                 if length(cleared_oids) > 1
                     live_cleared = Set{UInt}()
@@ -523,7 +550,23 @@ function _reclaim_host_env_dev_caches!()::Nothing
                     else
                         _owner_has_live_cache_locked(oid) && continue
                     end
-                    if get(_HOST_ENV_UNREGISTERING_OWNERS, oid, 0) == 0
+                    if get(_HOST_ENV_UNREGISTERING_OWNERS, oid, 0) == 0 &&
+                            _HOST_ENV_UNREGISTERING_ALL[] == 0
+                        unreg_oids === nothing && (unreg_oids = UInt[])
+                        push!(unreg_oids, oid)
+                        _HOST_ENV_UNREGISTERING_OWNERS[oid] = 1
+                        isempty(_HOST_ENV_DEFERRED_UNREG_OWNERS) || delete!(_HOST_ENV_DEFERRED_UNREG_OWNERS, oid)
+                    end
+                end
+            end
+            if any_ctx_became_safe && !isempty(_HOST_ENV_DEFERRED_UNREG_OWNERS)
+                for oid in collect(_HOST_ENV_DEFERRED_UNREG_OWNERS)
+                    haskey(_HOST_ENV_INFLIGHT_SYNC_OWNERS, oid) && continue
+                    haskey(_HOST_ENV_UNSYNCED_OWNER_CTXS, oid) && continue
+                    _owner_has_live_cache_locked(oid) && continue
+                    delete!(_HOST_ENV_DEFERRED_UNREG_OWNERS, oid)
+                    if get(_HOST_ENV_UNREGISTERING_OWNERS, oid, 0) == 0 &&
+                            _HOST_ENV_UNREGISTERING_ALL[] == 0
                         unreg_oids === nothing && (unreg_oids = UInt[])
                         push!(unreg_oids, oid)
                         _HOST_ENV_UNREGISTERING_OWNERS[oid] = 1
@@ -536,24 +579,28 @@ function _reclaim_host_env_dev_caches!()::Nothing
                     isempty(_HOST_ENV_UNSYNCED_OWNER_CTXS) &&
                     _HOST_ENV_UNREGISTERING_ALL[] == 0
                 _HOST_ENV_UNREGISTERING_ALL[] += 1
+                empty!(_HOST_ENV_DEFERRED_UNREG_OWNERS)
                 do_unreg_all = true
             end
+            unsafe_ctxs = _sync_unsafe_ctxs_snapshot_locked!()
         end
     finally
         if dropped_list !== nothing && finalized_count < length(dropped_list)
             @lock _HOST_ENV_CACHE_LOCK begin
                 for idx in (finalized_count + 1):length(dropped_list)
-                    c, _, oid_k = @inbounds dropped_list[idx]
+                    _, c, _, oid_k = @inbounds dropped_list[idx]
                     if !get(synced_ctxs, c.ctx, false)
                         _record_unsynced_ctx_locked!(oid_k, c.ctx)
                     end
                     _HOST_ENV_INFLIGHT_SYNC_GLOBAL[] -= 1
                     oid_k != UInt(0) && _dec_inflight_owner_locked!(oid_k)
+                    _dec_inflight_ctx_locked!(c.ctx)
                 end
             end
         end
     end
     if lru_drop_owners !== nothing || unreg_oids !== nothing || do_unreg_all
+        deferred_oids = nothing
         try
             if lru_drop_owners !== nothing
                 for owner in lru_drop_owners
@@ -564,12 +611,18 @@ function _reclaim_host_env_dev_caches!()::Nothing
                 _unregister_all_host_ranges!()
             elseif unreg_oids !== nothing
                 for oid in unreg_oids
-                    _unregister_host_ranges_for_owner!(oid)
+                    _, skipped_owner = _unregister_host_ranges_for_owner_checked!(oid, unsafe_ctxs)
+                    if skipped_owner
+                        deferred_oids === nothing && (deferred_oids = UInt[])
+                        push!(deferred_oids, oid)
+                    end
                 end
             end
         finally
-            _release_teardown_reservations!(unreg_oids, do_unreg_all)
+            _release_teardown_reservations!(unreg_oids, do_unreg_all, deferred_oids)
         end
+    elseif any_ctx_became_safe && _HOST_ENV_REG_RETIRED_FLAG[]
+        _drain_retired_host_registrations!(unsafe_ctxs)
     end
     return nothing
 end
