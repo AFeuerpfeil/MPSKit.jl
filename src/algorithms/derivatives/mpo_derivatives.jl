@@ -60,12 +60,8 @@ function C_hamiltonian(
     do_prepare || return H_C
     M = TensorKit.storagetype(H_C.leftenv)
     is_dev = _is_device_storage(M)
-    if !force_prepare
-        verdict = _should_prepare_fast_check(_fast_c_prepare_upper_bytes(GL, GR), M, is_dev)
-        verdict < 0 && return H_C
-        if verdict == 0 && !_should_prepare_bytes(_estimated_prepared_env_bytes(H_C), M)
-            return H_C
-        end
+    if !force_prepare && !_should_prepare_with_fast_upper(_fast_c_prepare_upper_bytes(GL, GR), H_C, M, is_dev)
+        return H_C
     end
     return _try_prepare_op(:mpo_c, H_C, is_dev)
 end
@@ -127,8 +123,7 @@ function AC_hamiltonian(
         elseif force_prepare
             true
         else
-            verdict = _should_prepare_fast_check(_fast_ac_prepare_upper_bytes(GL, O, GR), M, is_dev)
-            verdict > 0 || (verdict == 0 && _should_prepare_bytes(_estimated_prepared_env_bytes(H_AC), M))
+            _should_prepare_with_fast_upper(_fast_ac_prepare_upper_bytes(GL, O, GR), H_AC, M, is_dev)
         end
     end
     prepared || return H_AC
@@ -196,8 +191,7 @@ function AC2_hamiltonian(
         elseif force_prepare
             true
         else
-            verdict = _should_prepare_fast_check(_fast_ac2_prepare_upper_bytes(GL, O1, O2, GR), M, is_dev)
-            verdict > 0 || (verdict == 0 && _should_prepare_bytes(_estimated_prepared_env_bytes(H_AC2), M))
+            _should_prepare_with_fast_upper(_fast_ac2_prepare_upper_bytes(GL, O1, O2, GR), H_AC2, M, is_dev)
         end
     end
     prepared || return H_AC2
@@ -1023,31 +1017,57 @@ end
 # TTL-cached host-available-bytes probe (reusing the allocator's 250 ms cadence and
 # zero-alloc `/proc/self/status` RSS fallback via `_read_self_rss_bytes_fast()` /
 # `_cached_self_rss_bytes()`). Avoids per-site `/proc/meminfo` + `/proc/self/cgroup` I/O
-# (~350 µs/site in DMRG2) while refreshing immediately when TTL expires or when a caller
-# asks for a `force = true` probe because the request is close to the cached headroom.
+# (~350 µs/site in DMRG2) while refreshing immediately when TTL expires or when the request
+# is close to the cached headroom. All snapshot metadata is published atomically via a single
+# immutable `_HostAvailSnap` reference (same pattern as `Defaults._CachedConfig`), and
+# refreshes are single-flighted under `_PREPARE_HOST_AVAIL_LOCK`.
+mutable struct _HostAvailSnap
+    const bytes::Int64
+    const ns::UInt64
+    const gen::UInt64
+    const epoch::UInt64
+end
+
+mutable struct _HostAvailCache
+    @atomic snap::_HostAvailSnap
+end
+
 const _PREPARE_HOST_AVAIL_TTL_NS = _HOST_TRIM_RSS_PROBE_INTERVAL_NS # 250 ms
-const _PREPARE_HOST_AVAIL_CACHE_BYTES = Threads.Atomic{Int64}(Int64(-1))
-const _PREPARE_HOST_AVAIL_CACHE_NS = Threads.Atomic{UInt64}(UInt64(0))
-const _PREPARE_HOST_AVAIL_CACHE_GEN = Threads.Atomic{UInt64}(UInt64(0))
+const _PREPARE_HOST_AVAIL_CACHE = _HostAvailCache(_HostAvailSnap(Int64(-1), UInt64(0), UInt64(0), UInt64(0)))
+const _PREPARE_HOST_AVAIL_LOCK = ReentrantLock()
 const _PREPARE_HOST_AVAIL_RESERVED_BYTES = Threads.Atomic{Int64}(Int64(0))
+const _MAX_EXACT_INT64_FLOAT = prevfloat(Float64(typemax(Int64)))
 # Optional test hook invoked only when the live OS host-memory probe runs (not on cache hits).
 const _PREPARE_HOST_PROBE_HOOK = Ref{Any}(nothing)
 # Fraction of cached available memory below which a fast-path check skips refreshing the probe.
 const _PREPARE_FAST_SKIP_AVAIL_FRACTION = 0.25
 
 function _reset_prepare_host_avail_cache!()::Nothing
-    _PREPARE_HOST_AVAIL_CACHE_NS[] = UInt64(0)
-    _PREPARE_HOST_AVAIL_CACHE_BYTES[] = Int64(-1)
-    _PREPARE_HOST_AVAIL_CACHE_GEN[] = UInt64(0)
-    _PREPARE_HOST_AVAIL_RESERVED_BYTES[] = Int64(0)
+    @lock _PREPARE_HOST_AVAIL_LOCK begin
+        old = @atomic :acquire _PREPARE_HOST_AVAIL_CACHE.snap
+        next = _HostAvailSnap(Int64(-1), UInt64(0), UInt64(0), old.epoch + UInt64(1))
+        @atomic :release _PREPARE_HOST_AVAIL_CACHE.snap = next
+        Threads.atomic_xchg!(_PREPARE_HOST_AVAIL_RESERVED_BYTES, Int64(0))
+    end
     return nothing
 end
 Defaults._register_reload_hook!(_reset_prepare_host_avail_cache!)
 
+@inline function _host_avail_snap_effective(snap::_HostAvailSnap, now::UInt64, gen::UInt64)::Int64
+    snap.ns == UInt64(0) && return Int64(-1)
+    snap.gen == gen || return Int64(-1)
+    snap.bytes < Int64(0) && return Int64(-1)
+    now >= snap.ns || return Int64(-1)
+    (now - snap.ns) < _PREPARE_HOST_AVAIL_TTL_NS || return Int64(-1)
+    reserved = _PREPARE_HOST_AVAIL_RESERVED_BYTES[]
+    reserved < Int64(0) && return Int64(-1)
+    return max(Int64(0), snap.bytes - reserved)
+end
+
 @noinline function _probe_host_available_bytes_raw()::Union{Nothing, Int64}
-    hook = _PREPARE_HOST_PROBE_HOOK[]
-    isnothing(hook) || hook()
     try
+        hook = _PREPARE_HOST_PROBE_HOOK[]
+        isnothing(hook) || hook()
         free = Int64(Sys.free_memory())
         lim = _prepare_host_limit_bytes()
         lim >= _prepare_host_total_bytes() && return free
@@ -1062,66 +1082,113 @@ Defaults._register_reload_hook!(_reset_prepare_host_avail_cache!)
     end
 end
 
-@noinline function _refresh_prepare_host_available_bytes!(now::UInt64, gen::UInt64)::Union{Nothing, Float64}
-    avail = _probe_host_available_bytes_raw()
-    _PREPARE_HOST_AVAIL_RESERVED_BYTES[] = Int64(0)
-    if isnothing(avail)
-        _PREPARE_HOST_AVAIL_CACHE_NS[] = UInt64(0)
-        _PREPARE_HOST_AVAIL_CACHE_BYTES[] = Int64(-1)
-        _PREPARE_HOST_AVAIL_CACHE_GEN[] = gen
-        return nothing
+@noinline function _refresh_prepare_host_available_bytes!(
+        seen_epoch::UInt64;
+        force::Bool = false,
+        min_needed::Float64 = 0.0,
+        budget_est::Float64 = -1.0,
+        budget_frac::Float64 = 0.0,
+    )::Union{Nothing, Float64}
+    @lock _PREPARE_HOST_AVAIL_LOCK begin
+        cur_gen = Defaults._CONFIG_GENERATION[]
+        cur_now = time_ns()
+        cur_snap = @atomic :acquire _PREPARE_HOST_AVAIL_CACHE.snap
+        if !force
+            eff = _host_avail_snap_effective(cur_snap, cur_now, cur_gen)
+            if eff >= Int64(0)
+                eff_f = Float64(eff)
+                if cur_snap.epoch != seen_epoch
+                    return eff_f
+                elseif budget_est >= 0.0
+                    if budget_est <= _PREPARE_FAST_SKIP_AVAIL_FRACTION * eff_f &&
+                            budget_est <= budget_frac * eff_f
+                        return eff_f
+                    end
+                elseif min_needed <= 0.0 || min_needed <= eff_f
+                    return eff_f
+                end
+            end
+        end
+
+        gen_before = Defaults._CONFIG_GENERATION[]
+        # Zero reserved BEFORE probing so concurrent reservations added while the OS probe
+        # is in flight remain in the counter and are not wiped on publish.
+        Threads.atomic_xchg!(_PREPARE_HOST_AVAIL_RESERVED_BYTES, Int64(0))
+        avail = _probe_host_available_bytes_raw()
+        pub_ns = time_ns()
+        pub_ns = pub_ns == UInt64(0) ? UInt64(1) : pub_ns
+        next_epoch = cur_snap.epoch + UInt64(1)
+
+        if isnothing(avail)
+            if Defaults._CONFIG_GENERATION[] == gen_before
+                invalid = _HostAvailSnap(Int64(-1), UInt64(0), gen_before, next_epoch)
+                @atomic :release _PREPARE_HOST_AVAIL_CACHE.snap = invalid
+            end
+            return nothing
+        end
+
+        if Defaults._CONFIG_GENERATION[] == gen_before
+            fresh = _HostAvailSnap(avail, pub_ns, gen_before, next_epoch)
+            @atomic :release _PREPARE_HOST_AVAIL_CACHE.snap = fresh
+        end
+        in_flight_res = _PREPARE_HOST_AVAIL_RESERVED_BYTES[]
+        eff_now = in_flight_res > Int64(0) ? max(Int64(0), avail - in_flight_res) : avail
+        return Float64(eff_now)
     end
-    _PREPARE_HOST_AVAIL_CACHE_BYTES[] = avail
-    _PREPARE_HOST_AVAIL_CACHE_GEN[] = gen
-    _PREPARE_HOST_AVAIL_CACHE_NS[] = now == UInt64(0) ? UInt64(1) : now
-    return Float64(avail)
 end
 
 @inline function _prepare_host_available_bytes(; force::Bool = false, min_needed::Float64 = 0.0)::Union{Nothing, Float64}
     now = time_ns()
     gen = Defaults._CONFIG_GENERATION[]
+    snap = @atomic :acquire _PREPARE_HOST_AVAIL_CACHE.snap
     if !force
-        last_ns = _PREPARE_HOST_AVAIL_CACHE_NS[]
-        if last_ns != UInt64(0) && _PREPARE_HOST_AVAIL_CACHE_GEN[] == gen &&
-                (now - last_ns) < _PREPARE_HOST_AVAIL_TTL_NS
-            cached = _PREPARE_HOST_AVAIL_CACHE_BYTES[]
-            if cached >= Int64(0)
-                eff = Float64(max(Int64(0), cached - _PREPARE_HOST_AVAIL_RESERVED_BYTES[]))
-                if min_needed <= 0.0 || min_needed <= eff
-                    return eff
-                end
+        eff = _host_avail_snap_effective(snap, now, gen)
+        if eff >= Int64(0)
+            eff_f = Float64(eff)
+            if min_needed <= 0.0 || min_needed <= eff_f
+                return eff_f
             end
         end
     end
-    return _refresh_prepare_host_available_bytes!(now, gen)
+    return _refresh_prepare_host_available_bytes!(snap.epoch; force, min_needed)
 end
 
 @inline function _prepare_host_available_for_budget(est::Real, frac::Float64)::Union{Nothing, Float64}
     now = time_ns()
     gen = Defaults._CONFIG_GENERATION[]
-    last_ns = _PREPARE_HOST_AVAIL_CACHE_NS[]
-    if last_ns != UInt64(0) && _PREPARE_HOST_AVAIL_CACHE_GEN[] == gen &&
-            (now - last_ns) < _PREPARE_HOST_AVAIL_TTL_NS
-        cached = _PREPARE_HOST_AVAIL_CACHE_BYTES[]
-        if cached >= Int64(0)
-            eff = Float64(max(Int64(0), cached - _PREPARE_HOST_AVAIL_RESERVED_BYTES[]))
-            est_f = Float64(est)
-            # Fast path: request is comfortably below cached available memory (and within budget).
-            if est_f <= _PREPARE_FAST_SKIP_AVAIL_FRACTION * eff && est_f <= frac * eff
-                return eff
-            end
-            # Tight/borderline headroom: force a fresh OS probe so OOM gating sees current memory.
-            return _refresh_prepare_host_available_bytes!(now, gen)
+    snap = @atomic :acquire _PREPARE_HOST_AVAIL_CACHE.snap
+    eff = _host_avail_snap_effective(snap, now, gen)
+    est_f = Float64(est)
+    if eff >= Int64(0)
+        eff_f = Float64(eff)
+        # Fast path: request is comfortably below cached available memory (and within budget).
+        if est_f <= _PREPARE_FAST_SKIP_AVAIL_FRACTION * eff_f && est_f <= frac * eff_f
+            return eff_f
         end
     end
-    return _refresh_prepare_host_available_bytes!(now, gen)
+    # Tight/borderline headroom, expired TTL, or uninitialized cache: single-flight OS probe.
+    return _refresh_prepare_host_available_bytes!(snap.epoch; budget_est = est_f, budget_frac = frac)
 end
 
 @inline function _note_host_prepare_bytes!(est::Real, is_dev::Bool)::Nothing
     is_dev && return nothing
     if isfinite(est) && est > 0
-        n = est >= Float64(typemax(Int64)) ? typemax(Int64) : ceil(Int64, Float64(est))
-        Threads.atomic_add!(_PREPARE_HOST_AVAIL_RESERVED_BYTES, n)
+        est_f = Float64(est)
+        n = est_f >= _MAX_EXACT_INT64_FLOAT ? typemax(Int64) : ceil(Int64, est_f)
+        old = _PREPARE_HOST_AVAIL_RESERVED_BYTES[]
+        while true
+            old == typemax(Int64) && break
+            next = if old < Int64(0)
+                n
+            elseif old >= typemax(Int64) - n
+                typemax(Int64)
+            else
+                old + n
+            end
+            prev = Threads.atomic_cas!(_PREPARE_HOST_AVAIL_RESERVED_BYTES, old, next)
+            prev === old && break
+            old = prev
+        end
     end
     return nothing
 end
@@ -1155,13 +1222,20 @@ end
     return ok, free_f
 end
 
-# Returns `-1` (definitely skip), `1` (definitely allow), or `0` (compute exact estimate).
-@inline function _should_prepare_fast_check(fast_upper::Float64, ::Type{M}, is_dev::Bool)::Int8 where {M}
+# Fast upper-bound budget check with exact-estimate fallback reusing `free_f` (avoiding a
+# second OS probe when the upper bound misses the budget).
+@inline function _should_prepare_with_fast_upper(
+        fast_upper::Float64, H, ::Type{M}, is_dev::Bool
+    )::Bool where {M}
     frac = is_dev ? _prepare_vram_fraction() : _prepare_ram_fraction()
-    frac == 0.0 && return Int8(-1)
-    isinf(frac) && return Int8(1)
-    ok, _ = _should_prepare_fast_with_budget(fast_upper, frac, M, is_dev)
-    return ok ? Int8(1) : Int8(0)
+    frac == 0.0 && return false
+    isinf(frac) && return true
+    ok, free_f = _should_prepare_fast_with_budget(fast_upper, frac, M, is_dev)
+    ok && return true
+    est = _estimated_prepared_env_bytes(H)
+    ok2 = _should_prepare_with_free(est, frac, free_f)
+    ok2 && _note_host_prepare_bytes!(est, is_dev)
+    return ok2
 end
 
 @inline function _should_prepare_device_bytes(est::Int, ::Type{M})::Bool where {M}

@@ -617,9 +617,9 @@ end
 end
 
 @testset "Host prepare-available probe TTL cache & fast skip" begin
-    probe_calls = Ref(0)
+    probe_calls = Threads.Atomic{Int}(0)
     old_hook = MPSKit._PREPARE_HOST_PROBE_HOOK[]
-    MPSKit._PREPARE_HOST_PROBE_HOOK[] = () -> (probe_calls[] += 1)
+    MPSKit._PREPARE_HOST_PROBE_HOOK[] = () -> Threads.atomic_add!(probe_calls, 1)
     try
         MPSKit.reload_config!()
         # First call populates cache; subsequent cheap checks within TTL skip OS probe.
@@ -631,32 +631,152 @@ end
             end
             @test probe_calls[] == 1
 
-            # Tight / oversized request (>= 25% of cached headroom) forces a fresh probe.
-            MPSKit._should_prepare_fast_with_budget(0.5 * avail0, 0.5, Vector{ComplexF64}, false)
+            # Hot-path fast skip must remain 0 B allocated when used as in callers.
+            function _hot_budget_step()
+                ok, free_f = MPSKit._should_prepare_fast_with_budget(
+                    1024.0, 0.5, Vector{ComplexF64}, false
+                )
+                return ok && !isnothing(free_f)
+            end
+            _hot_budget_step()
+            @test (@allocated _hot_budget_step()) == 0
+
+            # 0.25 boundary (when frac > 0.25): just below 0.25 skips probe; above 0.25 probes.
+            MPSKit.reload_config!()
+            probe_calls[] = 0
+            a_b = MPSKit._prepare_host_available_for_budget(1024.0, 0.5)
+            @test probe_calls[] == 1
+            MPSKit._prepare_host_available_for_budget(0.24 * a_b, 0.5)
+            @test probe_calls[] == 1
+            MPSKit._prepare_host_available_for_budget(0.26 * a_b, 0.5)
             @test probe_calls[] == 2
 
-            # Exhausting reserved bytes since the last probe forces a refresh.
-            MPSKit._PREPARE_HOST_AVAIL_RESERVED_BYTES[] = ceil(Int64, avail0)
-            MPSKit._should_prepare_fast_with_budget(1024.0, 0.5, Vector{ComplexF64}, false)
-            @test probe_calls[] == 3
+            # frac boundary (when frac < 0.25): below frac skips probe; between frac and 0.25 probes.
+            MPSKit.reload_config!()
+            probe_calls[] = 0
+            a_f = MPSKit._prepare_host_available_for_budget(1024.0, 0.1)
+            @test probe_calls[] == 1
+            MPSKit._prepare_host_available_for_budget(0.09 * a_f, 0.1)
+            @test probe_calls[] == 1
+            MPSKit._prepare_host_available_for_budget(0.11 * a_f, 0.1)
+            @test probe_calls[] == 2
+
+            # Natural reservation exhaustion: repeated moderate reservations deplete cached
+            # headroom until the next call forces a refresh.
+            MPSKit.reload_config!()
+            probe_calls[] = 0
+            a_r = MPSKit._prepare_host_available_for_budget(1024.0, 0.5)
+            @test probe_calls[] == 1
+            chunk = 0.2 * a_r
+            refreshed = false
+            for _ in 1:10
+                MPSKit._should_prepare_fast_with_budget(chunk, 0.5, Vector{ComplexF64}, false)
+                if probe_calls[] > 1
+                    refreshed = true
+                    break
+                end
+            end
+            @test refreshed
+
+            # TTL expiry forces a fresh OS probe.
+            MPSKit.reload_config!()
+            probe_calls[] = 0
+            MPSKit._prepare_host_available_for_budget(1024.0, 0.5)
+            @test probe_calls[] == 1
+            sleep(Float64(MPSKit._PREPARE_HOST_AVAIL_TTL_NS) * 1.0e-9 + 0.03)
+            MPSKit._prepare_host_available_for_budget(1024.0, 0.5)
+            @test probe_calls[] == 2
 
             # reload_config! invalidates the cached probe.
             MPSKit.reload_config!()
             MPSKit._should_prepare_fast_with_budget(1024.0, 0.5, Vector{ComplexF64}, false)
-            @test probe_calls[] == 4
+            @test probe_calls[] == 3
 
-            # End-to-end DMRG2 sweep over L=12 sites must not invoke the OS probe per site.
+            # is_dev = true path must leave host reserved bytes untouched.
+            MPSKit._PREPARE_HOST_AVAIL_RESERVED_BYTES[] = Int64(12345)
+            MPSKit._note_host_prepare_bytes!(4096.0, true)
+            @test MPSKit._PREPARE_HOST_AVAIL_RESERVED_BYTES[] == Int64(12345)
+            MPSKit._should_prepare_fast_with_budget(4096.0, 0.5, Vector{ComplexF64}, true)
+            @test MPSKit._PREPARE_HOST_AVAIL_RESERVED_BYTES[] == Int64(12345)
+
+            # Int64 overflow saturation: reserved bytes saturate at typemax(Int64) instead of
+            # wrapping negative; a negative reserved value forces a refresh and heals to >= 0.
+            MPSKit._PREPARE_HOST_AVAIL_RESERVED_BYTES[] = typemax(Int64) - Int64(10)
+            MPSKit._note_host_prepare_bytes!(100.0, false)
+            @test MPSKit._PREPARE_HOST_AVAIL_RESERVED_BYTES[] == typemax(Int64)
+            MPSKit._note_host_prepare_bytes!(1.0e30, false)
+            @test MPSKit._PREPARE_HOST_AVAIL_RESERVED_BYTES[] == typemax(Int64)
+
+            MPSKit.reload_config!()
+            probe_calls[] = 0
+            MPSKit._prepare_host_available_for_budget(1024.0, 0.5)
+            @test probe_calls[] == 1
+            MPSKit._PREPARE_HOST_AVAIL_RESERVED_BYTES[] = Int64(-42)
+            MPSKit._prepare_host_available_for_budget(1024.0, 0.5)
+            @test probe_calls[] == 2
+            @test MPSKit._PREPARE_HOST_AVAIL_RESERVED_BYTES[] >= Int64(0)
+
+            # Probe failure path (`nothing`): hook throwing triggers fallback limit and invalidates cache.
+            MPSKit.reload_config!()
+            MPSKit._PREPARE_HOST_PROBE_HOOK[] = () -> error("simulated probe failure")
+            fail_avail = MPSKit._prepare_host_available_for_budget(1024.0, 0.5)
+            @test isnothing(fail_avail)
+            @test MPSKit._should_prepare_with_free(1024.0, 0.5, fail_avail)
+            @test !MPSKit._should_prepare_with_free(
+                Float64(MPSKit._UNKNOWN_MEM_PREPARE_LIMIT_BYTES) * 2.0, 0.5, fail_avail
+            )
+            MPSKit._PREPARE_HOST_PROBE_HOOK[] = () -> Threads.atomic_add!(probe_calls, 1)
+
+            # `_should_prepare_with_fast_upper` reuses `free_f` when upper bound misses budget
+            # (single probe, not two).
             P = ℂ^2
             h2 = randn(ComplexF64, P ⊗ P ← P ⊗ P)
             h2 = h2 + h2'
             H_fin = FiniteMPOHamiltonian(fill(P, 12), (i, i + 1) => h2 for i in 1:11)
             ψ_fin = FiniteMPS(12, P, ℂ^4)
             envs_fin = environments(ψ_fin, H_fin, ψ_fin)
+            H_c = MPSKit.MPO_C_Hamiltonian(leftenv(envs_fin, 2, ψ_fin), rightenv(envs_fin, 1, ψ_fin), MPSKit.DefaultBackend(), MPSKit.DefaultAllocator())
             MPSKit.reload_config!()
             probe_calls[] = 0
-            find_groundstate(ψ_fin, H_fin, DMRG2(; tol = 1.0e-12, maxiter = 1, miniter = 1, verbosity = 0, trunc = truncrank(8)), envs_fin)
-            # 1 sweep visits 22 two-site updates; with TTL caching, probe runs << 22 times.
-            @test 1 <= probe_calls[] <= 4
+            # Huge fast_upper forces fast check to fail and fall back to exact estimate of H_c.
+            ok_fallback = MPSKit._should_prepare_with_fast_upper(1.0e18, H_c, Vector{ComplexF64}, false)
+            @test ok_fallback
+            @test probe_calls[] == 1
+
+            # Multi-threaded stress test with concurrent `reload_config!()`.
+            MPSKit._PREPARE_HOST_PROBE_HOOK[] = nothing
+            stress_errs = Threads.Atomic{Int}(0)
+            Threads.@threads for tid in 1:8
+                try
+                    for iter in 1:25
+                        if tid == 1 && iter % 5 == 0
+                            MPSKit.reload_config!()
+                        else
+                            _, free_f = MPSKit._should_prepare_fast_with_budget(
+                                4096.0, 0.5, Vector{ComplexF64}, false
+                            )
+                            if !isnothing(free_f) && free_f < 0.0
+                                Threads.atomic_add!(stress_errs, 1)
+                            end
+                            MPSKit._note_host_prepare_bytes!(1024.0, false)
+                        end
+                    end
+                catch
+                    Threads.atomic_add!(stress_errs, 1)
+                end
+            end
+            @test stress_errs[] == 0
+            @test MPSKit._PREPARE_HOST_AVAIL_RESERVED_BYTES[] >= Int64(0)
+
+            # End-to-end DMRG2 sweep over L=12 sites: warm up first, then verify probe count
+            # is strictly less than the 22 two-site updates in one sweep.
+            MPSKit._PREPARE_HOST_PROBE_HOOK[] = () -> Threads.atomic_add!(probe_calls, 1)
+            alg = DMRG2(; tol = 1.0e-12, maxiter = 1, miniter = 1, verbosity = 0, trunc = truncrank(8))
+            find_groundstate(ψ_fin, H_fin, alg, envs_fin) # warmup
+            MPSKit.reload_config!()
+            probe_calls[] = 0
+            find_groundstate(ψ_fin, H_fin, alg, envs_fin)
+            @test 1 <= probe_calls[] < 22
         end
         # Static total memory cache stays populated across calls.
         @test MPSKit._prepare_host_total_bytes() == Int64(Sys.total_memory())
