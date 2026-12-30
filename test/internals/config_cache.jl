@@ -791,6 +791,7 @@ end
             gen_entered = Base.Event()
             gen_release = Base.Event()
             old_slurm = get(ENV, "SLURM_MEM_PER_NODE", nothing)
+            old_gen_d = Defaults._CONFIG_GENERATION[]
             try
                 MPSKit._PREPARE_HOST_PROBE_HOOK[] = () -> begin
                     c = Threads.atomic_add!(probe_calls, 1) + 1
@@ -818,12 +819,37 @@ end
                 else
                     ENV["SLURM_MEM_PER_NODE"] = old_slurm
                 end
+                @lock Defaults._CONFIG_LOCK begin
+                    Defaults._CONFIG_GENERATION[] = old_gen_d
+                end
+                MPSKit._PREPARE_HOST_PROBE_HOOK[] = () -> Threads.atomic_add!(probe_calls, 1)
+                MPSKit.reload_config!()
+            end
+
+            # (e) Double generation bump across both retry attempts returns `nothing` after 2 probes.
+            MPSKit.reload_config!()
+            probe_calls[] = 0
+            old_gen_e = Defaults._CONFIG_GENERATION[]
+            try
+                MPSKit._PREPARE_HOST_PROBE_HOOK[] = () -> begin
+                    Threads.atomic_add!(probe_calls, 1)
+                    @lock Defaults._CONFIG_LOCK begin
+                        Defaults._CONFIG_GENERATION[] += UInt64(1)
+                    end
+                end
+                res_double = MPSKit._prepare_host_available_for_budget(1024.0, 0.5)
+                @test isnothing(res_double)
+                @test probe_calls[] == 2
+            finally
+                @lock Defaults._CONFIG_LOCK begin
+                    Defaults._CONFIG_GENERATION[] = old_gen_e
+                end
                 MPSKit._PREPARE_HOST_PROBE_HOOK[] = () -> Threads.atomic_add!(probe_calls, 1)
                 MPSKit.reload_config!()
             end
 
             # `_should_prepare_with_fast_upper` reuses `free_f` when upper bound misses budget
-            # (single probe, not two).
+            # (single probe, not two) and records `ceil(est)` in reserved bytes.
             P = ℂ^2
             h2 = randn(ComplexF64, P ⊗ P ← P ⊗ P)
             h2 = h2 + h2'
@@ -838,6 +864,8 @@ end
                 ok_fallback = MPSKit._should_prepare_with_fast_upper(1.0e18, H_c, Vector{ComplexF64}, false)
                 @test ok_fallback
                 @test probe_calls[] == 1
+                est_c = MPSKit._estimated_prepared_env_bytes(H_c)
+                @test MPSKit._PREPARE_HOST_AVAIL_RESERVED_BYTES[] == ceil(Int64, Float64(est_c))
             end
 
             # Multi-threaded stress test with concurrent `reload_config!()`.

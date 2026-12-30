@@ -1071,7 +1071,10 @@ Defaults._register_reload_hook!(_reset_prepare_host_avail_cache!)
     reserved < Int64(0) && return Int64(-1)
     # Re-check snap identity after reading `reserved` so a concurrent invalidation +
     # `atomic_xchg!(reserved, 0)` can never pair an old `snap.bytes` with `reserved == 0`.
-    snap2 = @atomic :acquire _PREPARE_HOST_AVAIL_CACHE.snap
+    # Memory-ordering invariant: this re-load, the `in_flight_invalid` / reset stores to
+    # `_PREPARE_HOST_AVAIL_CACHE.snap`, and `_PREPARE_HOST_AVAIL_RESERVED_BYTES` (`Threads.Atomic`
+    # seq_cst load / `atomic_xchg!`) MUST all remain `:sequentially_consistent`.
+    snap2 = @atomic :sequentially_consistent _PREPARE_HOST_AVAIL_CACHE.snap
     snap2 === snap || return Int64(-1)
     return max(Int64(0), snap.bytes - reserved)
 end
