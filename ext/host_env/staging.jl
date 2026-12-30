@@ -526,41 +526,54 @@ function _ensure_stage_events_locked!(cache::_DevSlotCache)
     return ev0, ev1
 end
 
-function _collect_host_ptrs!(ptrs::Set{UInt}, t::TensorMap)
-    d = t.data
-    if d isa Vector && !isempty(d)
-        GC.@preserve d push!(ptrs, UInt(pointer(d)))
-    end
-    return ptrs
-end
-function _collect_host_ptrs!(ptrs::Set{UInt}, t::BlockTensorMap)
-    for b in parent(t)
-        _collect_host_ptrs!(ptrs, b)
-    end
-    return ptrs
+const _HOST_ENV_DMA_BEFORE_SYNC_HOOK = Ref{Any}(nothing)
+
+@inline function _host_env_dma_sync_stream!(st::CUDA.CuStream, ctx::CUDA.CuContext)::Bool
+    _host_env_sync_forced_fail(ctx) && return false
+    CUDA.synchronize(st)
+    return true
 end
 
 function _stage_h2d_block_locked!(
         cache::_DevSlotCache, dst::TensorMap{T}, src::TensorMap{T},
         owner_id::UInt, max_bytes::Int, ntasks::Int, st::CUDA.CuStream,
-        protected_ptrs::Union{Nothing, Set{UInt}},
-    )::Tuple{Int, Bool} where {T}
+        pinned_regs::Union{Nothing, Vector{_RegisteredHostRange}},
+    )::Tuple{Int, Union{Nothing, _RegisteredHostRange}} where {T}
     dd = dst.data
     sd = src.data
     nb = length(sd) * sizeof(T)
-    nb == 0 && return (0, false)
+    nb == 0 && return (0, nothing)
     # Path A: lazy `cuMemHostRegister(PORTABLE)` direct async DMA (zero host memcpy).
-    if _try_register_host_vector!(sd, owner_id, cache.ctx, cache.ctx_id, protected_ptrs)
-        GC.@preserve dd sd begin
-            unsafe_copyto!(
-                convert(CuPtr{UInt8}, pointer(dd)),
-                reinterpret(Ptr{UInt8}, pointer(sd)),
-                nb;
-                stream = st,
-                async = true,
-            )
+    reg = _try_register_host_vector!(sd, owner_id, cache.ctx, cache.ctx_id)
+    if reg !== nothing
+        if pinned_regs !== nothing
+            try
+                push!(pinned_regs, reg)
+            catch
+                _unpin_host_reg!(reg)
+                rethrow()
+            end
         end
-        return (nb, true)
+        try
+            GC.@preserve dd sd begin
+                unsafe_copyto!(
+                    convert(CuPtr{UInt8}, pointer(dd)),
+                    reinterpret(Ptr{UInt8}, pointer(sd)),
+                    nb;
+                    stream = st,
+                    async = true,
+                )
+            end
+            return (nb, reg)
+        catch
+            if pinned_regs === nothing
+                try
+                    _host_env_dma_sync_stream!(st, cache.ctx) && _unpin_host_reg!(reg)
+                catch
+                end
+            end
+            rethrow()
+        end
     end
     # Path B: multithreaded ping-pong pinned staging (primary path for MmapStorage & fallback).
     if nb > _HOST_ENV_PIPELINE_CHUNK_MAX && max_bytes >= 2 * _HOST_ENV_MIN_CHUNK_PINNED_BYTES
@@ -571,7 +584,7 @@ function _stage_h2d_block_locked!(
             ev0, ev1 = _ensure_stage_events_locked!(cache)
             try
                 _chunked_h2d_bytes!(dst, src, sp, min(length(sp.data), max_bytes), st, ev0, ev1, ntasks)
-                return (0, false)
+                return (0, nothing)
             catch err
                 err isa InterruptException && rethrow()
                 _is_host_env_alloc_err(err) || rethrow()
@@ -583,7 +596,7 @@ function _stage_h2d_block_locked!(
             try
                 _pack_host_bytes!(sp.data, 1, src, ntasks)
                 _dma_h2d_bytes!(dst, sp, 1, st, false)
-                return (0, false)
+                return (0, nothing)
             catch err
                 err isa InterruptException && rethrow()
                 _is_host_env_alloc_err(err) || rethrow()
@@ -595,7 +608,7 @@ function _stage_h2d_block_locked!(
             ev0, ev1 = _ensure_stage_events_locked!(cache)
             try
                 _chunked_h2d_bytes!(dst, src, sp, max_bytes, st, ev0, ev1, ntasks)
-                return (0, false)
+                return (0, nothing)
             catch err
                 err isa InterruptException && rethrow()
                 _is_host_env_alloc_err(err) || rethrow()
@@ -603,30 +616,49 @@ function _stage_h2d_block_locked!(
         end
     end
     MPSKit._copy_tensor_data!(dst, src)
-    return (0, false)
+    return (0, nothing)
 end
 
 function _stage_d2h_block_locked!(
         cache::_DevSlotCache, dst::TensorMap{T}, src::TensorMap{T},
         owner_id::UInt, max_bytes::Int, ntasks::Int, st::CUDA.CuStream,
-        protected_ptrs::Union{Nothing, Set{UInt}},
-    )::Tuple{Int, Bool} where {T}
+        pinned_regs::Union{Nothing, Vector{_RegisteredHostRange}},
+    )::Tuple{Int, Union{Nothing, _RegisteredHostRange}} where {T}
     dd = dst.data
     sd = src.data
     nb = length(dd) * sizeof(T)
-    nb == 0 && return (0, false)
+    nb == 0 && return (0, nothing)
     # Path A: lazy `cuMemHostRegister(PORTABLE)` direct async DMA (zero host memcpy).
-    if _try_register_host_vector!(dd, owner_id, cache.ctx, cache.ctx_id, protected_ptrs)
-        GC.@preserve dd sd begin
-            unsafe_copyto!(
-                reinterpret(Ptr{UInt8}, pointer(dd)),
-                convert(CuPtr{UInt8}, pointer(sd)),
-                nb;
-                stream = st,
-                async = true,
-            )
+    reg = _try_register_host_vector!(dd, owner_id, cache.ctx, cache.ctx_id)
+    if reg !== nothing
+        if pinned_regs !== nothing
+            try
+                push!(pinned_regs, reg)
+            catch
+                _unpin_host_reg!(reg)
+                rethrow()
+            end
         end
-        return (nb, true)
+        try
+            GC.@preserve dd sd begin
+                unsafe_copyto!(
+                    reinterpret(Ptr{UInt8}, pointer(dd)),
+                    convert(CuPtr{UInt8}, pointer(sd)),
+                    nb;
+                    stream = st,
+                    async = true,
+                )
+            end
+            return (nb, reg)
+        catch
+            if pinned_regs === nothing
+                try
+                    _host_env_dma_sync_stream!(st, cache.ctx) && _unpin_host_reg!(reg)
+                catch
+                end
+            end
+            rethrow()
+        end
     end
     # Path B: multithreaded ping-pong pinned staging (primary path for MmapStorage & fallback).
     if nb > _HOST_ENV_PIPELINE_CHUNK_MAX && max_bytes >= 2 * _HOST_ENV_MIN_CHUNK_PINNED_BYTES
@@ -637,7 +669,7 @@ function _stage_d2h_block_locked!(
             ev0, ev1 = _ensure_stage_events_locked!(cache)
             try
                 _chunked_d2h_bytes!(dst, src, sp, min(length(sp.data), max_bytes), st, ev0, ev1, ntasks)
-                return (0, false)
+                return (0, nothing)
             catch err
                 err isa InterruptException && rethrow()
                 _is_host_env_alloc_err(err) || rethrow()
@@ -649,7 +681,7 @@ function _stage_d2h_block_locked!(
             try
                 _dma_d2h_bytes!(sp, 1, src, st, false)
                 _unpack_host_bytes!(dst, sp.data, 1, ntasks)
-                return (0, false)
+                return (0, nothing)
             catch err
                 err isa InterruptException && rethrow()
                 _is_host_env_alloc_err(err) || rethrow()
@@ -661,7 +693,7 @@ function _stage_d2h_block_locked!(
             ev0, ev1 = _ensure_stage_events_locked!(cache)
             try
                 _chunked_d2h_bytes!(dst, src, sp, max_bytes, st, ev0, ev1, ntasks)
-                return (0, false)
+                return (0, nothing)
             catch err
                 err isa InterruptException && rethrow()
                 _is_host_env_alloc_err(err) || rethrow()
@@ -669,7 +701,52 @@ function _stage_d2h_block_locked!(
         end
     end
     MPSKit._copy_tensor_data!(dst, src)
-    return (0, false)
+    return (0, nothing)
+end
+
+@inline function _host_env_dma_before_sync_hook!(st::CUDA.CuStream, ctx::CUDA.CuContext, target)::Nothing
+    MPSKit.Defaults._test_hooks_enabled() || return nothing
+    hook = _HOST_ENV_DMA_BEFORE_SYNC_HOOK[]
+    isnothing(hook) || hook(st, ctx, target)
+    return nothing
+end
+
+@inline function _sync_and_unpin_reg!(
+        st::CUDA.CuStream, ctx::CUDA.CuContext, reg::_RegisteredHostRange
+    )::Nothing
+    sync_ok = false
+    try
+        _host_env_dma_before_sync_hook!(st, ctx, reg)
+        sync_ok = _host_env_dma_sync_stream!(st, ctx)
+    finally
+        if !sync_ok
+            try
+                sync_ok = _host_env_dma_sync_stream!(st, ctx)
+            catch
+            end
+        end
+        sync_ok && _unpin_host_reg!(reg)
+    end
+    return nothing
+end
+
+@inline function _sync_and_unpin_regs!(
+        st::CUDA.CuStream, ctx::CUDA.CuContext, regs::Vector{_RegisteredHostRange}
+    )::Nothing
+    sync_ok = false
+    try
+        _host_env_dma_before_sync_hook!(st, ctx, regs)
+        sync_ok = _host_env_dma_sync_stream!(st, ctx)
+    finally
+        if !sync_ok
+            try
+                sync_ok = _host_env_dma_sync_stream!(st, ctx)
+            catch
+            end
+        end
+        sync_ok && _unpin_host_regs!(regs)
+    end
+    return nothing
 end
 
 function _copy_host_to_dev_sync_locked_impl!(cache::_DevSlotCache, dst, src)
@@ -684,25 +761,26 @@ function _copy_host_to_dev_sync_locked_impl!(cache::_DevSlotCache, dst, src)
         max_bytes = _host_env_max_pinned_bytes()
         ntasks = _host_env_staging_threads(nbytes)
         st = CUDA.stream()
-        need_sync = false
         if dst isa TensorMap && src isa TensorMap
-            db, ns = _stage_h2d_block_locked!(cache, dst, src, owner_id, max_bytes, ntasks, st, nothing)
+            db, reg = _stage_h2d_block_locked!(cache, dst, src, owner_id, max_bytes, ntasks, st, nothing)
             direct_bytes += db
-            need_sync = ns
+            reg !== nothing && _sync_and_unpin_reg!(st, cache.ctx, reg)
         elseif dst isa BlockTensorMap && src isa BlockTensorMap
             dp, spb = parent(dst), parent(src)
-            protected_ptrs = _host_env_register_enabled() ? _collect_host_ptrs!(Set{UInt}(), src) : nothing
-            @inbounds for i in eachindex(dp, spb)
-                db, ns = _stage_h2d_block_locked!(
-                    cache, dp[i], spb[i], owner_id, max_bytes, ntasks, st, protected_ptrs
-                )
-                direct_bytes += db
-                need_sync |= ns
+            regs = _RegisteredHostRange[]
+            try
+                @inbounds for i in eachindex(dp, spb)
+                    db, _ = _stage_h2d_block_locked!(
+                        cache, dp[i], spb[i], owner_id, max_bytes, ntasks, st, regs,
+                    )
+                    direct_bytes += db
+                end
+            finally
+                isempty(regs) || _sync_and_unpin_regs!(st, cache.ctx, regs)
             end
         else
             MPSKit._copy_tensor_data!(dst, src)
         end
-        need_sync && CUDA.synchronize(st)
         _record_host_env_h2d!(nbytes, time_ns() - t0, direct_bytes)
         return dst
     end
@@ -754,25 +832,26 @@ function _copy_dev_to_host_sync_locked_impl!(cache::_DevSlotCache, dst_host, src
         max_bytes = _host_env_max_pinned_bytes()
         ntasks = _host_env_staging_threads(nbytes)
         st = CUDA.stream()
-        need_sync = false
         if dst_host isa TensorMap && src_dev isa TensorMap
-            db, ns = _stage_d2h_block_locked!(cache, dst_host, src_dev, owner_id, max_bytes, ntasks, st, nothing)
+            db, reg = _stage_d2h_block_locked!(cache, dst_host, src_dev, owner_id, max_bytes, ntasks, st, nothing)
             direct_bytes += db
-            need_sync = ns
+            reg !== nothing && _sync_and_unpin_reg!(st, cache.ctx, reg)
         elseif dst_host isa BlockTensorMap && src_dev isa BlockTensorMap
             dp, spb = parent(dst_host), parent(src_dev)
-            protected_ptrs = _host_env_register_enabled() ? _collect_host_ptrs!(Set{UInt}(), dst_host) : nothing
-            @inbounds for i in eachindex(dp, spb)
-                db, ns = _stage_d2h_block_locked!(
-                    cache, dp[i], spb[i], owner_id, max_bytes, ntasks, st, protected_ptrs
-                )
-                direct_bytes += db
-                need_sync |= ns
+            regs = _RegisteredHostRange[]
+            try
+                @inbounds for i in eachindex(dp, spb)
+                    db, _ = _stage_d2h_block_locked!(
+                        cache, dp[i], spb[i], owner_id, max_bytes, ntasks, st, regs,
+                    )
+                    direct_bytes += db
+                end
+            finally
+                isempty(regs) || _sync_and_unpin_regs!(st, cache.ctx, regs)
             end
         else
             MPSKit._copy_tensor_data!(dst_host, src_dev)
         end
-        need_sync && CUDA.synchronize(st)
         _record_host_env_d2h!(nbytes, time_ns() - t0, direct_bytes)
         return dst_host
     end

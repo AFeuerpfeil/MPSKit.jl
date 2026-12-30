@@ -241,9 +241,6 @@ MPSKit._record_reclaim_pins!(x::Base.Fix2, delta::Int)::Nothing =
 
 function _reclaim_host_env_dev_caches!()::Nothing
     CUDA.functional() && _is_host_env_capturing() && return nothing
-    pending_ctxs = nothing
-    early_unreg_all = false
-    early_exit = false
     # Single-pass scan under `_HOST_ENV_CACHE_LOCK` BEFORE syncing so live-busy-only contexts
     # are never synced and each eligible context is synced exactly once outside locks.
     dropped_owners = nothing
@@ -251,22 +248,13 @@ function _reclaim_host_env_dev_caches!()::Nothing
     partial_candidates = nothing
     ctxs_to_sync = nothing
     any_has_done = false
+    early_empty = false
     cur_stack = _current_task_dev_cache_stack()
     @lock _HOST_ENV_CACHE_LOCK begin
-        pending_ctxs = _collect_pending_unsynced_ctxs_locked!(nothing)
         if isempty(_HOST_ENV_DEV_CACHES)
-            if pending_ctxs === nothing && isempty(_HOST_ENV_DEFERRED_UNREG_OWNERS)
-                if _HOST_ENV_INFLIGHT_SYNC_GLOBAL[] == 0 && _HOST_ENV_UNREGISTERING_ALL[] == 0
-                    _HOST_ENV_UNREGISTERING_ALL[] += 1
-                    early_unreg_all = true
-                end
-                early_exit = true
-            elseif pending_ctxs !== nothing
-                ctxs_to_sync = Set{CUDA.CuContext}(keys(pending_ctxs))
-            end
+            early_empty = true
         else
-            # Single-pass scan under `_HOST_ENV_CACHE_LOCK` BEFORE syncing.
-            ctxs_local = pending_ctxs === nothing ? nothing : Set{CUDA.CuContext}(keys(pending_ctxs))
+            ctxs_local = nothing
             caches = collect(pairs(_HOST_ENV_DEV_CACHES))
             snap_dirty = false
             dlist = nothing
@@ -300,34 +288,14 @@ function _reclaim_host_env_dev_caches!()::Nothing
                                 # Delete from `_HOST_ENV_DEV_CACHES` and mark `cleared = true` while
                                 # holding `_HOST_ENV_CACHE_LOCK` -> `c.lock` after confirming `c` is not
                                 # in use by another live task, so no concurrent `_get_dev_cache` /
-                                # `_acquire_dev_cache` can hand `c` out and orphan it. Track in-flight
-                                # sync persistently until finalization so concurrent reclaims cannot
-                                # unregister host ranges before sync finishes.
+                                # `_acquire_dev_cache` can hand `c` out and orphan it.
                                 oid_k = ckey[2]
                                 owner = c.owner_ref.value
-                                dlist === nothing && (dlist = Tuple{Tuple{UInt, UInt, DataType}, Any, Bool, UInt}[])
+                                dlist === nothing && (dlist = Tuple{Tuple{UInt, UInt, DataType}, Any}[])
+                                push!(dlist, (ckey, c))
                                 if owner !== nothing
                                     downers === nothing && (downers = Dict{UInt, Any}())
                                     downers[oid_k] = owner
-                                end
-                                did_ctx = false
-                                did_owner = false
-                                did_push = false
-                                try
-                                    _inc_inflight_ctx_locked!(c.ctx)
-                                    did_ctx = true
-                                    if oid_k != UInt(0)
-                                        _inc_inflight_owner_locked!(oid_k)
-                                        did_owner = true
-                                    end
-                                    push!(dlist, (ckey, c, has_done, oid_k))
-                                    did_push = true
-                                    _HOST_ENV_INFLIGHT_SYNC_GLOBAL[] += 1
-                                catch
-                                    did_push && pop!(dlist)
-                                    did_owner && _dec_inflight_owner_locked!(oid_k)
-                                    did_ctx && _dec_inflight_ctx_locked!(c.ctx)
-                                    rethrow()
                                 end
                                 delete!(_HOST_ENV_DEV_CACHES, ckey)
                                 snap_dirty = true
@@ -341,12 +309,9 @@ function _reclaim_host_env_dev_caches!()::Nothing
                 end
             catch
                 if dlist !== nothing
-                    for (ekey, ec, _, eoid) in dlist
+                    for (ekey, ec) in dlist
                         _HOST_ENV_DEV_CACHES[ekey] = ec
                         @atomic ec.cleared = false
-                        _HOST_ENV_INFLIGHT_SYNC_GLOBAL[] -= 1
-                        eoid != UInt(0) && _dec_inflight_owner_locked!(eoid)
-                        _dec_inflight_ctx_locked!(ec.ctx)
                     end
                 end
                 rethrow()
@@ -360,286 +325,158 @@ function _reclaim_host_env_dev_caches!()::Nothing
             any_has_done = any_done
         end
     end
-    if early_exit
-        if early_unreg_all
-            try
-                _unregister_all_host_ranges!()
-            finally
-                _release_teardown_reservations!(nothing, true)
-            end
-        end
+    if early_empty
+        _unregister_all_host_ranges!()
         return nothing
     end
     synced_ctxs = Dict{CUDA.CuContext, Bool}()
-    finalized_count = 0
+    if ctxs_to_sync !== nothing
+        for ctx in ctxs_to_sync
+            synced_ctxs[ctx] = _sync_host_env_ctx!(ctx)
+        end
+        any_has_done && _maybe_reclaim_after_sync_hook!(nothing, :reclaim_done)
+    end
+    if dropped_list !== nothing
+        for (_, c) in dropped_list
+            ctx_synced = get(synced_ctxs, c.ctx, false)
+            _clear_dev_slot_cache!(
+                c; free = ctx_synced, unregister_host = false, drop_lru = false,
+                protect_other_tasks = false,
+            )
+        end
+    end
+    if partial_candidates !== nothing
+        for (c, init_has_done, init_gen) in partial_candidates
+            ctx_synced = get(synced_ctxs, c.ctx, false)
+            has_done_sync = init_has_done && ctx_synced
+            synced_gen = init_gen
+            v1_f = nothing
+            v2_f = nothing
+            pf_f = nothing
+            do_free = false
+            # Run `_sync_pf_events_locked!` and unpinned-slot detachment outside `_HOST_ENV_CACHE_LOCK`
+            # under `c.lock` alone. Compare `c.task_gen == synced_gen` so a task that acquires,
+            # launches async GPU work, releases, and exits after the sync triggers one re-sync (or
+            # skips freeing/pruning this pass if a second late exit happens during re-sync).
+            for attempt in 1:2
+                rescan_sync = false
+                rescan_gen = UInt64(0)
+                v1_f, v2_f, pf_f, do_free, rescan_sync, rescan_gen = @lock c.lock begin
+                    if c.cleared
+                        (nothing, nothing, nothing, false, false, UInt64(0))
+                    else
+                        live_busy, has_done = _scan_other_tasks_locked(c)
+                        if live_busy
+                            (nothing, nothing, nothing, false, false, UInt64(0))
+                        elseif has_done && (!has_done_sync || c.task_gen != synced_gen)
+                            if attempt == 1
+                                (nothing, nothing, nothing, false, true, c.task_gen)
+                            else
+                                (nothing, nothing, nothing, false, false, UInt64(0))
+                            end
+                        else
+                            if has_done
+                                _prune_done_tasks_after_sync_locked!(c)
+                            end
+                            p1 = !isnothing(c.val1) && MPSKit._is_tensor_reclaim_pinned(c.val1)
+                            p2 = !isnothing(c.val2) && MPSKit._is_tensor_reclaim_pinned(c.val2)
+                            pp = !isnothing(c.pf_val) && MPSKit._is_tensor_reclaim_pinned(c.pf_val)
+                            synced_pf = ctx_synced && _sync_pf_events_locked!(c; sync_dma = true, sync_use = true)
+                            pf_old = nothing
+                            if !pp && !isnothing(c.pf_val) && synced_pf
+                                pf_old = c.pf_val
+                                c.pf_key = 0
+                                c.pf_val = nothing
+                                c.pf_busy = false
+                                c.pf_pinned_busy = false
+                                c.pf_need_use_wait = false
+                            end
+                            v1f = nothing
+                            if !p1 && !isnothing(c.val1)
+                                old1 = c.val1
+                                c.key1 = 0
+                                c.val1 = nothing
+                                ctx_synced && (v1f = old1)
+                            end
+                            v2f = nothing
+                            if !p2 && !isnothing(c.val2)
+                                old2 = c.val2
+                                c.key2 = 0
+                                c.val2 = nothing
+                                ctx_synced && (v2f = old2)
+                            end
+                            if c.key1 != 0 && !isnothing(c.val1)
+                                c.mru = 0x01
+                            elseif c.key2 != 0 && !isnothing(c.val2)
+                                c.mru = 0x02
+                            else
+                                c.mru = 0x00
+                            end
+                            c.epoch += UInt64(1)
+                            _sync_cache_active_keys_locked!(c)
+                            (v1f, v2f, pf_old, ctx_synced, false, UInt64(0))
+                        end
+                    end
+                end
+                if rescan_sync
+                    ctx_synced = _sync_host_env_ctx!(c.ctx)
+                    synced_ctxs[c.ctx] = ctx_synced
+                    has_done_sync = ctx_synced
+                    synced_gen = rescan_gen
+                    _maybe_reclaim_after_sync_hook!(c, :partial_resync)
+                    !has_done_sync && break
+                else
+                    break
+                end
+            end
+            if do_free && _cuda_ctx_isvalid(c.ctx)
+                let v1_d = v1_f, v2_d = v2_f, pf_d = pf_f
+                    _with_valid_ctx(c.ctx) do
+                        if !isnothing(v1_d) && !MPSKit._is_tensor_reclaim_pinned(v1_d)
+                            MPSKit._free_temp_gpu_tensor!(v1_d)
+                        end
+                        if !isnothing(v2_d) && v2_d !== v1_d && !MPSKit._is_tensor_reclaim_pinned(v2_d)
+                            MPSKit._free_temp_gpu_tensor!(v2_d)
+                        end
+                        if !isnothing(pf_d) && pf_d !== v1_d && pf_d !== v2_d && !MPSKit._is_tensor_reclaim_pinned(pf_d)
+                            MPSKit._free_temp_gpu_tensor!(pf_d)
+                        end
+                    end
+                end
+            end
+        end
+    end
     lru_drop_owners = nothing
     unreg_oids = nothing
     do_unreg_all = false
-    deferred_oids = nothing
-    try
-        try
-            if ctxs_to_sync !== nothing
-                for ctx in ctxs_to_sync
-                    synced_ctxs[ctx] = _sync_host_env_ctx!(ctx)
-                end
-                any_has_done && _maybe_reclaim_after_sync_hook!(nothing, :reclaim_done)
+    @lock _HOST_ENV_CACHE_LOCK begin
+        if dropped_owners !== nothing
+            for (k, _) in _HOST_ENV_DEV_CACHES
+                delete!(dropped_owners, k[2])
+                isempty(dropped_owners) && break
             end
-            if dropped_list !== nothing
-                for (_, c, _, _) in dropped_list
-                    ctx_synced = get(synced_ctxs, c.ctx, false)
-                    _clear_dev_slot_cache!(
-                        c; free = ctx_synced, unregister_host = false, drop_lru = false,
-                        protect_other_tasks = false,
-                    )
-                end
-            end
-            if partial_candidates !== nothing
-                for (c, init_has_done, init_gen) in partial_candidates
-                    ctx_synced = get(synced_ctxs, c.ctx, false)
-                    has_done_sync = init_has_done && ctx_synced
-                    synced_gen = init_gen
-                    v1_f = nothing
-                    v2_f = nothing
-                    pf_f = nothing
-                    do_free = false
-                    # Run `_sync_pf_events_locked!` and unpinned-slot detachment outside `_HOST_ENV_CACHE_LOCK`
-                    # under `c.lock` alone. Compare `c.task_gen == synced_gen` so a task that acquires,
-                    # launches async GPU work, releases, and exits after the sync triggers one re-sync (or
-                    # skips freeing/pruning this pass if a second late exit happens during re-sync).
-                    for attempt in 1:2
-                        rescan_sync = false
-                        rescan_gen = UInt64(0)
-                        v1_f, v2_f, pf_f, do_free, rescan_sync, rescan_gen = @lock c.lock begin
-                            if c.cleared
-                                (nothing, nothing, nothing, false, false, UInt64(0))
-                            else
-                                live_busy, has_done = _scan_other_tasks_locked(c)
-                                if live_busy
-                                    (nothing, nothing, nothing, false, false, UInt64(0))
-                                elseif has_done && (!has_done_sync || c.task_gen != synced_gen)
-                                    if attempt == 1
-                                        (nothing, nothing, nothing, false, true, c.task_gen)
-                                    else
-                                        (nothing, nothing, nothing, false, false, UInt64(0))
-                                    end
-                                else
-                                    if has_done
-                                        _prune_done_tasks_after_sync_locked!(c)
-                                    end
-                                    p1 = !isnothing(c.val1) && MPSKit._is_tensor_reclaim_pinned(c.val1)
-                                    p2 = !isnothing(c.val2) && MPSKit._is_tensor_reclaim_pinned(c.val2)
-                                    pp = !isnothing(c.pf_val) && MPSKit._is_tensor_reclaim_pinned(c.pf_val)
-                                    synced_pf = ctx_synced && _sync_pf_events_locked!(c; sync_dma = true, sync_use = true)
-                                    pf_old = nothing
-                                    if !pp && !isnothing(c.pf_val) && synced_pf
-                                        pf_old = c.pf_val
-                                        c.pf_key = 0
-                                        c.pf_val = nothing
-                                        c.pf_busy = false
-                                        c.pf_pinned_busy = false
-                                        c.pf_need_use_wait = false
-                                    end
-                                    v1f = nothing
-                                    if !p1 && !isnothing(c.val1)
-                                        old1 = c.val1
-                                        c.key1 = 0
-                                        c.val1 = nothing
-                                        ctx_synced && (v1f = old1)
-                                    end
-                                    v2f = nothing
-                                    if !p2 && !isnothing(c.val2)
-                                        old2 = c.val2
-                                        c.key2 = 0
-                                        c.val2 = nothing
-                                        ctx_synced && (v2f = old2)
-                                    end
-                                    if c.key1 != 0 && !isnothing(c.val1)
-                                        c.mru = 0x01
-                                    elseif c.key2 != 0 && !isnothing(c.val2)
-                                        c.mru = 0x02
-                                    else
-                                        c.mru = 0x00
-                                    end
-                                    c.epoch += UInt64(1)
-                                    _sync_cache_active_keys_locked!(c)
-                                    (v1f, v2f, pf_old, ctx_synced, false, UInt64(0))
-                                end
-                            end
-                        end
-                        if rescan_sync
-                            ctx_synced = _sync_host_env_ctx!(c.ctx)
-                            has_done_sync = ctx_synced
-                            synced_gen = rescan_gen
-                            _maybe_reclaim_after_sync_hook!(c, :partial_resync)
-                            !has_done_sync && break
-                        else
-                            break
-                        end
-                    end
-                    if do_free && _cuda_ctx_isvalid(c.ctx)
-                        let v1_d = v1_f, v2_d = v2_f, pf_d = pf_f
-                            _with_valid_ctx(c.ctx) do
-                                if !isnothing(v1_d) && !MPSKit._is_tensor_reclaim_pinned(v1_d)
-                                    MPSKit._free_temp_gpu_tensor!(v1_d)
-                                end
-                                if !isnothing(v2_d) && v2_d !== v1_d && !MPSKit._is_tensor_reclaim_pinned(v2_d)
-                                    MPSKit._free_temp_gpu_tensor!(v2_d)
-                                end
-                                if !isnothing(pf_d) && pf_d !== v1_d && pf_d !== v2_d && !MPSKit._is_tensor_reclaim_pinned(pf_d)
-                                    MPSKit._free_temp_gpu_tensor!(pf_d)
-                                end
-                            end
-                        end
-                    end
-                end
-            end
-            # Finalize persistent sync markers and reserve per-owner / global teardown inside `try`
-            # so `finally` rolls back only unfinalized inflight counters on unwinding exceptions and
-            # there is no unlocked gap between decrementing inflight counts and reserving teardown.
-            @lock _HOST_ENV_CACHE_LOCK begin
-                cleared_oids = _prune_synced_unsynced_ctxs_locked!(synced_ctxs, pending_ctxs; sync_snap = false)
-                if dropped_list !== nothing
-                    for idx in eachindex(dropped_list)
-                        _, c, _, oid_k = @inbounds dropped_list[idx]
-                        if !get(synced_ctxs, c.ctx, false)
-                            _record_unsynced_ctx_locked!(oid_k, c.ctx; sync_snap = false)
-                        end
-                        finalized_count = idx
-                        _HOST_ENV_INFLIGHT_SYNC_GLOBAL[] -= 1
-                        oid_k != UInt(0) && _dec_inflight_owner_locked!(oid_k)
-                        _dec_inflight_ctx_locked!(c.ctx; sync_snap = false)
-                    end
-                end
-                _sync_unsafe_ctxs_snapshot_locked!()
-                no_unsynced_global = isempty(_HOST_ENV_UNSYNCED_GLOBAL_CTXS)
-                if dropped_owners !== nothing
-                    for (k, _) in _HOST_ENV_DEV_CACHES
-                        delete!(dropped_owners, k[2])
-                        isempty(dropped_owners) && break
-                    end
-                    for (oid, owner) in dropped_owners
-                        haskey(_HOST_ENV_INFLIGHT_SYNC_OWNERS, oid) && continue
-                        lru_drop_owners === nothing && (lru_drop_owners = Any[])
-                        push!(lru_drop_owners, owner)
-                        if !haskey(_HOST_ENV_UNSYNCED_OWNER_CTXS, oid) &&
-                                get(_HOST_ENV_UNREGISTERING_OWNERS, oid, 0) == 0 &&
-                                _HOST_ENV_UNREGISTERING_ALL[] == 0
-                            unreg_oids === nothing && (unreg_oids = UInt[])
-                            _HOST_ENV_UNREGISTERING_OWNERS[oid] = 1
-                            try
-                                push!(unreg_oids, oid)
-                            catch
-                                delete!(_HOST_ENV_UNREGISTERING_OWNERS, oid)
-                                rethrow()
-                            end
-                            isempty(_HOST_ENV_DEFERRED_UNREG_OWNERS) || delete!(_HOST_ENV_DEFERRED_UNREG_OWNERS, oid)
-                        end
-                    end
-                end
-                if cleared_oids !== nothing
-                    live_cleared = nothing
-                    if length(cleared_oids) > 1
-                        live_cleared = Set{UInt}()
-                        for (k, _) in _HOST_ENV_DEV_CACHES
-                            push!(live_cleared, k[2])
-                        end
-                    end
-                    for oid in cleared_oids
-                        haskey(_HOST_ENV_INFLIGHT_SYNC_OWNERS, oid) && continue
-                        haskey(_HOST_ENV_UNSYNCED_OWNER_CTXS, oid) && continue
-                        if live_cleared !== nothing
-                            oid in live_cleared && continue
-                        else
-                            _owner_has_live_cache_locked(oid) && continue
-                        end
-                        if get(_HOST_ENV_UNREGISTERING_OWNERS, oid, 0) == 0 &&
-                                _HOST_ENV_UNREGISTERING_ALL[] == 0
-                            unreg_oids === nothing && (unreg_oids = UInt[])
-                            _HOST_ENV_UNREGISTERING_OWNERS[oid] = 1
-                            try
-                                push!(unreg_oids, oid)
-                            catch
-                                delete!(_HOST_ENV_UNREGISTERING_OWNERS, oid)
-                                rethrow()
-                            end
-                            isempty(_HOST_ENV_DEFERRED_UNREG_OWNERS) || delete!(_HOST_ENV_DEFERRED_UNREG_OWNERS, oid)
-                        end
-                    end
-                end
-                if !isempty(_HOST_ENV_DEFERRED_UNREG_OWNERS)
-                    for oid in collect(_HOST_ENV_DEFERRED_UNREG_OWNERS)
-                        haskey(_HOST_ENV_INFLIGHT_SYNC_OWNERS, oid) && continue
-                        haskey(_HOST_ENV_UNSYNCED_OWNER_CTXS, oid) && continue
-                        if _owner_has_live_cache_locked(oid)
-                            delete!(_HOST_ENV_DEFERRED_UNREG_OWNERS, oid)
-                            continue
-                        end
-                        if get(_HOST_ENV_UNREGISTERING_OWNERS, oid, 0) == 0 &&
-                                _HOST_ENV_UNREGISTERING_ALL[] == 0
-                            unreg_oids === nothing && (unreg_oids = UInt[])
-                            _HOST_ENV_UNREGISTERING_OWNERS[oid] = 1
-                            try
-                                push!(unreg_oids, oid)
-                            catch
-                                delete!(_HOST_ENV_UNREGISTERING_OWNERS, oid)
-                                rethrow()
-                            end
-                            delete!(_HOST_ENV_DEFERRED_UNREG_OWNERS, oid)
-                        end
-                    end
-                end
-                if isempty(_HOST_ENV_DEV_CACHES) &&
-                        _HOST_ENV_INFLIGHT_SYNC_GLOBAL[] == 0 &&
-                        no_unsynced_global &&
-                        isempty(_HOST_ENV_UNSYNCED_OWNER_CTXS) &&
-                        _HOST_ENV_UNREGISTERING_ALL[] == 0
-                    _HOST_ENV_UNREGISTERING_ALL[] += 1
-                    empty!(_HOST_ENV_DEFERRED_UNREG_OWNERS)
-                    do_unreg_all = true
-                end
-            end
-        finally
-            if dropped_list !== nothing && finalized_count < length(dropped_list)
-                @lock _HOST_ENV_CACHE_LOCK begin
-                    for idx in (finalized_count + 1):length(dropped_list)
-                        _, c, _, oid_k = @inbounds dropped_list[idx]
-                        if !get(synced_ctxs, c.ctx, false)
-                            _record_unsynced_ctx_locked!(oid_k, c.ctx; sync_snap = false)
-                        end
-                        _HOST_ENV_INFLIGHT_SYNC_GLOBAL[] -= 1
-                        oid_k != UInt(0) && _dec_inflight_owner_locked!(oid_k)
-                        _dec_inflight_ctx_locked!(c.ctx; sync_snap = false)
-                    end
-                    _sync_unsafe_ctxs_snapshot_locked!()
-                end
+            for (oid, owner) in dropped_owners
+                lru_drop_owners === nothing && (lru_drop_owners = Any[])
+                push!(lru_drop_owners, owner)
+                unreg_oids === nothing && (unreg_oids = UInt[])
+                push!(unreg_oids, oid)
             end
         end
-        if lru_drop_owners !== nothing || unreg_oids !== nothing || do_unreg_all
-            if lru_drop_owners !== nothing
-                for owner in lru_drop_owners
-                    MPSKit._host_env_lru_drop_owner!(owner)
-                end
-            end
-            if do_unreg_all
-                _unregister_all_host_ranges!()
-            elseif unreg_oids !== nothing
-                for oid in unreg_oids
-                    if MPSKit.Defaults._test_hooks_enabled()
-                        hook = _HOST_ENV_BEFORE_UNREG_HOOK[]
-                        isnothing(hook) || hook(oid)
-                    end
-                    _, skipped_owner = _unregister_host_ranges_for_owner_checked!(oid)
-                    if skipped_owner
-                        deferred_oids === nothing && (deferred_oids = UInt[])
-                        push!(deferred_oids, oid)
-                    end
-                end
-            end
-        elseif _HOST_ENV_REG_RETIRED_FLAG[]
-            _drain_retired_host_registrations!()
+        do_unreg_all = isempty(_HOST_ENV_DEV_CACHES)
+    end
+    if lru_drop_owners !== nothing
+        for owner in lru_drop_owners
+            MPSKit._host_env_lru_drop_owner!(owner)
         end
-    finally
-        _release_teardown_reservations!(unreg_oids, do_unreg_all, deferred_oids)
+    end
+    if do_unreg_all
+        _unregister_all_host_ranges!()
+    elseif unreg_oids !== nothing
+        for oid in unreg_oids
+            _unregister_host_ranges_for_owner!(oid)
+        end
+    elseif _HOST_ENV_REG_RETIRED_FLAG[]
+        _drain_retired_host_registrations!()
     end
     return nothing
 end
