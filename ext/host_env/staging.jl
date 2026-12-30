@@ -139,6 +139,7 @@ end
 
 function _sync_host_env_copy_stream!(ctx::CUDA.CuContext)::Bool
     (CUDA.functional() && _cuda_ctx_isvalid(ctx)) || return false
+    _host_env_sync_forced_fail(ctx) && return false
     cs = _peek_host_env_copy_stream(_gemm_ctx_id(ctx))
     isnothing(cs) && return true
     res = _with_valid_ctx(ctx) do
