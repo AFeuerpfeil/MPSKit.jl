@@ -122,15 +122,68 @@ end
     @testset "missing A sector scales C by β" begin
         V_out = U1Space(0 => 2, 1 => 2, -1 => 2)
         V_in = U1Space(0 => 2, 1 => 2)
+        P0 = U1Space(0 => 1)
         A = randn(rng, ComplexF64, V_out ← V_in)
-        B = randn(rng, ComplexF64, V_in ⊗ U1Space(0 => 1) ← U1Space(0 => 2, 1 => 2, -1 => 2))
-        C_init = randn(rng, ComplexF64, V_out ⊗ U1Space(0 => 1) ← U1Space(0 => 2, 1 => 2, -1 => 2))
+        B = randn(rng, ComplexF64, V_in ⊗ P0 ← V_out)
+        C_init = randn(rng, ComplexF64, V_out ⊗ P0 ← V_out)
+        @test !TensorKit.hasblock(A, U1Irrep(-1))
         @test isempty(block(A, U1Irrep(-1)))
         @test any(p -> first(first(p.first).uncoupled) == U1Irrep(-1) && !isempty(p.second), subblocks(C_init))
+
+        # β != Zero()
         C_ref = _ref_mul_front!(copy(C_init), A, B, 1.5, 0.5)
         C = copy(C_init)
         mul_front!(C, A, B, 1.5, 0.5)
         @test C ≈ C_ref
+
+        # β == Zero() with NaN-filled C.data (missing sector must be zeroed without leaving NaN)
+        C_ref0 = _ref_mul_front!(copy(C_init), A, B, 1.5, Zero())
+        C0 = copy(C_init)
+        fill!(C0.data, ComplexF64(NaN, NaN))
+        mul_front!(C0, A, B, 1.5, Zero())
+        @test all(isfinite, C0.data)
+        @test C0 ≈ C_ref0
+
+        # AdjointTensorMap with missing sector
+        A_adj = adjoint(randn(rng, ComplexF64, V_in ← V_out))
+        @test !TensorKit.hasblock(A_adj, U1Irrep(-1))
+        C_adj_ref = _ref_mul_front!(copy(C_init), A_adj, B, 1.5, 0.5)
+        C_adj = copy(C_init)
+        mul_front!(C_adj, A_adj, B, 1.5, 0.5)
+        @test C_adj ≈ C_adj_ref
+
+        C_adj_ref0 = _ref_mul_front!(copy(C_init), A_adj, B, 1.5, Zero())
+        C_adj0 = copy(C_init)
+        fill!(C_adj0.data, ComplexF64(NaN, NaN))
+        mul_front!(C_adj0, A_adj, B, 1.5, Zero())
+        @test all(isfinite, C_adj0.data)
+        @test C_adj0 ≈ C_adj_ref0
+
+        # BlockTensorMap with missing sector
+        A_blk = BlockTensorMap(randn(rng, ComplexF64, SumSpace(V_out) ← SumSpace(V_in)))
+        B_blk = BlockTensorMap(randn(rng, ComplexF64, (SumSpace(V_in) ⊗ SumSpace(P0)) ← SumSpace(V_out)))
+        C_blk_init = BlockTensorMap(randn(rng, ComplexF64, (SumSpace(V_out) ⊗ SumSpace(P0)) ← SumSpace(V_out)))
+        @test !TensorKit.hasblock(A_blk, U1Irrep(-1))
+        C_blk_ref = _ref_mul_front!(copy(C_blk_init), TensorMap(A_blk), TensorMap(B_blk), 1.5, 0.5)
+        C_blk = copy(C_blk_init)
+        mul_front!(C_blk, A_blk, B_blk, 1.5, 0.5)
+        @test TensorMap(C_blk) ≈ C_blk_ref
+
+        # numout(B) > 2 (non-GEMM tensorcontract! fallback path) with missing sector in A
+        B3 = randn(rng, ComplexF64, V_in ⊗ P0 ⊗ P0 ← V_out)
+        C3_init = randn(rng, ComplexF64, V_out ⊗ P0 ⊗ P0 ← V_out)
+        @test any(p -> first(first(p.first).uncoupled) == U1Irrep(-1) && !isempty(p.second), subblocks(C3_init))
+        C3_ref = _ref_mul_front!(copy(C3_init), A, B3, 1.5, 0.5)
+        C3 = copy(C3_init)
+        mul_front!(C3, A, B3, 1.5, 0.5)
+        @test C3 ≈ C3_ref
+
+        C3_ref0 = _ref_mul_front!(copy(C3_init), A, B3, 1.5, Zero())
+        C3_0 = copy(C3_init)
+        fill!(C3_0.data, ComplexF64(NaN, NaN))
+        mul_front!(C3_0, A, B3, 1.5, Zero())
+        @test all(isfinite, C3_0.data)
+        @test C3_0 ≈ C3_ref0
     end
 
     @testset "popfirst!-shifted Vector storage" begin
@@ -216,13 +269,48 @@ end
         V3 = U1Space(0 => 1, 1 => 1)
         A = randn(rng, ComplexF64, V1 ← V2_in ⊗ V3)
         B = randn(rng, ComplexF64, V2_in ← V2_out)
+        @test !TensorKit.hasblock(B, U1Irrep(-1))
         @test isempty(block(B, U1Irrep(-1)))
         @tensor C_ref[-1; -2 -3] := A[-1; 1 -3] * B[1; -2]
         C_init = randn(rng, ComplexF64, V1 ← V2_out ⊗ V3)
         @test any(p -> first(last(p.first).uncoupled) == U1Irrep(-1) && !isempty(p.second), subblocks(C_init))
+
+        # β != Zero()
         C = copy(C_init)
         mul_tail!(C, A, B, 2.0, -0.5)
         @test C ≈ 2.0 * C_ref - 0.5 * C_init
+
+        # β == Zero() with NaN-filled C.data (missing sector must be zeroed without leaving NaN)
+        C0 = copy(C_init)
+        fill!(C0.data, ComplexF64(NaN, NaN))
+        mul_tail!(C0, A, B, 2.0, Zero())
+        @test all(isfinite, C0.data)
+        @test C0 ≈ 2.0 * C_ref
+
+        # AdjointTensorMap with missing sector
+        B_adj = adjoint(randn(rng, ComplexF64, V2_out ← V2_in))
+        @test !TensorKit.hasblock(B_adj, U1Irrep(-1))
+        @tensor C_adj_ref[-1; -2 -3] := A[-1; 1 -3] * B_adj[1; -2]
+        C_adj = copy(C_init)
+        mul_tail!(C_adj, A, B_adj, 2.0, -0.5)
+        @test C_adj ≈ 2.0 * C_adj_ref - 0.5 * C_init
+
+        C_adj0 = copy(C_init)
+        fill!(C_adj0.data, ComplexF64(NaN, NaN))
+        mul_tail!(C_adj0, A, B_adj, 2.0, Zero())
+        @test all(isfinite, C_adj0.data)
+        @test C_adj0 ≈ 2.0 * C_adj_ref
+
+        # BlockTensorMap with missing sector
+        A_blk = BlockTensorMap(randn(rng, ComplexF64, SumSpace(V1) ← (SumSpace(V2_in) ⊗ SumSpace(V3))))
+        B_blk = BlockTensorMap(randn(rng, ComplexF64, SumSpace(V2_in) ← SumSpace(V2_out)))
+        C_blk_init = BlockTensorMap(randn(rng, ComplexF64, SumSpace(V1) ← (SumSpace(V2_out) ⊗ SumSpace(V3))))
+        @test !TensorKit.hasblock(B_blk, U1Irrep(-1))
+        A_tm, B_tm = TensorMap(A_blk), TensorMap(B_blk)
+        @tensor C_blk_ref[-1; -2 -3] := A_tm[-1; 1 -3] * B_tm[1; -2]
+        C_blk = copy(C_blk_init)
+        mul_tail!(C_blk, A_blk, B_blk, 2.0, -0.5)
+        @test TensorMap(C_blk) ≈ 2.0 * C_blk_ref - 0.5 * TensorMap(C_blk_init)
     end
 end
 

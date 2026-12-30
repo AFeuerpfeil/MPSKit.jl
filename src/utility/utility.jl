@@ -426,6 +426,10 @@ function mul_front!(
     for ((f₁, f₂), c) in subblocks(C)
         # fetch A block
         u = first(f₁.uncoupled)
+        if !TensorKit.hasblock(A, u)
+            scale!(c, β)
+            continue
+        end
         a = TensorKit._blockview(A, u)
         try
             if isempty(a)
@@ -504,6 +508,10 @@ function mul_tail!(
     for ((f₁, f₂), c) in subblocks(C)
         # fetch B block
         u = first(f₂.uncoupled)
+        if !TensorKit.hasblock(B, u)
+            scale!(c, β)
+            continue
+        end
         b = TensorKit._blockview(B, u)
         try
             if isempty(b)
