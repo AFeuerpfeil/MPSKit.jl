@@ -1064,6 +1064,13 @@ end
             CUDA.context!(ctx_a)
             try
                 h_a_live = [randn(rng, ComplexF32, ℂ^128 ← ℂ^128), randn(rng, ComplexF32, ℂ^128 ← ℂ^128)]
+                # Pre-allocate `h_b_rec` and `h_b_clr` before `h_a_dead` is collected so the
+                # allocator cannot place them on an address range overlapping `h_a_dead`'s freed
+                # buffer (which stays `cuMemHostRegister`'d until `ctx_a` syncs).
+                h_b_rec = [randn(rng, ComplexF32, ℂ^136 ← ℂ^136), randn(rng, ComplexF32, ℂ^136 ← ℂ^136)]
+                h_b_clr = [randn(rng, ComplexF32, ℂ^144 ← ℂ^144), randn(rng, ComplexF32, ℂ^144 ← ℂ^144)]
+                oid_b_rec = objectid(h_b_rec)
+                oid_b_clr = objectid(h_b_clr)
                 DT_xctx = MPSKit._like_tensortype(typeof(h_a_live[1]), CuVecCF32)
                 oid_a_live = objectid(h_a_live)
                 MPSKit._get_dev_slot(storage, h_a_live, 1, DT_xctx)
@@ -1078,12 +1085,7 @@ end
                         GC.gc(true); GC.gc(true)
                         @test haskey(ext_cuda._HOST_ENV_UNSYNCED_GLOBAL_CTXS, ctx_a)
 
-                        # Healthy owner B on `ctx_b` reclaimed via `_reclaim_host_env_dev_caches!()`.
-                        # Use a distinct size (`ℂ^136` vs `ℂ^128`) so the freed `h_a_dead` host
-                        # buffer (still `cuMemHostRegister`'d on unsynced `ctx_a`) cannot be reused
-                        # at the same virtual address by the allocator right after `GC.gc(true)`.
-                        h_b_rec = [randn(rng, ComplexF32, ℂ^136 ← ℂ^136), randn(rng, ComplexF32, ℂ^136 ← ℂ^136)]
-                        oid_b_rec = objectid(h_b_rec)
+                        # Healthy owner B on `ctx_b` reclaimed via `_reclaim_host_env_dev_caches!()`
                         CUDA.context!(ctx_b) do
                             MPSKit._get_dev_slot(storage, h_b_rec, 1, DT_xctx)
                         end
@@ -1096,8 +1098,6 @@ end
                         @test haskey(ext_cuda._HOST_ENV_UNSYNCED_GLOBAL_CTXS, ctx_a)
 
                         # Healthy owner B2 on `ctx_b` cleared via `_clear_host_env_dev_caches_ext!`
-                        h_b_clr = [randn(rng, ComplexF32, ℂ^144 ← ℂ^144), randn(rng, ComplexF32, ℂ^144 ← ℂ^144)]
-                        oid_b_clr = objectid(h_b_clr)
                         CUDA.context!(ctx_b) do
                             MPSKit._get_dev_slot(storage, h_b_clr, 1, DT_xctx)
                         end
@@ -1123,6 +1123,10 @@ end
                 # 6a. Cross-ctx: B on `ctx_b` unregisters while A on `ctx_a` is blocked in sync;
                 #     A's live & dead registrations on `ctx_a` stay intact until A's sync finishes.
                 h_a_inf = [randn(rng, ComplexF32, ℂ^128 ← ℂ^128), randn(rng, ComplexF32, ℂ^128 ← ℂ^128)]
+                # Pre-allocate `h_b_inf` before `h_a_inf_dead` is collected so its host buffer
+                # cannot alias `h_a_inf_dead`'s still-registered freed address range.
+                h_b_inf = [randn(rng, ComplexF32, ℂ^136 ← ℂ^136), randn(rng, ComplexF32, ℂ^136 ← ℂ^136)]
+                oid_b_inf = objectid(h_b_inf)
                 oid_a_inf = objectid(h_a_inf)
                 wait(Threads.@spawn (CUDA.context!(ctx_a); MPSKit._get_dev_slot(storage, h_a_inf, 1, DT_xctx)))
                 oid_a_inf_dead = fetch(Threads.@spawn (CUDA.context!(ctx_a); _reg_dead_host_owner!(storage, DT_xctx, rng)))
@@ -1152,8 +1156,6 @@ end
                         inf_entered_ok = (st_ie === :ok && isready(inf_entered))
                         if inf_entered_ok
                             take!(inf_entered)
-                            h_b_inf = [randn(rng, ComplexF32, ℂ^128 ← ℂ^128), randn(rng, ComplexF32, ℂ^128 ← ℂ^128)]
-                            oid_b_inf = objectid(h_b_inf)
                             CUDA.context!(ctx_b) do
                                 MPSKit._get_dev_slot(storage, h_b_inf, 1, DT_xctx)
                             end
