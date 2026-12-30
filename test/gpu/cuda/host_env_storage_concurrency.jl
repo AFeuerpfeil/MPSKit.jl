@@ -904,15 +904,11 @@ end
             ext_cuda._unpin_host_reg!(reg_cap)
             @test reg_cap.users == 0
             cap_st = CUDA.CuStream(; flags = CUDA.STREAM_NON_BLOCKING)
-            cap_res = CUDA.stream!(cap_st) do
-                CUDA.begin_capture(cap_st, CUDA.CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
-                try
-                    ext_cuda._unregister_all_host_ranges!()
-                finally
-                    CUDA.end_capture(cap_st)
-                end
+            cap_res_ref = Ref(-1)
+            ext_cuda._cuda_capture(cap_st, CUDA.CU_STREAM_CAPTURE_MODE_THREAD_LOCAL) do
+                cap_res_ref[] = ext_cuda._unregister_all_host_ranges!()
             end
-            @test cap_res == 0
+            @test cap_res_ref[] == 0
             @test !reg_cap.unregistered
             @test (@atomic reg_cap.retired)
             @test ext_cuda._HOST_ENV_REG_RETIRED_FLAG[]
