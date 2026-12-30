@@ -817,8 +817,8 @@ end
             end
 
             # 6. Throw mid-BlockTensorMap staging (A5): recovery sync succeeds and unpins earlier blocks!
-            bt_h = randn(rng, ComplexF32, ℂ^128 ⊕ ℂ^128 ← ℂ^128 ⊕ ℂ^128)
-            bt_src = BlockTensorMap(bt_h)
+            V_sum_bt = SumSpace(ℂ^128, ℂ^128)
+            bt_src = BlockTensorMap(randn(rng, ComplexF32, V_sum_bt ← V_sum_bt))
             DT_bt = MPSKit._like_tensortype(typeof(bt_src), CuVecCF32)
             bt_dst = DT_bt(undef, space(bt_src))
             h_bt_owner = [bt_src]
@@ -847,6 +847,7 @@ end
             @test mid_thrown[]
             @test bt_err isa ErrorException
             # Block 1 was pinned before block 2 threw; A5 recovery sync succeeded so block 1 is unpinned.
+            @test ext_cuda._host_env_registered_count() >= 1
             @test all(r -> r.users == 0 && r.pinned_data === nothing, values(ext_cuda._HOST_ENV_REG_MAP))
             ext_cuda._unregister_all_host_ranges!()
             @test ext_cuda._host_env_registered_count() == 0
