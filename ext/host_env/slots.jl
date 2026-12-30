@@ -210,8 +210,8 @@ function _commit_dev_slot_with_retry!(
     cur = cache
     owns_cur = false
     for attempt in 1:8
-        _maybe_host_env_commit_retry_hook!(cur, attempt)
         done, committed, to_free, pf_free = try
+            _maybe_host_env_commit_retry_hook!(cur, attempt)
             @lock cur.lock begin
                 if cur.cleared
                     (false, dev_val, nothing, nothing)
@@ -237,9 +237,9 @@ function _commit_dev_slot_with_retry!(
     # Bounded fallback under extreme concurrent clear churn.
     if !isnothing(host_src)
         cur_fb = _acquire_dev_cache(slots, DT)
-        _maybe_host_env_commit_retry_hook!(cur_fb, 9)
         fb_cleared = false
         try
+            _maybe_host_env_commit_retry_hook!(cur_fb, 9)
             res = @lock cur_fb.lock begin
                 if !cur_fb.cleared
                     _note_task_locked!(cur_fb)

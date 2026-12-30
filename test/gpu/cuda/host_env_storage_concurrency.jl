@@ -901,18 +901,25 @@ end
 
             # 8. Dead-ctx drain drops even a leaked entry and releases its strong ref.
             ctx_dead = CUDA.CuContext(CUDA.device())
-            ctx_dead_id = ext_cuda._gemm_ctx_id(ctx_dead)
-            d_dead = randn(rng, ComplexF32, 16384)
-            reg_dead = CUDA.context!(ctx_dead) do
-                ext_cuda._try_register_host_vector!(d_dead, UInt(901), ctx_dead, ctx_dead_id)
+            dead_destroyed = false
+            try
+                ctx_dead_id = ext_cuda._gemm_ctx_id(ctx_dead)
+                d_dead = randn(rng, ComplexF32, 16384)
+                reg_dead = CUDA.context!(ctx_dead) do
+                    ext_cuda._try_register_host_vector!(d_dead, UInt(901), ctx_dead, ctx_dead_id)
+                end
+                @test reg_dead !== nothing && reg_dead.users == 1 && reg_dead.pinned_data === d_dead
+                CUDA.context!(ctx_p)
+                CUDA.unsafe_destroy!(ctx_dead)
+                dead_destroyed = true
+                @test ext_cuda._unregister_all_host_ranges!() == 1
+                @test reg_dead.unregistered
+                @test reg_dead.pinned_data === nothing
+                @test ext_cuda._host_env_registered_count() == 0
+            finally
+                CUDA.context!(ctx_p)
+                dead_destroyed || CUDA.unsafe_destroy!(ctx_dead)
             end
-            @test reg_dead !== nothing && reg_dead.users == 1 && reg_dead.pinned_data === d_dead
-            CUDA.context!(ctx_p)
-            CUDA.unsafe_destroy!(ctx_dead)
-            @test ext_cuda._unregister_all_host_ranges!() == 1
-            @test reg_dead.unregistered
-            @test reg_dead.pinned_data === nothing
-            @test ext_cuda._host_env_registered_count() == 0
 
             # 9. Stream capture skips `CUDA.unregister` and keeps `unregistered == false` + retired (A4).
             d_cap = randn(rng, ComplexF32, 16384)
@@ -1156,34 +1163,47 @@ end
                 ctx_p, ctx_p_id, dup_ptr + UInt(1), nb_dup, r_dup_other.mem, WeakRef(d_dup),
                 UInt(401), false, true, false, 0, nothing, UInt64(1),
             )
-            dup_hook_ran = Ref(false)
-            ext_cuda._HOST_ENV_REGISTER_INSERT_HOOK[] = (key_arg, _, _) -> begin
-                dup_hook_ran[] = true
-                @lock ext_cuda._HOST_ENV_REG_LOCK begin
-                    ext_cuda._HOST_ENV_REG_MAP[key_arg] = r_sim_dup
-                    Threads.atomic_add!(ext_cuda._HOST_ENV_REG_TOTAL_BYTES, Int64(nb_dup))
-                    Threads.atomic_add!(ext_cuda._HOST_ENV_REG_COUNT, 1)
-                end
-                return nothing
-            end
-            r_dup = try
-                MPSKit.Defaults._with_test_hooks() do
-                    ext_cuda._try_register_host_vector!(d_dup, UInt(402), ctx_p, ctx_p_id)
-                end
-            finally
-                ext_cuda._HOST_ENV_REGISTER_INSERT_HOOK[] = nothing
-            end
-            @test dup_hook_ran[]
-            @test r_dup === r_sim_dup
-            @test r_dup.users == 1 && r_dup.pinned_data === d_dup
-            @test ext_cuda._HOST_ENV_REG_COUNT[] == 1
-            ext_cuda._unpin_host_reg!(r_dup)
-            @test r_dup.users == 0 && r_dup.pinned_data === nothing
+            sim_unregistered = false
             GC.@preserve d_dup_other begin
-                @test ext_cuda._unregister_all_host_ranges!() == 1
+                try
+                    dup_hook_ran = Ref(false)
+                    ext_cuda._HOST_ENV_REGISTER_INSERT_HOOK[] = (key_arg, _, _) -> begin
+                        dup_hook_ran[] = true
+                        @lock ext_cuda._HOST_ENV_REG_LOCK begin
+                            ext_cuda._HOST_ENV_REG_MAP[key_arg] = r_sim_dup
+                            Threads.atomic_add!(ext_cuda._HOST_ENV_REG_TOTAL_BYTES, Int64(nb_dup))
+                            Threads.atomic_add!(ext_cuda._HOST_ENV_REG_COUNT, 1)
+                        end
+                        return nothing
+                    end
+                    r_dup = try
+                        MPSKit.Defaults._with_test_hooks() do
+                            ext_cuda._try_register_host_vector!(d_dup, UInt(402), ctx_p, ctx_p_id)
+                        end
+                    finally
+                        ext_cuda._HOST_ENV_REGISTER_INSERT_HOOK[] = nothing
+                    end
+                    @test dup_hook_ran[]
+                    @test r_dup === r_sim_dup
+                    @test r_dup.users == 1 && r_dup.pinned_data === d_dup
+                    @test ext_cuda._HOST_ENV_REG_COUNT[] == 1
+                    ext_cuda._unpin_host_reg!(r_dup)
+                    @test r_dup.users == 0 && r_dup.pinned_data === nothing
+                    @test ext_cuda._unregister_all_host_ranges!() == 1
+                    sim_unregistered = true
+                    @test r_sim_dup.unregistered
+                    @test ext_cuda._HOST_ENV_REG_COUNT[] == 0 && ext_cuda._HOST_ENV_REG_TOTAL_BYTES[] == 0
+                finally
+                    if !sim_unregistered
+                        @lock ext_cuda._HOST_ENV_REG_LOCK begin
+                            if get(ext_cuda._HOST_ENV_REG_MAP, (ctx_p_id, dup_ptr), nothing) === r_sim_dup
+                                ext_cuda._remove_reg_entry_locked!((ctx_p_id, dup_ptr), r_sim_dup)
+                            end
+                            r_sim_dup.unregistered || ext_cuda._unregister_raw_mem_locked!(r_dup_other.mem, ctx_p)
+                        end
+                    end
+                end
             end
-            @test r_sim_dup.unregistered
-            @test ext_cuda._HOST_ENV_REG_COUNT[] == 0 && ext_cuda._HOST_ENV_REG_TOTAL_BYTES[] == 0
             # Confirm `d_dup`'s freshly registered `mem` was cleaned up in the `dup` branch.
             r_dup_fresh = ext_cuda._try_register_host_vector!(d_dup, UInt(403), ctx_p, ctx_p_id)
             @test r_dup_fresh !== nothing
