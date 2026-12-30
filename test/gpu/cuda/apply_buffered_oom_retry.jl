@@ -739,41 +739,36 @@ end
         MPSKit.reclaim_gpu_caches!()
 
         # Bounded 8-attempt cleared retry exhaustion fallback in `_commit_dev_slot_with_retry!`.
-        # Force `cur.cleared = true` for every acquired cache until the fallback runs (> 8 times).
+        # Force `cur.cleared = true` deterministically via `_HOST_ENV_COMMIT_RETRY_HOOK`
+        # across all 8 loop attempts plus the fallback attempt (9 clears total).
         h_ex8 = [TensorMap(Array(x.data), space(x)), TensorMap(Array(x.data), space(x))]
         x_ex8_h = randn(MersenneTwister(911), ComplexF32, space(x))
         x_ex8_g = adapt(_CuVecCF32_E17, x_ex8_h)
         c_ex8_0 = ext_cuda._acquire_dev_cache(h_ex8, DT_x)
         ext_cuda._release_dev_cache!(c_ex8_0)
-        @lock c_ex8_0.lock (@atomic c_ex8_0.cleared = true)
         clear_count = Threads.Atomic{Int}(0)
-        stop_clear = Threads.Atomic{Bool}(false)
-        t_churn = Threads.@spawn begin
-            while !stop_clear[]
-                c_cur = @lock ext_cuda._HOST_ENV_CACHE_LOCK get(
-                    ext_cuda._HOST_ENV_DEV_CACHES, (c_ex8_0.ctx_id, objectid(h_ex8), DT_x), nothing
-                )
-                if c_cur isa ext_cuda._DevSlotCache && !c_cur.cleared
-                    @lock c_cur.lock (@atomic c_cur.cleared = true)
-                    Threads.atomic_add!(clear_count, 1)
-                end
-                yield()
+        ext_cuda._HOST_ENV_COMMIT_RETRY_HOOK[] = (c_cur, attempt) -> begin
+            if attempt <= 9 && !c_cur.cleared
+                @lock c_cur.lock (@atomic c_cur.cleared = true)
+                Threads.atomic_add!(clear_count, 1)
             end
+            return nothing
         end
         committed_ex8 = nothing
         try
-            committed_ex8, tf_ex8, pf_ex8 = ext_cuda._commit_dev_slot_with_retry!(
-                storage.backing, h_ex8, 2, 2, x_ex8_g, x_ex8_g, c_ex8_0, DT_x
-            )
-            isnothing(tf_ex8) || MPSKit._free_temp_gpu_tensor!(tf_ex8)
-            isnothing(pf_ex8) || MPSKit._free_temp_gpu_tensor!(pf_ex8)
+            MPSKit.Defaults._with_test_hooks() do
+                committed_ex8, tf_ex8, pf_ex8 = ext_cuda._commit_dev_slot_with_retry!(
+                    storage.backing, h_ex8, 2, 2, x_ex8_g, x_ex8_g, c_ex8_0, DT_x
+                )
+                isnothing(tf_ex8) || MPSKit._free_temp_gpu_tensor!(tf_ex8)
+                isnothing(pf_ex8) || MPSKit._free_temp_gpu_tensor!(pf_ex8)
+            end
         finally
-            stop_clear[] = true
-            wait(t_churn)
+            ext_cuda._HOST_ENV_COMMIT_RETRY_HOOK[] = nothing
         end
         @test Array(h_ex8[2].data) == Array(x_ex8_h.data)
         @test Array(committed_ex8.data) == Array(x_ex8_h.data)
-        @test clear_count[] >= 0
+        @test clear_count[] >= 8
         c_ex8_after = ext_cuda._get_dev_cache(h_ex8, DT_x)
         @test c_ex8_after.users[] == 0
         MPSKit._free_temp_gpu_tensor!(x_ex8_g)

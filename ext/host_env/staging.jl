@@ -749,6 +749,17 @@ end
     return nothing
 end
 
+@inline function _ensure_stage_regs_locked!(cache::_DevSlotCache)::Vector{_RegisteredHostRange}
+    regs = cache.stage_regs
+    if regs === nothing
+        regs = sizehint!(_RegisteredHostRange[], 4)
+        cache.stage_regs = regs
+    else
+        empty!(regs)
+    end
+    return regs
+end
+
 function _copy_host_to_dev_sync_locked_impl!(cache::_DevSlotCache, dst, src)
     t0 = time_ns()
     nbytes = _tensor_stage_nbytes(src)
@@ -767,7 +778,7 @@ function _copy_host_to_dev_sync_locked_impl!(cache::_DevSlotCache, dst, src)
             reg !== nothing && _sync_and_unpin_reg!(st, cache.ctx, reg)
         elseif dst isa BlockTensorMap && src isa BlockTensorMap
             dp, spb = parent(dst), parent(src)
-            regs = _RegisteredHostRange[]
+            regs = _ensure_stage_regs_locked!(cache)
             try
                 @inbounds for i in eachindex(dp, spb)
                     db, _ = _stage_h2d_block_locked!(
@@ -776,7 +787,11 @@ function _copy_host_to_dev_sync_locked_impl!(cache::_DevSlotCache, dst, src)
                     direct_bytes += db
                 end
             finally
-                isempty(regs) || _sync_and_unpin_regs!(st, cache.ctx, regs)
+                try
+                    isempty(regs) || _sync_and_unpin_regs!(st, cache.ctx, regs)
+                finally
+                    empty!(regs)
+                end
             end
         else
             MPSKit._copy_tensor_data!(dst, src)
@@ -838,7 +853,7 @@ function _copy_dev_to_host_sync_locked_impl!(cache::_DevSlotCache, dst_host, src
             reg !== nothing && _sync_and_unpin_reg!(st, cache.ctx, reg)
         elseif dst_host isa BlockTensorMap && src_dev isa BlockTensorMap
             dp, spb = parent(dst_host), parent(src_dev)
-            regs = _RegisteredHostRange[]
+            regs = _ensure_stage_regs_locked!(cache)
             try
                 @inbounds for i in eachindex(dp, spb)
                     db, _ = _stage_d2h_block_locked!(
@@ -847,7 +862,11 @@ function _copy_dev_to_host_sync_locked_impl!(cache::_DevSlotCache, dst_host, src
                     direct_bytes += db
                 end
             finally
-                isempty(regs) || _sync_and_unpin_regs!(st, cache.ctx, regs)
+                try
+                    isempty(regs) || _sync_and_unpin_regs!(st, cache.ctx, regs)
+                finally
+                    empty!(regs)
+                end
             end
         else
             MPSKit._copy_tensor_data!(dst_host, src_dev)

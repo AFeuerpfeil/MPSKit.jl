@@ -26,6 +26,7 @@ const _HOST_ENV_REGISTER_MODE_OVERRIDE = Ref{Union{Nothing, Bool}}(nothing)
 const _HOST_ENV_STAGING_THREADS_OVERRIDE = Ref{Int}(-1)
 
 const _HOST_ENV_REGISTER_INSERT_HOOK = Ref{Any}(nothing)
+const _HOST_ENV_UNREGISTER_FAIL_HOOK = Ref{Any}(nothing)
 
 function _host_env_max_pinned_bytes()::Int
     ov = _HOST_ENV_MAX_PINNED_BYTES_OVERRIDE[]
@@ -112,6 +113,7 @@ mutable struct _RegisteredHostRange
     const data_ref::WeakRef
     const owner_id::UInt
     unregistered::Bool
+    counted::Bool
     @atomic retired::Bool
     users::Int
     pinned_data::Any
@@ -166,9 +168,12 @@ end
 @inline function _remove_reg_entry_locked!(key::Tuple{UInt, UInt}, reg::_RegisteredHostRange)::Nothing
     if get(_HOST_ENV_REG_MAP, key, nothing) === reg
         delete!(_HOST_ENV_REG_MAP, key)
+        _unlink_reg_finalizer_locked!(reg)
+    end
+    if reg.counted
+        reg.counted = false
         Threads.atomic_sub!(_HOST_ENV_REG_TOTAL_BYTES, Int64(reg.nbytes))
         Threads.atomic_sub!(_HOST_ENV_REG_COUNT, 1)
-        _unlink_reg_finalizer_locked!(reg)
     end
     reg.pinned_data = nothing
     return nothing
@@ -214,7 +219,14 @@ function _try_unregister_entry_locked!(key::Tuple{UInt, UInt}, reg::_RegisteredH
         return false
     end
     unreg_ok = try
-        res = _with_valid_ctx(() -> (CUDA.unregister(reg.mem); true), reg.ctx)
+        res = _with_valid_ctx(reg.ctx) do
+            if MPSKit.Defaults._test_hooks_enabled()
+                hook = _HOST_ENV_UNREGISTER_FAIL_HOOK[]
+                !isnothing(hook) && hook(reg) && throw(CUDA.CuError(CUDA.ERROR_INVALID_VALUE))
+            end
+            CUDA.unregister(reg.mem)
+            true
+        end
         res === true
     catch err
         err isa InterruptException && rethrow()
@@ -222,8 +234,9 @@ function _try_unregister_entry_locked!(key::Tuple{UInt, UInt}, reg::_RegisteredH
         false
     end
     if !unreg_ok && _cuda_ctx_isvalid(reg.ctx)
+        # Keep `reg` retired in `_HOST_ENV_REG_MAP` per A4, without re-arming
+        # `_HOST_ENV_REG_RETIRED_FLAG` so a persistent `CuError` does not cause an O(N) drain storm.
         @atomic reg.retired = true
-        _HOST_ENV_REG_RETIRED_FLAG[] = true
         return false
     end
     reg.unregistered = true
@@ -247,6 +260,7 @@ end
 
 function _unpin_host_regs!(regs::Vector{_RegisteredHostRange})::Nothing
     isempty(regs) && return nothing
+    eligible = nothing
     @lock _HOST_ENV_REG_LOCK begin
         for reg in regs
             reg.users > 0 || continue
@@ -254,9 +268,24 @@ function _unpin_host_regs!(regs::Vector{_RegisteredHostRange})::Nothing
             if reg.users == 0
                 reg.pinned_data = nothing
                 if (@atomic reg.retired) || reg.data_ref.value === nothing || !_cuda_ctx_isvalid(reg.ctx)
-                    _try_unregister_entry_locked!((reg.ctx_id, reg.ptr), reg)
+                    eligible === nothing && (eligible = _RegisteredHostRange[])
+                    push!(eligible, reg)
                 end
             end
+        end
+    end
+    if eligible !== nothing
+        try
+            for reg in eligible
+                @lock _HOST_ENV_REG_LOCK begin
+                    reg.users == 0 || continue
+                    key = (reg.ctx_id, reg.ptr)
+                    get(_HOST_ENV_REG_MAP, key, nothing) === reg && _try_unregister_entry_locked!(key, reg)
+                end
+            end
+        catch
+            _HOST_ENV_REG_RETIRED_FLAG[] = true
+            rethrow()
         end
     end
     return nothing
@@ -264,22 +293,26 @@ end
 
 function _drain_retired_host_registrations!()::Int
     Threads.atomic_xchg!(_HOST_ENV_REG_RETIRED_FLAG, false) || return 0
-    removed = 0
-    @lock _HOST_ENV_REG_LOCK begin
-        cands = nothing
+    cands = @lock _HOST_ENV_REG_LOCK begin
+        list = nothing
         for (k, reg) in _HOST_ENV_REG_MAP
             is_dead_ctx = !_cuda_ctx_isvalid(reg.ctx)
             is_ret = (@atomic reg.retired) || reg.data_ref.value === nothing
             if is_dead_ctx || (is_ret && reg.users == 0)
-                cands === nothing && (cands = Tuple{Tuple{UInt, UInt}, _RegisteredHostRange}[])
-                push!(cands, (k, reg))
+                list === nothing && (list = Tuple{Tuple{UInt, UInt}, _RegisteredHostRange}[])
+                push!(list, (k, reg))
             end
         end
-        if cands !== nothing
-            for (k, reg) in cands
-                if get(_HOST_ENV_REG_MAP, k, nothing) === reg
-                    _try_unregister_entry_locked!(k, reg) && (removed += 1)
-                end
+        list
+    end
+    cands === nothing && return 0
+    removed = 0
+    # Re-acquire `_HOST_ENV_REG_LOCK` per candidate (A7) so unrelated pin/unpin calls are not
+    # stalled across a full batch of driver unregisters.
+    for (k, reg) in cands
+        @lock _HOST_ENV_REG_LOCK begin
+            if get(_HOST_ENV_REG_MAP, k, nothing) === reg
+                _try_unregister_entry_locked!(k, reg) && (removed += 1)
             end
         end
     end
@@ -287,10 +320,9 @@ function _drain_retired_host_registrations!()::Int
 end
 
 function _unregister_host_ranges_for_owner!(owner_id::UInt)::Int
-    _drain_retired_host_registrations!()
-    removed = 0
-    @lock _HOST_ENV_REG_LOCK begin
-        cands = nothing
+    cands = @lock _HOST_ENV_REG_LOCK begin
+        Threads.atomic_xchg!(_HOST_ENV_REG_RETIRED_FLAG, false)
+        list = nothing
         for (k, reg) in _HOST_ENV_REG_MAP
             is_dead_ctx = !_cuda_ctx_isvalid(reg.ctx)
             is_ret = (@atomic reg.retired) || reg.data_ref.value === nothing
@@ -299,13 +331,21 @@ function _unregister_host_ranges_for_owner!(owner_id::UInt)::Int
                     reg.owner_id == owner_id && (@atomic reg.retired = true)
                     continue
                 end
-                cands === nothing && (cands = Tuple{Tuple{UInt, UInt}, _RegisteredHostRange}[])
-                push!(cands, (k, reg))
+                list === nothing && (list = Tuple{Tuple{UInt, UInt}, _RegisteredHostRange}[])
+                push!(list, (k, reg))
             end
         end
-        if cands !== nothing
-            for (k, reg) in cands
-                if get(_HOST_ENV_REG_MAP, k, nothing) === reg
+        list
+    end
+    cands === nothing && return 0
+    removed = 0
+    for (k, reg) in cands
+        @lock _HOST_ENV_REG_LOCK begin
+            if get(_HOST_ENV_REG_MAP, k, nothing) === reg
+                is_dead_ctx = !_cuda_ctx_isvalid(reg.ctx)
+                if reg.users > 0 && !is_dead_ctx
+                    reg.owner_id == owner_id && (@atomic reg.retired = true)
+                else
                     _try_unregister_entry_locked!(k, reg) && (removed += 1)
                 end
             end
@@ -315,21 +355,27 @@ function _unregister_host_ranges_for_owner!(owner_id::UInt)::Int
 end
 
 function _unregister_all_host_ranges!()::Int
-    _drain_retired_host_registrations!()
-    removed = 0
-    @lock _HOST_ENV_REG_LOCK begin
-        cands = nothing
+    cands = @lock _HOST_ENV_REG_LOCK begin
+        Threads.atomic_xchg!(_HOST_ENV_REG_RETIRED_FLAG, false)
+        list = nothing
         for (k, reg) in _HOST_ENV_REG_MAP
             if reg.users > 0 && _cuda_ctx_isvalid(reg.ctx)
                 @atomic reg.retired = true
                 continue
             end
-            cands === nothing && (cands = Tuple{Tuple{UInt, UInt}, _RegisteredHostRange}[])
-            push!(cands, (k, reg))
+            list === nothing && (list = Tuple{Tuple{UInt, UInt}, _RegisteredHostRange}[])
+            push!(list, (k, reg))
         end
-        if cands !== nothing
-            for (k, reg) in cands
-                if get(_HOST_ENV_REG_MAP, k, nothing) === reg
+        list
+    end
+    cands === nothing && return 0
+    removed = 0
+    for (k, reg) in cands
+        @lock _HOST_ENV_REG_LOCK begin
+            if get(_HOST_ENV_REG_MAP, k, nothing) === reg
+                if reg.users > 0 && _cuda_ctx_isvalid(reg.ctx)
+                    @atomic reg.retired = true
+                else
                     _try_unregister_entry_locked!(k, reg) && (removed += 1)
                 end
             end
@@ -341,21 +387,27 @@ end
 function _unregister_host_vector!(d::Vector{T})::Nothing where {T}
     _HOST_ENV_REG_COUNT[] == 0 && return nothing
     ptr = GC.@preserve d UInt(pointer(d))
-    @lock _HOST_ENV_REG_LOCK begin
-        cands = nothing
+    cands = @lock _HOST_ENV_REG_LOCK begin
+        list = nothing
         for (k, reg) in _HOST_ENV_REG_MAP
             if k[2] == ptr && reg.data_ref.value === d
                 if reg.users > 0 && _cuda_ctx_isvalid(reg.ctx)
                     @atomic reg.retired = true
                     continue
                 end
-                cands === nothing && (cands = Tuple{Tuple{UInt, UInt}, _RegisteredHostRange}[])
-                push!(cands, (k, reg))
+                list === nothing && (list = Tuple{Tuple{UInt, UInt}, _RegisteredHostRange}[])
+                push!(list, (k, reg))
             end
         end
-        if cands !== nothing
-            for (k, reg) in cands
-                if get(_HOST_ENV_REG_MAP, k, nothing) === reg
+        list
+    end
+    cands === nothing && return nothing
+    for (k, reg) in cands
+        @lock _HOST_ENV_REG_LOCK begin
+            if get(_HOST_ENV_REG_MAP, k, nothing) === reg
+                if reg.users > 0 && _cuda_ctx_isvalid(reg.ctx)
+                    @atomic reg.retired = true
+                else
                     _try_unregister_entry_locked!(k, reg)
                 end
             end
@@ -424,30 +476,39 @@ function _try_register_host_vector!(
 
     # Evict LRU entries if adding `nb` would exceed the registered-host budget.
     if _HOST_ENV_REG_TOTAL_BYTES[] + Int64(nb) > max_reg
-        @lock _HOST_ENV_REG_LOCK begin
-            # Prune dead/retired entries first (skipping live pinned entries without flag storm).
-            dead = nothing
+        # Prune dead/retired entries first (skipping live pinned entries without flag storm).
+        dead = @lock _HOST_ENV_REG_LOCK begin
+            list = nothing
             for (k, r) in _HOST_ENV_REG_MAP
                 is_dead_ctx = !_cuda_ctx_isvalid(r.ctx)
                 is_ret = (@atomic r.retired) || r.data_ref.value === nothing
                 if is_dead_ctx || (is_ret && r.users == 0)
-                    dead === nothing && (dead = Tuple{Tuple{UInt, UInt}, _RegisteredHostRange}[])
-                    push!(dead, (k, r))
+                    list === nothing && (list = Tuple{Tuple{UInt, UInt}, _RegisteredHostRange}[])
+                    push!(list, (k, r))
                 end
             end
-            if dead !== nothing
-                for (k, r) in dead
+            list
+        end
+        if dead !== nothing
+            for (k, r) in dead
+                @lock _HOST_ENV_REG_LOCK begin
                     get(_HOST_ENV_REG_MAP, k, nothing) === r && _try_unregister_entry_locked!(k, r)
                 end
             end
-            if _HOST_ENV_REG_TOTAL_BYTES[] + Int64(nb) > max_reg
-                cands = _RegisteredHostRange[]
+        end
+        if _HOST_ENV_REG_TOTAL_BYTES[] + Int64(nb) > max_reg
+            cands = @lock _HOST_ENV_REG_LOCK begin
+                list = _RegisteredHostRange[]
                 for (_, r) in _HOST_ENV_REG_MAP
-                    r.users > 0 && continue
-                    push!(cands, r)
+                    (r.users > 0 || (@atomic r.retired)) && continue
+                    push!(list, r)
                 end
-                sort!(cands; by = r -> r.last_touch)
-                for r in cands
+                list
+            end
+            sort!(cands; by = r -> r.last_touch)
+            for r in cands
+                _HOST_ENV_REG_TOTAL_BYTES[] + Int64(nb) <= max_reg && break
+                @lock _HOST_ENV_REG_LOCK begin
                     _HOST_ENV_REG_TOTAL_BYTES[] + Int64(nb) <= max_reg && break
                     rk = (r.ctx_id, r.ptr)
                     get(_HOST_ENV_REG_MAP, rk, nothing) === r && _try_unregister_entry_locked!(rk, r)
@@ -494,7 +555,14 @@ function _try_register_host_vector!(
 
     if MPSKit.Defaults._test_hooks_enabled()
         hook = _HOST_ENV_REGISTER_INSERT_HOOK[]
-        isnothing(hook) || hook(key, ctx, d)
+        if !isnothing(hook)
+            try
+                hook(key, ctx, d)
+            catch
+                @lock _HOST_ENV_REG_LOCK _unregister_raw_mem_locked!(mem, ctx)
+                rethrow()
+            end
+        end
     end
     return @lock _HOST_ENV_REG_LOCK begin
         _HOST_ENV_REG_TICK[] += UInt64(1)
@@ -504,19 +572,25 @@ function _try_register_host_vector!(
             if existing.data_ref.value === d && existing.nbytes == nb && !existing.unregistered &&
                     existing.ctx == ctx && !(@atomic existing.retired)
                 existing.last_touch = tick
-                _unregister_raw_mem_locked!(mem, ctx)
+                if existing.ptr != ptr || existing.ctx != ctx
+                    _unregister_raw_mem_locked!(mem, ctx)
+                end
                 _pin_host_reg_locked!(existing, d)
                 return existing
             elseif existing.users > 0 && _cuda_ctx_isvalid(existing.ctx)
-                _unregister_raw_mem_locked!(mem, ctx)
+                if existing.ptr != ptr || existing.ctx != ctx
+                    _unregister_raw_mem_locked!(mem, ctx)
+                end
                 return nothing
             elseif !_try_unregister_entry_locked!(key, existing)
-                _unregister_raw_mem_locked!(mem, ctx)
+                if existing.ptr != ptr || existing.ctx != ctx
+                    _unregister_raw_mem_locked!(mem, ctx)
+                end
                 return nothing
             end
         end
         r_new = _RegisteredHostRange(
-            ctx, ctx_id, ptr, nb, mem, WeakRef(d), owner_id, false, false, 0, nothing, tick,
+            ctx, ctx_id, ptr, nb, mem, WeakRef(d), owner_id, false, false, false, 0, nothing, tick,
         )
         inserted = false
         added_box = false
@@ -525,6 +599,7 @@ function _try_register_host_vector!(
         try
             _HOST_ENV_REG_MAP[key] = r_new
             inserted = true
+            r_new.counted = true
             Threads.atomic_add!(_HOST_ENV_REG_TOTAL_BYTES, Int64(nb))
             Threads.atomic_add!(_HOST_ENV_REG_COUNT, 1)
             box = get(_HOST_ENV_REG_FINALIZED, d, nothing)
@@ -541,8 +616,11 @@ function _try_register_host_vector!(
         catch
             if inserted
                 delete!(_HOST_ENV_REG_MAP, key)
-                Threads.atomic_sub!(_HOST_ENV_REG_TOTAL_BYTES, Int64(nb))
-                Threads.atomic_sub!(_HOST_ENV_REG_COUNT, 1)
+                if r_new.counted
+                    r_new.counted = false
+                    Threads.atomic_sub!(_HOST_ENV_REG_TOTAL_BYTES, Int64(nb))
+                    Threads.atomic_sub!(_HOST_ENV_REG_COUNT, 1)
+                end
             end
             if added_box
                 delete!(_HOST_ENV_REG_FINALIZED, d)

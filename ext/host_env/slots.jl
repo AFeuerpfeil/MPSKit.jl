@@ -190,6 +190,15 @@ end
     return nothing
 end
 
+const _HOST_ENV_COMMIT_RETRY_HOOK = Ref{Any}(nothing)
+
+@inline function _maybe_host_env_commit_retry_hook!(cache::_DevSlotCache, attempt::Int)::Nothing
+    MPSKit.Defaults._test_hooks_enabled() || return nothing
+    hook = _HOST_ENV_COMMIT_RETRY_HOOK[]
+    isnothing(hook) || hook(cache, attempt)
+    return nothing
+end
+
 # Commit `dev_val` into the live `_DevSlotCache` for `(slots, DT)` and (when `host_src !== nothing`)
 # write `host_src` through to `slots[i]` under the live cache's lock. If `cache` was cleared
 # concurrently, re-acquires the live cache via `_acquire_dev_cache` in a bounded retry loop so
@@ -201,6 +210,7 @@ function _commit_dev_slot_with_retry!(
     cur = cache
     owns_cur = false
     for attempt in 1:8
+        _maybe_host_env_commit_retry_hook!(cur, attempt)
         done, committed, to_free, pf_free = try
             @lock cur.lock begin
                 if cur.cleared
@@ -227,6 +237,7 @@ function _commit_dev_slot_with_retry!(
     # Bounded fallback under extreme concurrent clear churn.
     if !isnothing(host_src)
         cur_fb = _acquire_dev_cache(slots, DT)
+        _maybe_host_env_commit_retry_hook!(cur_fb, 9)
         fb_cleared = false
         try
             res = @lock cur_fb.lock begin

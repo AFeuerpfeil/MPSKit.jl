@@ -747,14 +747,20 @@ end
 
             # Mark retired via every unregister path; none may remove it while `users == 1`.
             @test ext_cuda._unregister_host_ranges_for_owner!(UInt(701)) == 0
+            @test (@atomic reg_p.retired)
+            @atomic reg_p.retired = false
             @test ext_cuda._unregister_all_host_ranges!() == 0
+            @test (@atomic reg_p.retired)
+            @atomic reg_p.retired = false
             ext_cuda._unregister_host_vector!(d_pin)
+            @test (@atomic reg_p.retired)
+            # A3: retired-flag storm check — actually trigger `_drain_retired_host_registrations!`
+            # slow-path scan with the flag armed and confirm it clears to `false` without dropping `reg_p`.
+            ext_cuda._HOST_ENV_REG_RETIRED_FLAG[] = true
             @test ext_cuda._drain_retired_host_registrations!() == 0
             @test ext_cuda._host_env_registered_count() == 1
             @test !reg_p.unregistered
             @test (@atomic reg_p.retired)
-            # A3: retired-flag storm check — draining while only pinned entries are retired must
-            # leave `_HOST_ENV_REG_RETIRED_FLAG[] == false`.
             @test !ext_cuda._HOST_ENV_REG_RETIRED_FLAG[]
             # A6: attempting to re-register a retired-and-pinned entry returns `nothing` immediately
             # without dropping or duplicating the existing entry.
@@ -847,10 +853,20 @@ end
             @test mid_thrown[]
             @test bt_err isa ErrorException
             # Block 1 was pinned before block 2 threw; A5 recovery sync succeeded so block 1 is unpinned.
+            # Throwing insert hook also unregistered block 2's raw `CUDA.HostMemory` handle cleanly.
             @test ext_cuda._host_env_registered_count() >= 1
             @test all(r -> r.users == 0 && r.pinned_data === nothing, values(ext_cuda._HOST_ENV_REG_MAP))
             ext_cuda._unregister_all_host_ranges!()
             @test ext_cuda._host_env_registered_count() == 0
+            @test ext_cuda._HOST_ENV_REG_COUNT[] == 0
+            @test ext_cuda._HOST_ENV_REG_TOTAL_BYTES[] == 0
+            # Verify block 2's backing vector did NOT leak a driver registration.
+            reg_bt2_check = ext_cuda._try_register_host_vector!(parent(bt_src)[2].data, UInt(803), ctx_p, ctx_p_id)
+            @test reg_bt2_check !== nothing
+            ext_cuda._unpin_host_reg!(reg_bt2_check)
+            ext_cuda._unregister_all_host_ranges!()
+            @test ext_cuda._HOST_ENV_REG_COUNT[] == 0
+            @test ext_cuda._HOST_ENV_REG_TOTAL_BYTES[] == 0
 
             # 7. Failed DMA sync leaks pin safely and retains strong ref `pinned_data` (A1/A5).
             d_leak = randn(rng, ComplexF32, 16384)
@@ -877,7 +893,8 @@ end
             @test ext_cuda._unregister_all_host_ranges!() == 0
             @test ext_cuda._host_env_registered_count() == 1
             @test !ext_cuda._HOST_ENV_REG_RETIRED_FLAG[]
-            # Clean up test leak via explicit unpin so subsequent tests start empty.
+            # Clean up test leak via explicit sync + unpin so subsequent tests start empty.
+            CUDA.synchronize()
             ext_cuda._unpin_host_reg!(reg_leak)
             @test ext_cuda._host_env_registered_count() == 0
             @test ext_cuda._host_env_registered_bytes() == 0
@@ -928,6 +945,7 @@ end
                 r1 = ext_cuda._try_register_host_vector!(d_al1, UInt(301), ctx_b, ctx_b_id)
                 @test r1 !== nothing && r1.users == 1
                 al1_ptr = GC.@preserve d_al1 UInt(pointer(d_al1))
+                al2_ptr = GC.@preserve d_al2 UInt(pointer(d_al2))
                 ext_cuda._HOST_ENV_REGISTER_INSERT_HOOK[] = (key_arg, _, _) -> begin
                     @lock ext_cuda._HOST_ENV_REG_LOCK begin
                         delete!(ext_cuda._HOST_ENV_REG_MAP, (ctx_b_id, al1_ptr))
@@ -945,11 +963,20 @@ end
                 end
                 @test r_blocked === nothing
                 @test r1.users == 1 && !r1.unregistered
+                # Restore `r1` to its original `(ctx_b_id, al1_ptr)` key before unpinning so the
+                # next call misses in the pre-insert lookup and hits the live post-insert overwrite.
+                @lock ext_cuda._HOST_ENV_REG_LOCK begin
+                    delete!(ext_cuda._HOST_ENV_REG_MAP, (ctx_p_id, al2_ptr))
+                    ext_cuda._HOST_ENV_REG_MAP[(ctx_b_id, al1_ptr)] = r1
+                end
                 # Unpin `r1` so it is now unpinned; aliased overwrite succeeds and unregisters `r1`.
                 ext_cuda._unpin_host_reg!(r1)
                 @test r1.users == 0
+                r1_live_in_hook = Ref(false)
                 ext_cuda._HOST_ENV_REGISTER_INSERT_HOOK[] = (key_arg, _, _) -> begin
                     @lock ext_cuda._HOST_ENV_REG_LOCK begin
+                        r1_live_in_hook[] = !r1.unregistered &&
+                            get(ext_cuda._HOST_ENV_REG_MAP, (ctx_b_id, al1_ptr), nothing) === r1
                         delete!(ext_cuda._HOST_ENV_REG_MAP, (ctx_b_id, al1_ptr))
                         ext_cuda._HOST_ENV_REG_MAP[key_arg] = r1
                     end
@@ -962,14 +989,18 @@ end
                 finally
                     ext_cuda._HOST_ENV_REGISTER_INSERT_HOOK[] = nothing
                 end
+                @test r1_live_in_hook[]
                 @test r2 !== nothing && r2.users == 1 && r2.pinned_data === d_al2
                 @test r1.unregistered
                 ext_cuda._unpin_host_reg!(r2)
                 ext_cuda._unregister_all_host_ranges!()
                 @test ext_cuda._host_env_registered_count() == 0
                 @test ext_cuda._host_env_registered_bytes() == 0
+                @test ext_cuda._HOST_ENV_REG_COUNT[] == 0
+                @test ext_cuda._HOST_ENV_REG_TOTAL_BYTES[] == 0
             finally
                 CUDA.context!(ctx_p)
+                ext_cuda._unregister_all_host_ranges!()
                 CUDA.unsafe_destroy!(ctx_b)
             end
 
@@ -1064,11 +1095,211 @@ end
             @test c_pf_al.pf_key == 0 && c_pf_al.apk[] == 0
             @test !c_pf_al.pf_busy && !c_pf_al.pf_pinned_busy
             @test c_pf_al.pf_val !== nothing
+
+            # 12. A5 transient first sync failure -> recovery sync success (`_sync_and_unpin_reg!` & `_sync_and_unpin_regs!`).
+            d_rec = randn(rng, ComplexF32, 16384)
+            h_rec = [TensorMap(d_rec, ℂ^128 ← ℂ^128)]
+            DT_rec = MPSKit._like_tensortype(typeof(h_rec[1]), CuVecCF32)
+            rec_sync_calls = Ref(0)
+            ext_cuda._HOST_ENV_SYNC_FAIL_HOOK[] = _ -> begin
+                rec_sync_calls[] += 1
+                return rec_sync_calls[] == 1
+            end
+            try
+                MPSKit.Defaults._with_test_hooks() do
+                    @test Array(MPSKit._get_dev_slot(storage, h_rec, 1, DT_rec).data) == Array(d_rec)
+                end
+            finally
+                ext_cuda._HOST_ENV_SYNC_FAIL_HOOK[] = nothing
+            end
+            @test rec_sync_calls[] == 2
+            @test ext_cuda._host_env_registered_count() == 1
+            reg_rec = only(values(ext_cuda._HOST_ENV_REG_MAP))
+            @test reg_rec.users == 0 && reg_rec.pinned_data === nothing
+            ext_cuda._unregister_all_host_ranges!()
+            @test ext_cuda._HOST_ENV_REG_COUNT[] == 0 && ext_cuda._HOST_ENV_REG_TOTAL_BYTES[] == 0
+
+            bt_rec = BlockTensorMap(randn(rng, ComplexF32, V_sum_bt ← V_sum_bt))
+            h_bt_rec = [bt_rec]
+            rec_bt_sync_calls = Ref(0)
+            ext_cuda._HOST_ENV_SYNC_FAIL_HOOK[] = _ -> begin
+                rec_bt_sync_calls[] += 1
+                return rec_bt_sync_calls[] == 1
+            end
+            try
+                MPSKit.Defaults._with_test_hooks() do
+                    s_bt_rec = MPSKit._get_dev_slot(storage, h_bt_rec, 1, DT_bt)
+                    @test Array(parent(s_bt_rec)[1].data) == Array(parent(bt_rec)[1].data)
+                end
+            finally
+                ext_cuda._HOST_ENV_SYNC_FAIL_HOOK[] = nothing
+            end
+            @test rec_bt_sync_calls[] == 2
+            n_bt_rec = length(parent(bt_rec))
+            @test ext_cuda._host_env_registered_count() == n_bt_rec
+            @test all(r -> r.users == 0 && r.pinned_data === nothing, values(ext_cuda._HOST_ENV_REG_MAP))
+            ext_cuda._unregister_all_host_ranges!()
+            @test ext_cuda._HOST_ENV_REG_COUNT[] == 0 && ext_cuda._HOST_ENV_REG_TOTAL_BYTES[] == 0
+
+            # 13. Post-insert `dup` branch (`registration.jl` concurrent same-vector insert).
+            d_dup_other = randn(rng, ComplexF32, 16384)
+            d_dup = randn(rng, ComplexF32, 16384)
+            r_dup_other = ext_cuda._try_register_host_vector!(d_dup_other, UInt(401), ctx_p, ctx_p_id)
+            @test r_dup_other !== nothing
+            ext_cuda._unpin_host_reg!(r_dup_other)
+            @lock ext_cuda._HOST_ENV_REG_LOCK begin
+                ext_cuda._remove_reg_entry_locked!((ctx_p_id, r_dup_other.ptr), r_dup_other)
+            end
+            dup_ptr = GC.@preserve d_dup UInt(pointer(d_dup))
+            nb_dup = sizeof(d_dup)
+            r_sim_dup = ext_cuda._RegisteredHostRange(
+                ctx_p, ctx_p_id, dup_ptr + UInt(1), nb_dup, r_dup_other.mem, WeakRef(d_dup),
+                UInt(401), false, true, false, 0, nothing, UInt64(1),
+            )
+            dup_hook_ran = Ref(false)
+            ext_cuda._HOST_ENV_REGISTER_INSERT_HOOK[] = (key_arg, _, _) -> begin
+                dup_hook_ran[] = true
+                @lock ext_cuda._HOST_ENV_REG_LOCK begin
+                    ext_cuda._HOST_ENV_REG_MAP[key_arg] = r_sim_dup
+                    Threads.atomic_add!(ext_cuda._HOST_ENV_REG_TOTAL_BYTES, Int64(nb_dup))
+                    Threads.atomic_add!(ext_cuda._HOST_ENV_REG_COUNT, 1)
+                end
+                return nothing
+            end
+            r_dup = try
+                MPSKit.Defaults._with_test_hooks() do
+                    ext_cuda._try_register_host_vector!(d_dup, UInt(402), ctx_p, ctx_p_id)
+                end
+            finally
+                ext_cuda._HOST_ENV_REGISTER_INSERT_HOOK[] = nothing
+            end
+            @test dup_hook_ran[]
+            @test r_dup === r_sim_dup
+            @test r_dup.users == 1 && r_dup.pinned_data === d_dup
+            @test ext_cuda._HOST_ENV_REG_COUNT[] == 1
+            ext_cuda._unpin_host_reg!(r_dup)
+            @test r_dup.users == 0 && r_dup.pinned_data === nothing
+            GC.@preserve d_dup_other begin
+                @test ext_cuda._unregister_all_host_ranges!() == 1
+            end
+            @test r_sim_dup.unregistered
+            @test ext_cuda._HOST_ENV_REG_COUNT[] == 0 && ext_cuda._HOST_ENV_REG_TOTAL_BYTES[] == 0
+            # Confirm `d_dup`'s freshly registered `mem` was cleaned up in the `dup` branch.
+            r_dup_fresh = ext_cuda._try_register_host_vector!(d_dup, UInt(403), ctx_p, ctx_p_id)
+            @test r_dup_fresh !== nothing
+            ext_cuda._unpin_host_reg!(r_dup_fresh)
+            ext_cuda._unregister_all_host_ranges!()
+            @test ext_cuda._HOST_ENV_REG_COUNT[] == 0 && ext_cuda._HOST_ENV_REG_TOTAL_BYTES[] == 0
+
+            # 14. Multi-pin refcounting (`users`: 2 -> 1 -> 0).
+            d_mp = randn(rng, ComplexF32, 16384)
+            reg_mp1 = ext_cuda._try_register_host_vector!(d_mp, UInt(501), ctx_p, ctx_p_id)
+            reg_mp2 = ext_cuda._try_register_host_vector!(d_mp, UInt(501), ctx_p, ctx_p_id)
+            @test reg_mp1 !== nothing && reg_mp2 === reg_mp1
+            @test reg_mp1.users == 2 && reg_mp1.pinned_data === d_mp
+            ext_cuda._unregister_host_vector!(d_mp)
+            @test (@atomic reg_mp1.retired) && !reg_mp1.unregistered
+            @test ext_cuda._host_env_registered_count() == 1
+            ext_cuda._unpin_host_reg!(reg_mp1)
+            @test reg_mp1.users == 1 && reg_mp1.pinned_data === d_mp && !reg_mp1.unregistered
+            @test ext_cuda._host_env_registered_count() == 1
+            ext_cuda._unpin_host_reg!(reg_mp1)
+            @test reg_mp1.users == 0 && reg_mp1.pinned_data === nothing && reg_mp1.unregistered
+            @test ext_cuda._HOST_ENV_REG_COUNT[] == 0 && ext_cuda._HOST_ENV_REG_TOTAL_BYTES[] == 0
+
+            # 15. A4 `CuError` unregister failure keeps entry retired without flag storm.
+            d_cu = randn(rng, ComplexF32, 16384)
+            d_cu_ok = randn(rng, ComplexF32, 16384)
+            reg_cu = ext_cuda._try_register_host_vector!(d_cu, UInt(601), ctx_p, ctx_p_id)
+            reg_cu_ok = ext_cuda._try_register_host_vector!(d_cu_ok, UInt(601), ctx_p, ctx_p_id)
+            @test reg_cu !== nothing && reg_cu_ok !== nothing
+            ext_cuda._unpin_host_reg!(reg_cu)
+            ext_cuda._unpin_host_reg!(reg_cu_ok)
+            ext_cuda._HOST_ENV_UNREGISTER_FAIL_HOOK[] = r -> (r === reg_cu)
+            try
+                MPSKit.Defaults._with_test_hooks() do
+                    ext_cuda._unregister_host_vector!(d_cu)
+                    @test !reg_cu.unregistered
+                    @test (@atomic reg_cu.retired)
+                    @test !ext_cuda._HOST_ENV_REG_RETIRED_FLAG[]
+                    @test ext_cuda._host_env_registered_count() == 2
+                    reg_ok_hit = ext_cuda._try_register_host_vector!(d_cu_ok, UInt(601), ctx_p, ctx_p_id)
+                    @test reg_ok_hit === reg_cu_ok
+                    @test !ext_cuda._HOST_ENV_REG_RETIRED_FLAG[]
+                    ext_cuda._unpin_host_reg!(reg_ok_hit)
+                end
+            finally
+                ext_cuda._HOST_ENV_UNREGISTER_FAIL_HOOK[] = nothing
+            end
+            @test ext_cuda._unregister_all_host_ranges!() == 2
+            @test reg_cu.unregistered && reg_cu_ok.unregistered
+            @test ext_cuda._HOST_ENV_REG_COUNT[] == 0 && ext_cuda._HOST_ENV_REG_TOTAL_BYTES[] == 0
+
+            # 16. D2H direct-DMA pin/unpin path (`TensorMap` & `BlockTensorMap`).
+            d_d2h = randn(rng, ComplexF32, 16384)
+            h_d2h = [TensorMap(d_d2h, ℂ^128 ← ℂ^128)]
+            DT_d2h = MPSKit._like_tensortype(typeof(h_d2h[1]), CuVecCF32)
+            dev_d2h = adapt(CuVecCF32, TensorMap(randn(rng, ComplexF32, 16384), ℂ^128 ← ℂ^128))
+            d2h_target = Ref{Any}(nothing)
+            d2h_users_during = Ref(0)
+            d2h_pinned_same = Ref(false)
+            ext_cuda._HOST_ENV_DMA_BEFORE_SYNC_HOOK[] = (_, _, target) -> begin
+                if target isa ext_cuda._RegisteredHostRange
+                    d2h_target[] = target
+                    d2h_users_during[] = target.users
+                    d2h_pinned_same[] = (target.pinned_data === d_d2h)
+                end
+                return nothing
+            end
+            try
+                MPSKit.Defaults._with_test_hooks() do
+                    MPSKit._set_dev_slot!(storage, h_d2h, 1, dev_d2h)
+                end
+            finally
+                ext_cuda._HOST_ENV_DMA_BEFORE_SYNC_HOOK[] = nothing
+            end
+            @test d2h_target[] isa ext_cuda._RegisteredHostRange
+            @test d2h_users_during[] == 1 && d2h_pinned_same[]
+            @test d2h_target[].users == 0 && d2h_target[].pinned_data === nothing
+            @test Array(h_d2h[1].data) == Array(dev_d2h.data)
+            MPSKit._free_temp_gpu_tensor!(dev_d2h)
+
+            bt_d2h_h = BlockTensorMap(randn(rng, ComplexF32, V_sum_bt ← V_sum_bt))
+            h_bt_d2h = [bt_d2h_h]
+            bt_d2h_dev = adapt(CuVecCF32, BlockTensorMap(randn(rng, ComplexF32, V_sum_bt ← V_sum_bt)))
+            bt_d2h_targets = Ref{Any}(nothing)
+            bt_d2h_users_during = Int[]
+            ext_cuda._HOST_ENV_DMA_BEFORE_SYNC_HOOK[] = (_, _, target) -> begin
+                if target isa Vector{ext_cuda._RegisteredHostRange}
+                    bt_d2h_targets[] = copy(target)
+                    append!(bt_d2h_users_during, [r.users for r in target])
+                end
+                return nothing
+            end
+            try
+                MPSKit.Defaults._with_test_hooks() do
+                    MPSKit._set_dev_slot!(storage, h_bt_d2h, 1, bt_d2h_dev)
+                end
+            finally
+                ext_cuda._HOST_ENV_DMA_BEFORE_SYNC_HOOK[] = nothing
+            end
+            n_bt_d2h = length(parent(bt_d2h_h))
+            @test bt_d2h_targets[] !== nothing && length(bt_d2h_targets[]) == n_bt_d2h
+            @test bt_d2h_users_during == fill(1, n_bt_d2h)
+            @test all(r -> r.users == 0 && r.pinned_data === nothing, bt_d2h_targets[])
+            @test all(i -> Array(parent(h_bt_d2h[1])[i].data) == Array(parent(bt_d2h_dev)[i].data), eachindex(parent(bt_d2h_h)))
+            c_bt_d2h = ext_cuda._get_dev_cache(h_bt_d2h, DT_bt)
+            @test c_bt_d2h.stage_regs !== nothing && isempty(c_bt_d2h.stage_regs)
+            MPSKit._free_temp_gpu_tensor!(bt_d2h_dev)
+            MPSKit.reclaim_gpu_caches!()
+            ext_cuda._unregister_all_host_ranges!()
+            @test ext_cuda._HOST_ENV_REG_COUNT[] == 0 && ext_cuda._HOST_ENV_REG_TOTAL_BYTES[] == 0
         finally
             ext_cuda._HOST_ENV_SYNC_FAIL_HOOK[] = nothing
             ext_cuda._HOST_ENV_DMA_BEFORE_SYNC_HOOK[] = nothing
             ext_cuda._HOST_ENV_PREFETCH_HOOK[] = nothing
             ext_cuda._HOST_ENV_REGISTER_INSERT_HOOK[] = nothing
+            ext_cuda._HOST_ENV_UNREGISTER_FAIL_HOOK[] = nothing
             ext_cuda._HOST_ENV_REGISTER_MODE_OVERRIDE[] = old_reg_ov
             ext_cuda._HOST_ENV_MAX_REGISTERED_BYTES_OVERRIDE[] = old_max_reg_ov
             MPSKit.reclaim_gpu_caches!()

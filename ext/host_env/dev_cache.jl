@@ -82,6 +82,7 @@ mutable struct _DevSlotCache{DT}
     sync_pinned::Union{Nothing, _PinnedHostBuf{UInt8}}
     stage_ev0::Union{Nothing, CUDA.CuEvent}
     stage_ev1::Union{Nothing, CUDA.CuEvent}
+    stage_regs::Union{Nothing, Vector{_RegisteredHostRange}}
     pf_hits::Int
     pf_launches::Int
 end
@@ -612,11 +613,11 @@ function _get_dev_cache_impl(
                 0, nothing, 0, nothing, 0x00,
                 acquire_user ? current_task() : nothing, nothing, false, false, UInt64(0), UInt64(0), false,
                 0, 0, nothing, nothing, nothing, false, false, false, nothing, nothing,
-                nothing, nothing, 0, 0,
+                nothing, nothing, nothing, 0, 0,
             )
-            acquire_user && _enter_dev_cache_user!(c_new)
             _HOST_ENV_DEV_CACHES[ckey] = c_new
             _sync_dev_caches_snapshot_locked!()
+            acquire_user && _enter_dev_cache_user!(c_new)
             c_new
         end
     end
