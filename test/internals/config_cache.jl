@@ -716,16 +716,111 @@ end
             @test probe_calls[] == 2
             @test MPSKit._PREPARE_HOST_AVAIL_RESERVED_BYTES[] >= Int64(0)
 
-            # Probe failure path (`nothing`): hook throwing triggers fallback limit and invalidates cache.
+            # Probe failure path (`nothing`): starting from a valid snap, hook throwing
+            # invalidates the cache and triggers the unknown-memory fallback limit.
             MPSKit.reload_config!()
+            a_valid = MPSKit._prepare_host_available_for_budget(1024.0, 0.5)
+            @test !isnothing(a_valid) && (@atomic :acquire MPSKit._PREPARE_HOST_AVAIL_CACHE.snap).bytes >= Int64(0)
             MPSKit._PREPARE_HOST_PROBE_HOOK[] = () -> error("simulated probe failure")
-            fail_avail = MPSKit._prepare_host_available_for_budget(1024.0, 0.5)
+            fail_avail = MPSKit._prepare_host_available_for_budget(0.5 * a_valid, 0.5)
             @test isnothing(fail_avail)
+            @test (@atomic :acquire MPSKit._PREPARE_HOST_AVAIL_CACHE.snap).bytes == Int64(-1)
             @test MPSKit._should_prepare_with_free(1024.0, 0.5, fail_avail)
             @test !MPSKit._should_prepare_with_free(
                 Float64(MPSKit._UNKNOWN_MEM_PREPARE_LIMIT_BYTES) * 2.0, 0.5, fail_avail
             )
             MPSKit._PREPARE_HOST_PROBE_HOOK[] = () -> Threads.atomic_add!(probe_calls, 1)
+
+            # Deterministic concurrency tests via `_PREPARE_HOST_PROBE_HOOK`:
+            # (a) A reservation added inside the probe hook survives publication and reduces `eff`.
+            MPSKit.reload_config!()
+            delta_res = Float64(ceil(Int64, 0.3 * avail0))
+            MPSKit._PREPARE_HOST_PROBE_HOOK[] = () -> MPSKit._note_host_prepare_bytes!(delta_res, false)
+            eff_ret = MPSKit._prepare_host_available_for_budget(1024.0, 0.5)
+            snap_after = @atomic :acquire MPSKit._PREPARE_HOST_AVAIL_CACHE.snap
+            @test MPSKit._PREPARE_HOST_AVAIL_RESERVED_BYTES[] == ceil(Int64, delta_res)
+            @test eff_ret == Float64(max(Int64(0), snap_after.bytes - ceil(Int64, delta_res)))
+            MPSKit._PREPARE_HOST_PROBE_HOOK[] = () -> Threads.atomic_add!(probe_calls, 1)
+            eff_cached = MPSKit._prepare_host_available_for_budget(1024.0, 0.5)
+            @test eff_cached == Float64(max(Int64(0), snap_after.bytes - ceil(Int64, delta_res)))
+
+            # (b) While a probe is paused after 0.8*A has been reserved, a concurrent reader
+            # asking for 0.24*A must NOT observe a torn (old_snap.bytes, reserved=0) > 0.2*A.
+            MPSKit.reload_config!()
+            a_conc = MPSKit._prepare_host_available_for_budget(1024.0, 0.5)
+            MPSKit._note_host_prepare_bytes!(0.8 * a_conc, false)
+            probe_entered = Base.Event()
+            probe_release = Base.Event()
+            MPSKit._PREPARE_HOST_PROBE_HOOK[] = () -> begin
+                notify(probe_entered)
+                wait(probe_release)
+            end
+            t_probe = Threads.@spawn MPSKit._prepare_host_available_for_budget(0.24 * a_conc, 0.5)
+            wait(probe_entered)
+            t_reader = Threads.@spawn MPSKit._prepare_host_available_for_budget(0.24 * a_conc, 0.5)
+            sleep(0.05)
+            # Reader must be blocked waiting on the in-flight refresh (not returning a torn > 0.2*A).
+            @test !istaskdone(t_reader)
+            notify(probe_release)
+            @test !isnothing(fetch(t_probe))
+            @test !isnothing(fetch(t_reader))
+
+            # (c) N concurrent cold callers cause exactly 1 OS probe (single-flight).
+            MPSKit.reload_config!()
+            probe_calls[] = 0
+            sf_entered = Base.Event()
+            sf_release = Base.Event()
+            MPSKit._PREPARE_HOST_PROBE_HOOK[] = () -> begin
+                Threads.atomic_add!(probe_calls, 1)
+                notify(sf_entered)
+                wait(sf_release)
+            end
+            n_callers = 8
+            tasks = [Threads.@spawn MPSKit._prepare_host_available_for_budget(1024.0, 0.5) for _ in 1:n_callers]
+            wait(sf_entered)
+            sleep(0.05)
+            notify(sf_release)
+            results = fetch.(tasks)
+            @test all(!isnothing, results)
+            @test probe_calls[] == 1
+
+            # (d) Concurrent `reload_config!()` with a lowered memory limit while a probe is
+            # paused must NOT return the stale pre-reload budget.
+            MPSKit.reload_config!()
+            probe_calls[] = 0
+            gen_entered = Base.Event()
+            gen_release = Base.Event()
+            old_slurm = get(ENV, "SLURM_MEM_PER_NODE", nothing)
+            try
+                MPSKit._PREPARE_HOST_PROBE_HOOK[] = () -> begin
+                    c = Threads.atomic_add!(probe_calls, 1) + 1
+                    if c == 1
+                        notify(gen_entered)
+                        wait(gen_release)
+                    end
+                end
+                t_stale = Threads.@spawn MPSKit._prepare_host_available_for_budget(1024.0, 0.5)
+                wait(gen_entered)
+                ENV["SLURM_MEM_PER_NODE"] = "64"
+                # Bump config generation directly (as reload_config! does before running hooks,
+                # since reload_config!'s hook waits on _PREPARE_HOST_AVAIL_LOCK).
+                @lock Defaults._CONFIG_LOCK begin
+                    Defaults._CONFIG_GENERATION[] += UInt64(1)
+                end
+                notify(gen_release)
+                res_after = fetch(t_stale)
+                @test probe_calls[] == 2
+                @test !isnothing(res_after)
+                @test res_after <= Float64(Int64(64) * Int64(1024)^2)
+            finally
+                if isnothing(old_slurm)
+                    delete!(ENV, "SLURM_MEM_PER_NODE")
+                else
+                    ENV["SLURM_MEM_PER_NODE"] = old_slurm
+                end
+                MPSKit._PREPARE_HOST_PROBE_HOOK[] = () -> Threads.atomic_add!(probe_calls, 1)
+                MPSKit.reload_config!()
+            end
 
             # `_should_prepare_with_fast_upper` reuses `free_f` when upper bound misses budget
             # (single probe, not two).
@@ -736,12 +831,14 @@ end
             ψ_fin = FiniteMPS(12, P, ℂ^4)
             envs_fin = environments(ψ_fin, H_fin, ψ_fin)
             H_c = MPSKit.MPO_C_Hamiltonian(leftenv(envs_fin, 2, ψ_fin), rightenv(envs_fin, 1, ψ_fin), MPSKit.DefaultBackend(), MPSKit.DefaultAllocator())
-            MPSKit.reload_config!()
-            probe_calls[] = 0
-            # Huge fast_upper forces fast check to fail and fall back to exact estimate of H_c.
-            ok_fallback = MPSKit._should_prepare_with_fast_upper(1.0e18, H_c, Vector{ComplexF64}, false)
-            @test ok_fallback
-            @test probe_calls[] == 1
+            Defaults.with_config(; prepare_ram_fraction = 0.5) do
+                MPSKit.reload_config!()
+                probe_calls[] = 0
+                # Huge fast_upper forces fast check to fail and fall back to exact estimate of H_c.
+                ok_fallback = MPSKit._should_prepare_with_fast_upper(1.0e18, H_c, Vector{ComplexF64}, false)
+                @test ok_fallback
+                @test probe_calls[] == 1
+            end
 
             # Multi-threaded stress test with concurrent `reload_config!()`.
             MPSKit._PREPARE_HOST_PROBE_HOOK[] = nothing

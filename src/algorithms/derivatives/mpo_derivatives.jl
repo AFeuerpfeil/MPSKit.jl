@@ -1021,6 +1021,15 @@ end
 # is close to the cached headroom. All snapshot metadata is published atomically via a single
 # immutable `_HostAvailSnap` reference (same pattern as `Defaults._CachedConfig`), and
 # refreshes are single-flighted under `_PREPARE_HOST_AVAIL_LOCK`.
+#
+# Note on concurrency: `reserved` is tracked in a separate `Threads.Atomic{Int64}` rather
+# than embedded in `_HostAvailSnap` so per-site `_note_host_prepare_bytes!` stays strictly
+# 0 B allocated (no heap-allocated snapshot box per site update). To prevent torn
+# `(old_snap.bytes, reserved = 0)` reads during refresh, `_refresh_prepare_host_available_bytes!`
+# publishes an invalidated snapshot BEFORE zeroing `reserved` and `_host_avail_snap_effective`
+# verifies snapshot identity after reading `reserved`. Concurrent check-then-reserve across
+# threads remains best-effort (non-atomic between budget check and reservation), matching the
+# pre-existing non-reserving OS probe behavior.
 mutable struct _HostAvailSnap
     const bytes::Int64
     const ns::UInt64
@@ -1046,8 +1055,7 @@ function _reset_prepare_host_avail_cache!()::Nothing
     @lock _PREPARE_HOST_AVAIL_LOCK begin
         old = @atomic :acquire _PREPARE_HOST_AVAIL_CACHE.snap
         next = _HostAvailSnap(Int64(-1), UInt64(0), UInt64(0), old.epoch + UInt64(1))
-        @atomic :release _PREPARE_HOST_AVAIL_CACHE.snap = next
-        Threads.atomic_xchg!(_PREPARE_HOST_AVAIL_RESERVED_BYTES, Int64(0))
+        @atomic :sequentially_consistent _PREPARE_HOST_AVAIL_CACHE.snap = next
     end
     return nothing
 end
@@ -1061,6 +1069,10 @@ Defaults._register_reload_hook!(_reset_prepare_host_avail_cache!)
     (now - snap.ns) < _PREPARE_HOST_AVAIL_TTL_NS || return Int64(-1)
     reserved = _PREPARE_HOST_AVAIL_RESERVED_BYTES[]
     reserved < Int64(0) && return Int64(-1)
+    # Re-check snap identity after reading `reserved` so a concurrent invalidation +
+    # `atomic_xchg!(reserved, 0)` can never pair an old `snap.bytes` with `reserved == 0`.
+    snap2 = @atomic :acquire _PREPARE_HOST_AVAIL_CACHE.snap
+    snap2 === snap || return Int64(-1)
     return max(Int64(0), snap.bytes - reserved)
 end
 
@@ -1110,30 +1122,41 @@ end
             end
         end
 
-        gen_before = Defaults._CONFIG_GENERATION[]
-        # Zero reserved BEFORE probing so concurrent reservations added while the OS probe
-        # is in flight remain in the counter and are not wiped on publish.
-        Threads.atomic_xchg!(_PREPARE_HOST_AVAIL_RESERVED_BYTES, Int64(0))
-        avail = _probe_host_available_bytes_raw()
-        pub_ns = time_ns()
-        pub_ns = pub_ns == UInt64(0) ? UInt64(1) : pub_ns
-        next_epoch = cur_snap.epoch + UInt64(1)
+        # Retry at most once if `reload_config!()` bumps `_CONFIG_GENERATION` while the OS
+        # probe is in flight, so a caller never receives a budget computed against a stale
+        # pre-reload memory limit. If it races a second time, fall back conservatively to `nothing`.
+        for _ in 1:2
+            cur_snap = @atomic :acquire _PREPARE_HOST_AVAIL_CACHE.snap
+            gen_before = Defaults._CONFIG_GENERATION[]
+            # Publish an invalidated snapshot (preserving `epoch` for single-flight waiters)
+            # BEFORE zeroing `reserved` so lock-free readers can never pair the old `snap.bytes`
+            # with `reserved == 0` while the OS probe is in flight.
+            in_flight_invalid = _HostAvailSnap(Int64(-1), UInt64(0), cur_snap.gen, cur_snap.epoch)
+            @atomic :sequentially_consistent _PREPARE_HOST_AVAIL_CACHE.snap = in_flight_invalid
+            # Zero reserved BEFORE probing so concurrent reservations added while the OS probe
+            # is in flight remain in the counter and are not wiped on publish.
+            Threads.atomic_xchg!(_PREPARE_HOST_AVAIL_RESERVED_BYTES, Int64(0))
+            avail = _probe_host_available_bytes_raw()
+            if Defaults._CONFIG_GENERATION[] != gen_before
+                continue
+            end
+            pub_ns = time_ns()
+            pub_ns = pub_ns == UInt64(0) ? UInt64(1) : pub_ns
+            next_epoch = cur_snap.epoch + UInt64(1)
 
-        if isnothing(avail)
-            if Defaults._CONFIG_GENERATION[] == gen_before
+            if isnothing(avail)
                 invalid = _HostAvailSnap(Int64(-1), UInt64(0), gen_before, next_epoch)
                 @atomic :release _PREPARE_HOST_AVAIL_CACHE.snap = invalid
+                return nothing
             end
-            return nothing
-        end
 
-        if Defaults._CONFIG_GENERATION[] == gen_before
             fresh = _HostAvailSnap(avail, pub_ns, gen_before, next_epoch)
             @atomic :release _PREPARE_HOST_AVAIL_CACHE.snap = fresh
+            in_flight_res = _PREPARE_HOST_AVAIL_RESERVED_BYTES[]
+            eff_now = in_flight_res > Int64(0) ? max(Int64(0), avail - in_flight_res) : avail
+            return Float64(eff_now)
         end
-        in_flight_res = _PREPARE_HOST_AVAIL_RESERVED_BYTES[]
-        eff_now = in_flight_res > Int64(0) ? max(Int64(0), avail - in_flight_res) : avail
-        return Float64(eff_now)
+        return nothing
     end
 end
 
