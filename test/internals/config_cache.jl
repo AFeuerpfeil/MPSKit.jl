@@ -616,6 +616,56 @@ end
     end
 end
 
+@testset "Host prepare-available probe TTL cache & fast skip" begin
+    probe_calls = Ref(0)
+    old_hook = MPSKit._PREPARE_HOST_PROBE_HOOK[]
+    MPSKit._PREPARE_HOST_PROBE_HOOK[] = () -> (probe_calls[] += 1)
+    try
+        MPSKit.reload_config!()
+        # First call populates cache; subsequent cheap checks within TTL skip OS probe.
+        avail0 = MPSKit._prepare_host_available_for_budget(1024.0, 0.5)
+        @test probe_calls[] == 1
+        if !isnothing(avail0) && avail0 > 1.0e6
+            for _ in 1:40
+                MPSKit._should_prepare_fast_with_budget(1024.0, 0.5, Vector{ComplexF64}, false)
+            end
+            @test probe_calls[] == 1
+
+            # Tight / oversized request (>= 25% of cached headroom) forces a fresh probe.
+            MPSKit._should_prepare_fast_with_budget(0.5 * avail0, 0.5, Vector{ComplexF64}, false)
+            @test probe_calls[] == 2
+
+            # Exhausting reserved bytes since the last probe forces a refresh.
+            MPSKit._PREPARE_HOST_AVAIL_RESERVED_BYTES[] = ceil(Int64, avail0)
+            MPSKit._should_prepare_fast_with_budget(1024.0, 0.5, Vector{ComplexF64}, false)
+            @test probe_calls[] == 3
+
+            # reload_config! invalidates the cached probe.
+            MPSKit.reload_config!()
+            MPSKit._should_prepare_fast_with_budget(1024.0, 0.5, Vector{ComplexF64}, false)
+            @test probe_calls[] == 4
+
+            # End-to-end DMRG2 sweep over L=12 sites must not invoke the OS probe per site.
+            P = ℂ^2
+            h2 = randn(ComplexF64, P ⊗ P ← P ⊗ P)
+            h2 = h2 + h2'
+            H_fin = FiniteMPOHamiltonian(fill(P, 12), (i, i + 1) => h2 for i in 1:11)
+            ψ_fin = FiniteMPS(12, P, ℂ^4)
+            envs_fin = environments(ψ_fin, H_fin, ψ_fin)
+            MPSKit.reload_config!()
+            probe_calls[] = 0
+            find_groundstate(ψ_fin, H_fin, DMRG2(; tol = 1.0e-12, maxiter = 1, miniter = 1, verbosity = 0, trunc = truncrank(8)), envs_fin)
+            # 1 sweep visits 22 two-site updates; with TTL caching, probe runs << 22 times.
+            @test 1 <= probe_calls[] <= 4
+        end
+        # Static total memory cache stays populated across calls.
+        @test MPSKit._prepare_host_total_bytes() == Int64(Sys.total_memory())
+    finally
+        MPSKit._PREPARE_HOST_PROBE_HOOK[] = old_hook
+        MPSKit._reset_prepare_host_avail_cache!()
+    end
+end
+
 @testset "Multi-threaded with_config inheritance across schedulers and algorithms" begin
     withenv_config("MPSKIT_PREPARE" => nothing, "MPSKIT_VUMPS_TOL_SCHEDULE" => nothing) do
         old_p = Defaults.prepare[]

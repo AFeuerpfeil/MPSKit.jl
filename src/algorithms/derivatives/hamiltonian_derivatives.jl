@@ -136,9 +136,16 @@ function AC_hamiltonian(
                 elseif isinf(frac) || _halves_cached(Val(1), site, envs, GL, GR)
                     true
                 else
-                    free_f = _prepare_free_bytes(M, is_dev)
-                    _should_prepare_with_free(_fast_ac_prepare_upper_bytes(GL, W, GR), frac, free_f) ||
-                        _should_prepare_with_free(_estimated_jordan_ac_prepare_bytes(GL, W, GR), frac, free_f)
+                    fast_u = _fast_ac_prepare_upper_bytes(GL, W, GR)
+                    ok, free_f = _should_prepare_fast_with_budget(fast_u, frac, M, is_dev)
+                    if ok
+                        true
+                    else
+                        est = _estimated_jordan_ac_prepare_bytes(GL, W, GR)
+                        ok2 = _should_prepare_with_free(est, frac, free_f)
+                        ok2 && _note_host_prepare_bytes!(est, is_dev)
+                        ok2
+                    end
                 end
             end
             if allow
@@ -448,9 +455,16 @@ function AC2_hamiltonian(
                 elseif isinf(frac) || _halves_cached(Val(2), site, envs, GL, GR)
                     true
                 else
-                    free_f = _prepare_free_bytes(M, is_dev)
-                    _should_prepare_with_free(_fast_ac2_prepare_upper_bytes(GL, W1, W2, GR), frac, free_f) ||
-                        _should_prepare_with_free(_estimated_jordan_ac2_prepare_bytes(GL, W1, W2, GR), frac, free_f)
+                    fast_u = _fast_ac2_prepare_upper_bytes(GL, W1, W2, GR)
+                    ok, free_f = _should_prepare_fast_with_budget(fast_u, frac, M, is_dev)
+                    if ok
+                        true
+                    else
+                        est = _estimated_jordan_ac2_prepare_bytes(GL, W1, W2, GR)
+                        ok2 = _should_prepare_with_free(est, frac, free_f)
+                        ok2 && _note_host_prepare_bytes!(est, is_dev)
+                        ok2
+                    end
                 end
             end
             if allow
