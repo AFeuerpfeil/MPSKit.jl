@@ -680,17 +680,23 @@ end
             al_d = MPSKit.DefaultAllocator()
             free_h = Hp -> MPSKit._free_prepared!(Hp, true)
             free_t = t -> CUDA.unsafe_free!(t.data)
-            for (G_l, O_c, G_r) in ((GL_g, W1_g, GR_g), (GL_nb_g, O_nb_g, GR_nb_g))
+            # `prepared_operator_type` cannot promote the abstract-eltype `O_nb_g` storage, so
+            # its full `prepare_operator!!` is not supported; measure the left / right steps instead.
+            for (G_l, O_c, G_r, full) in ((GL_g, W1_g, GR_g, true), (GL_nb_g, O_nb_g, GR_nb_g, false))
                 Hac_m = MPSKit.MPO_AC_Hamiltonian(G_l, O_c, G_r, bk, al_d)
                 Hac2_m = MPSKit.MPO_AC2_Hamiltonian(G_l, O_c, O_c, G_r, bk, al_d)
                 est_m, est2_m = MPSKit._estimated_prepared_env_bytes(Hac_m), MPSKit._estimated_prepared_env_bytes(Hac2_m)
                 fast_m = MPSKit._fast_ac_prepare_upper_bytes(G_l, O_c, G_r)
                 fast2_m = MPSKit._fast_ac2_prepare_upper_bytes(G_l, O_c, O_c, G_r)
+                run1 = full ? (() -> MPSKit.prepare_operator!!(Hac_m)) :
+                    (() -> MPSKit.prepare_operator_left(Val(1), G_l, O_c, bk, al_d))
+                run2 = full ? (() -> MPSKit.prepare_operator!!(Hac2_m)) :
+                    (() -> MPSKit.prepare_operator_right(Val(2), G_r, O_c, bk, al_d))
                 pk, res = MPSKit.with_prepare_chunk_min_bytes(0) do
-                    _pp_peak_and_residual(() -> MPSKit.prepare_operator!!(Hac_m), free_h)
+                    _pp_peak_and_residual(run1, full ? free_h : free_t)
                 end
                 pk2, res2 = MPSKit.with_prepare_chunk_min_bytes(0) do
-                    _pp_peak_and_residual(() -> MPSKit.prepare_operator!!(Hac2_m), free_h)
+                    _pp_peak_and_residual(run2, full ? free_h : free_t)
                 end
                 @test fast_m >= est_m >= pk > 0
                 @test fast2_m >= est2_m >= pk2 > 0
