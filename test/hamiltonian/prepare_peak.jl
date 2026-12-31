@@ -83,7 +83,13 @@ _PPCountingAllocator(fail_at::Int = 0) = _PPCountingAllocator(IdDict{Any, Nothin
 
 function _pp_alloc_owned_by_mpskit()::Bool
     for sf in stacktrace()
-        sf.func in (:tensoralloc, :tensoralloc_add, :tensoralloc_contract, :_pp_alloc_owned_by_mpskit) && continue
+        # Skip TensorOperations/TensorKit allocator forwarding frames (e.g. TK's
+        # `_tensoralloc_storage`), stopping at the first real caller frame so scratch
+        # allocations from contraction kernels (`_blas_contract!`, etc.) stay excluded.
+        sf.func in (
+            :tensoralloc, :tensoralloc_add, :tensoralloc_contract,
+            :_tensoralloc_storage, :_pp_alloc_owned_by_mpskit,
+        ) && continue
         f = String(sf.file)
         endswith(f, "prepare_peak.jl") && continue
         return endswith(f, "mpo_derivatives.jl")
