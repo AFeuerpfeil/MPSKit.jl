@@ -50,17 +50,47 @@ function MPSKit._release_allocator!(alloc::TensorOperations.BufferAllocator{<:Cu
 end
 
 const _GPU_SCRATCH_IDLE_CAP_BYTES = 64 * 1024 * 1024
+const _GPU_SCRATCH_HYSTERESIS_FACTOR = 2
+
+function _trim_alloc_to_cap!(alloc::TensorOperations.BufferAllocator{<:CuArray}, cap::Int)::Nothing
+    empty!(alloc)
+    if cap <= 0
+        MPSKit._release_allocator!(alloc)
+    elseif sizeof(alloc.buffer) > cap
+        _safe_unsafe_free!(alloc.buffer)
+        alloc.buffer = similar(alloc.buffer, cap)
+        alloc.max_offset = 0
+    end
+    return nothing
+end
 
 function _trim_alloc_pair_idle!(
         ctx::CUDA.CuContext, a1, a2 = nothing;
         cap::Int = _GPU_SCRATCH_IDLE_CAP_BYTES,
+        hysteresis::Int = _GPU_SCRATCH_HYSTERESIS_FACTOR,
+        stream_ordered::Bool = false,
     )::Nothing
-    over1 = a1 isa TensorOperations.BufferAllocator{<:CuArray} && sizeof(a1.buffer) > cap
-    over2 = a2 isa TensorOperations.BufferAllocator{<:CuArray} && sizeof(a2.buffer) > cap
+    trigger = cap > 0 ? cap * max(1, hysteresis) : 0
+    over1 = a1 isa TensorOperations.BufferAllocator{<:CuArray} && sizeof(a1.buffer) > trigger
+    over2 = a2 isa TensorOperations.BufferAllocator{<:CuArray} && sizeof(a2.buffer) > trigger
     (over1 || over2) || return nothing
-    _sync_context!(ctx) || return nothing
-    over1 && MPSKit._release_allocator!(a1)
-    over2 && MPSKit._release_allocator!(a2)
+    if stream_ordered
+        # Stream-keyed pools (`_QR_POOL`, `_SVD_F64_POOL`) are only used on their owning
+        # stream, and CUDA's async memory pool honors stream order on `unsafe_free!`.
+        (_cuda_ctx_isvalid(ctx) && !_is_gemm_capturing()) || return nothing
+    else
+        # Non-stream-keyed pools (`_EXCI_ALLOC_POOL`, `_GRAPH_ALLOC_POOL`) may be reused on
+        # another stream; synchronize only the current stream instead of draining the context.
+        (_cuda_ctx_isvalid(ctx) && !_is_gemm_capturing()) || return nothing
+        try
+            CUDA.synchronize(CUDA.stream())
+        catch e
+            e isa CUDA.CuError || rethrow()
+            return nothing
+        end
+    end
+    over1 && _trim_alloc_to_cap!(a1, cap)
+    over2 && _trim_alloc_to_cap!(a2, cap)
     return nothing
 end
 

@@ -233,7 +233,7 @@ function Base.iterate(
 
     # error criterion
     ϵ = bond_change(C_old, mps.C[0])
-    _free_non_aliasing_gpu_tensor!(C_old, mps.C[0])
+    (alg_type <: IDMRG2 || state.iter > 0) && _free_non_aliasing_gpu_tensor!(C_old, mps.C[0])
 
     # New energy
     ΔE = (E_new - state.energy) / 2
@@ -253,7 +253,7 @@ function localupdate_step!(
     alg_eigsolve = adapt_solver(it.alg_eigsolve; iter = state.iter, g_global = state.ϵ)
     return _localupdate_sweep_idmrg!(
         state.mps, state.operator, state.envs, alg_eigsolve, state.timeroutput;
-        it.backend, state.allocator, it.prepare,
+        it.backend, state.allocator, it.prepare, free_initial_ac = state.iter > 0,
     )
 end
 
@@ -271,7 +271,8 @@ end
 function _localupdate_sweep_idmrg!(
         ψ, H, envs, alg_eigsolve, timeroutput;
         backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator(),
-        prepare::Union{Bool, Symbol} = Defaults.prepare_mode()
+        prepare::Union{Bool, Symbol} = Defaults.prepare_mode(),
+        free_initial_ac::Bool = true,
     )
     local E
     C_old = ψ.C[0]
@@ -286,7 +287,7 @@ function _localupdate_sweep_idmrg!(
                 _free_convhist_residual!(info, ac_res, ac_in)
                 ac_res
             end
-            _free_non_aliasing_gpu_tensor!(ac_in, ψ.AC[pos], ψ.AL[pos], ψ.AR[pos])
+            free_initial_ac && _free_non_aliasing_gpu_tensor!(ac_in, ψ.AC[pos], ψ.AL[pos], ψ.AR[pos])
         end
         @timeit timeroutput "ortho_step" begin
             alg_orth = _resolve_orth_alg(Defaults.alg_orth(), ψ.AC[pos])

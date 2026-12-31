@@ -354,10 +354,22 @@ Base.getindex(::_NoIndexDenseVec, ::Int) = error("scalar indexing forbidden")
         @test !MPSKit._tensor_aliases_data(nothing, t_a)
         @test MPSKit._is_freed(view(v_a, 1:4)) == false
         @test MPSKit._has_device_storage(view(v_a, 1:4)) == false
+        @test MPSKit._has_device_storage(reshape(v_a, 2, 4)) == false
+        @test MPSKit._has_device_storage(v_a') == false
+        @test MPSKit._has_device_storage(transpose(v_a)) == false
+        m_a = reshape(v_a, 2, 4)
+        @test MPSKit._has_device_storage(view(m_a, 1:2, 1:2)) == false
+        @test MPSKit._has_device_storage(m_a') == false
+        @test MPSKit._has_device_storage(transpose(m_a)) == false
+        @test MPSKit._has_device_storage(reshape(m_a, 8)) == false
+        @test MPSKit._has_device_storage(view([t_a, t_b], 1:1)) == false
         # Non-Array numeric AbstractVector must dispatch to AbstractVector{<:Number} without indexing
         no_idx = _NoIndexNumVec{ComplexF64}(4)
         no_idx_dense = _NoIndexDenseVec{ComplexF64}(4)
         @test MPSKit._has_device_storage(no_idx) == false
+        @test MPSKit._has_device_storage(view(no_idx, 1:2)) == false
+        @test MPSKit._has_device_storage(reshape(no_idx, 2, 2)) == false
+        @test MPSKit._has_device_storage(no_idx') == false
         @test MPSKit._has_device_storage((no_idx,)) == false
         @test MPSKit._has_device_storage([no_idx]) == false
         @test MPSKit._has_device_storage(TensorKit.DiagonalTensorMap(no_idx_dense, ℂ^4)) == false

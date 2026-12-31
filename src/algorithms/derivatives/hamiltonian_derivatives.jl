@@ -1456,12 +1456,12 @@ function environment_halves(O::MPOHamiltonian, ::Type{G}, N) where {G}
     return (; AC, AC2, pairs)
 end
 
-function pair_data!(envs::FiniteEnvironments, i::Int)
+function pair_data!(envs::FiniteEnvironments, i::Int; backend::AbstractBackend = DefaultBackend())
     pairs = envs.halves.pairs
     pair = pairs[i]
     isnothing(pair) || return pair
     O = envs.operator
-    return pairs[i] = JordanPairData(O[i], O[i + 1], storagetype(eltype(envs.GLs)))
+    return pairs[i] = JordanPairData(O[i], O[i + 1], storagetype(eltype(envs.GLs)); backend)
 end
 
 function prepare_operator_left(n::Val{1}, O::MPOHamiltonian, envs, GL, i, backend, allocator)
@@ -1484,7 +1484,7 @@ function prepare_operator_right(n::Val{1}, O::MPOHamiltonian, envs, GR, i, backe
 end
 function prepare_operator_left(n::Val{2}, O::MPOHamiltonian, envs, GL, i, backend, allocator)
     backend = backend isa DefaultBackend ? _with_cached_cutensor(backend, GL) : backend
-    pair = pair_data!(envs, i)
+    pair = pair_data!(envs, i; backend)
     terms = jordan_hamiltonian_left(n, GL, pair, isnothing(envs.above), true, backend, allocator)
     rows, mids, _ = pair.channels
     continuing = isempty(mids) ? missing : prepare_operator_left(n, GL[2:(end - 1)][rows], pair.A1, backend, allocator)
@@ -1493,7 +1493,7 @@ function prepare_operator_left(n::Val{2}, O::MPOHamiltonian, envs, GL, i, backen
 end
 function prepare_operator_right(n::Val{2}, O::MPOHamiltonian, envs, GR, i, backend, allocator)
     backend = backend isa DefaultBackend ? _with_cached_cutensor(backend, GR) : backend
-    pair = pair_data!(envs, i - 1)
+    pair = pair_data!(envs, i - 1; backend)
     terms = jordan_hamiltonian_right(n, GR, pair, isnothing(envs.above), true, backend, allocator)
     _, mids, cols = pair.channels
     continuing = isempty(mids) ? missing : prepare_operator_right(n, GR[2:(end - 1)][cols], pair.A2, backend, allocator)

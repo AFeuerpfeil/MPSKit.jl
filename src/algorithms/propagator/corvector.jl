@@ -130,16 +130,20 @@ function propagator_value(::Jeckelmann, x, ψ₀, z, H, envs)
     a = dot(ψ₀, x)
     backend = Defaults.backend()
     allocator = default_allocator(ψ₀, SerialScheduler())
-    cb = leftenv(envs, 1, ψ₀; backend, allocator) *
-        TransferMatrix(x.AL, H[1:length(ψ₀.AL)], ψ₀.AL; backend, allocator)
-    GR = rightenv(envs, length(ψ₀), ψ₀; backend, allocator)
-    backend_eff = backend isa DefaultBackend ? _with_cached_cutensor(backend, x.C[end]) : backend
-    b = zero(a)
-    for i in 1:length(cb)
-        b += @plansor backend = backend_eff allocator = allocator cb[i][1 2; 3] * x.C[end][3; 4] *
-            GR[i][4 2; 5] * conj(ψ₀.C[end][1; 5])
+    try
+        cb = leftenv(envs, 1, ψ₀; backend, allocator) *
+            TransferMatrix(x.AL, H[1:length(ψ₀.AL)], ψ₀.AL; backend, allocator)
+        GR = rightenv(envs, length(ψ₀), ψ₀; backend, allocator)
+        backend_eff = backend isa DefaultBackend ? _with_cached_cutensor(backend, x.C[end]) : backend
+        b = zero(a)
+        for i in 1:length(cb)
+            b += @plansor backend = backend_eff allocator = allocator cb[i][1 2; 3] * x.C[end][3; 4] *
+                GR[i][4 2; 5] * conj(ψ₀.C[end][1; 5])
+        end
+        return b / η - ω / η * a + 1im * a
+    finally
+        _release_allocator!(allocator)
     end
-    return b / η - ω / η * a + 1im * a
 end
 
 """

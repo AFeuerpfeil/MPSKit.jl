@@ -679,21 +679,30 @@ no-op on CPU (`BufferAllocator` memory is reclaimed by `allocator_reset!` / `_re
 end
 
 @inline _has_device_storage(::Nothing)::Bool = false
-@inline _has_device_storage(t::_WrappedArray)::Bool = _has_device_storage(parent(t))
 @inline _has_device_storage(t::TensorKit.AdjointTensorMap)::Bool = _has_device_storage(parent(t))
 @inline _has_device_storage(t::TensorMap)::Bool = _is_device_storage(storagetype(t))
 @inline _has_device_storage(t::DiagonalTensorMap)::Bool = _has_device_storage(t.data)
 @inline _has_device_storage(t::AbstractBlockTensorMap)::Bool = _is_device_storage(storagetype(t))
-@inline _has_device_storage(t::AbstractArray{<:Number})::Bool = _is_device_storage(typeof(t))
-@inline _has_device_storage(t::AbstractVector{<:Number})::Bool = _is_device_storage(typeof(t))
+@inline function _has_device_storage(t::AbstractArray{<:Number})::Bool
+    t isa _WrappedArray && return _has_device_storage(parent(t))
+    return _is_device_storage(typeof(t))
+end
+@inline function _has_device_storage(t::AbstractVector{<:Number})::Bool
+    t isa _WrappedArray && return _has_device_storage(parent(t))
+    return _is_device_storage(typeof(t))
+end
 @inline _has_device_storage(t::Tuple)::Bool = any(_has_device_storage, t)
 @inline function _has_device_storage(t::AbstractVector)::Bool
+    t isa _WrappedArray && return _has_device_storage(parent(t))
     for e in t
         _has_device_storage(e) && return true
     end
     return false
 end
-@inline _has_device_storage(t)::Bool = false
+@inline function _has_device_storage(t)::Bool
+    t isa _WrappedArray && return _has_device_storage(parent(t))
+    return false
+end
 
 """
     _free_non_aliasing_gpu_tensor!(t, protected...)

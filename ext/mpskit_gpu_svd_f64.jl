@@ -176,7 +176,7 @@ function _checkin_svd_f64_scratch!(sc::_SvdF64Scratch{M})::Nothing where {M}
     end
     if !capturing
         _trim_svd_f64_host_idle!(sc)
-        _trim_alloc_pair_idle!(sc.ctx, sc.persist_alloc, sc.temp_alloc; cap = _SVD_F64_DEV_IDLE_CAP_BYTES)
+        _trim_alloc_pair_idle!(sc.ctx, sc.persist_alloc, sc.temp_alloc; cap = _SVD_F64_DEV_IDLE_CAP_BYTES, stream_ordered = true)
     end
     _pool_checkin!(_SVD_F64_POOL, (sc.ctx_id, sc.stream_id, M), sc, _free_svd_f64_scratch!; capturing)
     return nothing

@@ -357,13 +357,17 @@ changebonds(ψ::AbstractFiniteMPS, H, alg::OptimalExpand, envs = environments(ψ
 
 function changebonds!(ψ::AbstractFiniteMPS, H, alg::OptimalExpand, envs = environments(ψ, H, ψ; storage = MemoryStorage()))
     allocator = default_allocator(ψ, SerialScheduler())
-    for i in 1:(length(ψ) - 1)
-        changebond!(i, Val(:right), ψ, H, alg, envs; allocator)
-        release_outdated_halves!(envs, ψ, Val(:right), i)
+    try
+        for i in 1:(length(ψ) - 1)
+            changebond!(i, Val(:right), ψ, H, alg, envs; allocator)
+            release_outdated_halves!(envs, ψ, Val(:right), i)
+        end
+        compact_environments!(
+            envs;
+            release_retired = environment_storage(envs) isa Union{DiskStorage, HostEnvStorage{DiskStorage}},
+        )
+        return ψ, envs
+    finally
+        _release_allocator!(allocator)
     end
-    compact_environments!(
-        envs;
-        release_retired = environment_storage(envs) isa Union{DiskStorage, HostEnvStorage{DiskStorage}},
-    )
-    return ψ, envs
 end

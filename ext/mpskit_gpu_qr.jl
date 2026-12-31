@@ -263,7 +263,7 @@ function _checkin_qr_scratch!(sc::_QrScratch{M})::Nothing where {M}
         _free_qr_scratch!(sc; sync = true)
         return nothing
     end
-    capturing || _trim_alloc_pair_idle!(sc.ctx, sc.buf_alloc; cap = _QR_DEV_IDLE_CAP_BYTES)
+    capturing || _trim_alloc_pair_idle!(sc.ctx, sc.buf_alloc; cap = _QR_DEV_IDLE_CAP_BYTES, stream_ordered = true)
     _pool_checkin!(_QR_POOL, (sc.ctx_id, sc.stream_id, M), sc, _free_qr_scratch!; capturing)
     return nothing
 end

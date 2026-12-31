@@ -52,7 +52,7 @@ function Base.iterate(it::IterativeSolver{<:Union{IDMRG, IDMRG2}}, state::IDMRGS
     state = sweep!(it, state, Val(:right), iter)
     state = sweep!(it, state, Val(:left), iter)
     ϵ = bond_change(C_current, state.mps.C[:, 0])
-    _free_non_aliasing_gpu_tensor!(C_current, state.mps.C[:, 0])
+    iter > 1 && _free_non_aliasing_gpu_tensor!(C_current, state.mps.C[:, 0])
     it.state = setproperties(state; iter, ϵ)
     return (it.state.mps, it.state.envs, it.state.ϵ), it.state
 end
@@ -69,7 +69,7 @@ function sweep!(it::IterativeSolver{<:IDMRG}, state::IDMRGState{<:MultilineMPS},
             _free_convhist_residual!(info, ac_res, ac_in)
             ac_res
         end
-        _free_non_aliasing_gpu_tensor!(ac_in, ψ.AC[:, col])
+        iter > 1 && _free_non_aliasing_gpu_tensor!(ac_in, ψ.AC[:, col], ψ.AL[:, col], ψ.AR[:, col])
 
         for row in 1:size(ψ, 1)
             ac = ψ.AC[row, col]
@@ -96,7 +96,7 @@ function sweep!(it::IterativeSolver{<:IDMRG}, state::IDMRGState{<:MultilineMPS},
             _free_convhist_residual!(info, ac_res, ac_in)
             ac_res
         end
-        _free_non_aliasing_gpu_tensor!(ac_in, ψ.AC[:, col])
+        _free_non_aliasing_gpu_tensor!(ac_in, ψ.AC[:, col], ψ.AL[:, col], ψ.AR[:, col])
 
         for row in 1:size(ψ, 1)
             AC_tail = _transpose_tail(ψ.AC[row, col]; copy = true)

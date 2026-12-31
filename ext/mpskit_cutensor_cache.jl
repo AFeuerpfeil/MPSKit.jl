@@ -696,8 +696,12 @@ function _release_shared_workspace!(
         if retired !== nothing && _cu_ctx_isvalid(ws_entry.ctx)
             st = _cut_stream(ct)
             synced = if _cuda_ctx() == ws_entry.ctx && _gemm_stream_id(st) == ws_entry.stream_id
-                CUDA.synchronize(st)
-                true
+                try
+                    CUDA.synchronize(st)
+                    true
+                catch
+                    false
+                end
             else
                 _sync_context!(ws_entry.ctx)
             end
