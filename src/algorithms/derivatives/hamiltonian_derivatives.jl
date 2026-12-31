@@ -602,7 +602,7 @@ function JordanMPO_AC2_Hamiltonian(
         prepermute::Bool = fold,
         backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator()
     )
-    pair = JordanPairData(W1, W2, storagetype(GL))
+    pair = JordanPairData(W1, W2, storagetype(GL); backend)
     # continuing - continuing, restricted to the channels that can actually contribute
     rows, mids, cols = pair.channels
     GL2, GR2 = GL[2:(end - 1)], GR[2:(end - 1)]
@@ -989,7 +989,29 @@ function _jordan_apply(H::JordanMPO_AC2_Hamiltonian, x::MPOTensor, out)
         _jordan_apply_planar(H, x, out)
 end
 
-function _jordan_apply_bosonic(H::JordanMPO_AC2_Hamiltonian, x::MPOTensor, out)
+# In-place bosonic matvec into a caller-owned `y` (e.g. a KrylovKit pool vector), mirroring the
+# `JordanMPO_AC_Hamiltonian` hook; returns `nothing` (caller falls back) when `y` is unusable.
+function KrylovKit._supports_inplace_apply(H::JordanMPO_AC2_Hamiltonian, x::MPOTensor)
+    BraidingStyle(sectortype(x)) isa Bosonic || return false
+    return ismissing(H.AA) || KrylovKit._supports_inplace_apply(H.AA, x)
+end
+function KrylovKit._apply_inplace!(y::MPOTensor, H::JordanMPO_AC2_Hamiltonian, x::MPOTensor)
+    BraidingStyle(sectortype(x)) isa Bosonic || return nothing
+    if !ismissing(H.AA)
+        # the bulk hook may hand back a fresh vector instead of `y` (KrylovKit contract)
+        y = KrylovKit._apply_inplace!(y, H.AA, x)
+        isnothing(y) && return nothing
+    else
+        cod_y = ismissing(H.GL_I) ? codomain(x)[1] : codomain(H.GL_I)[1]
+        dom_y = ismissing(H.GR_E) ? domain(x)[1] : dual(codomain(H.GR_E)[1])
+        space(y) == (cod_y ⊗ space(x, 2) ← dom_y ⊗ domain(x)[2]) || return nothing
+        zerovector!(y)
+    end
+    return _jordan_apply_bosonic(H, x, nothing, y)
+end
+
+# `y` (when given) already holds the bulk contribution `AA(x)` (see `_apply_inplace!` above)
+function _jordan_apply_bosonic(H::JordanMPO_AC2_Hamiltonian, x::MPOTensor, out, y = nothing)
     backend, allocator = H.backend, H.allocator
     GL_I, GR_E, AA = H.GL_I, H.GR_E, H.AA
     II, IC, ID, CB = H.II, H.IC, H.ID, H.CB
@@ -1000,7 +1022,9 @@ function _jordan_apply_bosonic(H::JordanMPO_AC2_Hamiltonian, x::MPOTensor, out)
     xLR = xL
     try
         xR = ismissing(GR_E) ? x : _apply_right_boundary_bosonic(x, GR_E, backend, allocator)
-        y = ismissing(AA) ? _zero_output(x, xL, xR, out) : _apply_bulk(AA, x, out)
+        if isnothing(y)
+            y = ismissing(AA) ? _zero_output(x, xL, xR, out) : _apply_bulk(AA, x, out)
+        end
         need_xLR = !ismissing(ID) || !ismissing(CB) || !ismissing(DE)
         xLR = (!need_xLR || ismissing(GR_E)) ? xL : _apply_right_boundary_bosonic(xL, GR_E, backend, allocator)
 
@@ -1098,16 +1122,19 @@ Base.@assume_effects :foldable function jordan_pair_type(::Type{W}, ::Type{M}) w
     return JordanPairData{W, T, U, V, A}
 end
 
-function JordanPairData(W1::JordanMPOTensor, W2::JordanMPOTensor, ::Type{M}) where {M}
+# `backend` only steers the contractions; outputs persist, so they use the default allocator.
+function JordanPairData(
+        W1::JordanMPOTensor, W2::JordanMPOTensor, ::Type{M}; backend::AbstractBackend = DefaultBackend()
+    ) where {M}
     # block accessors recompute a fresh `SparseBlockTensorMap` on every access
     A1, B2, C1, A2 = W1.A, W2.B, W1.C, W2.A
     is_bosonic = BraidingStyle(sectortype(W1)) isa Bosonic
     CB = if nonzero_length(C1) > 0 && nonzero_length(B2) > 0
         if is_bosonic
-            @tensor cb[-1 -2; -3 -4] := C1[-1; -3 1] * B2[1 -2; -4]
+            @tensor backend = backend cb[-1 -2; -3 -4] := C1[-1; -3 1] * B2[1 -2; -4]
             only(cb)
         else
-            @plansor cb[-1 -2; -3 -4] := C1[-1; -3 1] * B2[1 -2; -4]
+            @plansor backend = backend cb[-1 -2; -3 -4] := C1[-1; -3 1] * B2[1 -2; -4]
             only(cb)
         end
     else
@@ -1115,18 +1142,18 @@ function JordanPairData(W1::JordanMPOTensor, W2::JordanMPOTensor, ::Type{M}) whe
     end
     AB = if nonzero_length(A1) > 0 && nonzero_length(B2) > 0
         if is_bosonic
-            @tensor ab[-1 -2 -3; -4 -5] := A1[-1 -2; -4 1] * B2[1 -3; -5]
+            @tensor backend = backend ab[-1 -2 -3; -4 -5] := A1[-1 -2; -4 1] * B2[1 -3; -5]
         else
-            @plansor ab[-1 -2 -3; -4 -5] := A1[-1 -2; -4 1] * B2[1 -3; -5]
+            @plansor backend = backend ab[-1 -2 -3; -4 -5] := A1[-1 -2; -4 1] * B2[1 -3; -5]
         end
     else
         missing
     end
     CA = if nonzero_length(C1) > 0 && nonzero_length(A2) > 0
         if is_bosonic
-            @tensor ca[-1 -2; -3 -4 -5] := C1[-1; -3 1] * A2[1 -2; -4 -5]
+            @tensor backend = backend ca[-1 -2; -3 -4 -5] := C1[-1; -3 1] * A2[1 -2; -4 -5]
         else
-            @plansor ca[-1 -2; -3 -4 -5] := C1[-1; -3 1] * A2[1 -2; -4 -5]
+            @plansor backend = backend ca[-1 -2; -3 -4 -5] := C1[-1; -3 1] * A2[1 -2; -4 -5]
         end
     else
         missing
