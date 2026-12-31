@@ -162,6 +162,21 @@ function _recalculate_impl!(
     sched_eff = _env_scheduler(envs, below, scheduler)
     release_scratch = needs_eager_release(envs.storage, below, above)
     allocators = half_allocators!(envs.scratch, below, envs.storage)
+    _recalculate_halves!(
+        envs, below, operator, above, alg, allocators, sched_eff, release_scratch,
+        backend, timeroutput, tree_point
+    )
+    finalize_sweep!(envs.storage, envs)
+
+    return envs
+end
+
+function _recalculate_halves!(
+        envs::InfiniteEnvironments, below::InfiniteMPS,
+        operator::Union{InfiniteMPO, InfiniteMPOHamiltonian},
+        above::InfiniteMPS, alg, allocators::Tuple{A1, A2}, sched_eff,
+        release_scratch::Bool, backend::AbstractBackend, timeroutput, tree_point
+    ) where {A1, A2}
     try
         tforeach(1:2; scheduler = sched_eff) do half
             allocator = allocators[half]
@@ -182,14 +197,12 @@ function _recalculate_impl!(
             end
             merge_subtimer!(timeroutput, sub_timeroutput; tree_point)
         end
+        normalize!(envs, below, operator, above; backend, allocator = allocators[1])
     finally
         if release_scratch || Defaults.cpu_buffer_trim_mode() === :auto
             foreach(_release_allocator!, allocators)
         end
     end
-    normalize!(envs, below, operator, above)
-    finalize_sweep!(envs.storage, envs)
-
     return envs
 end
 
@@ -270,7 +283,8 @@ end
 # and does not lead to issues for negative overlaps and real entries.
 function TensorKit.normalize!(
         envs::InfiniteEnvironments,
-        below::InfiniteMPS, operator::InfiniteMPO, above::InfiniteMPS
+        below::InfiniteMPS, operator::InfiniteMPO, above::InfiniteMPS;
+        backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator()
     )
     if !isempty(operator)
         _check_slots_live(envs.GLs)
@@ -280,7 +294,7 @@ function TensorKit.normalize!(
         GR = getslot(envs.storage, envs.GRs, i, below)
         normalize!(GR)
         set_slot_block!(envs.storage, envs.GRs, i, 0, GR)
-        λ = dot(below.C[i], C_projection(i, below, operator, above, envs))
+        λ = dot(below.C[i], C_projection(i, below, operator, above, envs; backend, allocator))
         GL = getslot(envs.storage, envs.GLs, i + 1, below)
         scale!(GL, inv(λ))
         set_slot_block!(envs.storage, envs.GLs, i + 1, 0, GL)
@@ -325,21 +339,34 @@ end
 # matrix of the linear problem of level `i`. Scalar multiples of the identity are kept as
 # `BraidingTensor`s, and their scalars are factored out of the (linear) product transfer matrix
 # into `λ`, such that `TransferMatrix(A, diag, A) * λ` is the transfer matrix of the diagonal.
+@inline _diagonal_entry(W, K::CartesianIndex{4}) =
+    haskey(W, K) ? _jordan_entry(W, K) : (W[K], One())
+
+function _fill_diagonal_entries!(diag, operator::InfiniteMPOHamiltonian, K::CartesianIndex{4}, λ, start::Int)
+    for site in start:length(operator)
+        O, c = _diagonal_entry(operator[site], K)
+        λ *= c
+        if !(O isa eltype(diag))
+            T = Base.promote_typejoin(eltype(diag), typeof(O))
+            diag′ = Vector{T}(undef, length(operator))
+            copyto!(diag′, 1, diag, 1, site - 1)
+            diag′[site] = O
+            return _fill_diagonal_entries!(diag′, operator, K, λ, site + 1)
+        end
+        diag[site] = O
+    end
+    return diag, λ
+end
+
 function _diagonal_entries(operator::InfiniteMPOHamiltonian, i::Int)
     K = CartesianIndex(i, 1, 1, i)
     λ = one(scalartype(operator))
-    diag = Vector{Any}(undef, length(operator))
-    for site in eachindex(diag)
-        W = operator[site]
-        if haskey(W, K)
-            O, c = _jordan_entry(W, K)
-            λ *= c
-            diag[site] = O
-        else
-            diag[site] = W[K] # zero tensor
-        end
-    end
-    return map(identity, diag), λ
+    isempty(operator) && return Any[], λ
+    O₁, c₁ = _diagonal_entry(operator[1], K)
+    λ *= c₁
+    diag = Vector{typeof(O₁)}(undef, length(operator))
+    diag[1] = O₁
+    return _fill_diagonal_entries!(diag, operator, K, λ, 2)
 end
 
 function _solve_env_level!(
@@ -720,7 +747,8 @@ end
 # no normalization necessary -- for consistant interface
 function TensorKit.normalize!(
         envs::InfiniteEnvironments, below::InfiniteMPS,
-        operator::InfiniteMPOHamiltonian, above::InfiniteMPS
+        operator::InfiniteMPOHamiltonian, above::InfiniteMPS;
+        backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator()
     )
     return envs
 end

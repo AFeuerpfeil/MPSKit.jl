@@ -16,18 +16,18 @@ $(TYPEDFIELDS)
 
 Used as the `algorithm` argument of [`changebonds`](@ref).
 """
-@kwdef struct VUMPSSvdCut{B} <: Algorithm
+@kwdef struct VUMPSSvdCut{G, E, S, Tr <: TruncationStrategy, B} <: Algorithm
     "algorithm used for gauging the `InfiniteMPS`"
-    alg_gauge = Defaults.alg_gauge(; dynamic_tols = false)
+    alg_gauge::G = Defaults.alg_gauge(; dynamic_tols = false)
 
     "algorithm used for the eigenvalue solvers"
-    alg_eigsolve = Defaults.alg_eigsolve(; dynamic_tols = false)
+    alg_eigsolve::E = Defaults.alg_eigsolve(; dynamic_tols = false)
 
     "algorithm used for the singular value decomposition"
-    alg_svd = Defaults.alg_svd()
+    alg_svd::S = Defaults.alg_svd()
 
     "algorithm used for [truncation](@extref MatrixAlgebraKit.TruncationStrategy) of the two-site update"
-    trunc::TruncationStrategy
+    trunc::Tr
 
     "backend for tensor contractions and index manipulations"
     backend::B = Defaults.backend()
@@ -36,11 +36,11 @@ Used as the `algorithm` argument of [`changebonds`](@ref).
     prepare::Symbol = Defaults.prepare_mode()
 
     function VUMPSSvdCut(
-            alg_gauge, alg_eigsolve, alg_svd, trunc::TruncationStrategy,
+            alg_gauge::G, alg_eigsolve::E, alg_svd::S, trunc::Tr,
             backend::B, prepare::Symbol = Defaults.prepare_mode()
-        ) where {B}
+        ) where {G, E, S, Tr <: TruncationStrategy, B}
         Defaults._parse_prepare_mode(prepare, "prepare")
-        return new{B}(alg_gauge, alg_eigsolve, alg_svd, trunc, backend, prepare)
+        return new{G, E, S, Tr, B}(alg_gauge, alg_eigsolve, alg_svd, trunc, backend, prepare)
     end
 end
 

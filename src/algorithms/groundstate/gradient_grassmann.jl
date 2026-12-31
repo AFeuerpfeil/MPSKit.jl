@@ -47,7 +47,7 @@ Used as the `algorithm` argument of [`find_groundstate`](@ref) and [`leading_bou
 
 * [Hauru et al. SciPost Phys. 10 (2021)](@cite hauru2021)
 """
-struct GradientGrassmann{O <: OptimKit.OptimizationAlgorithm, F, B} <: Algorithm
+struct GradientGrassmann{O <: OptimKit.OptimizationAlgorithm, F, B, HC, SS} <: Algorithm
     "optimization algorithm"
     method::O
     "callback function applied after each iteration, of signature `finalize!(x, f, g, numiter) -> x, f, g`"
@@ -55,9 +55,9 @@ struct GradientGrassmann{O <: OptimKit.OptimizationAlgorithm, F, B} <: Algorithm
     "backend for tensor contractions and index manipulations"
     backend::B
     "function indicating whether the optimization has converged, of signature `hasconverged(x, f, g, normgrad) -> Bool`"
-    hasconverged
+    hasconverged::HC
     "function indicating whether the optimization should terminate, of signature `shouldstop(x, f, g, numfg, numiter, t) -> Bool`"
-    shouldstop
+    shouldstop::SS
     "keep user-supplied environments in `DiskStorage` even if the sites are handled concurrently"
     disk_environments::Bool
 
@@ -89,7 +89,9 @@ struct GradientGrassmann{O <: OptimKit.OptimizationAlgorithm, F, B} <: Algorithm
         if isnothing(shouldstop)
             shouldstop = OptimKit.DefaultShouldStop(m.maxiter)
         end
-        return new{typeof(m), typeof(finalize!), typeof(backend)}(m, finalize!, backend, hasconverged, shouldstop, disk_environments)
+        return new{typeof(m), typeof(finalize!), typeof(backend), typeof(hasconverged), typeof(shouldstop)}(
+            m, finalize!, backend, hasconverged, shouldstop, disk_environments
+        )
     end
 end
 

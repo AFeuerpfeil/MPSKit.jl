@@ -112,28 +112,55 @@ end
 
 function _time_evolve(alg, state::TimeEvolveState; verbosity::Int)
     log = IterLog(alg)
-    # the state type is left abstract, since the first step may promote a real state to complex
-    it = IterativeSolver{typeof(alg), TimeEvolveState}(alg, state)
     t_span = state.t_span
-    truncation_errors = []
-    with_verbosity(; verbosity) do
-        ϵ_max = 0.0
+    return with_verbosity(; verbosity) do
         @log_initialization loginit!(log, 0.0, first(t_span))
-        for (_, _, info_step) in it
-            # the log shows the largest per-bond error, or zero for a non-truncating algorithm
-            ϵ_step = 0.0
-            if haskey(info_step, :truncation_errors)
-                push!(truncation_errors, info_step.truncation_errors)
-                ϵ_step = Float64(maximum(info_step.truncation_errors; init = 0.0))
-            end
-            ϵ_max = max(ϵ_max, ϵ_step)
-            @log_iteration logiter!(log, it.iter, ϵ_step, t_span[it.iter])
+        if length(t_span) <= 1
+            @log_convergence logfinish!(log, length(t_span), 0.0, t_span[end])
+            return state.mps, state.envs, AlgorithmInfo(; numiter = length(t_span) - 1, truncation_errors = nothing)
         end
-        @log_convergence logfinish!(log, length(t_span), ϵ_max, t_span[end])
+        # Run the first step separately so subsequent steps use a concrete `IterativeSolver`
+        # even when step 1 promotes a real state to complex.
+        it0 = IterativeSolver{typeof(alg), TimeEvolveState}(alg, state)
+        next = iterate(it0, state)
+        if isnothing(next)
+            @log_convergence logfinish!(log, length(t_span), 0.0, t_span[end])
+            return it0.state.mps, it0.state.envs, AlgorithmInfo(; numiter = length(t_span) - 1, truncation_errors = nothing)
+        end
+        (_, _, info_step1), state1 = next
+        if haskey(info_step1, :truncation_errors)
+            errs1 = [info_step1.truncation_errors]
+            ϵ_max = Float64(maximum(info_step1.truncation_errors; init = 0.0))
+        else
+            errs1 = nothing
+            ϵ_max = 0.0
+        end
+        @log_iteration logiter!(log, state1.iter, ϵ_max, t_span[state1.iter])
+        return _time_evolve_rest(alg, state1, log, t_span, errs1, ϵ_max)
     end
+end
+
+function _time_evolve_rest(
+        alg, state1::S, log, t_span, truncation_errors, ϵ_max::Float64
+    ) where {S <: TimeEvolveState}
+    it = IterativeSolver{typeof(alg), S}(alg, state1)
+    while true
+        next = iterate(it, it.state)
+        isnothing(next) && break
+        (_, _, info_step), _ = next
+        # the log shows the largest per-bond error, or zero for a non-truncating algorithm
+        ϵ_step = 0.0
+        if haskey(info_step, :truncation_errors) && !isnothing(truncation_errors)
+            push!(truncation_errors, info_step.truncation_errors)
+            ϵ_step = Float64(maximum(info_step.truncation_errors; init = 0.0))
+        end
+        ϵ_max = max(ϵ_max, ϵ_step)
+        @log_iteration logiter!(log, it.iter, ϵ_step, t_span[it.iter])
+    end
+    @log_convergence logfinish!(log, length(t_span), ϵ_max, t_span[end])
     info = AlgorithmInfo(;
         numiter = length(t_span) - 1,
-        truncation_errors = isempty(truncation_errors) ? nothing : copy(truncation_errors)
+        truncation_errors = isnothing(truncation_errors) ? nothing : copy(truncation_errors)
     )
     return it.state.mps, it.state.envs, info
 end

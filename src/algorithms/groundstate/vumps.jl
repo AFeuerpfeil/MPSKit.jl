@@ -20,7 +20,7 @@ environment storage/preparation policies, see [`AcceleratedVUMPS`](@ref).
 * [Zauner-Stauber et al. Phys. Rev. B 97 (2018)](@cite zauner-stauber2018)
 * [Vanderstraeten et al. SciPost Phys. Lect. Notes 7 (2019)](@cite vanderstraeten2019)
 """
-struct VUMPS{F, B} <: AbstractVUMPS
+struct VUMPS{G, E, N, F, B} <: AbstractVUMPS
     "convergence tolerance on the Galerkin error, see [Ground state accuracy](@ref)"
     tol::Float64
 
@@ -34,13 +34,13 @@ struct VUMPS{F, B} <: AbstractVUMPS
     verbosity::Int
 
     "algorithm used for gauging the `InfiniteMPS`"
-    alg_gauge
+    alg_gauge::G
 
     "algorithm used for the eigenvalue solvers"
-    alg_eigsolve
+    alg_eigsolve::E
 
     "algorithm used for the MPS environments"
-    alg_environments
+    alg_environments::N
 
     "callback function applied after each iteration, of signature `finalize(iter, ψ, H, envs) -> ψ, envs`"
     finalize::F
@@ -49,12 +49,12 @@ struct VUMPS{F, B} <: AbstractVUMPS
     backend::B
 
     function VUMPS(
-            tol, maxiter, miniter, verbosity, alg_gauge, alg_eigsolve, alg_environments,
+            tol, maxiter, miniter, verbosity, alg_gauge::G, alg_eigsolve::E, alg_environments::N,
             finalize::F, backend::B
-        ) where {F, B}
+        ) where {G, E, N, F, B}
         check_miniter(maxiter, miniter)
         check_tol(tol)
-        return new{F, B}(
+        return new{G, E, N, F, B}(
             tol, maxiter, miniter, verbosity, alg_gauge, alg_eigsolve, alg_environments,
             finalize, backend
         )
@@ -100,8 +100,12 @@ function vumps_scratch(alg::AbstractVUMPS, mps, scheduler = Defaults.scheduler[]
     new_pair() = (
         default_allocator(mps, SerialScheduler()), default_allocator(mps, SerialScheduler()),
     )
-    pairs = Channel{typeof(new_pair())}(nsites)
-    foreach(_ -> put!(pairs, new_pair()), 1:nsites)
+    first_pair = new_pair()
+    pairs = Channel{typeof(first_pair)}(nsites)
+    if nsites > 0
+        put!(pairs, first_pair)
+        foreach(_ -> put!(pairs, new_pair()), 2:nsites)
+    end
     return (; pairs, serial = default_allocator(mps, SerialScheduler()))
 end
 
@@ -207,24 +211,26 @@ function _dominant_eigsolve_impl(
     )
     log = IterLog(alg)
     base = _vumps_base(alg)
-    # Function barrier over `timeroutput` so `VUMPSState` / `IterativeSolver` do not carry a
-    # `Union{TimerOutput, NoTimerOutput}` type parameter through the solver loop.
+    # Function barrier over `timeroutput` and `scheduler` so `VUMPSState` / `IterativeSolver`
+    # and `scratch` do not carry `Union{TimerOutput, NoTimerOutput}` or abstract `Scheduler`.
+    sched_eff = _env_scheduler(envs, mps, Defaults.scheduler[])
     if base.verbosity > 3
-        return _dominant_eigsolve_typed(operator, mps, alg, envs, log, TimerOutput("VUMPS"), which, envs_fresh)
+        return _dominant_eigsolve_typed(operator, mps, alg, envs, log, TimerOutput("VUMPS"), which, envs_fresh, sched_eff)
     else
-        return _dominant_eigsolve_typed(operator, mps, alg, envs, log, NoTimerOutput(), which, envs_fresh)
+        return _dominant_eigsolve_typed(operator, mps, alg, envs, log, NoTimerOutput(), which, envs_fresh, sched_eff)
     end
 end
 
 function _dominant_eigsolve_typed(
-        operator, mps, alg::AbstractVUMPS, envs, log, timeroutput, which, envs_fresh::Bool
+        operator, mps, alg::AbstractVUMPS, envs, log, timeroutput, which, envs_fresh::Bool,
+        scheduler::Scheduler
     )
     iter = 0
     base = _vumps_base(alg)
     tol_min_floor = _vumps_tol_min_floor(alg, scalartype(mps))
 
     mps = copy(mps)
-    scratch = vumps_scratch(alg, mps, _env_scheduler(envs, mps, Defaults.scheduler[]))
+    scratch = vumps_scratch(alg, mps, scheduler)
     is_dev = _is_device_storage(TensorKit.storagetype(mps))
     if !issamespace(envs, mps, operator, mps)
         alg_env0 = adapt_solver(

@@ -18,7 +18,7 @@ memory-mapped buffer after every iteration. The results are identical to those w
 
 Used as the `algorithm` argument of [`find_groundstate`](@ref), [`leading_boundary`](@ref), and [`approximate`](@ref).
 """
-@kwdef struct IDMRG{A, B} <: Algorithm
+@kwdef struct IDMRG{G, A, B} <: Algorithm
     "convergence tolerance on the change of the center bond tensor over a sweep, see [Ground state accuracy](@ref)"
     tol::Float64 = Defaults.tol
 
@@ -32,7 +32,7 @@ Used as the `algorithm` argument of [`find_groundstate`](@ref), [`leading_bounda
     verbosity::Int = Defaults.verbosity
 
     "algorithm used for gauging the MPS"
-    alg_gauge = Defaults.alg_gauge()
+    alg_gauge::G = Defaults.alg_gauge()
 
     "algorithm used for the eigenvalue solvers"
     alg_eigsolve::A = Defaults.alg_eigsolve()
@@ -44,13 +44,13 @@ Used as the `algorithm` argument of [`find_groundstate`](@ref), [`leading_bounda
     prepare::Symbol = Defaults.prepare_mode()
 
     function IDMRG(
-            tol, maxiter, miniter, verbosity, alg_gauge, alg_eigsolve::A, backend::B,
+            tol, maxiter, miniter, verbosity, alg_gauge::G, alg_eigsolve::A, backend::B,
             prepare::Symbol = Defaults.prepare_mode()
-        ) where {A, B}
+        ) where {G, A, B}
         check_miniter(maxiter, miniter)
         check_tol(tol)
         Defaults._parse_prepare_mode(prepare, "prepare")
-        return new{A, B}(tol, maxiter, miniter, verbosity, alg_gauge, alg_eigsolve, backend, prepare)
+        return new{G, A, B}(tol, maxiter, miniter, verbosity, alg_gauge, alg_eigsolve, backend, prepare)
     end
 end
 
@@ -74,7 +74,7 @@ memory-mapped buffer after every iteration. The results are identical to those w
 
 Used as the `algorithm` argument of [`find_groundstate`](@ref), [`leading_boundary`](@ref), and [`approximate`](@ref).
 """
-@kwdef struct IDMRG2{A, S, B} <: Algorithm
+@kwdef struct IDMRG2{G, A, S, Tr <: TruncationStrategy, B} <: Algorithm
     "convergence tolerance on the change of the center bond tensor over a sweep, see [Ground state accuracy](@ref)"
     tol::Float64 = Defaults.tol
 
@@ -88,7 +88,7 @@ Used as the `algorithm` argument of [`find_groundstate`](@ref), [`leading_bounda
     verbosity::Int = Defaults.verbosity
 
     "algorithm used for gauging the MPS"
-    alg_gauge = Defaults.alg_gauge()
+    alg_gauge::G = Defaults.alg_gauge()
 
     "algorithm used for the eigenvalue solvers"
     alg_eigsolve::A = Defaults.alg_eigsolve()
@@ -97,7 +97,7 @@ Used as the `algorithm` argument of [`find_groundstate`](@ref), [`leading_bounda
     alg_svd::S = Defaults.alg_svd()
 
     "algorithm used for [truncation](@extref MatrixAlgebraKit.TruncationStrategy) of the two-site update"
-    trunc::TruncationStrategy
+    trunc::Tr
 
     "backend for tensor contractions and index manipulations"
     backend::B = Defaults.backend()
@@ -106,13 +106,13 @@ Used as the `algorithm` argument of [`find_groundstate`](@ref), [`leading_bounda
     prepare::Symbol = Defaults.prepare_mode()
 
     function IDMRG2(
-            tol, maxiter, miniter, verbosity, alg_gauge, alg_eigsolve::A, alg_svd::S, trunc,
+            tol, maxiter, miniter, verbosity, alg_gauge::G, alg_eigsolve::A, alg_svd::S, trunc::Tr,
             backend::B, prepare::Symbol = Defaults.prepare_mode()
-        ) where {A, S, B}
+        ) where {G, A, S, Tr <: TruncationStrategy, B}
         check_miniter(maxiter, miniter)
         check_tol(tol)
         Defaults._parse_prepare_mode(prepare, "prepare")
-        return new{A, S, B}(
+        return new{G, A, S, Tr, B}(
             tol, maxiter, miniter, verbosity, alg_gauge, alg_eigsolve, alg_svd, trunc, backend,
             prepare
         )
