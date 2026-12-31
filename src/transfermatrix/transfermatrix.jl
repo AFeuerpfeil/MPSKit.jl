@@ -452,7 +452,19 @@ function _transfer_space(tm::SingleTransferMatrix, V)
         _transfer_right_space(V, tm.middle, tm.above, tm.below)
 end
 
-function _apply_inplace!(y, tm::SingleTransferMatrix, x)
+# Inference barrier (TTFX): the generator below depends on the types of `y` and `x`, so Julia
+# only expands it for concrete (dispatch-tuple) argument types. Speculative inference through
+# abstractly typed Krylov pool slots (e.g. `KrylovKit.RealVec` / `Union{TensorMap,
+# BlockTensorMap}` with unresolved parameters) thus stops here instead of descending into
+# `transfer_left!` -> TensorKit `_array_view_contract!` -> `Strided` kernels over `UnionAll`
+# eltypes (~100 s of first-call inference for `InfiniteMPS`). Runtime calls always carry
+# concrete types, so this adds no dispatch cost.
+@generated function _apply_inplace!(y, tm::SingleTransferMatrix, x)
+    # referencing the argument types marks the generator as type-dependent (see above)
+    (isconcretetype(y) && isconcretetype(x)) || return :(_apply_inplace_impl!(y, tm, x))
+    return :(_apply_inplace_impl!(y, tm, x))
+end
+function _apply_inplace_impl!(y, tm::SingleTransferMatrix, x)
     return if tm.isflipped
         transfer_left!(
             y, x, tm.middle, tm.above, tm.below, One(), Zero();
