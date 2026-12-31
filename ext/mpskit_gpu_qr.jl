@@ -199,6 +199,7 @@ end
 # Stream-keyed pooled device/pinned scratch for GPU CholeskyQR / CholeskyQR2
 const _QR_POOL_MAX_PER_KEY = 2
 const _QR_POOL_MAX_TOTAL = 8
+const _QR_DEV_IDLE_CAP_BYTES = _GPU_SCRATCH_IDLE_CAP_BYTES
 const _CHOL_STATS_LEN = 5
 const _QR_POOL = StreamScratchPool{Tuple{UInt, UInt64, DataType}, Any}(;
     max_per_key = _QR_POOL_MAX_PER_KEY, max_total = _QR_POOL_MAX_TOTAL,
@@ -262,6 +263,7 @@ function _checkin_qr_scratch!(sc::_QrScratch{M})::Nothing where {M}
         _free_qr_scratch!(sc; sync = true)
         return nothing
     end
+    capturing || _trim_alloc_pair_idle!(sc.ctx, sc.buf_alloc; cap = _QR_DEV_IDLE_CAP_BYTES)
     _pool_checkin!(_QR_POOL, (sc.ctx_id, sc.stream_id, M), sc, _free_qr_scratch!; capturing)
     return nothing
 end

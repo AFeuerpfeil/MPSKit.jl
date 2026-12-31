@@ -285,47 +285,72 @@ end
 
 function _run_tier2_gram!(t::TensorMap{T}, tier2::Vector{Int}, sectors, descs, s_struct, h_S, info_ok, eig_meta, tmp_allocs) where {T}
     Tr = real(T); G_list = Dict{Int, CuMatrix{T}}()
-    for i in tier2
-        d = descs[i]
-        A_c = TensorKit._blockview(t, sectors[i])
-        try
-            G = CuMatrix{T}(undef, d.minmn, d.minmn); push!(tmp_allocs, G)
-            d.m <= d.n ? mul!(G, A_c, A_c') : mul!(G, A_c', A_c)
-            G_list[i] = G
-        finally
-            TensorKit._blockview_releasable(t) && TensorKit._release_blockview!(A_c)
+    try
+        for i in tier2
+            d = descs[i]
+            A_c = TensorKit._blockview(t, sectors[i])
+            try
+                G = CuMatrix{T}(undef, d.minmn, d.minmn)
+                G_list[i] = G
+                d.m <= d.n ? mul!(G, A_c, A_c') : mul!(G, A_c', A_c)
+            finally
+                TensorKit._blockview_releasable(t) && TensorKit._release_blockview!(A_c)
+            end
         end
-    end
-    small_le32 = [i for i in tier2 if descs[i].minmn <= 32]
-    large_gt32 = [i for i in tier2 if descs[i].minmn > 32]
-    if length(small_le32) >= 2
-        d_pad = maximum(i -> descs[i].minmn, small_le32); nb_s = length(small_le32)
-        G_pad = CuArray{T, 3}(undef, d_pad, d_pad, nb_s); push!(tmp_allocs, G_pad)
-        W_pad = CuMatrix{Tr}(undef, d_pad, nb_s); push!(tmp_allocs, W_pad)
-        info_d = CUDA.CuVector{Cint}(undef, nb_s); push!(tmp_allocs, info_d)
-        for (bi, i) in enumerate(small_le32)
-            @cuda threads = 256 blocks = 1 _gram_pad_kernel!(G_pad, G_list[i], Int32(descs[i].minmn), Int32(d_pad), Int32(bi), Val(true))
+        small_le32 = [i for i in tier2 if descs[i].minmn <= 32]
+        large_gt32 = [i for i in tier2 if descs[i].minmn > 32]
+        if length(small_le32) >= 2
+            d_pad = maximum(i -> descs[i].minmn, small_le32); nb_s = length(small_le32)
+            G_pad = CuArray{T, 3}(undef, d_pad, d_pad, nb_s); push!(tmp_allocs, G_pad)
+            for (bi, i) in enumerate(small_le32)
+                G = pop!(G_list, i)
+                try
+                    @cuda threads = 256 blocks = 1 _gram_pad_kernel!(G_pad, G, Int32(descs[i].minmn), Int32(d_pad), Int32(bi), Val(true))
+                finally
+                    _safe_unsafe_free!(G)
+                end
+            end
+            W_pad = CuMatrix{Tr}(undef, d_pad, nb_s)
+            info_d = CUDA.CuVector{Cint}(undef, nb_s)
+            try
+                _syevj_batched!(G_pad, W_pad, info_d)
+                _store_gram_eigs!(h_S, info_ok, eig_meta, s_struct, sectors, descs, small_le32, G_pad, Matrix{Tr}(W_pad), Vector{Cint}(info_d), d_pad)
+            finally
+                _safe_unsafe_free!(info_d); _safe_unsafe_free!(W_pad)
+            end
+        elseif length(small_le32) == 1
+            append!(large_gt32, small_le32)
         end
-        _syevj_batched!(G_pad, W_pad, info_d)
-        _store_gram_eigs!(h_S, info_ok, eig_meta, s_struct, sectors, descs, small_le32, G_pad, Matrix{Tr}(W_pad), Vector{Cint}(info_d), d_pad)
-    elseif length(small_le32) == 1
-        append!(large_gt32, small_le32)
-    end
-    by_dim = Dict{Int, Vector{Int}}()
-    for i in large_gt32; push!(get!(by_dim, descs[i].minmn, Int[]), i); end
-    for (dim_d, idxs) in by_dim
-        nb_g = length(idxs)
-        W_b = CuMatrix{Tr}(undef, dim_d, nb_g); push!(tmp_allocs, W_b)
-        info_d = CUDA.CuVector{Cint}(undef, nb_g); push!(tmp_allocs, info_d)
-        if nb_g == 1
-            G_arr = reshape(G_list[idxs[1]], dim_d, dim_d, 1)
-            _xsyevd_single!(G_list[idxs[1]], view(W_b, :, 1), info_d)
-        else
-            G_arr = CuArray{T, 3}(undef, dim_d, dim_d, nb_g); push!(tmp_allocs, G_arr)
-            for (bi, i) in enumerate(idxs); copyto!(view(G_arr, :, :, bi), G_list[i]); end
-            _xsyev_batched!(G_arr, W_b, info_d)
+        by_dim = Dict{Int, Vector{Int}}()
+        for i in large_gt32; push!(get!(by_dim, descs[i].minmn, Int[]), i); end
+        for (dim_d, idxs) in by_dim
+            nb_g = length(idxs)
+            W_b = CuMatrix{Tr}(undef, dim_d, nb_g)
+            info_d = CUDA.CuVector{Cint}(undef, nb_g)
+            try
+                if nb_g == 1
+                    G = pop!(G_list, idxs[1]); push!(tmp_allocs, G)
+                    G_arr = reshape(G, dim_d, dim_d, 1)
+                    _xsyevd_single!(G, view(W_b, :, 1), info_d)
+                else
+                    G_arr = CuArray{T, 3}(undef, dim_d, dim_d, nb_g); push!(tmp_allocs, G_arr)
+                    for (bi, i) in enumerate(idxs)
+                        G = pop!(G_list, i)
+                        try
+                            copyto!(view(G_arr, :, :, bi), G)
+                        finally
+                            _safe_unsafe_free!(G)
+                        end
+                    end
+                    _xsyev_batched!(G_arr, W_b, info_d)
+                end
+                _store_gram_eigs!(h_S, info_ok, eig_meta, s_struct, sectors, descs, idxs, G_arr, Matrix{Tr}(W_b), Vector{Cint}(info_d), dim_d)
+            finally
+                _safe_unsafe_free!(info_d); _safe_unsafe_free!(W_b)
+            end
         end
-        _store_gram_eigs!(h_S, info_ok, eig_meta, s_struct, sectors, descs, idxs, G_arr, Matrix{Tr}(W_b), Vector{Cint}(info_d), dim_d)
+    finally
+        for G in values(G_list); _safe_unsafe_free!(G); end
     end
     return nothing
 end
@@ -499,6 +524,11 @@ function _MAK.svd_trunc!(t::TensorMap{T, S, N₁, N₂, <:CuVector{T}}, out, alg
                     kind, Ue, _, Vhe = exact_res[d.idx]
                     if kind === :gpu && _is_prefix_range(keep)
                         kb = length(keep); copyto!(U_c, view(Ue, :, 1:kb)); copyto!(Vh_c, view(Vhe, 1:kb, :))
+                    elseif kind === :gpu
+                        Uk = Ue[:, keep]
+                        try; copyto!(U_c, Uk); finally; _safe_unsafe_free!(Uk); end
+                        Vk = Vhe[keep, :]
+                        try; copyto!(Vh_c, Vk); finally; _safe_unsafe_free!(Vk); end
                     else
                         copyto!(U_c, Ue[:, keep]); copyto!(Vh_c, Vhe[keep, :])
                     end

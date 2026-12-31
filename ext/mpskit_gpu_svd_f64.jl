@@ -24,6 +24,7 @@ const _SVD_F64_POOL = StreamScratchPool{Tuple{UInt, UInt64, DataType}, Any}(;
 )
 
 const _SVD_F64_PACK_IDLE_CAP_BYTES = 8 * 1024 * 1024
+const _SVD_F64_DEV_IDLE_CAP_BYTES = _GPU_SCRATCH_IDLE_CAP_BYTES
 const _SVD_F64_PACK_SHRINK_MIN_BYTES = 1 * 1024 * 1024
 const _SVD_F64_PACK_SHRINK_RATIO = 4
 const _SVD_F64_PACK_SHRINK_STREAK = 4
@@ -173,7 +174,10 @@ function _checkin_svd_f64_scratch!(sc::_SvdF64Scratch{M})::Nothing where {M}
         _free_svd_f64_scratch!(sc; sync = !capturing)
         return nothing
     end
-    capturing || _trim_svd_f64_host_idle!(sc)
+    if !capturing
+        _trim_svd_f64_host_idle!(sc)
+        _trim_alloc_pair_idle!(sc.ctx, sc.persist_alloc, sc.temp_alloc; cap = _SVD_F64_DEV_IDLE_CAP_BYTES)
+    end
     _pool_checkin!(_SVD_F64_POOL, (sc.ctx_id, sc.stream_id, M), sc, _free_svd_f64_scratch!; capturing)
     return nothing
 end

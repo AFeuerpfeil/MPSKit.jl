@@ -618,7 +618,13 @@ function _hs_cgs_pass_device!(
             sc = view(s_dev, 1:nc)
             mul!(sc, Vc', src_dev)
             mul!(src_dev, Vc, sc, -one(S), one(S))
-            copyto!(s, c0, Array(sc), 1, nc)
+            if s isa Array{S}
+                copyto!(s, c0, s_dev, 1, nc)
+            elseif s isa SubArray{S, 1, Vector{S}, Tuple{UnitRange{Int}}, true}
+                copyto!(parent(s), first(parentindices(s)[1]) + c0 - 1, s_dev, 1, nc)
+            else
+                copyto!(s, c0, Array(sc), 1, nc)
+            end
             c0 = c1 + 1
         end
     finally
