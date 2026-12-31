@@ -18,6 +18,12 @@ using Random
 
 const _fast_tests = @isdefined(fast_tests) ? fast_tests : false
 
+struct _NoIndexNumVec{T <: Number} <: AbstractVector{T}
+    n::Int
+end
+Base.size(x::_NoIndexNumVec) = (x.n,)
+Base.getindex(::_NoIndexNumVec, ::Int) = error("scalar indexing forbidden")
+
 @testset "Storage-driven Krylov basis" begin
     @testset "AdaptiveKrylov & _precision_integrator basis handling" begin
         spec = StridedBasisSpec()
@@ -342,11 +348,6 @@ const _fast_tests = @isdefined(fast_tests) ? fast_tests : false
         @test MPSKit._is_freed(view(v_a, 1:4)) == false
         @test MPSKit._has_device_storage(view(v_a, 1:4)) == false
         # Non-Array numeric AbstractVector must dispatch to AbstractVector{<:Number} without indexing
-        struct _NoIndexNumVec{T <: Number} <: AbstractVector{T}
-            n::Int
-        end
-        Base.size(x::_NoIndexNumVec) = (x.n,)
-        Base.getindex(::_NoIndexNumVec, ::Int) = error("scalar indexing forbidden")
         no_idx = _NoIndexNumVec{ComplexF64}(4)
         @test MPSKit._has_device_storage(no_idx) == false
         @test MPSKit._has_device_storage((no_idx,)) == false
