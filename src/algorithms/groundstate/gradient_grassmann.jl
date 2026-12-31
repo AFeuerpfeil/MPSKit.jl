@@ -144,17 +144,21 @@ function _find_groundstate(ψ, H, alg::GradientGrassmann, envs, scheduler, timer
         () -> GrassmannMPS.precondition(state, g), timeroutput, "precondition",
     )
 
-    x, f, g, _, normgradhistory = optimize(
-        fg, ψ, alg.method;
-        retract, transport!, precondition,
-        GrassmannMPS.inner,
-        GrassmannMPS.scale!,
-        GrassmannMPS.add!,
-        alg.finalize!,
-        alg.hasconverged,
-        alg.shouldstop,
-        isometrictransport = true,
-    )
+    x, f, g, _, normgradhistory = try
+        optimize(
+            fg, ψ, alg.method;
+            retract, transport!, precondition,
+            GrassmannMPS.inner,
+            GrassmannMPS.scale!,
+            GrassmannMPS.add!,
+            alg.finalize!,
+            alg.hasconverged,
+            alg.shouldstop,
+            isometrictransport = true,
+        )
+    finally
+        foreach(_release_allocator!, scratch)
+    end
 
     with_verbosity(; verbosity = method_verbosity) do
         @info TimerReport(timeroutput) _group = :mpskit_timing
