@@ -1337,11 +1337,7 @@ function _MAK.svd_trunc!(
         finally
             prot = (out[1], out[2], out[3], t)
             MPSKit._free_non_aliasing_gpu_tensor!(U_bt, prot...)
-            if S isa TensorKit.DiagonalTensorMap
-                MPSKit._may_alias_conservative(prot, S) || MPSKit.device_free!(CUDABackend(), S)
-            else
-                MPSKit._free_non_aliasing_gpu_tensor!(S, prot...)
-            end
+            MPSKit._free_non_aliasing_gpu_tensor!(S, prot...)
             MPSKit._free_non_aliasing_gpu_tensor!(Vh_bt, prot...)
         end
         return out[1], out[2], out[3], ϵ

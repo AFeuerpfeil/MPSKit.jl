@@ -323,11 +323,6 @@ left_gauge
 @doc (@doc left_gauge) right_gauge
 
 left_gauge(AC; destroy::Bool = false) = left_gauge(AC, Defaults.alg_orth(); destroy)
-@inline function _free_diag_buf_if_unaliased!(S, prot...)
-    buf = S isa DiagonalTensorMap ? S.data : S
-    any(p -> _may_alias_conservative(p, buf), prot) && return nothing
-    return _free_temp_gpu_tensor!(buf)
-end
 
 function left_gauge(AC, alg; destroy::Bool = false)
     alg′ = _resolve_orth_alg(alg, AC)
@@ -348,7 +343,7 @@ function left_gauge(AC, alg::MatrixAlgebraKit.TruncatedAlgorithm; destroy::Bool 
         return U, C, ϵ
     finally
         prot = isnothing(C) ? (destroy ? () : (AC,)) : (destroy ? (U, C) : (U, C, AC))
-        _free_diag_buf_if_unaliased!(S, prot...)
+        _free_gpu_if_unaliased!(S, prot...)
         isnothing(C) && _free_gpu_if_unaliased!(U, prot...)
         _free_gpu_if_unaliased!(Vᴴ, prot...)
         destroy && !isnothing(C) && _free_gpu_if_unaliased!(AC, U, C)
@@ -387,7 +382,7 @@ function right_gauge(AC, alg::MatrixAlgebraKit.TruncatedAlgorithm; destroy::Bool
         return C, AR, ϵ
     finally
         prot = isnothing(AR) ? (destroy ? () : (AC,)) : (destroy ? (C, AR) : (C, AR, AC))
-        _free_diag_buf_if_unaliased!(S, prot...)
+        _free_gpu_if_unaliased!(S, prot...)
         _free_gpu_if_unaliased!(U, prot...)
         isnothing(AR) && _free_gpu_if_unaliased!(Vᴴ, prot...)
         if !isnothing(AR)
@@ -476,7 +471,7 @@ function gauge2!(
     # the installed tensors stay consistent, without needlessly forcing a real-valued state complex.
     C = scalartype(ψ) <: Complex ? complex(c) : c
     if is_dev && C !== c
-        _free_diag_buf_if_unaliased!(c, C, al, ar, AC2)
+        _free_gpu_if_unaliased!(c, C, al, ar, AC2)
     end
     ar_front = _transpose_front(ar)
     if Dir === :right

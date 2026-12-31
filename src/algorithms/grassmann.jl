@@ -70,12 +70,6 @@ function _sincos_diag_device(α::Real, S::DiagonalTensorMap)
     return DiagonalTensorMap(s_data, S.domain), DiagonalTensorMap(c_data, S.domain)
 end
 
-# `DiagonalTensorMap` is not a `TensorMap` subtype, so unwrap `.data` for `device_free!`
-# and bypass `_has_device_storage(::AbstractVector)` (which would iterate a `CuVector`).
-@inline _free_diag_device!(d::DiagonalTensorMap) =
-    (_is_device_storage(typeof(d.data)) && _free_temp_gpu_tensor!(d.data); nothing)
-@inline _free_diag_device!(t) = _free_non_aliasing_gpu_tensor!(t)
-
 @inline function _fg_site_grad(AC′, AL, C, is_dev::Bool, scale = nothing)
     g = Grassmann.project(AC′, AL)
     isnothing(scale) || rmul!(g, scale)
@@ -90,8 +84,8 @@ function _sincosSV_device(α::Real, S::DiagonalTensorMap, V::AbstractTensorMap)
     try
         return sS * V, cS * V
     finally
-        _free_diag_device!(sS)
-        _free_diag_device!(cS)
+        _free_non_aliasing_gpu_tensor!(sS)
+        _free_non_aliasing_gpu_tensor!(cS)
     end
 end
 
@@ -102,7 +96,7 @@ function _grassmann_project_isometric_device!(W::AbstractTensorMap)
         return mul!(W, U, Vᴴ)
     finally
         _free_non_aliasing_gpu_tensor!(U, W)
-        _free_diag_device!(S)
+        _free_non_aliasing_gpu_tensor!(S)
         _free_non_aliasing_gpu_tensor!(Vᴴ, W)
     end
 end
@@ -441,8 +435,8 @@ function rmul_rho_inv_regularized(Δ::GrassmannTangent, C; rtol = eps(real(scala
         _free_non_aliasing_gpu_tensor!(ZU, Δ.Z, outZ)
         _free_non_aliasing_gpu_tensor!(Z′, Δ.Z, outZ)
         _free_non_aliasing_gpu_tensor!(U, C, Δ.Z, outZ)
-        _free_diag_device!(Sinv)
-        S === Sinv || _free_diag_device!(S)
+        _free_non_aliasing_gpu_tensor!(Sinv)
+        S === Sinv || _free_non_aliasing_gpu_tensor!(S)
     end
     return GrassmannTangent(Δ.W, outZ)
 end

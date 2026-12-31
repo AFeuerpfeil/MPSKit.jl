@@ -604,6 +604,11 @@ Check whether `a` and `b` share backing storage across known tensor and containe
             _tensor_aliases_data(a, eb) && return true
         end
         return false
+    elseif a isa DiagonalTensorMap || b isa DiagonalTensorMap
+        return _tensor_aliases_data(
+            a isa DiagonalTensorMap ? a.data : a,
+            b isa DiagonalTensorMap ? b.data : b,
+        )
     elseif a isa TensorMap && b isa TensorMap
         a.data === b.data && return true
         (_is_freed(a.data) || _is_freed(b.data)) && return false
@@ -633,6 +638,11 @@ function _free_non_aliasing_tensor_dedup!(t, allocator, protected::Tuple, seen::
         for e in t
             _free_non_aliasing_tensor_dedup!(e, allocator, protected, seen)
         end
+    elseif t isa DiagonalTensorMap
+        haskey(seen, t.data) && return nothing
+        _any_aliases_data(t, protected) && return nothing
+        seen[t.data] = nothing
+        isnothing(allocator) ? _free_temp_gpu_tensor!(t) : _free_temp_tensor!(t, allocator)
     elseif t isa TensorMap
         haskey(seen, t.data) && return nothing
         _any_aliases_data(t, protected) && return nothing
@@ -672,8 +682,10 @@ end
 @inline _has_device_storage(t::_WrappedArray)::Bool = _has_device_storage(parent(t))
 @inline _has_device_storage(t::TensorKit.AdjointTensorMap)::Bool = _has_device_storage(parent(t))
 @inline _has_device_storage(t::TensorMap)::Bool = _is_device_storage(storagetype(t))
+@inline _has_device_storage(t::DiagonalTensorMap)::Bool = _is_device_storage(typeof(t.data))
 @inline _has_device_storage(t::AbstractBlockTensorMap)::Bool = _is_device_storage(storagetype(t))
 @inline _has_device_storage(t::AbstractArray{<:Number})::Bool = _is_device_storage(typeof(t))
+@inline _has_device_storage(t::AbstractVector{<:Number})::Bool = _is_device_storage(typeof(t))
 @inline _has_device_storage(t::Tuple)::Bool = any(_has_device_storage, t)
 @inline function _has_device_storage(t::AbstractVector)::Bool
     for e in t

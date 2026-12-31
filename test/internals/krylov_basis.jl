@@ -341,6 +341,17 @@ const _fast_tests = @isdefined(fast_tests) ? fast_tests : false
         @test !MPSKit._tensor_aliases_data(nothing, t_a)
         @test MPSKit._is_freed(view(v_a, 1:4)) == false
         @test MPSKit._has_device_storage(view(v_a, 1:4)) == false
+        # Non-Array numeric AbstractVector must dispatch to AbstractVector{<:Number} without indexing
+        struct _NoIndexNumVec{T <: Number} <: AbstractVector{T}
+            n::Int
+        end
+        Base.size(x::_NoIndexNumVec) = (x.n,)
+        Base.getindex(::_NoIndexNumVec, ::Int) = error("scalar indexing forbidden")
+        no_idx = _NoIndexNumVec{ComplexF64}(4)
+        @test MPSKit._has_device_storage(no_idx) == false
+        @test MPSKit._has_device_storage((no_idx,)) == false
+        @test MPSKit._has_device_storage([no_idx]) == false
+        @test MPSKit._has_device_storage(TensorKit.DiagonalTensorMap(no_idx, ℂ^4)) == false
         @test MPSKit._collect_unprotected_tensors!(Any[], [[t_a, nothing], t_b], (t_a,)) == Any[t_b]
         MPSKit._free_non_aliasing_gpu_tensor!([t_a, t_b], t_a) # no-op on CPU, must not throw
         alloc_free_cpu(t, p) = @allocated MPSKit._free_non_aliasing_gpu_tensor!(t, p)
