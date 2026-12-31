@@ -580,21 +580,12 @@ function _left_sweep(
         rvec = nothing
         try
             if istrivial(exci)
-                if is_device(left_gs.C[0])
-                    @plansor backend = backend_eff allocator = allocator r_reg[-1 -2; -3] :=
-                        rightenv(lenvs, 0, left_gs)[-1 -2; 1] * conj(left_gs.C[0][-3; 1])
-                    @plansor backend = backend_eff allocator = allocator l_reg[-1 -2; -3] :=
-                        leftenv(lenvs, 1, left_gs)[-1 -2; 1] * left_gs.C[0][1; -3]
-                    rvec = r_reg
-                    lvec = l_reg
-                else
-                    @plansor r_reg[-1 -2; -3] := rightenv(lenvs, 0, left_gs)[-1 -2; 1] *
-                        conj(left_gs.C[0][-3; 1])
-                    @plansor l_reg[-1 -2; -3] := leftenv(lenvs, 1, left_gs)[-1 -2; 1] *
-                        left_gs.C[0][1; -3]
-                    rvec = r_reg
-                    lvec = l_reg
-                end
+                @plansor backend = backend_eff allocator = allocator r_reg[-1 -2; -3] :=
+                    rightenv(lenvs, 0, left_gs)[-1 -2; 1] * conj(left_gs.C[0][-3; 1])
+                @plansor backend = backend_eff allocator = allocator l_reg[-1 -2; -3] :=
+                    leftenv(lenvs, 1, left_gs)[-1 -2; 1] * left_gs.C[0][1; -3]
+                rvec = r_reg
+                lvec = l_reg
                 T_RL = regularize(T_RL, lvec, rvec)
             end
 
@@ -657,21 +648,12 @@ function compute_rightenvs!(
     GBRₙ = nothing
     try
         if istrivial(exci)
-            if is_device(right_gs.C[0])
-                @plansor backend = backend_eff allocator = allocator r_reg[-1 -2; -3] :=
-                    rightenv(renvs, 0, right_gs)[1 -2; -3] * right_gs.C[0][-1; 1]
-                @plansor backend = backend_eff allocator = allocator l_reg[-1 -2; -3] :=
-                    conj(right_gs.C[0][-3; 1]) * leftenv(renvs, 1, right_gs)[-1 -2; 1]
-                rvec = r_reg
-                lvec = l_reg
-            else
-                @plansor r_reg[-1 -2; -3] := rightenv(renvs, 0, right_gs)[1 -2; -3] *
-                    right_gs.C[0][-1; 1]
-                @plansor l_reg[-1 -2; -3] := conj(right_gs.C[0][-3; 1]) *
-                    leftenv(renvs, 1, right_gs)[-1 -2; 1]
-                rvec = r_reg
-                lvec = l_reg
-            end
+            @plansor backend = backend_eff allocator = allocator r_reg[-1 -2; -3] :=
+                rightenv(renvs, 0, right_gs)[1 -2; -3] * right_gs.C[0][-1; 1]
+            @plansor backend = backend_eff allocator = allocator l_reg[-1 -2; -3] :=
+                conj(right_gs.C[0][-3; 1]) * leftenv(renvs, 1, right_gs)[-1 -2; 1]
+            rvec = r_reg
+            lvec = l_reg
             T_LR = regularize(T_LR, lvec, rvec)
         end
 

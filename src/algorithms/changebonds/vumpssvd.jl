@@ -107,42 +107,49 @@ function _vumpssvd_n(
     envs_mutated = false
     try
         for loc in 1:L
-            new_state = with_temp_scope(_is_device_storage(TensorKit.storagetype(state))) do ts
-                _keep!(ts, state)
-                @plansor AC2[-1 -2; -3 -4] := state.AC[loc][-1 -2; 1] * state.AR[loc + 1][1 -4; -3]
-                _track!(ts, AC2)
+            backend_eff = alg.backend isa DefaultBackend ?
+                _with_cached_cutensor(alg.backend, state.AC[loc]) : alg.backend
+            cp = allocator_checkpoint!(allocator)
+            new_state = try
+                with_temp_scope(_is_device_storage(TensorKit.storagetype(state)); allocator) do ts
+                    _keep!(ts, state)
+                    @plansor backend = backend_eff allocator = allocator AC2[-1 -2; -3 -4] := state.AC[loc][-1 -2; 1] * state.AR[loc + 1][1 -4; -3]
+                    _track!(ts, AC2)
 
-                Hac2 = AC2_hamiltonian(loc, state, H, state, cur_envs; alg.prepare, alg.backend, allocator)
-                _, nAC2 = fixedpoint(Hac2, AC2, :SR, alg.alg_eigsolve, allocator)
-                _track!(ts, nAC2)
+                    Hac2 = AC2_hamiltonian(loc, state, H, state, cur_envs; alg.prepare, alg.backend, allocator)
+                    _, nAC2 = fixedpoint(Hac2, AC2, :SR, alg.alg_eigsolve, allocator)
+                    _track!(ts, nAC2)
 
-                Hc = C_hamiltonian(loc + 1, state, H, state, cur_envs; alg.prepare, alg.backend, allocator)
-                _, nC2 = fixedpoint(Hc, state.C[loc + 1], :SR, alg.alg_eigsolve, allocator)
-                _track!(ts, nC2)
+                    Hc = C_hamiltonian(loc + 1, state, H, state, cur_envs; alg.prepare, alg.backend, allocator)
+                    _, nC2 = fixedpoint(Hc, state.C[loc + 1], :SR, alg.alg_eigsolve, allocator)
+                    _track!(ts, nC2)
 
-                # svd ac2, get new AL1 and S, V ---> AC
-                AL1, S, V = svd_trunc!(nAC2; trunc = alg.trunc, alg = _resolve_svd_alg(alg.alg_svd, nAC2, alg.trunc))
-                _track!(ts, AL1); _track!(ts, S); _track!(ts, V)
-                @plansor AC[-1 -2; -3] := S[-1; 1] * V[1; -3 -2]
-                _track!(ts, AC)
+                    # svd ac2, get new AL1 and S, V ---> AC
+                    AL1, S, V = svd_trunc!(nAC2; trunc = alg.trunc, alg = _resolve_svd_alg(alg.alg_svd, nAC2, alg.trunc))
+                    _track!(ts, AL1); _track!(ts, S); _track!(ts, V)
+                    @plansor backend = backend_eff allocator = allocator AC[-1 -2; -3] := S[-1; 1] * V[1; -3 -2]
+                    _track!(ts, AC)
 
-                # find AL2 from AC and C as in vumps paper
-                QAC, RAC = qr_compact(AC; alg = _resolve_orth_alg(Defaults.alg_orth(), AC))
-                _track!(ts, QAC); _track!(ts, RAC)
-                QC, RC = qr_compact(nC2; alg = _resolve_orth_alg(Defaults.alg_orth(), nC2))
-                _track!(ts, QC); _track!(ts, RC)
-                dom_map = _track!(ts, isometry(storagetype(QC), domain(QC), domain(QAC)))
+                    # find AL2 from AC and C as in vumps paper
+                    QAC, RAC = qr_compact(AC; alg = _resolve_orth_alg(Defaults.alg_orth(), AC))
+                    _track!(ts, QAC); _track!(ts, RAC)
+                    QC, RC = qr_compact(nC2; alg = _resolve_orth_alg(Defaults.alg_orth(), nC2))
+                    _track!(ts, QC); _track!(ts, RC)
+                    dom_map = _track!(ts, isometry(storagetype(QC), domain(QC), domain(QAC)))
 
-                @plansor AL2[-1 -2; -3] := QAC[-1 -2; 1] * conj(dom_map[2; 1]) * conj(QC[-3; 2])
-                _track!(ts, AL2)
+                    @plansor backend = backend_eff allocator = allocator AL2[-1 -2; -3] := QAC[-1 -2; 1] * conj(dom_map[2; 1]) * conj(QC[-3; 2])
+                    _track!(ts, AL2)
 
-                # make a new state using the updated A's
-                copied = copy(state.AL)
-                copied[loc] = AL1
-                copied[loc + 1] = AL2
-                ns = InfiniteMPS(copied; alg.alg_gauge.tol, alg.alg_gauge.maxiter)
-                _keep!(ts, ns)
-                ns
+                    # make a new state using the updated A's
+                    copied = copy(state.AL)
+                    copied[loc] = AL1
+                    copied[loc + 1] = AL2
+                    ns = InfiniteMPS(copied; alg.alg_gauge.tol, alg.alg_gauge.maxiter, backend = alg.backend, allocator)
+                    _keep!(ts, ns)
+                    ns
+                end
+            finally
+                allocator_reset!(allocator, cp)
             end
 
             prev_state = state

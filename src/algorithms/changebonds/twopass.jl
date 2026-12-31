@@ -33,7 +33,10 @@ function _init_sketched_C0(C_old::MPSBondTensor, V::ElementarySpace)
     return normalize!(C₀)
 end
 
-function _regauge_from_sweep!(ψ::InfiniteMPS, A_src::PeriodicVector, order::Symbol, alg_gauge)
+function _regauge_from_sweep!(
+        ψ::InfiniteMPS, A_src::PeriodicVector, order::Symbol, alg_gauge;
+        backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator()
+    )
     makefullrank!(A_src)
     A = copy.(A_src)
     C₀ = nothing
@@ -42,7 +45,7 @@ function _regauge_from_sweep!(ψ::InfiniteMPS, A_src::PeriodicVector, order::Sym
         ψ.AR .= similar.(A)
         ψ.AC .= similar.(A)
         C₀ = _init_sketched_C0(ψ.C[0], right_virtualspace(A[end]))
-        gaugefix!(ψ, A, C₀; order = order, alg_gauge.tol, alg_gauge.maxiter)
+        gaugefix!(ψ, A, C₀; order = order, alg_gauge.tol, alg_gauge.maxiter, backend, allocator)
         mul!.(ψ.AC, ψ.AL, ψ.C)
         return ψ
     finally
@@ -169,7 +172,7 @@ function _two_pass_expand!(
         finally
             _free_work_buffers!(work, ψ)
         end
-        _regauge_from_sweep!(ψ, ψ.AL, :LR, alg_gauge)
+        _regauge_from_sweep!(ψ, ψ.AL, :LR, alg_gauge; backend, allocator)
         envs_mutated = true
         _release_changebonds_envs!(envs)
         envs = recalculate!(envs, ψ, H, ψ, DefaultAlgorithm(); backend)
@@ -202,7 +205,7 @@ function _two_pass_expand!(
         finally
             _free_work_buffers!(work, ψ)
         end
-        _regauge_from_sweep!(ψ, ψ.AR, :RL, alg_gauge)
+        _regauge_from_sweep!(ψ, ψ.AR, :RL, alg_gauge; backend, allocator)
         envs = _finish_changebonds_envs(ψ, H, envs, envs_policy; backend, invalidate_on_none)
         return ψ, envs
     catch

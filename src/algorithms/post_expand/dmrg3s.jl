@@ -135,7 +135,7 @@ function gauge!(
         normalize = true, destroy::Bool = false,
         backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator()
     )
-    El = leftenv(envs, pos, ψ)
+    El = leftenv(envs, pos, ψ; backend, allocator)
     Hi = H[pos]
     α = alg.noise
     T = promote_type(scalartype(ψ), scalartype(Hi))
@@ -164,7 +164,7 @@ function gauge!(
         normalize = true, destroy::Bool = false,
         backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator()
     )
-    Er = rightenv(envs, pos, ψ)
+    Er = rightenv(envs, pos, ψ; backend, allocator)
     Hi = H[pos]
     α = alg.noise
     T = promote_type(scalartype(ψ), scalartype(Hi))
