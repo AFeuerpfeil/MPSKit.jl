@@ -261,9 +261,13 @@ function excitations(
     end
     H_eff = Multiline(H_effs)
 
-    Es, ϕs, convhist = eigsolve(ϕ₀, num, :LM, alg.alg) do ϕ
-        return H_eff(ϕ, alg.alg_environments)
+    op_k, ϕ₀_k = _wrap_krylov_problem(ϕ -> H_eff(ϕ, alg.alg_environments; alg.backend), ϕ₀)
+    Es, ϕs_k, convhist = try
+        eigsolve(op_k, ϕ₀_k, num, :LM, alg.alg)
+    finally
+        foreach(release!, parent(H_eff))
     end
+    ϕs = _unwrap_krylov_vec(ϕs_k)
     convhist.converged < num &&
         @warn "excitation failed to converge: normres = $(convhist.normres)"
 
@@ -276,7 +280,7 @@ function excitations(
     )
     E = effective_excitation_renormalization_energy(H, ϕ₀, lenvs, renvs)
     H_eff = EffectiveExcitationHamiltonian(H, lenvs, renvs, E; storage)
-    op_k, ϕ₀_k = _wrap_krylov_problem(ϕ -> H_eff(ϕ, alg.alg_environments), ϕ₀)
+    op_k, ϕ₀_k = _wrap_krylov_problem(ϕ -> H_eff(ϕ, alg.alg_environments; alg.backend), ϕ₀)
     Es, ϕs_k, convhist = try
         eigsolve(op_k, ϕ₀_k, num, :LM, alg.alg)
     finally
