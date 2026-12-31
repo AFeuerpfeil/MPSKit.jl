@@ -239,8 +239,9 @@ changebonds(ψ::AbstractFiniteMPS, H, alg::SketchedExpand, envs = environments(�
     changebonds!(copy(ψ), H, alg, envs)
 
 function changebonds!(ψ::AbstractFiniteMPS, H, alg::SketchedExpand, envs = environments(ψ, H, ψ; storage = MemoryStorage()))
+    allocator = default_allocator(ψ, SerialScheduler())
     for i in 1:(length(ψ) - 1)
-        changebond!(i, Val(:right), ψ, H, alg, envs)
+        changebond!(i, Val(:right), ψ, H, alg, envs; allocator)
         release_outdated_halves!(envs, ψ, Val(:right), i)
     end
     compact_environments!(

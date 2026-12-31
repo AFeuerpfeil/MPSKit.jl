@@ -175,14 +175,17 @@ function propagator(
 end
 
 function squaredenvs(
-        state::AbstractFiniteMPS, H, envs = environments(state, H, state)
+        state::AbstractFiniteMPS, H, envs = environments(state, H, state);
+        backend::AbstractBackend = DefaultBackend(), allocator = nothing
     )
     H² = conj(H) * H
     L = length(state)
 
     # impose the correct boundary conditions (important for WindowMPS)
-    leftstart = _contract_leftenv²(leftenv(envs, 1, state), leftenv(envs, 1, state))
-    rightstart = _contract_rightenv²(rightenv(envs, L, state), rightenv(envs, L, state))
+    GL1 = leftenv(envs, 1, state; backend, allocator)
+    GRL = rightenv(envs, L, state; backend, allocator)
+    leftstart = _contract_leftenv²(GL1, GL1)
+    rightstart = _contract_rightenv²(GRL, GRL)
 
     # to construct the squared caches we will first initialize environments
     # then make all data invalid so it will be recalculated
