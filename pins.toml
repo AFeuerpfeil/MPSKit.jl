@@ -11,4 +11,4 @@ rev = "82640b37eae570e1977ff22e0cfe6d8d9789cfc4"
 
 [pins.TensorKit]
 url = "https://github.com/AFeuerpfeil/TensorKit.jl"
-rev = "483400354234d0163fb13e992e50d3a4a2d7d329"
+rev = "6cc3d3e2a67a75a52a79ba2e644e12df7bafd642"
