@@ -13,8 +13,9 @@ module GrassmannMPS
 using ..MPSKit
 using ..MPSKit: AbstractMPSEnvironments, InfiniteEnvironments, MultilineEnvironments, site_type, width,
     AC_projection, recalculate!, compact_environments!, release_outdated_halves!,
-    NoTimerOutput, @timeit, default_allocator, _env_scheduler,
-    _is_device_storage, _resolve_svd_alg, _resolve_exact_svd_alg, tforeach
+    NoTimerOutput, @timeit, default_allocator, _env_scheduler, _release_allocator!,
+    _is_device_storage, _resolve_svd_alg, _resolve_exact_svd_alg, tforeach,
+    _free_temp_gpu_tensor!, _free_non_aliasing_gpu_tensor!
 using TensorOperations: AbstractBackend, DefaultBackend
 using TensorKit
 using MatrixAlgebraKit: MatrixAlgebraKit, DefaultAlgorithm, notrunc
@@ -69,15 +70,41 @@ function _sincos_diag_device(α::Real, S::DiagonalTensorMap)
     return DiagonalTensorMap(s_data, S.domain), DiagonalTensorMap(c_data, S.domain)
 end
 
+# `DiagonalTensorMap` is not a `TensorMap` subtype, so unwrap `.data` for `device_free!`
+# and bypass `_has_device_storage(::AbstractVector)` (which would iterate a `CuVector`).
+@inline _free_diag_device!(d::DiagonalTensorMap) =
+    (_is_device_storage(typeof(d.data)) && _free_temp_gpu_tensor!(d.data); nothing)
+@inline _free_diag_device!(t) = _free_non_aliasing_gpu_tensor!(t)
+
+@inline function _fg_site_grad(AC′, AL, C, is_dev::Bool, scale = nothing)
+    g = Grassmann.project(AC′, AL)
+    isnothing(scale) || rmul!(g, scale)
+    is_dev && _free_non_aliasing_gpu_tensor!(AC′, g.Z, AL)
+    out = rmul(g, C')
+    is_dev && _free_non_aliasing_gpu_tensor!(g.Z, out.Z, AL)
+    return out
+end
+
 function _sincosSV_device(α::Real, S::DiagonalTensorMap, V::AbstractTensorMap)
     sS, cS = _sincos_diag_device(α, S)
-    return sS * V, cS * V
+    try
+        return sS * V, cS * V
+    finally
+        _free_diag_device!(sS)
+        _free_diag_device!(cS)
+    end
 end
 
 # Isometric projection via polar factor `W_iso = U * Vᴴ` using `_device_svd_compact(; exact = true)`.
 function _grassmann_project_isometric_device!(W::AbstractTensorMap)
-    U, _, Vᴴ = _device_svd_compact(W; exact = true)
-    return mul!(W, U, Vᴴ)
+    U, S, Vᴴ = _device_svd_compact(W; exact = true)
+    try
+        return mul!(W, U, Vᴴ)
+    finally
+        _free_non_aliasing_gpu_tensor!(U, W)
+        _free_diag_device!(S)
+        _free_non_aliasing_gpu_tensor!(Vᴴ, W)
+    end
 end
 
 function _grassmann_retract_device(W::AbstractTensorMap, Δ::GrassmannTangent, α::Real)
@@ -85,10 +112,23 @@ function _grassmann_retract_device(W::AbstractTensorMap, Δ::GrassmannTangent, �
     U, S, V = _grassmann_svd_device(Δ)
     WVd = W * V'
     sSV, cSV = _sincosSV_device(α, S, V)
-    W′ = _grassmann_project_isometric_device!(WVd * cSV + U * sSV)
+    t1 = WVd * cSV
+    t2 = U * sSV
+    W′ = _grassmann_project_isometric_device!(axpy!(true, t2, t1))
+    _free_non_aliasing_gpu_tensor!(t2, W′)
+    _free_non_aliasing_gpu_tensor!(t1, W′)
     sSSV = lmul!(S, sSV)
     cSSV = lmul!(S, cSV)
-    Z′ = TensorKitManifolds.projectcomplement!(-WVd * sSSV + U * cSSV, W′)
+    t3 = WVd * sSSV
+    t4 = U * cSSV
+    Z′ = TensorKitManifolds.projectcomplement!(axpy!(-1, t3, t4), W′)
+    _free_non_aliasing_gpu_tensor!(t3, Z′)
+    _free_non_aliasing_gpu_tensor!(t4, Z′)
+    _free_non_aliasing_gpu_tensor!(WVd, W, V, W′, Z′)
+    _free_non_aliasing_gpu_tensor!(sSSV, S, V, W′, Z′)
+    _free_non_aliasing_gpu_tensor!(cSSV, S, V, W′, Z′)
+    _free_non_aliasing_gpu_tensor!(sSV, sSSV, S, V, W′, Z′)
+    _free_non_aliasing_gpu_tensor!(cSV, cSSV, S, V, W′, Z′)
     return W′, GrassmannTangent(W′, Z′)
 end
 
@@ -101,7 +141,16 @@ function _grassmann_transport_device!(
     UdΘ = U' * Θ.Z
     sSUdθ, cSUdθ = _sincosSV_device(α, S, UdΘ)
     cSm1UdΘ = axpy!(-1, UdΘ, cSUdθ)
-    Z′ = axpy!(true, U * cSm1UdΘ - WVd * sSUdθ, Θ.Z)
+    t1 = U * cSm1UdΘ
+    t2 = WVd * sSUdθ
+    Z′ = axpy!(true, axpy!(-1, t2, t1), Θ.Z)
+    _free_non_aliasing_gpu_tensor!(t2, Z′, Θ.Z)
+    _free_non_aliasing_gpu_tensor!(t1, Z′, Θ.Z)
+    _free_non_aliasing_gpu_tensor!(WVd, W, V, Z′, Θ.Z)
+    _free_non_aliasing_gpu_tensor!(UdΘ, U, Z′, Θ.Z)
+    _free_non_aliasing_gpu_tensor!(sSUdθ, Z′, Θ.Z)
+    _free_non_aliasing_gpu_tensor!(cSm1UdΘ, Z′, Θ.Z)
+    _free_non_aliasing_gpu_tensor!(cSUdθ, cSm1UdΘ, Z′, Θ.Z)
     Z′ = TensorKitManifolds.projectcomplement!(Z′, W′)
     return GrassmannTangent(W′, Z′)
 end
@@ -263,12 +312,17 @@ function fg(
     f = @timeit timeroutput "expval" expectation_value(state, operator, envs)
     isapprox(imag(f), 0; atol = eps(abs(f))^(3 / 4)) || @warn "MPO might not be Hermitian: $f"
     # the sweep is serial, so a single allocator serves all sites
-    allocator = isnothing(scratch) ? default_allocator(state, SerialScheduler()) : first(scratch)
-    gs = @timeit timeroutput "gradient" map(1:length(state)) do i
-        AC′ = AC_projection(i, state, operator, state, envs; backend, allocator)
-        release_outdated_halves!(envs, state, Val(:right), i)
-        g = Grassmann.project(AC′, state.AL[i])
-        return rmul(g, state.C[i]')
+    owned = isnothing(scratch)
+    allocator = owned ? default_allocator(state, SerialScheduler()) : first(scratch)
+    is_dev = _is_device_state(state)
+    gs = try
+        @timeit timeroutput "gradient" map(1:length(state)) do i
+            AC′ = AC_projection(i, state, operator, state, envs; backend, allocator)
+            release_outdated_halves!(envs, state, Val(:right), i)
+            return _fg_site_grad(AC′, state.AL[i], state.C[i], is_dev)
+        end
+    finally
+        owned && _release_allocator!(allocator)
     end
     compact_environments!(envs; release_retired = true)
     return real(f), gs
@@ -288,13 +342,17 @@ function fg(
 
     A = Core.Compiler.return_type(Grassmann.project, Tuple{eltype(state), eltype(state)})
     gs = Vector{A}(undef, length(state))
-    shared = default_allocator(state, sched_eff)
-    @timeit timeroutput "gradient" tforeach(1:length(state); scheduler = sched_eff) do i
-        allocator = isnothing(scratch) ? shared : scratch[i]
-        AC′ = AC_projection(i, state, operator, state, envs; backend, allocator)
-        g = Grassmann.project(AC′, state.AL[i])
-        gs[i] = rmul(g, state.C[i]')
-        return nothing
+    shared = isnothing(scratch) ? default_allocator(state, sched_eff) : nothing
+    is_dev = _is_device_state(state)
+    try
+        @timeit timeroutput "gradient" tforeach(1:length(state); scheduler = sched_eff) do i
+            allocator = isnothing(scratch) ? shared : scratch[i]
+            AC′ = AC_projection(i, state, operator, state, envs; backend, allocator)
+            gs[i] = _fg_site_grad(AC′, state.AL[i], state.C[i], is_dev)
+            return nothing
+        end
+    finally
+        isnothing(shared) || _release_allocator!(shared)
     end
     return real(f), gs
 end
@@ -313,13 +371,17 @@ function fg(
 
     A = Core.Compiler.return_type(Grassmann.project, Tuple{eltype(state), eltype(state)})
     gs = Vector{A}(undef, length(state))
-    shared = default_allocator(state, sched_eff)
-    @timeit timeroutput "gradient" tforeach(eachindex(state); scheduler = sched_eff) do i
-        allocator = isnothing(scratch) ? shared : scratch[i]
-        AC′ = AC_projection(i, state, operator, state, envs; backend, allocator)
-        g = rmul!(Grassmann.project(AC′, state.AL[i]), -inv(f))
-        gs[i] = rmul(g, state.C[i]')
-        return nothing
+    shared = isnothing(scratch) ? default_allocator(state, sched_eff) : nothing
+    is_dev = _is_device_state(state)
+    try
+        @timeit timeroutput "gradient" tforeach(eachindex(state); scheduler = sched_eff) do i
+            allocator = isnothing(scratch) ? shared : scratch[i]
+            AC′ = AC_projection(i, state, operator, state, envs; backend, allocator)
+            gs[i] = _fg_site_grad(AC′, state.AL[i], state.C[i], is_dev, -inv(f))
+            return nothing
+        end
+    finally
+        isnothing(shared) || _release_allocator!(shared)
     end
     return -log(real(f)), gs
 end
@@ -339,13 +401,17 @@ function fg(
 
     A = Core.Compiler.return_type(Grassmann.project, Tuple{site_type(state), site_type(state)})
     gs = Matrix{A}(undef, length(state), width(state))
-    shared = default_allocator(state, sched_eff)
-    @timeit timeroutput "gradient" tforeach(CartesianIndices(gs); scheduler = sched_eff) do i
-        allocator = isnothing(scratch) ? shared : scratch[LinearIndices(gs)[i]]
-        AC′ = AC_projection(i, state, operator, state, envs; backend, allocator)
-        g = rmul!(Grassmann.project(AC′, state.AL[i]), -inv(f))
-        gs[i] = rmul(g, state.C[i]')
-        return nothing
+    shared = isnothing(scratch) ? default_allocator(state, sched_eff) : nothing
+    is_dev = _is_device_state(state)
+    try
+        @timeit timeroutput "gradient" tforeach(CartesianIndices(gs); scheduler = sched_eff) do i
+            allocator = isnothing(scratch) ? shared : scratch[LinearIndices(gs)[i]]
+            AC′ = AC_projection(i, state, operator, state, envs; backend, allocator)
+            gs[i] = _fg_site_grad(AC′, state.AL[i], state.C[i], is_dev, -inv(f))
+            return nothing
+        end
+    finally
+        isnothing(shared) || _release_allocator!(shared)
     end
     return -log(real(f)), gs
 end
@@ -363,10 +429,22 @@ explicit matrix `U * inv(S² + δ²) * U'` is no longer numerically positive def
 the preconditioned gradient need not be a descent direction.
 """
 function rmul_rho_inv_regularized(Δ::GrassmannTangent, C; rtol = eps(real(scalartype(C)))^(3 / 4))
-    U, S, _ = _is_device_tensor(C) ? _device_svd_compact(C) : svd_compact(C)
+    is_dev = _is_device_tensor(C)
+    U, S, Vᴴ = is_dev ? _device_svd_compact(C) : svd_compact(C)
+    is_dev && _free_non_aliasing_gpu_tensor!(Vᴴ, C, U)
+    ZU = Δ.Z * U
+    Sinv = pinv_tikhonov!!(S; rtol)
     # the diagonal scaling has to happen before mixing back with U' to preserve definiteness
-    Z′ = (Δ.Z * U) * pinv_tikhonov!!(S; rtol)
-    return GrassmannTangent(Δ.W, Z′ * U')
+    Z′ = ZU * Sinv
+    outZ = Z′ * U'
+    if is_dev
+        _free_non_aliasing_gpu_tensor!(ZU, Δ.Z, outZ)
+        _free_non_aliasing_gpu_tensor!(Z′, Δ.Z, outZ)
+        _free_non_aliasing_gpu_tensor!(U, C, Δ.Z, outZ)
+        _free_diag_device!(Sinv)
+        S === Sinv || _free_diag_device!(S)
+    end
+    return GrassmannTangent(Δ.W, outZ)
 end
 
 function pinv_tikhonov!!(S::DiagonalTensorMap{<:Real}; rtol = zero(scalartype(S)))
