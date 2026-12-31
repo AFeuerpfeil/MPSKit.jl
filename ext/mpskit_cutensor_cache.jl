@@ -699,7 +699,8 @@ function _release_shared_workspace!(
                 try
                     CUDA.synchronize(st)
                     true
-                catch
+                catch e
+                    e isa CUDA.CuError || rethrow()
                     false
                 end
             else

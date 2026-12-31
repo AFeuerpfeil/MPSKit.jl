@@ -81,6 +81,7 @@ Defaults to `HostBackend()`.
 @inline device_backend(::Type) = HostBackend()
 @inline device_backend(x::AbstractArray) = device_backend(typeof(x))
 @inline device_backend(x::TensorMap) = device_backend(storagetype(x))
+@inline device_backend(x::TensorKit.DiagonalTensorMap) = device_backend(x.data)
 @inline device_backend(x::AbstractBlockTensorMap) = device_backend(storagetype(x))
 @inline device_backend(x::TensorKit.AdjointTensorMap) = device_backend(parent(x))
 @inline device_backend(x) = HostBackend()

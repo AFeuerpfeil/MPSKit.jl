@@ -98,6 +98,7 @@ end
 @inline _is_device_tensor(x) = false
 @inline _is_device_tensor(x::Union{TensorMap, AbstractBlockTensorMap}) =
     _is_device_storage(storagetype(x))
+@inline _is_device_tensor(x::TensorKit.DiagonalTensorMap) = _has_device_storage(x.data)
 @inline _is_device_tensor(x::TensorKit.AdjointTensorMap) = _is_device_tensor(parent(x))
 @inline function _is_device_tensor(x::AbstractArray)
     x isa AbstractArray{<:Number} && return _is_device_storage(typeof(x))

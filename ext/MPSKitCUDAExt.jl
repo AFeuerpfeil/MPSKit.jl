@@ -57,9 +57,15 @@ function _trim_alloc_to_cap!(alloc::TensorOperations.BufferAllocator{<:CuArray},
     if cap <= 0
         MPSKit._release_allocator!(alloc)
     elseif sizeof(alloc.buffer) > cap
-        _safe_unsafe_free!(alloc.buffer)
-        alloc.buffer = similar(alloc.buffer, cap)
+        old = alloc.buffer
+        alloc.buffer = similar(old, 0)
         alloc.max_offset = 0
+        _safe_unsafe_free!(old)
+        try
+            alloc.buffer = similar(alloc.buffer, cap)
+        catch e
+            (e isa CUDA.OutOfGPUMemoryError || e isa CUDA.CuError) || rethrow()
+        end
     end
     return nothing
 end

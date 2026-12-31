@@ -31,6 +31,16 @@ Base.size(x::_NoIndexDenseVec) = (x.n,)
 Base.IndexStyle(::Type{<:_NoIndexDenseVec}) = IndexLinear()
 Base.getindex(::_NoIndexDenseVec, ::Int) = error("scalar indexing forbidden")
 
+struct _FakeDevBackend <: MPSKit.AbstractDeviceBackend end
+
+struct _FakeDevDenseVec{T <: Number} <: DenseVector{T}
+    n::Int
+end
+Base.size(x::_FakeDevDenseVec) = (x.n,)
+Base.IndexStyle(::Type{<:_FakeDevDenseVec}) = IndexLinear()
+Base.getindex(::_FakeDevDenseVec, ::Int) = error("scalar indexing forbidden")
+MPSKit.device_backend(::Type{<:_FakeDevDenseVec}) = _FakeDevBackend()
+
 @testset "Storage-driven Krylov basis" begin
     @testset "AdaptiveKrylov & _precision_integrator basis handling" begin
         spec = StridedBasisSpec()
@@ -373,6 +383,16 @@ Base.getindex(::_NoIndexDenseVec, ::Int) = error("scalar indexing forbidden")
         @test MPSKit._has_device_storage((no_idx,)) == false
         @test MPSKit._has_device_storage([no_idx]) == false
         @test MPSKit._has_device_storage(TensorKit.DiagonalTensorMap(no_idx_dense, ℂ^4)) == false
+        # Regression test: DiagonalTensorMap forwards device_backend & _is_device_tensor to .data
+        d_cpu_arr = TensorKit.DiagonalTensorMap(ones(Float64, 4), ℂ^4)
+        @test MPSKit.device_backend(d_cpu_arr) === MPSKit.HostBackend()
+        @test MPSKit._is_device_tensor(d_cpu_arr) === false
+        @test MPSKit._is_device_tensor(d_cpu_arr) == MPSKit._has_device_storage(d_cpu_arr.data)
+        d_fake_dev = TensorKit.DiagonalTensorMap(_FakeDevDenseVec{Float64}(4), ℂ^4)
+        @test MPSKit.device_backend(d_fake_dev) === _FakeDevBackend()
+        @test MPSKit.device_backend(d_fake_dev) !== MPSKit.HostBackend()
+        @test MPSKit._is_device_tensor(d_fake_dev) === true
+        @test MPSKit._is_device_tensor(d_fake_dev) == MPSKit._has_device_storage(d_fake_dev.data)
         @test MPSKit._collect_unprotected_tensors!(Any[], [[t_a, nothing], t_b], (t_a,)) == Any[t_b]
         MPSKit._free_non_aliasing_gpu_tensor!([t_a, t_b], t_a) # no-op on CPU, must not throw
         alloc_free_cpu(t, p) = @allocated MPSKit._free_non_aliasing_gpu_tensor!(t, p)
