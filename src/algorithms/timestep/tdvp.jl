@@ -219,18 +219,30 @@ end
 # uniform gauge is restored in place
 function gauge_step!(alg::TDVP, state::TimeStepState, ACs, Cs; leftorthflag)
     ψ = state.mps
+    is_dev = _is_device_storage(TensorKit.storagetype(ψ))
     tolgauge = _precision_tolgauge(alg.tolgauge, ψ)
     if leftorthflag
         regauge!.(ACs, Cs)
         copyto!(ψ.AL, ACs)
-        gaugefix!(ψ, ψ.AL, ψ.C[end]; order = :R, tol = tolgauge, maxiter = alg.gaugemaxiter)
+        is_dev && _free_temp_tensors!((Cs,), (ψ.AL, ψ.AR, ψ.C), DefaultAllocator())
+        gaugefix!(
+            ψ, ψ.AL, ψ.C[end];
+            order = :R, tol = tolgauge, maxiter = alg.gaugemaxiter,
+            backend = alg.backend, allocator = state.allocator,
+        )
     else
         circshift!(Cs, 1)
         regauge!.(Cs, ACs)
         copyto!(ψ.AR, ACs)
-        gaugefix!(ψ, ψ.AR, ψ.C[0]; order = :L, tol = tolgauge, maxiter = alg.gaugemaxiter)
+        is_dev && _free_temp_tensors!((Cs,), (ψ.AL, ψ.AR, ψ.C), DefaultAllocator())
+        gaugefix!(
+            ψ, ψ.AR, ψ.C[0];
+            order = :L, tol = tolgauge, maxiter = alg.gaugemaxiter,
+            backend = alg.backend, allocator = state.allocator,
+        )
     end
     mul!.(ψ.AC, ψ.AL, ψ.C)
+    is_dev && _free_temp_tensors!((ACs,), (ψ.AL, ψ.AR, ψ.C, ψ.AC), DefaultAllocator())
     return ψ
 end
 
@@ -389,14 +401,20 @@ function local_update!(pos, direction::Val, ψ, alg::TDVP2, state::TimeStepState
     end
     is_dev = _is_device_storage(TensorKit.storagetype(ψ))
     Hac2 = AC2_hamiltonian(pos, ψ, H, ψ, envs; alg.prepare, alg.backend, allocator)
-    ac2′ = with_prepared(Hac2, envs, ac2, is_dev) do H_eff
-        integrate(H_eff, ac2, t_AC2, dt / 2, alg.integrator, allocator; imaginary_evolution)
+    ac2′ = try
+        with_prepared(Hac2, envs, ac2, is_dev) do H_eff
+            integrate(H_eff, ac2, t_AC2, dt / 2, alg.integrator, allocator; imaginary_evolution)
+        end
+    catch
+        is_dev && _free_temp_gpu_tensor!(ac2)
+        rethrow()
     end
+    is_dev && _free_gpu_if_unaliased!(ac2, ac2′)
 
     # 2. gauge: the two-site center always has to be split back up, so this is always a
     #    truncated SVD, and the norm of the discarded singular values is the truncation error
     alg_gauge = MatrixAlgebraKit.TruncatedAlgorithm(alg.alg_svd, alg.trunc)
-    _, ϵ = gauge2!(ψ, pos, direction, ac2′, alg_gauge; normalize)
+    _, ϵ = gauge2!(ψ, pos, direction, ac2′, alg_gauge; normalize, destroy = true)
 
     # 3. evolve the new single-site center backward, except at the far end of the sweep
     if direction === Val(:right) ? pos != length(ψ) - 1 : pos != 1

@@ -229,11 +229,27 @@ end
 function regauge!(
         CL::MPSBondTensor, AC::GenericMPSTensor; alg = Defaults.alg_orth()
     )
+    if !_is_device_tensor(AC)
+        AC_tail = _transpose_tail(AC)
+        _, Q_AC = right_orth!(AC_tail; alg = _resolve_orth_alg(alg, AC_tail))
+        _, Q_C = right_orth!(CL; alg = _resolve_orth_alg(alg, CL))
+        AR_tail = mul!(AC_tail, Q_C', Q_AC)
+        return repartition!(AC, AR_tail)
+    end
     AC_tail = _transpose_tail(AC)
-    _, Q_AC = right_orth!(AC_tail; alg = _resolve_orth_alg(alg, AC_tail))
-    _, Q_C = right_orth!(CL; alg = _resolve_orth_alg(alg, CL))
-    AR_tail = mul!(AC_tail, Q_C', Q_AC)
-    return repartition!(AC, AR_tail)
+    R_AC, Q_AC = right_orth!(AC_tail; alg = _resolve_orth_alg(alg, AC_tail))
+    R_C = nothing
+    Q_C = nothing
+    AR_tail = nothing
+    out = nothing
+    try
+        R_C, Q_C = right_orth!(CL; alg = _resolve_orth_alg(alg, CL))
+        AR_tail = mul!(AC_tail, Q_C', Q_AC)
+        out = repartition!(AC, AR_tail)
+        return out
+    finally
+        _free_temp_tensors!((R_AC, R_C, Q_AC, Q_C, AC_tail, AR_tail), (AC, CL, out), DefaultAllocator())
+    end
 end
 function regauge!(CL::AbstractVector{<:MPSBondTensor}, AC::AbstractVector{<:GenericMPSTensor}; kwargs...)
     for i in length(CL):-1:1
@@ -281,11 +297,28 @@ function uniform_leftorth!(
     end
 end
 
+function _gauge_diff_norm(C₀, C₁, C, iter::Int)
+    is_dev = _is_device_tensor(C₀)
+    if C₀ === C₁
+        return zero(real(scalartype(C₀)))
+    elseif iter > 0 && scalartype(C₀) === scalartype(C₁) &&
+            space(C₀) == space(C₁) && !_may_alias_conservative(C, C₀)
+        add!(C₀, C₁, -one(real(scalartype(C₀))))
+        n = norm(C₀)
+        is_dev && _free_temp_gpu_tensor!(C₀)
+        return n
+    end
+    diff = C₀ - C₁
+    n = norm(diff)
+    is_dev && _free_temp_gpu_tensor!(diff)
+    return n
+end
+
 function Base.iterate(it::IterativeSolver{LeftCanonical}, state::NamedTuple)
     timeroutput = state.timeroutput
     C₀ = @timeit timeroutput "gauge_eigsolve" gauge_eigsolve_step!(it, state)
     C₁ = @timeit timeroutput "gauge_orth" gauge_orth_step!(it, state)
-    ϵ = oftype(state.ϵ, norm(C₀ - C₁))
+    ϵ = oftype(state.ϵ, _gauge_diff_norm(C₀, C₁, state.C, state.iter))
 
     iter = state.iter + 1
     it.state = (;
@@ -303,10 +336,25 @@ function gauge_eigsolve_step!(it::IterativeSolver{LeftCanonical}, state)
             it.alg_eigsolve; iter = 1, g_global = ϵ^2,
             tol_floor = _clamp_tolgauge(0.0, scalartype(C[end])),
         )
-        _, vec = fixedpoint(
-            flip(TransferMatrix(A, AL; backend, allocator)), C[end], :LM, alg_eigsolve
+        _, vec, info = fixedpoint(
+            flip(TransferMatrix(A, AL; backend, allocator)), C[end], :LM, alg_eigsolve, allocator
         )
-        _, C[end] = left_orth!(vec; alg = _resolve_orth_alg(it.alg_orth, vec))
+        if !_is_device_tensor(C[end])
+            _, C[end] = left_orth!(vec; alg = _resolve_orth_alg(it.alg_orth, vec))
+        else
+            old_c = C[end]
+            Q_vec = nothing
+            R_vec = nothing
+            try
+                Q_vec, R_vec = left_orth!(vec; alg = _resolve_orth_alg(it.alg_orth, vec))
+                C[end] = R_vec
+            finally
+                res = info.residual isa Missing ? nothing : info.residual
+                temps = iter > 0 ? (Q_vec, vec, res, R_vec, old_c) : (Q_vec, vec, res, R_vec)
+                prot = iter > 0 ? (C[end], C) : (C[end], old_c, C)
+                _free_temp_tensors!(temps, prot, DefaultAllocator())
+            end
+        end
     end
     return C[end]
 end
@@ -357,7 +405,7 @@ function Base.iterate(it::IterativeSolver{RightCanonical}, state::NamedTuple)
     timeroutput = state.timeroutput
     C₀ = @timeit timeroutput "gauge_eigsolve" gauge_eigsolve_step!(it, state)
     C₁ = @timeit timeroutput "gauge_orth" gauge_orth_step!(it, state)
-    ϵ = oftype(state.ϵ, norm(C₀ - C₁))
+    ϵ = oftype(state.ϵ, _gauge_diff_norm(C₀, C₁, state.C, state.iter))
 
     iter = state.iter + 1
     it.state = (; state.AR, state.C, state.A, state.AC_tail, iter, ϵ, timeroutput, state.backend, state.allocator)
@@ -372,10 +420,25 @@ function gauge_eigsolve_step!(it::IterativeSolver{RightCanonical}, state)
             it.alg_eigsolve; iter = 1, g_global = ϵ^2,
             tol_floor = _clamp_tolgauge(0.0, scalartype(C[end])),
         )
-        _, vec = fixedpoint(
-            TransferMatrix(A, AR; backend, allocator), C[end], :LM, alg_eigsolve
+        _, vec, info = fixedpoint(
+            TransferMatrix(A, AR; backend, allocator), C[end], :LM, alg_eigsolve, allocator
         )
-        C[end], _ = right_orth!(vec; alg = _resolve_orth_alg(it.alg_orth, vec))
+        if !_is_device_tensor(C[end])
+            C[end], _ = right_orth!(vec; alg = _resolve_orth_alg(it.alg_orth, vec))
+        else
+            old_c = C[end]
+            R_vec = nothing
+            Q_vec = nothing
+            try
+                R_vec, Q_vec = right_orth!(vec; alg = _resolve_orth_alg(it.alg_orth, vec))
+                C[end] = R_vec
+            finally
+                res = info.residual isa Missing ? nothing : info.residual
+                temps = iter > 0 ? (Q_vec, vec, res, R_vec, old_c) : (Q_vec, vec, res, R_vec)
+                prot = iter > 0 ? (C[end], C) : (C[end], old_c, C)
+                _free_temp_tensors!(temps, prot, DefaultAllocator())
+            end
+        end
     end
     return C[end]
 end

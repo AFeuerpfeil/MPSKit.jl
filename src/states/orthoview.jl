@@ -323,16 +323,36 @@ left_gauge
 @doc (@doc left_gauge) right_gauge
 
 left_gauge(AC; destroy::Bool = false) = left_gauge(AC, Defaults.alg_orth(); destroy)
+@inline function _free_diag_buf_if_unaliased!(S, prot...)
+    buf = S isa DiagonalTensorMap ? S.data : S
+    any(p -> _may_alias_conservative(p, buf), prot) && return nothing
+    return _free_temp_gpu_tensor!(buf)
+end
+
 function left_gauge(AC, alg; destroy::Bool = false)
     alg′ = _resolve_orth_alg(alg, AC)
     AL, C = destroy ? left_orth!(AC; alg = alg′) : left_orth(AC; alg = alg′)
+    destroy && _is_device_tensor(AC) && _free_gpu_if_unaliased!(AC, AL, C)
     return AL, C, zero(real(scalartype(AC)))
 end
 function left_gauge(AC, alg::MatrixAlgebraKit.TruncatedAlgorithm; destroy::Bool = false)
     alg′ = _resolve_svd_alg(alg, AC)
     U, S, Vᴴ, ϵ = destroy ? svd_trunc!(AC, alg′) : svd_trunc(AC, alg′)
-    C = LinearAlgebra.lmul!(S, Vᴴ) # C = S * Vᴴ, matching `LeftOrthViaSVD`
-    return U, C, ϵ
+    if !_is_device_tensor(AC)
+        C = LinearAlgebra.lmul!(S, Vᴴ) # C = S * Vᴴ, matching `LeftOrthViaSVD`
+        return U, C, ϵ
+    end
+    C = nothing
+    try
+        C = LinearAlgebra.lmul!(S, Vᴴ)
+        return U, C, ϵ
+    finally
+        prot = isnothing(C) ? (destroy ? () : (AC,)) : (destroy ? (U, C) : (U, C, AC))
+        _free_diag_buf_if_unaliased!(S, prot...)
+        isnothing(C) && _free_gpu_if_unaliased!(U, prot...)
+        _free_gpu_if_unaliased!(Vᴴ, prot...)
+        destroy && !isnothing(C) && _free_gpu_if_unaliased!(AC, U, C)
+    end
 end
 
 right_gauge(AC; destroy::Bool = false) = right_gauge(AC, Defaults.alg_orth(); destroy)
@@ -340,14 +360,41 @@ function right_gauge(AC, alg; destroy::Bool = false)
     AC_tail = _transpose_tail(AC)
     alg′ = _resolve_orth_alg(alg, AC_tail)
     C, AR = destroy ? right_orth!(AC_tail; alg = alg′) : right_orth(AC_tail; alg = alg′)
-    return C, _transpose_front(AR), zero(real(scalartype(AC)))
+    AR_front = _transpose_front(AR)
+    if _is_device_tensor(AC)
+        if destroy
+            _free_gpu_if_unaliased!(AC_tail, C, AR_front, AR)
+            _free_gpu_if_unaliased!(AC, C, AR_front, AR)
+        else
+            _free_gpu_if_unaliased!(AC_tail, C, AR_front, AR, AC)
+        end
+    end
+    return C, AR_front, zero(real(scalartype(AC)))
 end
 function right_gauge(AC, alg::MatrixAlgebraKit.TruncatedAlgorithm; destroy::Bool = false)
     AC_tail = _transpose_tail(AC)
     alg′ = _resolve_svd_alg(alg, AC_tail)
     U, S, Vᴴ, ϵ = destroy ? svd_trunc!(AC_tail, alg′) : svd_trunc(AC_tail, alg′)
-    C = LinearAlgebra.rmul!(U, S) # C = U * S, matching `RightOrthViaSVD`
-    return C, _transpose_front(Vᴴ), ϵ
+    if !_is_device_tensor(AC)
+        C = LinearAlgebra.rmul!(U, S) # C = U * S, matching `RightOrthViaSVD`
+        return C, _transpose_front(Vᴴ), ϵ
+    end
+    C = nothing
+    AR = nothing
+    try
+        C = LinearAlgebra.rmul!(U, S)
+        AR = _transpose_front(Vᴴ)
+        return C, AR, ϵ
+    finally
+        prot = isnothing(AR) ? (destroy ? () : (AC,)) : (destroy ? (C, AR) : (C, AR, AC))
+        _free_diag_buf_if_unaliased!(S, prot...)
+        _free_gpu_if_unaliased!(U, prot...)
+        isnothing(AR) && _free_gpu_if_unaliased!(Vᴴ, prot...)
+        if !isnothing(AR)
+            _free_gpu_if_unaliased!(AC_tail, prot...)
+            destroy && _free_gpu_if_unaliased!(AC, C, AR)
+        end
+    end
 end
 
 @doc """
@@ -404,7 +451,7 @@ function gauge!(ψ::AbstractFiniteMPS, pos::Int, ::Val{Dir}, AC, alg = Defaults.
 end
 
 @doc """
-    gauge2!(ψ, pos, direction, AC2, alg; normalize = false) -> ψ, ϵ
+    gauge2!(ψ, pos, direction, AC2, alg; normalize = false, destroy = false) -> ψ, ϵ
 
 Two-site analogue of [`gauge!`](@ref): factor an updated two-site center tensor `AC2` spanning
 sites `pos` and `pos+1` with the truncated SVD `alg` and install the resulting canonical tensors
@@ -413,26 +460,32 @@ into `ψ` in one step, shifting the gauge center past the bond.
 
 Returns the truncation error `ϵ`, the 2-norm of the discarded singular values. Pass
 `normalize = true` to renormalize the bond tensor, so `ψ` stays normalized after a local update
-that changed its norm.
+that changed its norm. Pass `destroy = true` when the caller no longer needs `AC2` to eagerly
+free non-aliased device storage backing `AC2`.
 """
 function gauge2!(
         ψ::AbstractFiniteMPS, pos::Int, ::Val{Dir}, AC2, alg;
-        normalize::Bool = false
+        normalize::Bool = false, destroy::Bool = false
     ) where {Dir}
+    (Dir === :right || Dir === :left) || throw(ArgumentError(lazy"invalid direction `$Dir`"))
+    is_dev = _is_device_tensor(AC2)
     alg′ = _resolve_svd_alg(alg, AC2)
     al, c, ar, ϵ = svd_trunc!(AC2, alg′)
     normalize && normalize!(c)
     # the SVD center `c` (singular values) is real-valued; promote it to the state's scalartype so
     # the installed tensors stay consistent, without needlessly forcing a real-valued state complex.
     C = scalartype(ψ) <: Complex ? complex(c) : c
+    if is_dev && C !== c
+        _free_diag_buf_if_unaliased!(c, C, al, ar, AC2)
+    end
+    ar_front = _transpose_front(ar)
     if Dir === :right
         ψ.AC[pos] = (al, C)
-        ψ.AC[pos + 1] = (C, _transpose_front(ar))
-    elseif Dir === :left
-        ψ.AC[pos + 1] = (C, _transpose_front(ar))
-        ψ.AC[pos] = (al, C)
+        ψ.AC[pos + 1] = (C, ar_front)
     else
-        throw(ArgumentError(lazy"invalid direction `$Dir`"))
+        ψ.AC[pos + 1] = (C, ar_front)
+        ψ.AC[pos] = (al, C)
     end
+    destroy && is_dev && _free_gpu_if_unaliased!(AC2, al, C, ar_front)
     return ψ, ϵ
 end
