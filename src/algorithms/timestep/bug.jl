@@ -83,6 +83,7 @@ function _cut_bond!(site::Int, ::Val{:right}, ψ, alg)
     # bond space; in-place, as the installs below invalidate the `AC` cache anyway
     AL_old, C₀, Vᴴ, ϵ = svd_trunc!(AC₀, _resolve_svd_alg(alg, AC₀))
     AR_next = _mul_front(Vᴴ, AR_next)                    # old right block, rotated into the cut bond
+    _free_non_aliasing_gpu_tensor!(Vᴴ, AL_old, C₀, AR_next)
     ψ.AC[site] = (AL_old, C₀)
     ψ.AC[site + 1] = (C₀, AR_next)
     return AL_old, C₀, AR_next, ϵ
@@ -96,11 +97,13 @@ function _cut_bond!(site::Int, ::Val{:left}, ψ, alg)
     AC₀_tail = _transpose_tail(AC₀)
     if !_truncates(alg)
         C₀, AR_old_tail = right_orth(AC₀_tail; alg = _resolve_orth_alg(alg, AC₀_tail))
+        _free_non_aliasing_gpu_tensor!(AC₀_tail, AC₀, C₀, AR_old_tail)
         return AR_old_tail, C₀, AL_prev, zero(real(scalartype(ψ)))
     end
 
     U, C₀, AR_old_tail, ϵ = svd_trunc!(AC₀_tail, _resolve_svd_alg(alg, AC₀_tail))
     AL_prev = _mul_tail(AL_prev, U)                      # old left block, rotated into the cut bond
+    _free_temps_gpu!((AC₀_tail, U), (AC₀, AR_old_tail, C₀, AL_prev))
     ψ.AC[site] = (C₀, _transpose_front(AR_old_tail))
     ψ.AC[site - 1] = (AL_prev, C₀)
     return AR_old_tail, C₀, AL_prev, ϵ
@@ -116,17 +119,26 @@ _sweep_end(ψ, ::Val{:left}) = 1
 # into that basis and absorbed into the neighbouring site, which becomes the new gauge center
 function _augment_basis!(site::Int, dir::Val{:right}, ψ, AL_old, AC, C₀, AR_next, alg_orth)
     cat_l = catdomain(AL_old, AC)
-    AL_new, _ = left_orth!(cat_l; alg = _resolve_orth_alg(alg_orth, cat_l))
+    AL_new, R = left_orth!(cat_l; alg = _resolve_orth_alg(alg_orth, cat_l))
     transport = AL_new' * AL_old                         # old bond, in the augmented basis
-    return set_canonical!(ψ, site, dir, AL_new, _mul_front(transport * C₀, AR_next))
+    C_new = transport * C₀
+    AC_next = _mul_front(C_new, AR_next)
+    _free_temps_gpu!((cat_l, R, transport, C_new), (AL_new, AC_next, AL_old, AC, C₀, AR_next))
+    return set_canonical!(ψ, site, dir, AL_new, AC_next)
 end
 function _augment_basis!(site::Int, dir::Val{:left}, ψ, AR_old_tail, AC, C₀, AL_prev, alg_orth)
-    cat_r = catcodomain(AR_old_tail, _transpose_tail(AC))
-    _, AR_new_tail = right_orth!(cat_r; alg = _resolve_orth_alg(alg_orth, cat_r))
+    AC_tail = _transpose_tail(AC)
+    cat_r = catcodomain(AR_old_tail, AC_tail)
+    L, AR_new_tail = right_orth!(cat_r; alg = _resolve_orth_alg(alg_orth, cat_r))
     transport = AR_old_tail * AR_new_tail'
-    return set_canonical!(
-        ψ, site, dir, _transpose_front(AR_new_tail), _mul_tail(AL_prev, C₀ * transport)
+    C_new = C₀ * transport
+    AR_new = _transpose_front(AR_new_tail)
+    AC_prev = _mul_tail(AL_prev, C_new)
+    _free_temps_gpu!(
+        (AC_tail, cat_r, L, AR_new_tail, transport, C_new),
+        (AR_new, AC_prev, AR_old_tail, AC, C₀, AL_prev),
     )
+    return set_canonical!(ψ, site, dir, AR_new, AC_prev)
 end
 
 function _evolve_center(site, ψ, H, alg::BUG, envs, t, h, allocator; imaginary_evolution)

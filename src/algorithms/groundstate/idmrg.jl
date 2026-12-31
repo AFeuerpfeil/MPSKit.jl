@@ -186,30 +186,34 @@ function _find_groundstate_idmrg_impl(mps, operator, alg::alg_type, envs) where 
     state = IDMRGState(mps, operator, envs, iter, ϵ, ϵ_truncs, E, timeroutput, allocator)
     it = IterativeSolver(alg, state)
 
-    return with_verbosity(; alg.verbosity) do
-        for (mps, envs, ϵ, ΔE) in it
-            if ϵ ≤ alg.tol && it.iter ≥ alg.miniter
-                @info TimerReport(timeroutput) _group = :mpskit_timing
-                @log_convergence logfinish!(log, it.iter, ϵ, ΔE)
-                break
+    return try
+        with_verbosity(; alg.verbosity) do
+            for (mps, envs, ϵ, ΔE) in it
+                if ϵ ≤ alg.tol && it.iter ≥ alg.miniter
+                    @info TimerReport(timeroutput) _group = :mpskit_timing
+                    @log_convergence logfinish!(log, it.iter, ϵ, ΔE)
+                    break
+                end
+                if it.iter ≥ alg.maxiter
+                    @info TimerReport(timeroutput) _group = :mpskit_timing
+                    @log_nonconvergence logcancel!(log, it.iter, ϵ, ΔE)
+                    break
+                end
+                @log_iteration logiter!(log, it.iter, ϵ, ΔE)
             end
-            if it.iter ≥ alg.maxiter
-                @info TimerReport(timeroutput) _group = :mpskit_timing
-                @log_nonconvergence logcancel!(log, it.iter, ϵ, ΔE)
-                break
-            end
-            @log_iteration logiter!(log, it.iter, ϵ, ΔE)
-        end
 
-        alg_gauge = adapt_solver(alg.alg_gauge; iter = it.state.iter, g_global = it.state.ϵ)
-        ψ′ = InfiniteMPS(it.state.mps.AR; alg_gauge.tol, alg_gauge.maxiter)
-        final_envs = recalculate!(it.state.envs, ψ′, it.state.operator, ψ′; alg.backend)
-        info = AlgorithmInfo(;
-            converged = it.state.ϵ <= alg.tol, bondresidual = it.state.ϵ,
-            truncation_errors = alg isa IDMRG2 ? it.state.truncation_errors : nothing,
-            numiter = it.state.iter
-        )
-        return ψ′, final_envs, info
+            alg_gauge = adapt_solver(alg.alg_gauge; iter = it.state.iter, g_global = it.state.ϵ)
+            ψ′ = InfiniteMPS(it.state.mps.AR; alg_gauge.tol, alg_gauge.maxiter)
+            final_envs = recalculate!(it.state.envs, ψ′, it.state.operator, ψ′; alg.backend)
+            info = AlgorithmInfo(;
+                converged = it.state.ϵ <= alg.tol, bondresidual = it.state.ϵ,
+                truncation_errors = alg isa IDMRG2 ? it.state.truncation_errors : nothing,
+                numiter = it.state.iter
+            )
+            return ψ′, final_envs, info
+        end
+    finally
+        _release_allocator!(allocator)
     end
 end
 
@@ -229,6 +233,7 @@ function Base.iterate(
 
     # error criterion
     ϵ = bond_change(C_old, mps.C[0])
+    _free_non_aliasing_gpu_tensor!(C_old, mps.C[0])
 
     # New energy
     ΔE = (E_new - state.energy) / 2
@@ -277,9 +282,11 @@ function _localupdate_sweep_idmrg!(
             ac_in = ψ.AC[pos]
             h = AC_hamiltonian(pos, ψ, H, ψ, envs; prepare, backend, allocator)
             ψ.AC[pos] = with_prepared(h, envs, ac_in, is_dev) do h_eff
-                _, ac_res = fixedpoint(h_eff, ac_in, :SR, alg_eigsolve, allocator)
+                _, ac_res, info = fixedpoint(h_eff, ac_in, :SR, alg_eigsolve, allocator)
+                _free_convhist_residual!(info, ac_res, ac_in)
                 ac_res
             end
+            _free_non_aliasing_gpu_tensor!(ac_in, ψ.AC[pos], ψ.AL[pos], ψ.AR[pos])
         end
         @timeit timeroutput "ortho_step" begin
             alg_orth = _resolve_orth_alg(Defaults.alg_orth(), ψ.AC[pos])
@@ -301,16 +308,19 @@ function _localupdate_sweep_idmrg!(
             ac_in = ψ.AC[pos]
             h = AC_hamiltonian(pos, ψ, H, ψ, envs; prepare, backend, allocator)
             E_res, ac_res = with_prepared(h, envs, ac_in, is_dev) do h_eff
-                E_val, ac_val = fixedpoint(h_eff, ac_in, :SR, alg_eigsolve, allocator)
+                E_val, ac_val, info = fixedpoint(h_eff, ac_in, :SR, alg_eigsolve, allocator)
+                _free_convhist_residual!(info, ac_val, ac_in)
                 (E_val, ac_val)
             end
             ψ.AC[pos] = ac_res
+            _free_non_aliasing_gpu_tensor!(ac_in, ψ.AC[pos], ψ.AL[pos], ψ.AR[pos])
             E_res
         end
         @timeit timeroutput "ortho_step" begin
             AC_tail = _transpose_tail(ψ.AC[pos]; copy = (pos == 1))
             ψ.C[pos - 1], temp = right_orth!(AC_tail; alg = _resolve_orth_alg(Defaults.alg_orth(), AC_tail))
             ψ.AR[pos] = _transpose_front(temp)
+            _free_temps_gpu!((AC_tail, temp), (ψ.AR[pos], ψ.C[pos - 1], ψ.AC[pos]))
         end
         @timeit timeroutput "transfer_env" @phase :idmrg_env site=(pos - 1) state=ψ envs=envs begin
             transfer_rightenv!(envs, ψ, H, ψ, pos - 1; backend, allocator)
@@ -333,19 +343,25 @@ function _localupdate_sweep_idmrg2!(
         ac2′ = @timeit timeroutput "AC2_eigsolve" @phase :idmrg2_ac2 site=pos state=ψ envs=envs begin
             ac2 = AC2(ψ, pos; kind = :ACAR)
             h_ac2 = AC2_hamiltonian(pos, ψ, H, ψ, envs; prepare, backend, allocator)
-            with_prepared(h_ac2, envs, ac2, is_dev) do h_eff
-                _, res = fixedpoint(h_eff, ac2, :SR, alg_eigsolve, allocator)
-                res
+            res = with_prepared(h_ac2, envs, ac2, is_dev) do h_eff
+                _, ac2_sol, info = fixedpoint(h_eff, ac2, :SR, alg_eigsolve, allocator)
+                _free_convhist_residual!(info, ac2_sol, ac2)
+                ac2_sol
             end
+            _free_non_aliasing_gpu_tensor!(ac2, res)
+            res
         end
         @timeit timeroutput "svd_trunc" begin
             al, c, ar, ϵ_truncs[pos] = svd_trunc!(ac2′; trunc = alg_trunc, alg = _resolve_svd_alg(alg_svd, ac2′, alg_trunc))
+            _free_non_aliasing_gpu_tensor!(ac2′, al, c, ar)
             normalize!(c)
 
             ψ.AL[pos] = al
             ψ.C[pos] = complex(c)
             ψ.AR[pos + 1] = _transpose_front(ar)
-            ψ.AC[pos + 1] = _transpose_front(c * ar)
+            car = c * ar
+            ψ.AC[pos + 1] = _transpose_front(car)
+            _free_temps_gpu!((ar, car, c), (ψ.AR[pos + 1], ψ.AC[pos + 1], ψ.C[pos]))
         end
         @timeit timeroutput "transfer_env" begin
             transfer_leftenv!(envs, ψ, H, ψ, pos + 1; backend, allocator)
@@ -359,13 +375,17 @@ function _localupdate_sweep_idmrg2!(
     ac2′ = @timeit timeroutput "AC2_eigsolve" @phase :idmrg2_ac2 site=0 state=ψ envs=envs begin
         ac2 = AC2(ψ, 0; kind = :ALAC)
         h_ac2 = AC2_hamiltonian(0, ψ, H, ψ, envs; prepare, backend, allocator)
-        with_prepared(h_ac2, envs, ac2, is_dev) do h_eff
-            _, res = fixedpoint(h_eff, ac2, :SR, alg_eigsolve, allocator)
-            res
+        res = with_prepared(h_ac2, envs, ac2, is_dev) do h_eff
+            _, ac2_sol, info = fixedpoint(h_eff, ac2, :SR, alg_eigsolve, allocator)
+            _free_convhist_residual!(info, ac2_sol, ac2)
+            ac2_sol
         end
+        _free_non_aliasing_gpu_tensor!(ac2, res)
+        res
     end
     @timeit timeroutput "svd_trunc" begin
         al, c, ar, ϵ_truncs[end] = svd_trunc!(ac2′; trunc = alg_trunc, alg = _resolve_svd_alg(alg_svd, ac2′, alg_trunc))
+        _free_non_aliasing_gpu_tensor!(ac2′, al, c, ar)
         normalize!(c)
 
         ψ.AL[end] = al
@@ -373,11 +393,14 @@ function _localupdate_sweep_idmrg2!(
         ψ.AR[1] = _transpose_front(ar)
 
         ψ.AC[end] = _mul_tail(al, c)
-        ψ.AC[1] = _transpose_front(c * ar)
+        car = c * ar
+        ψ.AC[1] = _transpose_front(car)
         ψ.AL[1] = ψ.AC[1] / ψ.C[1]
+        _free_temps_gpu!((ar, car), (ψ.AR[1], ψ.AC[1], ψ.C[end]))
     end
 
     C_old = complex(c)
+    _free_non_aliasing_gpu_tensor!(c, C_old, ψ.C[end])
 
     # update environments
     @timeit timeroutput "transfer_env" begin
@@ -390,20 +413,26 @@ function _localupdate_sweep_idmrg2!(
         ac2′ = @timeit timeroutput "AC2_eigsolve" @phase :idmrg2_ac2 site=pos state=ψ envs=envs begin
             ac2 = AC2(ψ, pos; kind = :ALAC)
             h_ac2 = AC2_hamiltonian(pos, ψ, H, ψ, envs; prepare, backend, allocator)
-            with_prepared(h_ac2, envs, ac2, is_dev) do h_eff
-                _, res = fixedpoint(h_eff, ac2, :SR, alg_eigsolve, allocator)
-                res
+            res = with_prepared(h_ac2, envs, ac2, is_dev) do h_eff
+                _, ac2_sol, info = fixedpoint(h_eff, ac2, :SR, alg_eigsolve, allocator)
+                _free_convhist_residual!(info, ac2_sol, ac2)
+                ac2_sol
             end
+            _free_non_aliasing_gpu_tensor!(ac2, res)
+            res
         end
         @timeit timeroutput "svd_trunc" begin
             al, c, ar, ϵ_truncs[pos] = svd_trunc!(ac2′; trunc = alg_trunc, alg = _resolve_svd_alg(alg_svd, ac2′, alg_trunc))
+            _free_non_aliasing_gpu_tensor!(ac2′, al, c, ar)
             normalize!(c)
 
             ψ.AL[pos] = al
             ψ.AC[pos] = _mul_tail(al, c)
             ψ.C[pos] = complex(c)
             ψ.AR[pos + 1] = _transpose_front(ar)
-            ψ.AC[pos + 1] = _transpose_front(c * ar)
+            car = c * ar
+            ψ.AC[pos + 1] = _transpose_front(car)
+            _free_temps_gpu!((ar, car, c), (ψ.AR[pos + 1], ψ.AC[pos + 1], ψ.C[pos]))
         end
         @timeit timeroutput "transfer_env" begin
             transfer_leftenv!(envs, ψ, H, ψ, pos + 1; backend, allocator)
@@ -413,25 +442,37 @@ function _localupdate_sweep_idmrg2!(
 
     # update the edge
     ψ.AC[end] = _mul_front(ψ.C[end - 1], ψ.AR[end])
-    ψ.AR[1] = _transpose_front(ψ.C[end] \ _transpose_tail(ψ.AC[1]))
+    ac1_tail = _transpose_tail(ψ.AC[1])
+    ar1_tail = ψ.C[end] \ ac1_tail
+    ψ.AR[1] = _transpose_front(ar1_tail)
+    _free_temps_gpu!((ac1_tail, ar1_tail), (ψ.AC[1], ψ.AR[1]))
     E, ac2′ = @timeit timeroutput "AC2_eigsolve" @phase :idmrg2_ac2 site=0 state=ψ envs=envs begin
         ac2 = AC2(ψ, 0; kind = :ACAR)
         h_ac2 = AC2_hamiltonian(0, ψ, H, ψ, envs; prepare, backend, allocator)
-        with_prepared(h_ac2, envs, ac2, is_dev) do h_eff
-            E_res, res = fixedpoint(h_eff, ac2, :SR, alg_eigsolve, allocator)
-            (E_res, res)
+        E_res, res = with_prepared(h_ac2, envs, ac2, is_dev) do h_eff
+            E_val, ac2_sol, info = fixedpoint(h_eff, ac2, :SR, alg_eigsolve, allocator)
+            _free_convhist_residual!(info, ac2_sol, ac2)
+            (E_val, ac2_sol)
         end
+        _free_non_aliasing_gpu_tensor!(ac2, res)
+        (E_res, res)
     end
     @timeit timeroutput "svd_trunc" begin
         al, c, ar, ϵ_truncs[end] = svd_trunc!(ac2′; trunc = alg_trunc, alg = _resolve_svd_alg(alg_svd, ac2′, alg_trunc))
+        _free_non_aliasing_gpu_tensor!(ac2′, al, c, ar)
         normalize!(c)
 
         ψ.AL[end] = al
         ψ.C[end] = complex(c)
         ψ.AR[1] = _transpose_front(ar)
 
-        ψ.AR[end] = _transpose_front(ψ.C[end - 1] \ _transpose_tail(al * c))
-        ψ.AC[1] = _transpose_front(c * ar)
+        alc = al * c
+        alc_tail = _transpose_tail(alc)
+        arend_tail = ψ.C[end - 1] \ alc_tail
+        ψ.AR[end] = _transpose_front(arend_tail)
+        car = c * ar
+        ψ.AC[1] = _transpose_front(car)
+        _free_temps_gpu!((alc, alc_tail, arend_tail, ar, car, c), (ψ.AR[end], ψ.AR[1], ψ.AC[1], ψ.C[end]))
     end
 
     @timeit timeroutput "transfer_env" begin

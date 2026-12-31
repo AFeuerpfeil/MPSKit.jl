@@ -52,28 +52,39 @@ function excitations(
     1 ≤ pos ≤ length(ψ) || throw(ArgumentError("invalid position $pos"))
     isunit(sector) || error("not yet implemented for charged excitations")
     allocator = default_allocator(ψ, SerialScheduler())
+    is_dev = _is_device_storage(TensorKit.storagetype(ψ))
+    return try
+        # add random offset to kickstart Krylov process:
+        AC = ψ.AC[pos]
+        noise = randn!(similar(AC))
+        AC₀ = add(AC, noise, eps(real(scalartype(AC)))^(1 / 4))
+        _free_non_aliasing_gpu_tensor!(noise, AC₀, AC)
 
-    # add random offset to kickstart Krylov process:
-    AC = ψ.AC[pos]
-    AC₀ = add(AC, randn!(similar(AC)), eps(real(scalartype(AC)))^(1 / 4))
+        H_eff = AC_hamiltonian(pos, ψ, H, ψ, envs; alg.backend, allocator)
+        Es, ACs, info = with_prepared(H_eff, envs, AC₀, is_dev) do h_eff
+            eigsolve(h_eff, AC₀, num + 1, :SR, alg.alg)
+        end
+        info.converged < num &&
+            @warn "excitation failed to converge: normres = $(info.normres)"
+        _free_convhist_residual!(info, ACs, AC₀)
+        _free_non_aliasing_gpu_tensor!(AC₀, ACs, AC)
 
-    H_eff = AC_hamiltonian(pos, ψ, H, ψ, envs; alg.backend, allocator)
-    Es, ACs, info = eigsolve(H_eff, AC₀, num + 1, :SR, alg.alg)
-    info.converged < num &&
-        @warn "excitation failed to converge: normres = $(info.normres)"
+        # discard ground state
+        popfirst!(Es)
+        gs_ac = popfirst!(ACs)
+        _free_non_aliasing_gpu_tensor!(gs_ac, ACs, AC)
 
-    # discard ground state
-    popfirst!(Es)
-    popfirst!(ACs)
+        # map back to finitemps
+        ψs = map(ACs) do ac
+            ψ′ = copy(ψ)
+            ψ′.AC[pos] = ac
+            return ψ′
+        end
 
-    # map back to finitemps
-    ψs = map(ACs) do ac
-        ψ′ = copy(ψ)
-        ψ′.AC[pos] = ac
-        return ψ′
+        Es, ψs
+    finally
+        _release_allocator!(allocator)
     end
-
-    return Es, ψs
 end
 
 """
@@ -134,29 +145,49 @@ function excitations(
     1 ≤ pos ≤ length(ψ) - 1 || throw(ArgumentError("invalid position $pos"))
     isunit(sector) || error("not yet implemented for charged excitations")
     allocator = default_allocator(ψ, SerialScheduler())
+    is_dev = _is_device_storage(TensorKit.storagetype(ψ))
+    return try
+        # add random offset to kickstart Krylov process:
+        cp = allocator_checkpoint!(allocator)
+        AC2₀ = try
+            @plansor backend = alg.backend allocator = allocator AC2[-1 -2; -3 -4] := ψ.AC[pos][-1 -2; 1] * ψ.AR[pos + 1][1 -4; -3]
+            noise = randn!(similar(AC2))
+            out = add(AC2, noise, eps(real(scalartype(AC2)))^(1 / 4))
+            _free_temps_gpu!((AC2, noise), (out,))
+            out
+        finally
+            allocator_reset!(allocator, cp)
+        end
 
-    # add random offset to kickstart Krylov process:
-    @plansor AC2[-1 -2; -3 -4] := ψ.AC[pos][-1 -2; 1] * ψ.AR[pos + 1][1 -4; -3]
-    AC2₀ = add(AC2, randn!(similar(AC2)), eps(real(scalartype(AC2)))^(1 / 4))
+        H_eff = AC2_hamiltonian(pos, ψ, H, ψ, envs; alg.backend, allocator)
+        Es, AC2s, info = with_prepared(H_eff, envs, AC2₀, is_dev) do h_eff
+            eigsolve(h_eff, AC2₀, num + 1, :SR, alg.alg)
+        end
+        info.converged < num &&
+            @warn "excitation failed to converge: normres = $(info.normres)"
+        _free_convhist_residual!(info, AC2s, AC2₀)
+        _free_non_aliasing_gpu_tensor!(AC2₀, AC2s)
 
-    H_eff = AC2_hamiltonian(pos, ψ, H, ψ, envs; alg.backend, allocator)
-    Es, AC2s, info = eigsolve(H_eff, AC2₀, num + 1, :SR, alg.alg)
-    info.converged < num &&
-        @warn "excitation failed to converge: normres = $(info.normres)"
+        # discard ground state
+        popfirst!(Es)
+        gs_ac2 = popfirst!(AC2s)
+        _free_non_aliasing_gpu_tensor!(gs_ac2, AC2s)
 
-    # discard ground state
-    popfirst!(Es)
-    popfirst!(AC2s)
+        # map back to finitemps
+        ψs = map(AC2s) do ac
+            ψ′ = copy(ψ)
+            AL, C, AR = svd_trunc!(ac; trunc = alg.trunc)
+            normalize!(C)
+            Cc = complex(C)
+            AR_front = _transpose_front(AR)
+            ψ′.AC[pos] = (AL, Cc)
+            ψ′.AC[pos + 1] = (Cc, AR_front)
+            _free_temps_gpu!((ac, AR, C), (AL, Cc, AR_front))
+            return ψ′
+        end
 
-    # map back to finitemps
-    ψs = map(AC2s) do ac
-        ψ′ = copy(ψ)
-        AL, C, AR = svd_trunc!(ac; trunc = alg.trunc)
-        normalize!(C)
-        ψ′.AC[pos] = (AL, complex(C))
-        ψ′.AC[pos + 1] = (complex(C), _transpose_front(AR))
-        return ψ′
+        Es, ψs
+    finally
+        _release_allocator!(allocator)
     end
-
-    return Es, ψs
 end

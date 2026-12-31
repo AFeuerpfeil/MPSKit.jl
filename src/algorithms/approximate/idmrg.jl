@@ -10,19 +10,23 @@ function approximate!(
     state = IDMRGState(ψ, toapprox, envs, 0, 2 * alg.tol, ϵ_truncs, nothing, NoTimerOutput(), allocator)
     it = IterativeSolver(alg, state)
 
-    with_verbosity(; alg.verbosity) do
-        @log_initialization loginit!(log, it.ϵ)
-        for _ in Iterators.take(it, alg.maxiter)
-            local ϵ = it.ϵ
-            if ϵ <= alg.tol && it.iter >= alg.miniter
-                @log_convergence logfinish!(log, it.iter, ϵ)
-                break
-            elseif it.iter == alg.maxiter
-                @log_nonconvergence logcancel!(log, it.iter, ϵ)
-            else
-                @log_iteration logiter!(log, it.iter, ϵ)
+    try
+        with_verbosity(; alg.verbosity) do
+            @log_initialization loginit!(log, it.ϵ)
+            for _ in Iterators.take(it, alg.maxiter)
+                local ϵ = it.ϵ
+                if ϵ <= alg.tol && it.iter >= alg.miniter
+                    @log_convergence logfinish!(log, it.iter, ϵ)
+                    break
+                elseif it.iter == alg.maxiter
+                    @log_nonconvergence logcancel!(log, it.iter, ϵ)
+                else
+                    @log_iteration logiter!(log, it.iter, ϵ)
+                end
             end
         end
+    finally
+        _release_allocator!(allocator)
     end
 
     (; iter, ϵ) = it.state
@@ -46,6 +50,7 @@ function Base.iterate(it::IterativeSolver{<:Union{IDMRG, IDMRG2}}, state::IDMRGS
     state = sweep!(it, state, Val(:right), iter)
     state = sweep!(it, state, Val(:left), iter)
     ϵ = bond_change(C_current, state.mps.C[:, 0])
+    iter > 1 && _free_non_aliasing_gpu_tensor!(C_current, state.mps.C[:, 0])
     it.state = setproperties(state; iter, ϵ)
     return (it.state.mps, it.state.envs, it.state.ϵ), it.state
 end
@@ -75,8 +80,10 @@ function sweep!(it::IterativeSolver{<:IDMRG}, state::IDMRGState{<:MultilineMPS, 
                 alg.backend, allocator
             )
             normalize!(ψ.AC[row + 1, col])
-            ψ.C[row + 1, col - 1], temp = right_orth!(_transpose_tail(ψ.AC[row + 1, col]))
+            ac_tail = _transpose_tail(ψ.AC[row + 1, col])
+            ψ.C[row + 1, col - 1], temp = right_orth!(ac_tail)
             ψ.AR[row + 1, col] = _transpose_front(temp)
+            _free_temps_gpu!((ac_tail, temp), (ψ.AR[row + 1, col], ψ.C[row + 1, col - 1], ψ.AC[row + 1, col]))
         end
         transfer_rightenv!(envs, ψ, toapprox, col - 1)
     end
@@ -94,12 +101,15 @@ function sweep!(it::IterativeSolver{<:IDMRG2}, state::IDMRGState{<:MultilineMPS,
                 kind = :ACAR, alg.backend, allocator
             )
             al, c, ar, ϵ_truncs[row + 1, site] = svd_trunc!(AC2′; trunc = alg.trunc, alg = alg.alg_svd)
+            _free_non_aliasing_gpu_tensor!(AC2′, al, c, ar)
             normalize!(c)
 
             ψ.AL[row + 1, site] = al
             ψ.C[row + 1, site] = complex(c)
             ψ.AR[row + 1, site + 1] = _transpose_front(ar)
-            ψ.AC[row + 1, site + 1] = _transpose_front(c * ar)
+            car = c * ar
+            ψ.AC[row + 1, site + 1] = _transpose_front(car)
+            _free_temps_gpu!((ar, car, c), (ψ.AR[row + 1, site + 1], ψ.AC[row + 1, site + 1], ψ.C[row + 1, site]))
         end
 
         transfer_leftenv!(envs, ψ, toapprox, site + 1)
@@ -115,6 +125,7 @@ function sweep!(it::IterativeSolver{<:IDMRG2}, state::IDMRGState{<:MultilineMPS,
             kind = :ALAC, alg.backend, allocator
         )
         al, c, ar, ϵ_truncs[row + 1, end] = svd_trunc!(AC2′; trunc = alg.trunc, alg = alg.alg_svd)
+        _free_non_aliasing_gpu_tensor!(AC2′, al, c, ar)
         normalize!(c)
 
         ψ.AL[row + 1, end] = al
@@ -122,8 +133,10 @@ function sweep!(it::IterativeSolver{<:IDMRG2}, state::IDMRGState{<:MultilineMPS,
         ψ.AR[row + 1, 1] = _transpose_front(ar)
 
         ψ.AC[row + 1, end] = _mul_tail(al, c)
-        ψ.AC[row + 1, 1] = _transpose_front(c * ar)
+        car = c * ar
+        ψ.AC[row + 1, 1] = _transpose_front(car)
         ψ.AL[row + 1, 1] = ψ.AC[row + 1, 1] / ψ.C[row + 1, 1]
+        _free_temps_gpu!((ar, car, c), (ψ.AR[row + 1, 1], ψ.AC[row + 1, 1], ψ.C[row + 1, end]))
     end
     transfer_leftenv!(envs, ψ, toapprox, 1)
     transfer_rightenv!(envs, ψ, toapprox, 0)
@@ -142,11 +155,13 @@ function sweep!(it::IterativeSolver{<:IDMRG2}, state::IDMRGState{<:MultilineMPS,
                 kind = :ALAC, alg.backend, allocator
             )
             al, c, ar, ϵ_truncs[row + 1, site] = svd_trunc!(AC2′; trunc = alg.trunc, alg = alg.alg_svd)
+            _free_non_aliasing_gpu_tensor!(AC2′, al, c, ar)
             normalize!(c)
 
             ψ.AL[row + 1, site] = al
             ψ.C[row + 1, site] = complex(c)
             ψ.AR[row + 1, site + 1] = _transpose_front(ar)
+            _free_temps_gpu!((ar, c), (ψ.AR[row + 1, site + 1], ψ.C[row + 1, site]))
         end
 
         transfer_leftenv!(envs, ψ, toapprox, site + 1)
@@ -162,14 +177,20 @@ function sweep!(it::IterativeSolver{<:IDMRG2}, state::IDMRGState{<:MultilineMPS,
             kind = :ACAR, alg.backend, allocator
         )
         al, c, ar, ϵ_truncs[row + 1, end] = svd_trunc!(AC2′; trunc = alg.trunc, alg = alg.alg_svd)
+        _free_non_aliasing_gpu_tensor!(AC2′, al, c, ar)
         normalize!(c)
 
         ψ.AL[row + 1, end] = al
         ψ.C[row + 1, end] = complex(c)
         ψ.AR[row + 1, 1] = _transpose_front(ar)
 
-        ψ.AR[row + 1, end] = _transpose_front(ψ.C[row + 1, end - 1] \ _transpose_tail(al * c))
-        ψ.AC[row + 1, 1] = _transpose_front(c * ar)
+        alc = al * c
+        alc_tail = _transpose_tail(alc)
+        arend_tail = ψ.C[row + 1, end - 1] \ alc_tail
+        ψ.AR[row + 1, end] = _transpose_front(arend_tail)
+        car = c * ar
+        ψ.AC[row + 1, 1] = _transpose_front(car)
+        _free_temps_gpu!((alc, alc_tail, arend_tail, ar, car, c), (ψ.AR[row + 1, end], ψ.AR[row + 1, 1], ψ.AC[row + 1, 1], ψ.C[row + 1, end]))
     end
     transfer_leftenv!(envs, ψ, toapprox, 1)
     transfer_rightenv!(envs, ψ, toapprox, 0)
