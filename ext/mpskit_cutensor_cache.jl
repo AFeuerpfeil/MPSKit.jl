@@ -682,8 +682,36 @@ function _release_shared_workspace!(
             _safe_unsafe_free!(ws_buf)
         end
     elseif ws_entry !== nothing
-        lock(c.lock) do
+        retired = lock(c.lock) do
             ws_entry.in_use = max(0, ws_entry.in_use - 1)
+            if ws_entry.in_use == 0 && !isempty(ws_entry.retired_bufs) && !_is_ws_pinned(ws_entry) &&
+                    !CUDA.is_capturing(_cut_stream(ct))
+                bufs = copy(ws_entry.retired_bufs)
+                empty!(ws_entry.retired_bufs)
+                bufs
+            else
+                nothing
+            end
+        end
+        if retired !== nothing && _cu_ctx_isvalid(ws_entry.ctx)
+            st = _cut_stream(ct)
+            synced = if _cuda_ctx() == ws_entry.ctx && _gemm_stream_id(st) == ws_entry.stream_id
+                CUDA.synchronize(st)
+                true
+            else
+                _sync_context!(ws_entry.ctx)
+            end
+            if synced
+                _with_valid_ctx(ws_entry.ctx) do
+                    for rb in retired
+                        _safe_unsafe_free!(rb)
+                    end
+                end
+            else
+                lock(c.lock) do
+                    append!(ws_entry.retired_bufs, retired)
+                end
+            end
         end
     end
     return nothing

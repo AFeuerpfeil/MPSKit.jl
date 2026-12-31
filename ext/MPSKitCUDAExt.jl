@@ -49,6 +49,21 @@ function MPSKit._release_allocator!(alloc::TensorOperations.BufferAllocator{<:Cu
     return nothing
 end
 
+const _GPU_SCRATCH_IDLE_CAP_BYTES = 64 * 1024 * 1024
+
+function _trim_alloc_pair_idle!(
+        ctx::CUDA.CuContext, a1, a2 = nothing;
+        cap::Int = _GPU_SCRATCH_IDLE_CAP_BYTES,
+    )::Nothing
+    over1 = a1 isa TensorOperations.BufferAllocator{<:CuArray} && sizeof(a1.buffer) > cap
+    over2 = a2 isa TensorOperations.BufferAllocator{<:CuArray} && sizeof(a2.buffer) > cap
+    (over1 || over2) || return nothing
+    _sync_context!(ctx) || return nothing
+    over1 && MPSKit._release_allocator!(a1)
+    over2 && MPSKit._release_allocator!(a2)
+    return nothing
+end
+
 @inline _is_derived_cu_vec(v::CuVector)::Bool = _cu_is_derived_geometry(v)
 
 @inline MPSKit._is_freed(x::CuArray)::Bool = _cu_is_freed(x)
@@ -71,6 +86,10 @@ end
 function MPSKit.device_free!(::CUDABackend, t::TensorMap{<:Any, <:Any, <:Any, <:Any, <:CuVector})::Nothing
     # Never free a derived/offset view (e.g. StridedBasis column backed by a shared CuMatrix
     # allocation): `unsafe_free!` would release the entire shared `Managed` buffer!
+    !isempty(t.data) && !_is_derived_cu_vec(t.data) && _safe_unsafe_free!(t.data)
+    return nothing
+end
+function MPSKit.device_free!(::CUDABackend, t::TensorKit.DiagonalTensorMap{<:Any, <:Any, <:CuVector})::Nothing
     !isempty(t.data) && !_is_derived_cu_vec(t.data) && _safe_unsafe_free!(t.data)
     return nothing
 end
@@ -313,6 +332,7 @@ end
 
 const _ALLOC_PAIR_POOL_MAX_PER_KEY = 4
 const _ALLOC_PAIR_POOL_MAX_TOTAL = 16
+const _ALLOC_PAIR_IDLE_CAP_BYTES = _GPU_SCRATCH_IDLE_CAP_BYTES
 const _EXCI_ALLOC_POOL = Dict{Tuple{UInt, DataType}, Vector{Tuple{Any, Any}}}()
 const _EXCI_ALLOC_LOCK = ReentrantLock()
 const _GRAPH_ALLOC_POOL = Dict{Tuple{UInt, DataType}, Vector{Tuple{Any, Any}}}()
@@ -367,6 +387,8 @@ function _checkin_alloc_pair!(
     end
     isnothing(a1) || empty!(a1)
     isnothing(a2) || empty!(a2)
+    capturing = _is_gemm_capturing()
+    capturing || _trim_alloc_pair_idle!(ctx, a1, a2; cap = _ALLOC_PAIR_IDLE_CAP_BYTES)
     evicted = Tuple{Any, Any}[]
     stored = false
     if !isnothing(a1) && !isnothing(a2)
@@ -1280,6 +1302,21 @@ function _bt_to_tm_and_owned(t::_GPUBlasBlockTensorMap)
     return TensorMap(t), true
 end
 
+function _with_bt_tm(f::F, t::_GPUBlasBlockTensorMap, p1::Int, p2::Int) where {F}
+    tm, owned = _bt_to_tm_and_owned(t)
+    tm_freed = false
+    return try
+        res = f(tm)
+        if owned
+            tm_freed = true
+            MPSKit._free_non_aliasing_gpu_tensor!(tm, res[p1], res[p2])
+        end
+        res
+    finally
+        owned && !tm_freed && MPSKit._free_non_aliasing_gpu_tensor!(tm)
+    end
+end
+
 function _MAK.svd_trunc!(
         t::_GPUBlasBlockTensorMap, out, alg::_MAK.TruncatedAlgorithm{TieredGPUSVD}
     )
@@ -1288,16 +1325,25 @@ function _MAK.svd_trunc!(
         Tuple{MPSKit.BlockTensorKit.AbstractBlockTensorMap, Any, _MAK.TruncatedAlgorithm{TieredGPUSVD}},
         t, out, alg,
     )
-    tm, owned = _bt_to_tm_and_owned(t)
-    U, S, Vh, ϵ = _MAK.svd_trunc!(tm, nothing, alg)
-    owned && MPSKit._free_non_aliasing_gpu_tensor!(tm, U, Vh)
+    U, S, Vh, ϵ = _with_bt_tm(tm -> _MAK.svd_trunc!(tm, nothing, alg), t, 1, 3)
     V_trunc = space(S, 1)
     U_bt = MPSKit._to_blocktensor(U, codomain(t) ← SumSpace(V_trunc))
     Vh_bt = MPSKit._to_blocktensor(Vh, SumSpace(V_trunc) ← domain(t))
     (length(parent(U_bt)) == 1 && U === only(parent(U_bt))) || MPSKit._free_non_aliasing_gpu_tensor!(U)
     (length(parent(Vh_bt)) == 1 && Vh === only(parent(Vh_bt))) || MPSKit._free_non_aliasing_gpu_tensor!(Vh)
     if out !== nothing
-        copy!(out[1], U_bt); copy!(out[2], S); copy!(out[3], Vh_bt)
+        try
+            copy!(out[1], U_bt); copy!(out[2], S); copy!(out[3], Vh_bt)
+        finally
+            prot = (out[1], out[2], out[3], t)
+            MPSKit._free_non_aliasing_gpu_tensor!(U_bt, prot...)
+            if S isa TensorKit.DiagonalTensorMap
+                MPSKit._may_alias_conservative(prot, S) || MPSKit.device_free!(CUDABackend(), S)
+            else
+                MPSKit._free_non_aliasing_gpu_tensor!(S, prot...)
+            end
+            MPSKit._free_non_aliasing_gpu_tensor!(Vh_bt, prot...)
+        end
         return out[1], out[2], out[3], ϵ
     end
     return U_bt, S, Vh_bt, ϵ
@@ -1316,16 +1362,19 @@ function _MAK.qr_compact!(t::_GPUBlasBlockTensorMap, out, alg::TieredGPUQR)
         Tuple{MPSKit.BlockTensorKit.AbstractBlockTensorMap, Any, TieredGPUQR},
         t, out, alg,
     )
-    tm, owned = _bt_to_tm_and_owned(t)
-    Q, R = _MAK.qr_compact!(tm, nothing, alg)
-    owned && MPSKit._free_non_aliasing_gpu_tensor!(tm, Q, R)
+    Q, R = _with_bt_tm(tm -> _MAK.qr_compact!(tm, nothing, alg), t, 1, 2)
     V_Q = domain(Q)[1]
     Q_bt = MPSKit._to_blocktensor(Q, codomain(t) ← SumSpace(V_Q))
     R_bt = MPSKit._to_blocktensor(R, SumSpace(V_Q) ← domain(t))
     (length(parent(Q_bt)) == 1 && Q === only(parent(Q_bt))) || MPSKit._free_non_aliasing_gpu_tensor!(Q)
     (length(parent(R_bt)) == 1 && R === only(parent(R_bt))) || MPSKit._free_non_aliasing_gpu_tensor!(R)
     if out !== nothing
-        copy!(out[1], Q_bt); copy!(out[2], R_bt)
+        try
+            copy!(out[1], Q_bt); copy!(out[2], R_bt)
+        finally
+            MPSKit._free_non_aliasing_gpu_tensor!(Q_bt, out[1], out[2], t)
+            MPSKit._free_non_aliasing_gpu_tensor!(R_bt, out[1], out[2], t)
+        end
         return out
     end
     return Q_bt, R_bt
@@ -1337,16 +1386,19 @@ function _MAK.lq_compact!(t::_GPUBlasBlockTensorMap, out, alg::TieredGPUQR)
         Tuple{MPSKit.BlockTensorKit.AbstractBlockTensorMap, Any, TieredGPUQR},
         t, out, alg,
     )
-    tm, owned = _bt_to_tm_and_owned(t)
-    L, Q = _MAK.lq_compact!(tm, nothing, alg)
-    owned && MPSKit._free_non_aliasing_gpu_tensor!(tm, L, Q)
+    L, Q = _with_bt_tm(tm -> _MAK.lq_compact!(tm, nothing, alg), t, 1, 2)
     V_Q = codomain(Q)[1]
     L_bt = MPSKit._to_blocktensor(L, codomain(t) ← SumSpace(V_Q))
     Q_bt = MPSKit._to_blocktensor(Q, SumSpace(V_Q) ← domain(t))
     (length(parent(L_bt)) == 1 && L === only(parent(L_bt))) || MPSKit._free_non_aliasing_gpu_tensor!(L)
     (length(parent(Q_bt)) == 1 && Q === only(parent(Q_bt))) || MPSKit._free_non_aliasing_gpu_tensor!(Q)
     if out !== nothing
-        copy!(out[1], L_bt); copy!(out[2], Q_bt)
+        try
+            copy!(out[1], L_bt); copy!(out[2], Q_bt)
+        finally
+            MPSKit._free_non_aliasing_gpu_tensor!(L_bt, out[1], out[2], t)
+            MPSKit._free_non_aliasing_gpu_tensor!(Q_bt, out[1], out[2], t)
+        end
         return out
     end
     return L_bt, Q_bt
