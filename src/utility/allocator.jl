@@ -682,7 +682,7 @@ end
 @inline _has_device_storage(t::_WrappedArray)::Bool = _has_device_storage(parent(t))
 @inline _has_device_storage(t::TensorKit.AdjointTensorMap)::Bool = _has_device_storage(parent(t))
 @inline _has_device_storage(t::TensorMap)::Bool = _is_device_storage(storagetype(t))
-@inline _has_device_storage(t::DiagonalTensorMap)::Bool = _is_device_storage(typeof(t.data))
+@inline _has_device_storage(t::DiagonalTensorMap)::Bool = _has_device_storage(t.data)
 @inline _has_device_storage(t::AbstractBlockTensorMap)::Bool = _is_device_storage(storagetype(t))
 @inline _has_device_storage(t::AbstractArray{<:Number})::Bool = _is_device_storage(typeof(t))
 @inline _has_device_storage(t::AbstractVector{<:Number})::Bool = _is_device_storage(typeof(t))
