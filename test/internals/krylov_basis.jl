@@ -24,6 +24,13 @@ end
 Base.size(x::_NoIndexNumVec) = (x.n,)
 Base.getindex(::_NoIndexNumVec, ::Int) = error("scalar indexing forbidden")
 
+struct _NoIndexDenseVec{T <: Number} <: DenseVector{T}
+    n::Int
+end
+Base.size(x::_NoIndexDenseVec) = (x.n,)
+Base.IndexStyle(::Type{<:_NoIndexDenseVec}) = IndexLinear()
+Base.getindex(::_NoIndexDenseVec, ::Int) = error("scalar indexing forbidden")
+
 @testset "Storage-driven Krylov basis" begin
     @testset "AdaptiveKrylov & _precision_integrator basis handling" begin
         spec = StridedBasisSpec()
@@ -349,10 +356,11 @@ Base.getindex(::_NoIndexNumVec, ::Int) = error("scalar indexing forbidden")
         @test MPSKit._has_device_storage(view(v_a, 1:4)) == false
         # Non-Array numeric AbstractVector must dispatch to AbstractVector{<:Number} without indexing
         no_idx = _NoIndexNumVec{ComplexF64}(4)
+        no_idx_dense = _NoIndexDenseVec{ComplexF64}(4)
         @test MPSKit._has_device_storage(no_idx) == false
         @test MPSKit._has_device_storage((no_idx,)) == false
         @test MPSKit._has_device_storage([no_idx]) == false
-        @test MPSKit._has_device_storage(TensorKit.DiagonalTensorMap(no_idx, ℂ^4)) == false
+        @test MPSKit._has_device_storage(TensorKit.DiagonalTensorMap(no_idx_dense, ℂ^4)) == false
         @test MPSKit._collect_unprotected_tensors!(Any[], [[t_a, nothing], t_b], (t_a,)) == Any[t_b]
         MPSKit._free_non_aliasing_gpu_tensor!([t_a, t_b], t_a) # no-op on CPU, must not throw
         alloc_free_cpu(t, p) = @allocated MPSKit._free_non_aliasing_gpu_tensor!(t, p)
