@@ -32,6 +32,16 @@ Used as the `alg` argument of [`gaugefix!`](@ref).
     eig_miniter::Int = 10
 end
 
+# Outer converting constructors preserve the non-parametric struct's conversion behavior
+# (e.g. `tol::Float32` or `tol::Int` -> `Float64`) while remaining less specific than the
+# default concrete constructor (zero method ambiguity).
+function LeftCanonical(
+        tol::Real, maxiter::Integer, verbosity::Integer,
+        alg_orth::O, alg_eigsolve::E, eig_miniter::Integer
+    ) where {O, E}
+    return LeftCanonical{O, E}(tol, maxiter, verbosity, alg_orth, alg_eigsolve, eig_miniter)
+end
+
 """
 $(TYPEDEF)
 
@@ -59,6 +69,13 @@ Used as the `alg` argument of [`gaugefix!`](@ref).
     alg_eigsolve::E = _GAUGE_ALG_EIGSOLVE
     "minimal amount of iterations before using the eigensolver steps"
     eig_miniter::Int = 10
+end
+
+function RightCanonical(
+        tol::Real, maxiter::Integer, verbosity::Integer,
+        alg_orth::O, alg_eigsolve::E, eig_miniter::Integer
+    ) where {O, E}
+    return RightCanonical{O, E}(tol, maxiter, verbosity, alg_orth, alg_eigsolve, eig_miniter)
 end
 
 IterativeLoggers.IterLog(::LeftCanonical) = IterLog("LC")

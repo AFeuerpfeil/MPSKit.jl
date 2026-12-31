@@ -136,3 +136,91 @@ end
     @test mps1.AC[1] !== mps2.AC[1]
     @test mps1.C[1] !== mps2.C[1]
 end
+
+@testset "Algorithm converting constructors (Float32 / Int tol)" begin
+    orth = MPSKit.Defaults.alg_orth()
+    eig = MPSKit._GAUGE_ALG_EIGSOLVE
+    gauge = MPSKit.Defaults.alg_gauge()
+    envs_alg = MPSKit.Defaults.alg_environments()
+    svd = MPSKit.Defaults.alg_svd()
+    trunc = truncrank(4)
+    fin = MPSKit.Defaults._finalize
+    bk = MPSKit.Defaults.backend()
+
+    for tol in (1.0f-4, 1)
+        tol_f64 = Float64(tol)
+
+        # LeftCanonical / RightCanonical: positional & keyword, plus Integer conversion
+        for Alg in (MPSKit.LeftCanonical, MPSKit.RightCanonical)
+            a_pos = Alg(tol, Int32(50), Int32(0), orth, eig, Int32(5))
+            @test a_pos.tol === tol_f64
+            @test a_pos.maxiter === 50
+            @test a_pos.verbosity === 0
+            @test a_pos.eig_miniter === 5
+
+            a_pos_mix = Alg(tol, 50, 0, orth, eig, 5)
+            @test a_pos_mix.tol === tol_f64
+
+            a_kw = Alg(; tol)
+            @test a_kw.tol === tol_f64
+        end
+
+        # MixedCanonical delegates to LeftCanonical / RightCanonical
+        mc = MPSKit.MixedCanonical(; tol, maxiter = 20, verbosity = 0)
+        @test mc.alg_leftcanonical.tol === tol_f64
+        @test mc.alg_rightcanonical.tol === tol_f64
+
+        # VUMPS: positional & keyword (both presets)
+        v_pos = VUMPS(tol, Int32(10), Int32(1), Int32(0), gauge, eig, envs_alg, fin, bk)
+        @test v_pos.tol === tol_f64
+        @test v_pos.maxiter === 10
+        @test v_pos.miniter === 1
+        @test v_pos.verbosity === 0
+        @test VUMPS(; tol, preset = :upstream).tol === tol_f64
+        @test VUMPS(; tol).alg.tol === tol_f64
+
+        # IDMRG: positional & keyword
+        id_pos = IDMRG(tol, Int32(10), Int32(1), Int32(0), gauge, eig, bk)
+        @test id_pos.tol === tol_f64
+        @test id_pos.maxiter === 10
+        @test IDMRG(; tol).tol === tol_f64
+
+        # IDMRG2: positional & keyword
+        id2_pos = IDMRG2(tol, Int32(10), Int32(1), Int32(0), gauge, eig, svd, trunc, bk)
+        @test id2_pos.tol === tol_f64
+        @test id2_pos.maxiter === 10
+        @test IDMRG2(; tol, trunc).tol === tol_f64
+
+        # VOMPS: positional & keyword
+        vo_pos = VOMPS(tol, Int32(10), Int32(1), Int32(0), gauge, envs_alg, fin, bk)
+        @test vo_pos.tol === tol_f64
+        @test vo_pos.maxiter === 10
+        @test VOMPS(; tol).tol === tol_f64
+
+        # GradientGrassmann: keyword-only constructor (OptimKit preserves gradtol's type)
+        gg = GradientGrassmann(; tol, maxiter = 5, verbosity = 0)
+        @test gg.method.gradtol === tol
+    end
+
+    # VUMPSSvdCut: positional & keyword (no numeric fields)
+    @test VUMPSSvdCut(gauge, eig, svd, trunc, bk) isa VUMPSSvdCut
+    @test VUMPSSvdCut(; trunc) isa VUMPSSvdCut
+
+    # Reproduce the GPU failure path on CPU: ComplexF32 InfiniteMPS with Float32 tol
+    ψ32 = InfiniteMPS(randn, ComplexF32, [ℂ^2, ℂ^2], [ℂ^4, ℂ^4]; tol = 1.0f-5, maxiter = 20)
+    @test scalartype(ψ32) === ComplexF32
+    MPSKit.gaugefix!(copy(ψ32), ψ32.AL, ψ32.C[end]; order = :L, tol = 1.0f-4, maxiter = 20)
+    MPSKit.gaugefix!(copy(ψ32), ψ32.AL, ψ32.C[end]; order = :R, tol = 1.0f-4, maxiter = 20)
+
+    # Also match host_env_storage_vram_infinite.jl:154 (VUMPS with Float32 DynamicTol alg_gauge)
+    h2 = randn(ComplexF32, (ℂ^2) ⊗ (ℂ^2) ← (ℂ^2) ⊗ (ℂ^2))
+    h2 = h2 + h2'
+    H32 = InfiniteMPOHamiltonian([ℂ^2, ℂ^2], (1, 2) => h2, (2, 3) => h2)
+    alg_v = VUMPS(;
+        maxiter = 1, verbosity = 0, tol = 1.0f-3,
+        alg_environments = MPSKit.Defaults.alg_environments(; tol = 1.0f-4, maxiter = 15),
+        alg_gauge = MPSKit.Defaults.alg_gauge(; tol = 1.0f-4, maxiter = 20),
+    )
+    ψ_v, _, _ = find_groundstate(copy(ψ32), H32, alg_v)
+    @test scalartype(ψ_v) === ComplexF32
+end
