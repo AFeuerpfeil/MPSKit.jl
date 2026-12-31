@@ -335,7 +335,7 @@ Used as the `algorithm` argument of [`timestep`](@ref), [`timestep!`](@ref) and 
 
 * [Haegeman et al. Phys. Rev. Lett. 107 (2011)](@cite haegeman2011)
 """
-@kwdef struct TDVP2{A, S, F, B} <: Algorithm
+@kwdef struct TDVP2{A, S, Tr <: TruncationStrategy, F, B} <: Algorithm
     "algorithm used in the exponential solvers"
     integrator::A = Defaults.alg_expsolve()
 
@@ -349,7 +349,7 @@ Used as the `algorithm` argument of [`timestep`](@ref), [`timestep!`](@ref) and 
     alg_svd::S = Defaults.alg_svd()
 
     "algorithm used for truncation of the two-site update"
-    trunc::TruncationStrategy
+    trunc::Tr
 
     "callback function applied after each iteration, of signature `finalize(t, ψ, H, envs) -> ψ, envs`"
     finalize::F = Defaults._finalize
@@ -361,11 +361,11 @@ Used as the `algorithm` argument of [`timestep`](@ref), [`timestep!`](@ref) and 
     prepare::Symbol = Defaults.prepare_mode()
 
     function TDVP2(
-            integrator::A, tolgauge::Float64, gaugemaxiter::Int, alg_svd::S, trunc::TruncationStrategy,
+            integrator::A, tolgauge::Float64, gaugemaxiter::Int, alg_svd::S, trunc::Tr,
             finalize::F, backend::B, prepare::Symbol = Defaults.prepare_mode()
-        ) where {A, S, F, B}
+        ) where {A, S, Tr <: TruncationStrategy, F, B}
         Defaults._parse_prepare_mode(prepare, "prepare")
-        return new{A, S, F, B}(
+        return new{A, S, Tr, F, B}(
             integrator, tolgauge, gaugemaxiter, alg_svd, trunc, finalize, backend, prepare
         )
     end

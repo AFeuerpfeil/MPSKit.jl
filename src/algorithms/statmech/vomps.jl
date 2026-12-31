@@ -17,7 +17,7 @@ Used as the `algorithm` argument of [`leading_boundary`](@ref) and [`approximate
 
 * [Vanhecke et al. SciPost Phys. Core 4 (2021)](@cite vanhecke2021)
 """
-@kwdef struct VOMPS{F, B} <: Algorithm
+@kwdef struct VOMPS{G, N, F, B} <: Algorithm
     "convergence tolerance on the Galerkin error, see [Ground state accuracy](@ref)"
     tol::Float64 = Defaults.tol
 
@@ -31,10 +31,10 @@ Used as the `algorithm` argument of [`leading_boundary`](@ref) and [`approximate
     verbosity::Int = Defaults.verbosity
 
     "algorithm used for gauging the `InfiniteMPS`"
-    alg_gauge = Defaults.alg_gauge()
+    alg_gauge::G = Defaults.alg_gauge()
 
     "algorithm used for the MPS environments"
-    alg_environments = Defaults.alg_environments()
+    alg_environments::N = Defaults.alg_environments()
 
     "callback function applied after each iteration, of signature `finalize(iter, ψ, H, envs) -> ψ, envs`"
     finalize::F = Defaults._finalize
@@ -43,11 +43,11 @@ Used as the `algorithm` argument of [`leading_boundary`](@ref) and [`approximate
     backend::B = Defaults.backend()
 
     function VOMPS(
-            tol, maxiter, miniter, verbosity, alg_gauge, alg_environments, finalize::F, backend::B
-        ) where {F, B}
+            tol, maxiter, miniter, verbosity, alg_gauge::G, alg_environments::N, finalize::F, backend::B
+        ) where {G, N, F, B}
         check_miniter(maxiter, miniter)
         check_tol(tol)
-        return new{F, B}(
+        return new{G, N, F, B}(
             tol, maxiter, miniter, verbosity, alg_gauge, alg_environments, finalize, backend
         )
     end

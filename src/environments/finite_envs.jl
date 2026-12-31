@@ -370,6 +370,21 @@ tensor if it must outlive such an operation.
 
 See also [`leftenv`](@ref) and [`environments`](@ref).
 """
+function _recalc_rightenv!(ca::FiniteEnvironments, a::Int, ind, state, backend, allocator_eff)
+    #we need to recalculate
+    for j in a:-1:(ind + 1)
+        above = isnothing(ca.above) ? state.AR[j] : ca.above.AR[j]
+        T = TransferMatrix(above, ca.operator[j], state.AR[j]; backend, allocator = allocator_eff)
+        invalidate_righthalves!(ca.halves, j - 1) # `GRs[j]` is `rightenv(ca, j - 1)`
+        update_slot!(
+            ca.storage, ca.GRs, j, T, getslot(ca.storage, ca.GRs, j + 1, state), Val(:env);
+            other_slots = ca.GLs, halves = ca.halves
+        )
+        ca.rdependencies[j] = state.AR[j]
+    end
+    return nothing
+end
+
 function rightenv(
         ca::FiniteEnvironments, ind, state;
         backend::AbstractBackend = DefaultBackend(), allocator = nothing
@@ -383,17 +398,7 @@ function rightenv(
             (needs_eager_release(ca.storage, state) || Defaults.cpu_buffer_trim_mode() === :auto)
         allocator_eff = owns_alloc ? half_allocators!(ca.scratch, state, ca.storage)[2] : allocator
         try
-            #we need to recalculate
-            for j in a:-1:(ind + 1)
-                above = isnothing(ca.above) ? state.AR[j] : ca.above.AR[j]
-                T = TransferMatrix(above, ca.operator[j], state.AR[j]; backend, allocator = allocator_eff)
-                invalidate_righthalves!(ca.halves, j - 1) # `GRs[j]` is `rightenv(ca, j - 1)`
-                update_slot!(
-                    ca.storage, ca.GRs, j, T, getslot(ca.storage, ca.GRs, j + 1, state), Val(:env);
-                    other_slots = ca.GLs, halves = ca.halves
-                )
-                ca.rdependencies[j] = state.AR[j]
-            end
+            _recalc_rightenv!(ca, a, ind, state, backend, allocator_eff)
         finally
             release_scratch && _release_allocator!(allocator_eff)
         end
@@ -418,6 +423,21 @@ tensor if it must outlive such an operation.
 
 See also [`rightenv`](@ref) and [`environments`](@ref).
 """
+function _recalc_leftenv!(ca::FiniteEnvironments, a::Int, ind, state, backend, allocator_eff)
+    #we need to recalculate
+    for j in a:(ind - 1)
+        above = isnothing(ca.above) ? state.AL[j] : ca.above.AL[j]
+        T = TransferMatrix(above, ca.operator[j], state.AL[j]; backend, allocator = allocator_eff)
+        invalidate_lefthalves!(ca.halves, j + 1)
+        update_slot!(
+            ca.storage, ca.GLs, j + 1, flip(T), getslot(ca.storage, ca.GLs, j, state), Val(:env);
+            other_slots = ca.GRs, halves = ca.halves
+        )
+        ca.ldependencies[j] = state.AL[j]
+    end
+    return nothing
+end
+
 function leftenv(
         ca::FiniteEnvironments, ind, state;
         backend::AbstractBackend = DefaultBackend(), allocator = nothing
@@ -430,17 +450,7 @@ function leftenv(
             (needs_eager_release(ca.storage, state) || Defaults.cpu_buffer_trim_mode() === :auto)
         allocator_eff = owns_alloc ? half_allocators!(ca.scratch, state, ca.storage)[1] : allocator
         try
-            #we need to recalculate
-            for j in a:(ind - 1)
-                above = isnothing(ca.above) ? state.AL[j] : ca.above.AL[j]
-                T = TransferMatrix(above, ca.operator[j], state.AL[j]; backend, allocator = allocator_eff)
-                invalidate_lefthalves!(ca.halves, j + 1)
-                update_slot!(
-                    ca.storage, ca.GLs, j + 1, flip(T), getslot(ca.storage, ca.GLs, j, state), Val(:env);
-                    other_slots = ca.GRs, halves = ca.halves
-                )
-                ca.ldependencies[j] = state.AL[j]
-            end
+            _recalc_leftenv!(ca, a, ind, state, backend, allocator_eff)
         finally
             release_scratch && _release_allocator!(allocator_eff)
         end

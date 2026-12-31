@@ -16,7 +16,7 @@ $(TYPEDFIELDS)
 
 Used as the `alg` argument of [`gaugefix!`](@ref).
 """
-@kwdef struct LeftCanonical <: Algorithm
+@kwdef struct LeftCanonical{O, E} <: Algorithm
     "convergence tolerance, compared against the residual of the gauge fixed-point iteration"
     tol::Float64 = Defaults.tolgauge
     "maximal amount of iterations"
@@ -25,9 +25,9 @@ Used as the `alg` argument of [`gaugefix!`](@ref).
     verbosity::Int = VERBOSE_WARN
 
     "algorithm used for orthogonalization of the tensors"
-    alg_orth = Defaults.alg_orth()
+    alg_orth::O = Defaults.alg_orth()
     "algorithm used for the eigensolver"
-    alg_eigsolve = _GAUGE_ALG_EIGSOLVE
+    alg_eigsolve::E = _GAUGE_ALG_EIGSOLVE
     "minimal amount of iterations before using the eigensolver steps"
     eig_miniter::Int = 10
 end
@@ -45,7 +45,7 @@ $(TYPEDFIELDS)
 
 Used as the `alg` argument of [`gaugefix!`](@ref).
 """
-@kwdef struct RightCanonical <: Algorithm
+@kwdef struct RightCanonical{O, E} <: Algorithm
     "convergence tolerance, compared against the residual of the gauge fixed-point iteration"
     tol::Float64 = Defaults.tolgauge
     "maximal amount of iterations"
@@ -54,9 +54,9 @@ Used as the `alg` argument of [`gaugefix!`](@ref).
     verbosity::Int = VERBOSE_WARN
 
     "algorithm used for orthogonalization of the tensors"
-    alg_orth = Defaults.alg_orth()
+    alg_orth::O = Defaults.alg_orth()
     "algorithm used for the eigensolver"
-    alg_eigsolve = _GAUGE_ALG_EIGSOLVE
+    alg_eigsolve::E = _GAUGE_ALG_EIGSOLVE
     "minimal amount of iterations before using the eigensolver steps"
     eig_miniter::Int = 10
 end
@@ -77,11 +77,11 @@ $(TYPEDFIELDS)
 
 Used as the `alg` argument of [`gaugefix!`](@ref).
 """
-struct MixedCanonical <: Algorithm
+struct MixedCanonical{L <: LeftCanonical, R <: RightCanonical} <: Algorithm
     "algorithm for bringing an `InfiniteMPS` into left-canonical form."
-    alg_leftcanonical::LeftCanonical
+    alg_leftcanonical::L
     "algorithm for bringing an `InfiniteMPS` into right-canonical form."
-    alg_rightcanonical::RightCanonical
+    alg_rightcanonical::R
     "order in which to apply the canonicalizations, should be `:L`, `:R`, `:LR` or `:RL`"
     order::Symbol
 end
@@ -281,7 +281,7 @@ function uniform_leftorth!(
     end
 end
 
-function Base.iterate(it::IterativeSolver{LeftCanonical}, state::NamedTuple)
+function Base.iterate(it::IterativeSolver{<:LeftCanonical}, state::NamedTuple)
     timeroutput = state.timeroutput
     C₀ = @timeit timeroutput "gauge_eigsolve" gauge_eigsolve_step!(it, state)
     C₁ = @timeit timeroutput "gauge_orth" gauge_orth_step!(it, state)
@@ -296,7 +296,7 @@ function Base.iterate(it::IterativeSolver{LeftCanonical}, state::NamedTuple)
     return (it.state.AL, it.state.C), it.state
 end
 
-function gauge_eigsolve_step!(it::IterativeSolver{LeftCanonical}, state)
+function gauge_eigsolve_step!(it::IterativeSolver{<:LeftCanonical}, state)
     (; AL, C, A, iter, ϵ, backend, allocator) = state
     if iter ≥ it.eig_miniter
         alg_eigsolve = adapt_solver(
@@ -311,7 +311,7 @@ function gauge_eigsolve_step!(it::IterativeSolver{LeftCanonical}, state)
     return C[end]
 end
 
-function gauge_orth_step!(it::IterativeSolver{LeftCanonical}, state)
+function gauge_orth_step!(it::IterativeSolver{<:LeftCanonical}, state)
     (; AL, C, A_tail, CA_tail, backend, allocator) = state
     for i in 1:length(AL)
         # repartition!(A_tail[i], AL[i])
@@ -353,7 +353,7 @@ function uniform_rightorth!(
     end
 end
 
-function Base.iterate(it::IterativeSolver{RightCanonical}, state::NamedTuple)
+function Base.iterate(it::IterativeSolver{<:RightCanonical}, state::NamedTuple)
     timeroutput = state.timeroutput
     C₀ = @timeit timeroutput "gauge_eigsolve" gauge_eigsolve_step!(it, state)
     C₁ = @timeit timeroutput "gauge_orth" gauge_orth_step!(it, state)
@@ -365,7 +365,7 @@ function Base.iterate(it::IterativeSolver{RightCanonical}, state::NamedTuple)
     return (it.state.AR, it.state.C), it.state
 end
 
-function gauge_eigsolve_step!(it::IterativeSolver{RightCanonical}, state)
+function gauge_eigsolve_step!(it::IterativeSolver{<:RightCanonical}, state)
     (; AR, C, A, iter, ϵ, backend, allocator) = state
     if iter ≥ it.eig_miniter
         alg_eigsolve = adapt_solver(
@@ -380,7 +380,7 @@ function gauge_eigsolve_step!(it::IterativeSolver{RightCanonical}, state)
     return C[end]
 end
 
-function gauge_orth_step!(it::IterativeSolver{RightCanonical}, state)
+function gauge_orth_step!(it::IterativeSolver{<:RightCanonical}, state)
     (; A, AR, C, AC_tail, backend, allocator) = state
     for i in length(AR):-1:1
         AC = mul!(AR[i], A[i], C[i])   # use AR as temporary storage for A * C
