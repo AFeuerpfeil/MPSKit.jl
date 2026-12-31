@@ -17,18 +17,22 @@ function approximate!(
     log = IterLog(alg)
     it = IterativeSolver(alg, ApproximateState(ψ, Oϕ, envs, 0, 2 * alg.tol, allocator))
 
-    with_verbosity(; alg.verbosity) do
-        @log_initialization loginit!(log, it.ϵ)
-        for (_, _, ϵ) in Iterators.take(it, alg.maxiter)
-            if ϵ <= alg.tol && it.iter >= alg.miniter
-                @log_convergence logfinish!(log, it.iter, ϵ)
-                break
-            elseif it.iter == alg.maxiter
-                @log_nonconvergence logcancel!(log, it.iter, ϵ)
-            else
-                @log_iteration logiter!(log, it.iter, ϵ)
+    try
+        with_verbosity(; alg.verbosity) do
+            @log_initialization loginit!(log, it.ϵ)
+            for (_, _, ϵ) in Iterators.take(it, alg.maxiter)
+                if ϵ <= alg.tol && it.iter >= alg.miniter
+                    @log_convergence logfinish!(log, it.iter, ϵ)
+                    break
+                elseif it.iter == alg.maxiter
+                    @log_nonconvergence logcancel!(log, it.iter, ϵ)
+                else
+                    @log_iteration logiter!(log, it.iter, ϵ)
+                end
             end
         end
+    finally
+        _release_allocator!(allocator)
     end
 
     state = it.state
@@ -56,12 +60,21 @@ function sweep!(it::IterativeSolver{<:DMRG2}, state::ApproximateState, direction
     for pos in sites
         AC2′ = AC2_projection(pos, ψ, Oϕ, envs; it.alg.backend, state.allocator)
         al, c, ar, = svd_trunc!(AC2′, inner_alg_gauge(it.alg))
+        _free_non_aliasing_gpu_tensor!(AC2′, al, c, ar)
 
-        AC2 = ψ.AC[pos] * _transpose_tail(ψ.AR[pos + 1])
-        ϵ = max(ϵ, norm(al * c * ar - AC2) / norm(AC2))
+        old_ar = ψ.AR[pos + 1]
+        ar_tail = _transpose_tail(old_ar)
+        AC2 = ψ.AC[pos] * ar_tail
+        alc = al * c
+        rec = alc * ar
+        diff = rec - AC2
+        ϵ = max(ϵ, norm(diff) / norm(AC2))
 
-        ψ.AC[pos] = (al, complex(c))
-        ψ.AC[pos + 1] = (complex(c), _transpose_front(ar))
+        cc = complex(c)
+        ar_front = _transpose_front(ar)
+        ψ.AC[pos] = (al, cc)
+        ψ.AC[pos + 1] = (cc, ar_front)
+        _free_temps_gpu!((ar_tail, AC2, alc, rec, diff, ar, c), (al, cc, ar_front, old_ar))
         release_outdated_halves!(envs, ψ, direction, pos)
     end
     return setproperties(state; mps = ψ, ϵ)
@@ -74,7 +87,9 @@ function sweep!(it::IterativeSolver{<:DMRG}, state::ApproximateState, direction,
     for pos in sites
         AC′ = AC_projection(pos, ψ, Oϕ, envs; it.alg.backend, state.allocator)
         AC = ψ.AC[pos]
-        ϵ = max(ϵ, norm(AC′ - AC) / norm(AC′))
+        diff = AC′ - AC
+        ϵ = max(ϵ, norm(diff) / norm(AC′))
+        _free_non_aliasing_gpu_tensor!(diff, AC′, AC)
 
         ψ.AC[pos] = AC′
         release_outdated_halves!(envs, ψ, direction, pos)
