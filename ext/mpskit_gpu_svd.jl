@@ -83,7 +83,7 @@ for (bname, fname, elty, relty) in (
     (:cusolverDnCheevjBatched_bufferSize, :cusolverDnCheevjBatched, :ComplexF32, :Float32),
     (:cusolverDnZheevjBatched_bufferSize, :cusolverDnZheevjBatched, :ComplexF64, :Float64),
 )
-    @eval function _syevj_batched!(A::CuArray{$elty, 3}, W::CuMatrix{$relty}, info::CuVector{Cint})
+    @eval function _syevj_batched!(A::CuArray{$elty, 3}, W::StridedCuMatrix{$relty}, info::StridedCuVector{Cint})
         n, nb, lda = size(A, 1), size(A, 3), size(A, 1)
         dh = cuSOLVER.dense_handle(); p_ref = Ref{cuSOLVER.syevjInfo_t}(C_NULL)
         cuSOLVER.cusolverDnCreateSyevjInfo(p_ref)
@@ -235,13 +235,23 @@ function _exact_fallback_block!(
             return _cpu_exact_svd_block_f64(A_c)
         end
     else
-        U = CuMatrix{T}(undef, d.m, d.minmn); S = CUDA.CuVector{Tr}(undef, d.minmn); Vh = CuMatrix{T}(undef, d.minmn, d.n)
-        A_tmp = copy(A_c)
+        U = nothing; S = nothing; Vh = nothing; A_tmp = nothing; ok = false
         try
+            U = CuMatrix{T}(undef, d.m, d.minmn)
+            S = CUDA.CuVector{Tr}(undef, d.minmn)
+            Vh = CuMatrix{T}(undef, d.minmn, d.n)
+            A_tmp = copy(A_c)
             _MAK.svd_compact!(A_tmp, (U, Diagonal(S), Vh), _MAK.Jacobi())
-            return (:gpu, U, Vector{Tr}(S), Vh)
+            S_h = Vector{Tr}(S)
+            ok = true
+            return (:gpu, U, S_h, Vh)
         finally
-            _safe_unsafe_free!(A_tmp); _safe_unsafe_free!(S)
+            A_tmp !== nothing && _safe_unsafe_free!(A_tmp)
+            S !== nothing && _safe_unsafe_free!(S)
+            if !ok
+                Vh !== nothing && _safe_unsafe_free!(Vh)
+                U !== nothing && _safe_unsafe_free!(U)
+            end
         end
     end
 end
@@ -265,8 +275,9 @@ function _recover_gram_block!(U_out::StridedCuMatrix{T}, Vh_out::StridedCuMatrix
     k = length(keep); m, n = size(A_c)
     s_inv_d = CUDA.CuVector{Tr}(Tr[iszero(s) ? zero(Tr) : inv(s) for s in s_kept])
     contig = _is_prefix_range(keep)
-    cols_d = contig ? s_inv_d : CUDA.CuVector{Int32}(Int32[d_pad - j + 1 for j in keep])
+    cols_d = nothing
     try
+        cols_d = contig ? s_inv_d : CUDA.CuVector{Int32}(Int32[d_pad - j + 1 for j in keep])
         if left_side
             @cuda threads = 256 blocks = cld(m * k, 256) _gather_vec_kernel!(U_out, eig_arr, cols_d, Int32(m), Int32(k), d_pad, bidx, Val(false), Val(contig))
             mul!(Vh_out, U_out', A_c)
@@ -277,7 +288,7 @@ function _recover_gram_block!(U_out::StridedCuMatrix{T}, Vh_out::StridedCuMatrix
             @cuda threads = 256 blocks = cld(m * k, 256) _scale_mat_kernel!(U_out, s_inv_d, Int32(m), Int32(k), Val(false))
         end
     finally
-        contig || _safe_unsafe_free!(cols_d)
+        (contig || cols_d === nothing) || _safe_unsafe_free!(cols_d)
         _safe_unsafe_free!(s_inv_d)
     end
     return nothing
@@ -299,35 +310,47 @@ function _run_tier2_gram!(t::TensorMap{T}, tier2::Vector{Int}, sectors, descs, s
         end
         small_le32 = [i for i in tier2 if descs[i].minmn <= 32]
         large_gt32 = [i for i in tier2 if descs[i].minmn > 32]
-        if length(small_le32) >= 2
-            d_pad = maximum(i -> descs[i].minmn, small_le32); nb_s = length(small_le32)
-            G_pad = CuArray{T, 3}(undef, d_pad, d_pad, nb_s); push!(tmp_allocs, G_pad)
-            for (bi, i) in enumerate(small_le32)
-                G = pop!(G_list, i)
-                try
-                    @cuda threads = 256 blocks = 1 _gram_pad_kernel!(G_pad, G, Int32(descs[i].minmn), Int32(d_pad), Int32(bi), Val(true))
-                finally
-                    _safe_unsafe_free!(G)
-                end
-            end
-            W_pad = CuMatrix{Tr}(undef, d_pad, nb_s)
-            info_d = CUDA.CuVector{Cint}(undef, nb_s)
-            try
-                _syevj_batched!(G_pad, W_pad, info_d)
-                _store_gram_eigs!(h_S, info_ok, eig_meta, s_struct, sectors, descs, small_le32, G_pad, Matrix{Tr}(W_pad), Vector{Cint}(info_d), d_pad)
-            finally
-                _safe_unsafe_free!(info_d); _safe_unsafe_free!(W_pad)
-            end
-        elseif length(small_le32) == 1
+        use_small = length(small_le32) >= 2
+        if !use_small && length(small_le32) == 1
             append!(large_gt32, small_le32)
         end
         by_dim = Dict{Int, Vector{Int}}()
         for i in large_gt32; push!(get!(by_dim, descs[i].minmn, Int[]), i); end
+        d_pad_s = use_small ? maximum(i -> descs[i].minmn, small_le32) : 0
+        nb_s = use_small ? length(small_le32) : 0
+        tot_w = d_pad_s * nb_s
+        tot_info = nb_s
         for (dim_d, idxs) in by_dim
             nb_g = length(idxs)
-            W_b = CuMatrix{Tr}(undef, dim_d, nb_g)
-            info_d = CUDA.CuVector{Cint}(undef, nb_g)
-            try
+            tot_w += dim_d * nb_g
+            tot_info += nb_g
+        end
+        tot_w == 0 && return nothing
+        W_all = CUDA.CuVector{Tr}(undef, tot_w)
+        info_all = CUDA.CuVector{Cint}(undef, tot_info)
+        try
+            meta = Tuple{Vector{Int}, Int, Any, Int, Int}[]
+            w_off = 0; i_off = 0
+            if use_small
+                G_pad = CuArray{T, 3}(undef, d_pad_s, d_pad_s, nb_s); push!(tmp_allocs, G_pad)
+                for (bi, i) in enumerate(small_le32)
+                    G = pop!(G_list, i)
+                    try
+                        @cuda threads = 256 blocks = 1 _gram_pad_kernel!(G_pad, G, Int32(descs[i].minmn), Int32(d_pad_s), Int32(bi), Val(true))
+                    finally
+                        _safe_unsafe_free!(G)
+                    end
+                end
+                W_pad = reshape(view(W_all, 1:d_pad_s * nb_s), d_pad_s, nb_s)
+                info_d = view(info_all, 1:nb_s)
+                _syevj_batched!(G_pad, W_pad, info_d)
+                push!(meta, (small_le32, d_pad_s, G_pad, 0, 0))
+                w_off = d_pad_s * nb_s; i_off = nb_s
+            end
+            for (dim_d, idxs) in by_dim
+                nb_g = length(idxs)
+                W_b = reshape(view(W_all, w_off + 1:w_off + dim_d * nb_g), dim_d, nb_g)
+                info_d = view(info_all, i_off + 1:i_off + nb_g)
                 if nb_g == 1
                     G = pop!(G_list, idxs[1]); push!(tmp_allocs, G)
                     G_arr = reshape(G, dim_d, dim_d, 1)
@@ -344,10 +367,19 @@ function _run_tier2_gram!(t::TensorMap{T}, tier2::Vector{Int}, sectors, descs, s
                     end
                     _xsyev_batched!(G_arr, W_b, info_d)
                 end
-                _store_gram_eigs!(h_S, info_ok, eig_meta, s_struct, sectors, descs, idxs, G_arr, Matrix{Tr}(W_b), Vector{Cint}(info_d), dim_d)
-            finally
-                _safe_unsafe_free!(info_d); _safe_unsafe_free!(W_b)
+                push!(meta, (idxs, dim_d, G_arr, w_off, i_off))
+                w_off += dim_d * nb_g; i_off += nb_g
             end
+            h_W_all = Vector{Tr}(W_all)
+            h_info_all = Vector{Cint}(info_all)
+            for (idxs, d_pad, G_arr, wo, io) in meta
+                nb_g = length(idxs)
+                h_W = reshape(view(h_W_all, wo + 1:wo + d_pad * nb_g), d_pad, nb_g)
+                h_info = view(h_info_all, io + 1:io + nb_g)
+                _store_gram_eigs!(h_S, info_ok, eig_meta, s_struct, sectors, descs, idxs, G_arr, h_W, h_info, d_pad)
+            end
+        finally
+            _safe_unsafe_free!(info_all); _safe_unsafe_free!(W_all)
         end
     finally
         for G in values(G_list); _safe_unsafe_free!(G); end

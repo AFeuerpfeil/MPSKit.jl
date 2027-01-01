@@ -1353,6 +1353,39 @@ function _with_bt_tm(f::F, t::_GPUBlasBlockTensorMap, p1::Int, p2::Int) where {F
     end
 end
 
+@inline function _to_bt_releasing!(src, V, prot...)
+    bt = nothing
+    return try
+        bt = MPSKit._to_blocktensor(src, V)
+        bt
+    finally
+        (bt !== nothing && length(parent(bt)) == 1 && src === only(parent(bt))) ||
+            MPSKit._free_non_aliasing_gpu_tensor!(src, prot...)
+    end
+end
+
+function _to_bt_pair!(f1, V1, f2, V2, prot)
+    b1 = nothing
+    b2 = nothing
+    ok = false
+    return try
+        try
+            b1 = _to_bt_releasing!(f1, V1, prot...)
+        catch
+            f2 === f1 || MPSKit._free_non_aliasing_gpu_tensor!(f2, prot...)
+            rethrow()
+        end
+        b2 = _to_bt_releasing!(f2, V2, prot...)
+        ok = true
+        (b1, b2)
+    finally
+        if !ok
+            b1 !== nothing && MPSKit._free_non_aliasing_gpu_tensor!(b1, prot...)
+            b2 !== nothing && MPSKit._free_non_aliasing_gpu_tensor!(b2, prot...)
+        end
+    end
+end
+
 function _MAK.svd_trunc!(
         t::_GPUBlasBlockTensorMap, out, alg::_MAK.TruncatedAlgorithm{TieredGPUSVD}
     )
@@ -1363,15 +1396,17 @@ function _MAK.svd_trunc!(
     )
     U, S, Vh, ϵ = _with_bt_tm(tm -> _MAK.svd_trunc!(tm, nothing, alg), t, 1, 3)
     V_trunc = space(S, 1)
-    U_bt = MPSKit._to_blocktensor(U, codomain(t) ← SumSpace(V_trunc))
-    Vh_bt = MPSKit._to_blocktensor(Vh, SumSpace(V_trunc) ← domain(t))
-    (length(parent(U_bt)) == 1 && U === only(parent(U_bt))) || MPSKit._free_non_aliasing_gpu_tensor!(U)
-    (length(parent(Vh_bt)) == 1 && Vh === only(parent(Vh_bt))) || MPSKit._free_non_aliasing_gpu_tensor!(Vh)
+    prot = out === nothing ? (t,) : (out[1], out[2], out[3], t)
+    U_bt, Vh_bt = try
+        _to_bt_pair!(U, codomain(t) ← SumSpace(V_trunc), Vh, SumSpace(V_trunc) ← domain(t), prot)
+    catch
+        MPSKit._free_non_aliasing_gpu_tensor!(S, prot...)
+        rethrow()
+    end
     if out !== nothing
         try
             copy!(out[1], U_bt); copy!(out[2], S); copy!(out[3], Vh_bt)
         finally
-            prot = (out[1], out[2], out[3], t)
             MPSKit._free_non_aliasing_gpu_tensor!(U_bt, prot...)
             MPSKit._free_non_aliasing_gpu_tensor!(S, prot...)
             MPSKit._free_non_aliasing_gpu_tensor!(Vh_bt, prot...)
@@ -1396,16 +1431,14 @@ function _MAK.qr_compact!(t::_GPUBlasBlockTensorMap, out, alg::TieredGPUQR)
     )
     Q, R = _with_bt_tm(tm -> _MAK.qr_compact!(tm, nothing, alg), t, 1, 2)
     V_Q = domain(Q)[1]
-    Q_bt = MPSKit._to_blocktensor(Q, codomain(t) ← SumSpace(V_Q))
-    R_bt = MPSKit._to_blocktensor(R, SumSpace(V_Q) ← domain(t))
-    (length(parent(Q_bt)) == 1 && Q === only(parent(Q_bt))) || MPSKit._free_non_aliasing_gpu_tensor!(Q)
-    (length(parent(R_bt)) == 1 && R === only(parent(R_bt))) || MPSKit._free_non_aliasing_gpu_tensor!(R)
+    prot = out === nothing ? (t,) : (out[1], out[2], t)
+    Q_bt, R_bt = _to_bt_pair!(Q, codomain(t) ← SumSpace(V_Q), R, SumSpace(V_Q) ← domain(t), prot)
     if out !== nothing
         try
             copy!(out[1], Q_bt); copy!(out[2], R_bt)
         finally
-            MPSKit._free_non_aliasing_gpu_tensor!(Q_bt, out[1], out[2], t)
-            MPSKit._free_non_aliasing_gpu_tensor!(R_bt, out[1], out[2], t)
+            MPSKit._free_non_aliasing_gpu_tensor!(Q_bt, prot...)
+            MPSKit._free_non_aliasing_gpu_tensor!(R_bt, prot...)
         end
         return out
     end
@@ -1420,16 +1453,14 @@ function _MAK.lq_compact!(t::_GPUBlasBlockTensorMap, out, alg::TieredGPUQR)
     )
     L, Q = _with_bt_tm(tm -> _MAK.lq_compact!(tm, nothing, alg), t, 1, 2)
     V_Q = codomain(Q)[1]
-    L_bt = MPSKit._to_blocktensor(L, codomain(t) ← SumSpace(V_Q))
-    Q_bt = MPSKit._to_blocktensor(Q, SumSpace(V_Q) ← domain(t))
-    (length(parent(L_bt)) == 1 && L === only(parent(L_bt))) || MPSKit._free_non_aliasing_gpu_tensor!(L)
-    (length(parent(Q_bt)) == 1 && Q === only(parent(Q_bt))) || MPSKit._free_non_aliasing_gpu_tensor!(Q)
+    prot = out === nothing ? (t,) : (out[1], out[2], t)
+    L_bt, Q_bt = _to_bt_pair!(L, codomain(t) ← SumSpace(V_Q), Q, SumSpace(V_Q) ← domain(t), prot)
     if out !== nothing
         try
             copy!(out[1], L_bt); copy!(out[2], Q_bt)
         finally
-            MPSKit._free_non_aliasing_gpu_tensor!(L_bt, out[1], out[2], t)
-            MPSKit._free_non_aliasing_gpu_tensor!(Q_bt, out[1], out[2], t)
+            MPSKit._free_non_aliasing_gpu_tensor!(L_bt, prot...)
+            MPSKit._free_non_aliasing_gpu_tensor!(Q_bt, prot...)
         end
         return out
     end
