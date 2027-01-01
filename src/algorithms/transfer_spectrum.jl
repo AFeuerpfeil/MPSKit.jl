@@ -36,19 +36,34 @@ function transfer_spectrum(
     Vsp = S(c => n for (c, n) in howmany)
     spectrum = TensorKit.SectorVector{T}(undef, Vsp)
 
-    A = flip(TransferMatrix(above.AL, below.AL))
-    for (c, n) in howmany
-        algorithm = MatrixAlgebraKit.select_algorithm(
-            transfer_spectrum, above, alg; howmany = n, kwargs...
-        )
-        Va = S(c => 1)
-        Vt = left_virtualspace(above, 1)
-        Vb = left_virtualspace(below, 1)
-        init = randomize!(similar(above.AL[1], Vb ← Va' ⊗ Vt))
-        eigenvals, _, convhist = eigsolve(A, init, n, :LM, algorithm)
-        convhist.converged < n &&
-            @warn "transfer spectrum in sector $c not converged: normres = $(convhist.normres)"
-        spectrum[c] = view(eigenvals, 1:n)
+    is_dev = _is_device_storage(storagetype(above))
+    allocator = default_allocator(above, SerialScheduler())
+    try
+        A = flip(TransferMatrix(above.AL, below.AL; allocator))
+        for (c, n) in howmany
+            algorithm = MatrixAlgebraKit.select_algorithm(
+                transfer_spectrum, above, alg; howmany = n, kwargs...
+            )
+            Va = S(c => 1)
+            Vt = left_virtualspace(above, 1)
+            Vb = left_virtualspace(below, 1)
+            init = randomize!(similar(above.AL[1], Vb ← Va' ⊗ Vt))
+            vecs = nothing
+            convhist = nothing
+            try
+                eigenvals, vecs, convhist = eigsolve(A, init, n, :LM, algorithm)
+                convhist.converged < n &&
+                    @warn "transfer spectrum in sector $c not converged: normres = $(convhist.normres)"
+                spectrum[c] = view(eigenvals, 1:n)
+            finally
+                if is_dev
+                    _free_convhist_residual!(convhist, vecs, init)
+                    _free_temp_tensors!((vecs, init), (), DefaultAllocator())
+                end
+            end
+        end
+    finally
+        _release_allocator!(allocator)
     end
     return spectrum
 end

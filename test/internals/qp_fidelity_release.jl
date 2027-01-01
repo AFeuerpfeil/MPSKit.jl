@@ -173,3 +173,60 @@ end
     @test size(χ0) == (0, 0)
     @test eltype(χ0) == ComplexF64
 end
+
+struct _NoScalarIdxTupleVec <: AbstractVector{Tuple{Int, Int}}
+    len::Int
+end
+Base.size(v::_NoScalarIdxTupleVec) = (v.len,)
+Base.getindex(::_NoScalarIdxTupleVec, ::Int) = error("scalar indexing forbidden")
+
+struct _OpaqueQPWrapper{T}
+    inner::T
+end
+
+@testset "_qp_may_alias strict whitelist & fail-closed coverage" begin
+    ψ = InfiniteMPS(randn, ComplexF64, [ℂ^2], [ℂ^4])
+    q1 = LeftGaugedQP(randn, ψ, ψ)
+    q2 = LeftGaugedQP(randn, ψ, ψ)
+    @assert all(!isempty(x.data) for x in q1.Xs)
+    @assert all(!isempty(x.data) for x in q2.Xs)
+
+    # Whitelisted precise cases
+    @test !MPSKit._qp_may_alias(nothing, q1)
+    @test MPSKit._qp_may_alias(q1, q1)
+    @test !MPSKit._qp_may_alias(q2, q1)
+
+    # n-D Array / Matrix of QPs with unassigned slots
+    M1 = Matrix{typeof(q1)}(undef, 2, 2)
+    M1[1, 2] = q1
+    M2 = Matrix{typeof(q1)}(undef, 2, 2)
+    M2[1, 1] = q2
+    @test MPSKit._qp_may_alias(M1, q1)
+    @test !MPSKit._qp_may_alias(M2, q1)
+
+    # Multiline{<:QP} (PeriodicArray parent)
+    ml1 = MPSKit.Multiline([q2, q1])
+    ml2 = MPSKit.Multiline([q2])
+    @test MPSKit._qp_may_alias(ml1, q1)
+    @test !MPSKit._qp_may_alias(ml2, q1)
+
+    # Fail-closed edge cases (must return true without throwing or recursing)
+    @test MPSKit._qp_may_alias((q2, nothing), q1)
+    @test MPSKit._qp_may_alias(q2.Xs, q1)
+    @test MPSKit._qp_may_alias(MPSKit.Multiline(Any[q2, nothing]), q1)
+    @test MPSKit._qp_may_alias(reinterpret(Float64, q2.Xs[1].data), q1)
+    @test MPSKit._qp_may_alias(view(M2, :, 1), q1)
+    @test MPSKit._qp_may_alias(MPSKit.WindowArray([q2], [q2], [q2]), q1)
+    cyc = Any[]
+    push!(cyc, cyc)
+    @test MPSKit._qp_may_alias(cyc, q1)
+    @test MPSKit._qp_may_alias(_NoScalarIdxTupleVec(4), q1)
+    @test MPSKit._qp_may_alias(_OpaqueQPWrapper(q2), q1)
+
+    # Protected call leaves q1.Xs data unchanged
+    snap = [copy(x.data) for x in q1.Xs]
+    MPSKit._free_qp_if_unaliased!(q1, M1)
+    MPSKit._free_qp_if_unaliased!(q1, ml1)
+    MPSKit._free_qp_if_unaliased!(q1, cyc)
+    @test all(q1.Xs[i].data == snap[i] for i in eachindex(q1.Xs))
+end
