@@ -318,22 +318,27 @@ end
         @test isapprox(real(expectation_value(ψ, H, envs_gpu)), e_gpu; rtol = 1.0f-5)
         _free_temp_gpu_tensor!(vec_g)
 
-        # VUMPS _vumps_ac_step and _vumps_c_step free fixedpoint residuals eagerly
+        # VUMPS _vumps_ac_step and _vumps_c_step free fixedpoint residuals & folded Jordan temps eagerly
         ac_inf_bytes = _ef_tensor_bytes(ψ.AC[1])
         alg_es_v = Lanczos(; tol = 1.0f-4, krylovdim = 6, maxiter = 1)
         to = MPSKit.NoTimerOutput()
         out0 = MPSKit._vumps_ac_step(1, ψ, H, envs_gpu, ψ.AC[1], :SR, alg_es_v, to, MPSKit.DefaultBackend(), DefaultAllocator(), :auto, false, 1, true, Int64(0))
         _free_temp_gpu_tensor!(out0)
+        cout0 = MPSKit._vumps_c_step(1, ψ, H, envs_gpu, ψ.C[1], :SR, alg_es_v, to, MPSKit.DefaultBackend(), DefaultAllocator(), :auto, false, 1, true, Int64(0))
+        _free_temp_gpu_tensor!(cout0)
         GC.gc(true); CUDA.reclaim()
         base_v = _ef_pool_used_bytes()
-        for _ in 1:8
+        after_v2 = base_v
+        for k in 1:8
             out = MPSKit._vumps_ac_step(1, ψ, H, envs_gpu, ψ.AC[1], :SR, alg_es_v, to, MPSKit.DefaultBackend(), DefaultAllocator(), :auto, false, 1, true, Int64(0))
             _free_temp_gpu_tensor!(out)
             cout = MPSKit._vumps_c_step(1, ψ, H, envs_gpu, ψ.C[1], :SR, alg_es_v, to, MPSKit.DefaultBackend(), DefaultAllocator(), :auto, false, 1, true, Int64(0))
             _free_temp_gpu_tensor!(cout)
+            k == 2 && (after_v2 = _ef_pool_used_bytes())
         end
         after_v = _ef_pool_used_bytes()
-        @test after_v - base_v < 3 * ac_inf_bytes
+        @test after_v - base_v < ac_inf_bytes
+        @test after_v - after_v2 < ac_inf_bytes
     end
 
     @testset "project_complement! / calc_galerkin / 1-site DMRG eager free" begin
