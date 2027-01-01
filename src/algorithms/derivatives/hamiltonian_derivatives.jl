@@ -736,7 +736,7 @@ end
 # the output of the bulk part, served from `out` when given (see `apply_into_scratch`)
 _apply_bulk(A, x, ::Nothing) = A(x)
 _apply_bulk(A, x, out) = apply_into_scratch(A, x, out)
-# Temporary identity tensor on `V` whose device storage has refcount 1 so `with_temp_tensors`
+# Temporary identity tensor on `V` whose device storage has refcount 1 so `_free_temp_gpu_tensor!`
 # frees it immediately without waiting for GC (`TensorKit.id` goes through
 # `MatrixAlgebraKit.one!` -> `diagview`, leaving a derived `CuVector` ref alive until GC).
 function _temp_id(::Type{M}, V::TensorKit.TensorSpace{S}) where {M, S}
@@ -1217,60 +1217,62 @@ end
 # allocator. Each onsite, not-started, finished or operator-only term is assigned to one half,
 # and, if `fold`, folded into the largest term of that half that applies to the same boundaries.
 function _fold_jordan_ac_left!(B, GL_I, D, E, backend, allocator)
+    is_dev = _is_device_tensor(B)
     is_bos = BraidingStyle(sectortype(B)) isa Bosonic
     if !ismissing(D)
         GL_I_tmp = ismissing(GL_I) ? _temp_id(storagetype(B), space(B, 1)) : nothing
         GL_I′ = isnothing(GL_I_tmp) ? GL_I : GL_I_tmp
-        with_temp_tensors(GL_I_tmp; protect = (B, GL_I, D)) do
-            let B = B
-                if is_bos
-                    @tensor backend = backend allocator = allocator B[-1 -2; -3 -4] += GL_I′[-1; -3] * D[-2; -4]
-                else
-                    @plansor backend = backend allocator = allocator B[-1 -2; -3 -4] += GL_I′[-1; -3] * D[-2; -4]
-                end
+        try
+            if is_bos
+                @tensor backend = backend allocator = allocator B[-1 -2; -3 -4] += GL_I′[-1; -3] * D[-2; -4]
+            else
+                @plansor backend = backend allocator = allocator B[-1 -2; -3 -4] += GL_I′[-1; -3] * D[-2; -4]
             end
+        finally
+            is_dev && !isnothing(GL_I_tmp) && _free_temp_gpu_tensor!(GL_I_tmp)
         end
     end
     if !ismissing(E)
         Id = _temp_id(storagetype(B), space(B, 2))
-        with_temp_tensors(Id; protect = (B, E)) do
-            let B = B
-                if is_bos
-                    @tensor backend = backend allocator = allocator B[-1 -2; -3 -4] += E[-1; -3] * Id[-2; -4]
-                else
-                    @plansor backend = backend allocator = allocator B[-1 -2; -3 -4] += E[-1; -3] * Id[-2; -4]
-                end
+        try
+            if is_bos
+                @tensor backend = backend allocator = allocator B[-1 -2; -3 -4] += E[-1; -3] * Id[-2; -4]
+            else
+                @plansor backend = backend allocator = allocator B[-1 -2; -3 -4] += E[-1; -3] * Id[-2; -4]
             end
+        finally
+            is_dev && _free_temp_gpu_tensor!(Id)
         end
     end
     return B
 end
 
 function _fold_jordan_ac_right!(C, GR_E, D, I, backend, allocator)
+    is_dev = _is_device_tensor(C)
     is_bos = BraidingStyle(sectortype(C)) isa Bosonic
     if !ismissing(D)
         GR_E_tmp = ismissing(GR_E) ? _temp_id(storagetype(C), space(C, 2)) : nothing
         GR_E′ = isnothing(GR_E_tmp) ? GR_E : GR_E_tmp
-        with_temp_tensors(GR_E_tmp; protect = (C, GR_E, D)) do
-            let C = C
-                if is_bos
-                    @tensor backend = backend allocator = allocator C[-1 -2; -3 -4] += D[-1; -3] * GR_E′[-2; -4]
-                else
-                    @plansor backend = backend allocator = allocator C[-1 -2; -3 -4] += D[-1; -3] * GR_E′[-2; -4]
-                end
+        try
+            if is_bos
+                @tensor backend = backend allocator = allocator C[-1 -2; -3 -4] += D[-1; -3] * GR_E′[-2; -4]
+            else
+                @plansor backend = backend allocator = allocator C[-1 -2; -3 -4] += D[-1; -3] * GR_E′[-2; -4]
             end
+        finally
+            is_dev && !isnothing(GR_E_tmp) && _free_temp_gpu_tensor!(GR_E_tmp)
         end
     end
     if !ismissing(I)
         Id = _temp_id(storagetype(C), space(C, 1))
-        with_temp_tensors(Id; protect = (C, I)) do
-            let C = C
-                if is_bos
-                    @tensor backend = backend allocator = allocator C[-1 -2; -3 -4] += Id[-1; -3] * I[-4; -2]
-                else
-                    @plansor backend = backend allocator = allocator C[-1 -2; -3 -4] += Id[-1; -3] * I[-4; -2]
-                end
+        try
+            if is_bos
+                @tensor backend = backend allocator = allocator C[-1 -2; -3 -4] += Id[-1; -3] * I[-4; -2]
+            else
+                @plansor backend = backend allocator = allocator C[-1 -2; -3 -4] += Id[-1; -3] * I[-4; -2]
             end
+        finally
+            is_dev && _free_temp_gpu_tensor!(Id)
         end
     end
     return C
@@ -1308,50 +1310,62 @@ function jordan_hamiltonian_right(
 end
 
 function _fold_jordan_ac2_left_ab!(AB, GL_I, CB, BE, DE, EE, backend, allocator)
-    with_temp_scope(_is_device_tensor(AB)) do scope
-        let AB = AB
-            GL_I′ = (ismissing(GL_I) && (!ismissing(CB) || !ismissing(DE))) ?
-                _track!(scope, _temp_id(storagetype(AB), space(AB, 1))) : GL_I
-            Id = (!ismissing(BE) || !ismissing(DE)) ?
-                _track!(scope, _temp_id(storagetype(AB), space(AB, 3))) : nothing
-            Id2 = !ismissing(EE) ?
-                _track!(scope, _temp_id(storagetype(AB), space(AB, 2) ⊗ space(AB, 3))) : nothing
-            if BraidingStyle(sectortype(AB)) isa Bosonic
-                ismissing(CB) || @tensor backend = backend allocator = allocator AB[-1 -2 -3; -4 -5 -6] += GL_I′[-1; -4] * CB[-2 -3; -5 -6]
-                ismissing(BE) || @tensor backend = backend allocator = allocator AB[-1 -2 -3; -4 -5 -6] += BE[-1 -2; -4 -5] * Id[-3; -6]
-                ismissing(DE) || @tensor backend = backend allocator = allocator AB[-1 -2 -3; -4 -5 -6] += GL_I′[-1; -4] * DE[-2; -5] * Id[-3; -6]
-                ismissing(EE) || @tensor backend = backend allocator = allocator AB[-1 -2 -3; -4 -5 -6] += EE[-1; -4] * Id2[-2 -3; -5 -6]
-            else
-                ismissing(CB) || @plansor backend = backend allocator = allocator AB[-1 -2 -3; -4 -5 -6] += GL_I′[-1; -4] * CB[-2 -3; -5 -6]
-                ismissing(BE) || @plansor backend = backend allocator = allocator AB[-1 -2 -3; -4 -5 -6] += BE[-1 -2; -4 -5] * Id[-3; -6]
-                ismissing(DE) || @plansor backend = backend allocator = allocator AB[-1 -2 -3; -4 -5 -6] += GL_I′[-1; -4] * DE[-2; -5] * Id[-3; -6]
-                ismissing(EE) || @plansor backend = backend allocator = allocator AB[-1 -2 -3; -4 -5 -6] += EE[-1; -4] * Id2[-2 -3; -5 -6]
-            end
+    is_dev = _is_device_tensor(AB)
+    GL_I_tmp = (ismissing(GL_I) && (!ismissing(CB) || !ismissing(DE))) ?
+        _temp_id(storagetype(AB), space(AB, 1)) : nothing
+    GL_I′ = isnothing(GL_I_tmp) ? GL_I : GL_I_tmp
+    Id = (!ismissing(BE) || !ismissing(DE)) ?
+        _temp_id(storagetype(AB), space(AB, 3)) : nothing
+    Id2 = !ismissing(EE) ?
+        _temp_id(storagetype(AB), space(AB, 2) ⊗ space(AB, 3)) : nothing
+    try
+        if BraidingStyle(sectortype(AB)) isa Bosonic
+            ismissing(CB) || @tensor backend = backend allocator = allocator AB[-1 -2 -3; -4 -5 -6] += GL_I′[-1; -4] * CB[-2 -3; -5 -6]
+            ismissing(BE) || @tensor backend = backend allocator = allocator AB[-1 -2 -3; -4 -5 -6] += BE[-1 -2; -4 -5] * Id[-3; -6]
+            ismissing(DE) || @tensor backend = backend allocator = allocator AB[-1 -2 -3; -4 -5 -6] += GL_I′[-1; -4] * DE[-2; -5] * Id[-3; -6]
+            ismissing(EE) || @tensor backend = backend allocator = allocator AB[-1 -2 -3; -4 -5 -6] += EE[-1; -4] * Id2[-2 -3; -5 -6]
+        else
+            ismissing(CB) || @plansor backend = backend allocator = allocator AB[-1 -2 -3; -4 -5 -6] += GL_I′[-1; -4] * CB[-2 -3; -5 -6]
+            ismissing(BE) || @plansor backend = backend allocator = allocator AB[-1 -2 -3; -4 -5 -6] += BE[-1 -2; -4 -5] * Id[-3; -6]
+            ismissing(DE) || @plansor backend = backend allocator = allocator AB[-1 -2 -3; -4 -5 -6] += GL_I′[-1; -4] * DE[-2; -5] * Id[-3; -6]
+            ismissing(EE) || @plansor backend = backend allocator = allocator AB[-1 -2 -3; -4 -5 -6] += EE[-1; -4] * Id2[-2 -3; -5 -6]
+        end
+    finally
+        if is_dev
+            !isnothing(Id2) && _free_temp_gpu_tensor!(Id2)
+            !isnothing(Id) && _free_temp_gpu_tensor!(Id)
+            !isnothing(GL_I_tmp) && _free_temp_gpu_tensor!(GL_I_tmp)
         end
     end
     return AB
 end
 
 function _fold_jordan_ac2_right_ca!(CA, GR_E, CB, IC, ID, II, backend, allocator)
-    with_temp_scope(_is_device_tensor(CA)) do scope
-        let CA = CA
-            GR_E′ = (ismissing(GR_E) && (!ismissing(CB) || !ismissing(ID))) ?
-                _track!(scope, _temp_id(storagetype(CA), space(CA, 3))) : GR_E
-            Id = (!ismissing(IC) || !ismissing(ID)) ?
-                _track!(scope, _temp_id(storagetype(CA), space(CA, 1))) : nothing
-            Id2 = !ismissing(II) ?
-                _track!(scope, _temp_id(storagetype(CA), space(CA, 1) ⊗ space(CA, 2))) : nothing
-            if BraidingStyle(sectortype(CA)) isa Bosonic
-                ismissing(CB) || @tensor backend = backend allocator = allocator CA[-1 -2 -3; -4 -5 -6] += CB[-1 -2; -4 -5] * GR_E′[-3; -6]
-                ismissing(IC) || @tensor backend = backend allocator = allocator CA[-1 -2 -3; -4 -5 -6] += Id[-1; -4] * IC[-2 -3; -5 -6]
-                ismissing(ID) || @tensor backend = backend allocator = allocator CA[-1 -2 -3; -4 -5 -6] += Id[-1; -4] * ID[-2; -5] * GR_E′[-3; -6]
-                ismissing(II) || @tensor backend = backend allocator = allocator CA[-1 -2 -3; -4 -5 -6] += Id2[-1 -2; -4 -5] * II[-3; -6]
-            else
-                ismissing(CB) || @plansor backend = backend allocator = allocator CA[-1 -2 -3; -4 -5 -6] += CB[-1 -2; -4 -5] * GR_E′[-3; -6]
-                ismissing(IC) || @plansor backend = backend allocator = allocator CA[-1 -2 -3; -4 -5 -6] += Id[-1; -4] * IC[-2 -3; -5 -6]
-                ismissing(ID) || @plansor backend = backend allocator = allocator CA[-1 -2 -3; -4 -5 -6] += Id[-1; -4] * ID[-2; -5] * GR_E′[-3; -6]
-                ismissing(II) || @plansor backend = backend allocator = allocator CA[-1 -2 -3; -4 -5 -6] += Id2[-1 -2; -4 -5] * II[-3; -6]
-            end
+    is_dev = _is_device_tensor(CA)
+    GR_E_tmp = (ismissing(GR_E) && (!ismissing(CB) || !ismissing(ID))) ?
+        _temp_id(storagetype(CA), space(CA, 3)) : nothing
+    GR_E′ = isnothing(GR_E_tmp) ? GR_E : GR_E_tmp
+    Id = (!ismissing(IC) || !ismissing(ID)) ?
+        _temp_id(storagetype(CA), space(CA, 1)) : nothing
+    Id2 = !ismissing(II) ?
+        _temp_id(storagetype(CA), space(CA, 1) ⊗ space(CA, 2)) : nothing
+    try
+        if BraidingStyle(sectortype(CA)) isa Bosonic
+            ismissing(CB) || @tensor backend = backend allocator = allocator CA[-1 -2 -3; -4 -5 -6] += CB[-1 -2; -4 -5] * GR_E′[-3; -6]
+            ismissing(IC) || @tensor backend = backend allocator = allocator CA[-1 -2 -3; -4 -5 -6] += Id[-1; -4] * IC[-2 -3; -5 -6]
+            ismissing(ID) || @tensor backend = backend allocator = allocator CA[-1 -2 -3; -4 -5 -6] += Id[-1; -4] * ID[-2; -5] * GR_E′[-3; -6]
+            ismissing(II) || @tensor backend = backend allocator = allocator CA[-1 -2 -3; -4 -5 -6] += Id2[-1 -2; -4 -5] * II[-3; -6]
+        else
+            ismissing(CB) || @plansor backend = backend allocator = allocator CA[-1 -2 -3; -4 -5 -6] += CB[-1 -2; -4 -5] * GR_E′[-3; -6]
+            ismissing(IC) || @plansor backend = backend allocator = allocator CA[-1 -2 -3; -4 -5 -6] += Id[-1; -4] * IC[-2 -3; -5 -6]
+            ismissing(ID) || @plansor backend = backend allocator = allocator CA[-1 -2 -3; -4 -5 -6] += Id[-1; -4] * ID[-2; -5] * GR_E′[-3; -6]
+            ismissing(II) || @plansor backend = backend allocator = allocator CA[-1 -2 -3; -4 -5 -6] += Id2[-1 -2; -4 -5] * II[-3; -6]
+        end
+    finally
+        if is_dev
+            !isnothing(Id2) && _free_temp_gpu_tensor!(Id2)
+            !isnothing(Id) && _free_temp_gpu_tensor!(Id)
+            !isnothing(GR_E_tmp) && _free_temp_gpu_tensor!(GR_E_tmp)
         end
     end
     return CA
@@ -1382,8 +1396,11 @@ function jordan_hamiltonian_left(
         end
     end
     CB_out, BE_out, DE_out, EE_out = if fold && !ismissing(AB)
-        with_temp_tensors(ismissing(BE) ? nothing : BE; protect = (AB, GL)) do
+        is_dev = _is_device_tensor(AB)
+        try
             _fold_jordan_ac2_left_ab!(AB, GL_I, CB, BE, DE, EE, backend, allocator)
+        finally
+            is_dev && !ismissing(BE) && _free_gpu_if_unaliased!(BE, AB, GL)
         end
         (missing, missing, missing, missing)
     elseif fold && !ismissing(BE)
@@ -1420,8 +1437,11 @@ function jordan_hamiltonian_right(
         end
     end
     IC_out, ID_out, II_out = if fold && !ismissing(CA)
-        with_temp_tensors(ismissing(IC) ? nothing : IC; protect = (CA, GR)) do
+        is_dev = _is_device_tensor(CA)
+        try
             _fold_jordan_ac2_right_ca!(CA, GR_E, pair.CB, IC, ID, II, backend, allocator)
+        finally
+            is_dev && !ismissing(IC) && _free_gpu_if_unaliased!(IC, CA, GR)
         end
         (missing, missing, missing)
     elseif fold && !ismissing(IC)
