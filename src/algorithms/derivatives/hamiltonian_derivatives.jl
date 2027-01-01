@@ -744,15 +744,20 @@ function _temp_id(::Type{M}, V::TensorKit.TensorSpace{S}) where {M, S}
     W = V ← V
     N = length(codomain(W))
     dst = tensormaptype(S, N, N, M)(undef, W)
-    fill!(dst.data, zero(scalartype(dst)))
-    one_val = one(scalartype(dst))
-    for (sz, r) in values(TensorKit.blockstructure(dst))
-        n = min(sz[1], sz[2])
-        if n > 0
-            step = sz[1] + 1
-            d = view(dst.data, first(r):step:(first(r) + (n - 1) * step))
-            fill!(d, one_val)
+    try
+        fill!(dst.data, zero(scalartype(dst)))
+        one_val = one(scalartype(dst))
+        for (sz, r) in values(TensorKit.blockstructure(dst))
+            n = min(sz[1], sz[2])
+            if n > 0
+                step = sz[1] + 1
+                d = view(dst.data, first(r):step:(first(r) + (n - 1) * step))
+                fill!(d, one_val)
+            end
         end
+    catch
+        _free_temp_gpu_tensor!(dst)
+        rethrow()
     end
     return dst
 end
@@ -1311,14 +1316,20 @@ end
 
 function _fold_jordan_ac2_left_ab!(AB, GL_I, CB, BE, DE, EE, backend, allocator)
     is_dev = _is_device_tensor(AB)
-    GL_I_tmp = (ismissing(GL_I) && (!ismissing(CB) || !ismissing(DE))) ?
-        _temp_id(storagetype(AB), space(AB, 1)) : nothing
-    GL_I′ = isnothing(GL_I_tmp) ? GL_I : GL_I_tmp
-    Id = (!ismissing(BE) || !ismissing(DE)) ?
-        _temp_id(storagetype(AB), space(AB, 3)) : nothing
-    Id2 = !ismissing(EE) ?
-        _temp_id(storagetype(AB), space(AB, 2) ⊗ space(AB, 3)) : nothing
+    GL_I_tmp = nothing
+    Id = nothing
+    Id2 = nothing
     try
+        if ismissing(GL_I) && (!ismissing(CB) || !ismissing(DE))
+            GL_I_tmp = _temp_id(storagetype(AB), space(AB, 1))
+        end
+        GL_I′ = isnothing(GL_I_tmp) ? GL_I : GL_I_tmp
+        if !ismissing(BE) || !ismissing(DE)
+            Id = _temp_id(storagetype(AB), space(AB, 3))
+        end
+        if !ismissing(EE)
+            Id2 = _temp_id(storagetype(AB), space(AB, 2) ⊗ space(AB, 3))
+        end
         if BraidingStyle(sectortype(AB)) isa Bosonic
             ismissing(CB) || @tensor backend = backend allocator = allocator AB[-1 -2 -3; -4 -5 -6] += GL_I′[-1; -4] * CB[-2 -3; -5 -6]
             ismissing(BE) || @tensor backend = backend allocator = allocator AB[-1 -2 -3; -4 -5 -6] += BE[-1 -2; -4 -5] * Id[-3; -6]
@@ -1342,14 +1353,20 @@ end
 
 function _fold_jordan_ac2_right_ca!(CA, GR_E, CB, IC, ID, II, backend, allocator)
     is_dev = _is_device_tensor(CA)
-    GR_E_tmp = (ismissing(GR_E) && (!ismissing(CB) || !ismissing(ID))) ?
-        _temp_id(storagetype(CA), space(CA, 3)) : nothing
-    GR_E′ = isnothing(GR_E_tmp) ? GR_E : GR_E_tmp
-    Id = (!ismissing(IC) || !ismissing(ID)) ?
-        _temp_id(storagetype(CA), space(CA, 1)) : nothing
-    Id2 = !ismissing(II) ?
-        _temp_id(storagetype(CA), space(CA, 1) ⊗ space(CA, 2)) : nothing
+    GR_E_tmp = nothing
+    Id = nothing
+    Id2 = nothing
     try
+        if ismissing(GR_E) && (!ismissing(CB) || !ismissing(ID))
+            GR_E_tmp = _temp_id(storagetype(CA), space(CA, 3))
+        end
+        GR_E′ = isnothing(GR_E_tmp) ? GR_E : GR_E_tmp
+        if !ismissing(IC) || !ismissing(ID)
+            Id = _temp_id(storagetype(CA), space(CA, 1))
+        end
+        if !ismissing(II)
+            Id2 = _temp_id(storagetype(CA), space(CA, 1) ⊗ space(CA, 2))
+        end
         if BraidingStyle(sectortype(CA)) isa Bosonic
             ismissing(CB) || @tensor backend = backend allocator = allocator CA[-1 -2 -3; -4 -5 -6] += CB[-1 -2; -4 -5] * GR_E′[-3; -6]
             ismissing(IC) || @tensor backend = backend allocator = allocator CA[-1 -2 -3; -4 -5 -6] += Id[-1; -4] * IC[-2 -3; -5 -6]
