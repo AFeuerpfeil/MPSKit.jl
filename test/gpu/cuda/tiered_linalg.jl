@@ -1061,6 +1061,56 @@ if CUDA.functional()
             h_jac = TensorMap(vec(A_jac), W_jac)
             Uj, Sj, Vhj, _ = svd_trunc!(TensorMap(CuVector{Float32}(vec(A_jac)), W_jac); alg = alg_no_f64, trunc = notrunc())
             @test norm(_to_host_tm(Uj) * _to_host_diag(Sj) * _to_host_tm(Vhj) - h_jac) <= 1.0e-3 * norm(h_jac)
+
+            # Regression test (VG-04): multi-bucket _run_tier2_gram! (small_le32 + single + batched)
+            W_mb = U1Space(0 => 16, 1 => 24, 2 => 40, 3 => 48, 4 => 48, 5 => 64) ←
+                U1Space(0 => 20, 1 => 28, 2 => 44, 3 => 52, 4 => 52, 5 => 68)
+            h_mb = randn(rng, ComplexF64, W_mb)
+            d_mb = TensorMap(CuVector{ComplexF64}(h_mb.data), W_mb)
+            alg_mb = TieredGPUSVD(; cpu_max_elems = 0, cpu_total_max = 0, gram_max_dim = 256, promote_f64 = false)
+            Umb, Smb, Vmb, _ = svd_trunc!(copy(d_mb); alg = alg_mb, trunc = truncrank(180))
+            Umb_r, Smb_r, Vmb_r, _ = svd_trunc!(h_mb; trunc = truncrank(180))
+            @test maximum(abs.(_svd_svs_sorted(_to_host_diag(Smb)) .- _svd_svs_sorted(Smb_r))) <= 1.0e-11
+            @test norm(_to_host_tm(Umb) * _to_host_diag(Smb) * _to_host_tm(Vmb) - Umb_r * Smb_r * Vmb_r) <= 1.0e-10
+
+            # Fault-injection test (VG-05): _exact_fallback_block! (promote_f64 = false) & _recover_gram_block!
+            # free all allocated GPU temporaries on exception without GC.gc().
+            A_fi = CUDA.randn(Float32, 64, 64)
+            d_bad = ext._BlockDesc(1, 48, 48, 48, 0, 48 * 48) # mismatched size triggers exception in svd_compact!
+            CUDA.synchronize()
+            u0 = CUDA.used_memory()
+            @test_throws Exception ext._exact_fallback_block!(A_fi, d_bad, 0, false)
+            CUDA.synchronize()
+            @test CUDA.used_memory() == u0
+            eig_fi = CUDA.randn(Float32, 8, 8, 1)
+            U_bad = CUDA.zeros(Float32, 16, 2)
+            Vh_bad = CUDA.zeros(Float32, 2, 16)
+            A_rec = CUDA.randn(Float32, 8, 8)
+            CUDA.synchronize()
+            u0 = CUDA.used_memory()
+            @test_throws Exception ext._recover_gram_block!(U_bad, Vh_bad, A_rec, eig_fi, Int32(1), Int32(8), [1, 3], Float32[1.0, 0.5], true)
+            CUDA.synchronize()
+            @test CUDA.used_memory() == u0
+            ext._safe_unsafe_free!(A_fi); ext._safe_unsafe_free!(eig_fi)
+            ext._safe_unsafe_free!(U_bad); ext._safe_unsafe_free!(Vh_bad); ext._safe_unsafe_free!(A_rec)
+
+            # Fault-injection test (VG-03): _to_bt_pair! releases both factors on exception in 1st or 2nd conversion.
+            V_ok = U1Space(0 => 32, 1 => 32)
+            V_half = U1Space(0 => 16, 1 => 16)
+            W_ok = V_ok ← V_ok
+            S_ok1 = SumSpace(V_ok) ← SumSpace(V_ok)
+            S_ok2 = SumSpace(V_half, V_half) ← SumSpace(V_half, V_half)
+            S_bad = SumSpace(Z2Space(0 => 16), Z2Space(0 => 16)) ← SumSpace(Z2Space(0 => 16), Z2Space(0 => 16))
+            CUDA.synchronize()
+            u_base = CUDA.used_memory()
+            for (S1, S2) in ((S_bad, S_ok1), (S_ok1, S_bad), (S_ok2, S_bad))
+                f1_t = adapt(CuVector{ComplexF32}, randn(rng, ComplexF32, W_ok))
+                f2_t = adapt(CuVector{ComplexF32}, randn(rng, ComplexF32, W_ok))
+                @test_throws Exception ext._to_bt_pair!(f1_t, S1, f2_t, S2, ())
+                CUDA.synchronize()
+                @test CUDA.used_memory() == u_base
+            end
+
         finally
             ext._set_gpu_fp64_ratio_override!(nothing)
             if prev_env === nothing
