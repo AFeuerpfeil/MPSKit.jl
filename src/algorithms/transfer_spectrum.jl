@@ -57,7 +57,7 @@ function transfer_spectrum(
                 spectrum[c] = view(eigenvals, 1:n)
             finally
                 if is_dev
-                    _free_convhist_residual!(convhist)
+                    _free_convhist_residual!(convhist, vecs, init)
                     _free_temp_tensors!((vecs, init), (), DefaultAllocator())
                 end
             end
