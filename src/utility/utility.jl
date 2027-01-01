@@ -46,8 +46,10 @@ function project_complement!(
         end
     end
     tmp = similar(Y, T, W)
-    _block_mul!(tmp, X', Y, true, false, backend_eff)
-    return _block_mul!(Y, X, tmp, -1, +1, backend_eff)
+    return with_temp_tensors(tmp; protect = (Y, X), allocator) do
+        _block_mul!(tmp, X', Y, true, false, backend_eff)
+        return _block_mul!(Y, X, tmp, -1, +1, backend_eff)
+    end
 end
 
 """
@@ -82,8 +84,10 @@ function project_complement_right!(
         end
     end
     tmp = similar(Y, T, W)
-    _block_mul!(tmp, Y, X', true, false, backend_eff)
-    return _block_mul!(Y, tmp, X, -1, +1, backend_eff)
+    return with_temp_tensors(tmp; protect = (Y, X), allocator) do
+        _block_mul!(tmp, Y, X', true, false, backend_eff)
+        return _block_mul!(Y, tmp, X, -1, +1, backend_eff)
+    end
 end
 
 function _similar_tail(A::AbstractTensorMap)

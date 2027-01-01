@@ -191,7 +191,9 @@ function C_projection(
     )
     C = above isa Multiline ? above.C[:, site] : above.C[site]
     H = C_hamiltonian(site, below, operator, above, envs; prepare = false, backend, allocator)
-    return H * C
+    return with_prepared(H, envs, C, _is_device_tensor(C)) do H_eff
+        H_eff * C
+    end
 end
 function AC_projection(
         site, below, operator, above, envs;
@@ -199,7 +201,9 @@ function AC_projection(
     )
     AC = above isa Multiline ? above.AC[:, site] : above.AC[site]
     H = AC_hamiltonian(site, below, operator, above, envs; prepare = false, backend, allocator)
-    return H * AC
+    return with_prepared(H, envs, AC, _is_device_tensor(AC)) do H_eff
+        H_eff * AC
+    end
 end
 function AC2_projection(
         site::Int, below, operator, above, envs;
@@ -207,7 +211,11 @@ function AC2_projection(
     )
     H = AC2_hamiltonian(site, below, operator, above, envs; prepare = false, backend, allocator)
     ac2 = AC2(above, site; kwargs...)
-    return with_temp_tensors(() -> H * ac2, ac2)
+    return with_temp_tensors(ac2) do
+        with_prepared(H, envs, ac2, _is_device_tensor(ac2)) do H_eff
+            H_eff * ac2
+        end
+    end
 end
 
 # Multiline

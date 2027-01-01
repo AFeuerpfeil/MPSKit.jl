@@ -80,7 +80,9 @@ function calc_galerkin(
     else
         AC_projection(pos, below, operator, above, envs; backend, allocator)
     end
-    return _galerkin_complement_norm(AC´, below.AL[pos]; backend, allocator)
+    return with_temp_tensors(AC´; protect = (above.AC[pos], below.AL[pos]), allocator) do
+        return _galerkin_complement_norm(AC´, below.AL[pos]; backend, allocator)
+    end
 end
 function calc_galerkin(pos::CartesianIndex{2}, below, operator, above, envs; kwargs...)
     row, col = Tuple(pos)

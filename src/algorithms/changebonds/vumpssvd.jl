@@ -100,6 +100,7 @@ function _vumpssvd_n(
         mutate_envs_inplace::Bool, invalidate_on_none::Bool
     )
     allocator = default_allocator(state, SerialScheduler())
+    is_dev = _is_device_storage(TensorKit.storagetype(state))
     L = length(state)
     caller_state = state
     cur_envs = envs
@@ -111,17 +112,26 @@ function _vumpssvd_n(
                 _with_cached_cutensor(alg.backend, state.AC[loc]) : alg.backend
             cp = allocator_checkpoint!(allocator)
             new_state = try
-                with_temp_scope(_is_device_storage(TensorKit.storagetype(state)); allocator) do ts
+                with_temp_scope(is_dev; allocator) do ts
                     _keep!(ts, state)
                     @plansor backend = backend_eff allocator = allocator AC2[-1 -2; -3 -4] := state.AC[loc][-1 -2; 1] * state.AR[loc + 1][1 -4; -3]
                     _track!(ts, AC2)
 
                     Hac2 = AC2_hamiltonian(loc, state, H, state, cur_envs; alg.prepare, alg.backend, allocator)
-                    _, nAC2 = fixedpoint(Hac2, AC2, :SR, alg.alg_eigsolve, allocator)
+                    nAC2 = with_prepared(Hac2, cur_envs, AC2, is_dev) do h_eff
+                        _, ac2_sol, info_ac2 = fixedpoint(h_eff, AC2, :SR, alg.alg_eigsolve, allocator)
+                        is_dev && _free_convhist_residual!(info_ac2, ac2_sol, AC2)
+                        ac2_sol
+                    end
                     _track!(ts, nAC2)
 
+                    c_in = state.C[loc + 1]
                     Hc = C_hamiltonian(loc + 1, state, H, state, cur_envs; alg.prepare, alg.backend, allocator)
-                    _, nC2 = fixedpoint(Hc, state.C[loc + 1], :SR, alg.alg_eigsolve, allocator)
+                    nC2 = with_prepared(Hc, cur_envs, c_in, is_dev) do h_eff
+                        _, c_sol, info_c = fixedpoint(h_eff, c_in, :SR, alg.alg_eigsolve, allocator)
+                        is_dev && _free_convhist_residual!(info_c, c_sol, c_in)
+                        c_sol
+                    end
                     _track!(ts, nC2)
 
                     # svd ac2, get new AL1 and S, V ---> AC
@@ -193,6 +203,8 @@ function _vumpssvd_n(
             _release_changebonds_envs!(cur_envs)
         end
         rethrow()
+    finally
+        _release_allocator!(allocator)
     end
 end
 

@@ -401,13 +401,17 @@ function local_update!(pos, direction::Val, ψ, alg::TDVP2, state::TimeStepState
     end
     is_dev = _is_device_storage(TensorKit.storagetype(ψ))
     Hac2 = AC2_hamiltonian(pos, ψ, H, ψ, envs; alg.prepare, alg.backend, allocator)
-    ac2′ = try
-        with_prepared(Hac2, envs, ac2, is_dev) do H_eff
-            integrate(H_eff, ac2, t_AC2, dt / 2, alg.integrator, allocator; imaginary_evolution)
+    ac2′ = if is_dev
+        try
+            with_prepared(Hac2, envs, ac2, true) do H_eff
+                integrate(H_eff, ac2, t_AC2, dt / 2, alg.integrator, allocator; imaginary_evolution)
+            end
+        catch
+            _free_temp_gpu_tensor!(ac2)
+            rethrow()
         end
-    catch
-        is_dev && _free_temp_gpu_tensor!(ac2)
-        rethrow()
+    else
+        integrate(Hac2, ac2, t_AC2, dt / 2, alg.integrator, allocator; imaginary_evolution)
     end
     is_dev && _free_gpu_if_unaliased!(ac2, ac2′)
 

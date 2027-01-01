@@ -172,6 +172,7 @@ function local_update!(
             fixedpoint(H_eff, ac_old, :SR, alg_eigsolve, allocator)
         end
     end
+    is_dev && _free_convhist_residual!(info, AC′, ac_old)
 
     alg_gauge = _update_alg_gauge(alg.alg_gauge, iter, ϵ_global)
 
@@ -313,30 +314,35 @@ function local_update!(
 
     kind = direction === Val(:right) ? :ACAR : :ALAC
     ac2 = AC2(ψ, pos; kind)
-    newA2center, info, ϵ_local, krylovdim_dbg, maxiter_dbg, tol_dbg = try
-        with_prepared(Heff, envs, ac2, is_dev) do H_eff
-            Heff_cached = _with_cached_cutensor(H_eff, ac2)
-            ϵ_loc = with_scratch(allocator) do
-                AC2′ = allocator isa BufferAllocator ?
-                    apply_into_scratch(Heff_cached, ac2, allocator) : Heff_cached * ac2
-                return _galerkin_complement_norm(AC2′, ψ.AL[pos]; alg.backend, allocator)
-            end
-
-            # 1. local two-site update
-            tol_floor = real(scalartype(ψ)) === Float64 ? Float64(10 * eps(Float64)) : Float64(100 * eps(real(scalartype(ψ))))
-            alg_es = adapt_solver(
-                alg.alg_eigsolve; decay_rate, g_local = ϵ_loc, g_global = ϵ_global,
-                eps_trunc = ϵ_trunc, tol_floor
-            )
-            ac2_res, sol_info = @timeit timeroutput "AC2_eigsolve" @phase :dmrg2_ac2 iter=iter site=pos state=ψ envs=envs begin
-                _, ac2_sol, sol_info_inner = fixedpoint(H_eff, ac2, :SR, alg_es, allocator)
-                (ac2_sol, sol_info_inner)
-            end
-            return ac2_res, sol_info, ϵ_loc, alg_es.krylovdim, alg_es.maxiter, alg_es.tol
+    solve_step = () -> with_prepared(Heff, envs, ac2, is_dev) do H_eff
+        Heff_cached = _with_cached_cutensor(H_eff, ac2)
+        ϵ_loc = with_scratch(allocator) do
+            AC2′ = allocator isa BufferAllocator ?
+                apply_into_scratch(Heff_cached, ac2, allocator) : Heff_cached * ac2
+            return _galerkin_complement_norm(AC2′, ψ.AL[pos]; alg.backend, allocator)
         end
-    catch
-        is_dev && _free_temp_gpu_tensor!(ac2)
-        rethrow()
+
+        # 1. local two-site update
+        tol_floor = real(scalartype(ψ)) === Float64 ? Float64(10 * eps(Float64)) : Float64(100 * eps(real(scalartype(ψ))))
+        alg_es = adapt_solver(
+            alg.alg_eigsolve; decay_rate, g_local = ϵ_loc, g_global = ϵ_global,
+            eps_trunc = ϵ_trunc, tol_floor
+        )
+        ac2_res, sol_info = @timeit timeroutput "AC2_eigsolve" @phase :dmrg2_ac2 iter=iter site=pos state=ψ envs=envs begin
+            _, ac2_sol, sol_info_inner = fixedpoint(H_eff, ac2, :SR, alg_es, allocator)
+            (ac2_sol, sol_info_inner)
+        end
+        return ac2_res, sol_info, ϵ_loc, alg_es.krylovdim, alg_es.maxiter, alg_es.tol
+    end
+    newA2center, info, ϵ_local, krylovdim_dbg, maxiter_dbg, tol_dbg = if is_dev
+        try
+            solve_step()
+        catch
+            _free_temp_gpu_tensor!(ac2)
+            rethrow()
+        end
+    else
+        solve_step()
     end
     if is_dev
         res = info.residual isa Missing ? nothing : info.residual
@@ -347,14 +353,10 @@ function local_update!(
 
     # 2. gauge: truncated SVD split back into single-site tensors and install;
     #           the norm of the discarded singular values is the truncation error
-    gauge_ok = false
-    ψ, ϵ_trunc = try
-        res = @timeit timeroutput "gauge" gauge2!(ψ, pos, direction, O, envs, newA2center, alg_gauge; normalize = true)
-        gauge_ok = true
-        res
-    finally
-        gauge_ok && is_dev && _free_gpu_if_unaliased!(newA2center, ψ.AL[pos], ψ.C[pos], ψ.AR[pos + 1])
-    end
+    ψ, ϵ_trunc = @timeit timeroutput "gauge" gauge2!(
+        ψ, pos, direction, O, envs, newA2center, alg_gauge; normalize = true
+    )
+    is_dev && _free_gpu_if_unaliased!(newA2center, ψ.AL[pos], ψ.C[pos], ψ.AR[pos + 1])
 
     # 3. bookkeeping: measured contraction factor per matvec, kept a strict contraction in (0, 1)
     decay_rate = _update_decay_rate(first(info.normres), ϵ_local, info.numops)
