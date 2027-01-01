@@ -260,6 +260,60 @@ end
         end == 0
         @test Defaults._memory_log_verbosity() == 3
     end
+
+    # with_verbosity return value, group filtering, Verbosity compat, nesting & exception restore
+    @test MPSKit.with_verbosity(; verbosity = 0) do
+        42
+    end == 42
+
+    old_logger = Base.CoreLogging.current_logger()
+    old_has = haskey(task_local_storage(), :mpskit_verbosity)
+    old_val = get(task_local_storage(), :mpskit_verbosity, nothing)
+    @test_throws ErrorException MPSKit.with_verbosity(; verbosity = 3) do
+        error("boom")
+    end
+    @test Base.CoreLogging.current_logger() === old_logger
+    @test haskey(task_local_storage(), :mpskit_verbosity) == old_has
+    old_has && @test task_local_storage(:mpskit_verbosity) == old_val
+
+    logs_v1, _ = Test.collect_test_logs(; min_level = Base.CoreLogging.Info) do
+        MPSKit.with_verbosity(; verbosity = 1) do
+            @info "init" _group = :mpskit_initialization
+            @info "iter" _group = :mpskit_iteration
+            @warn "nonconv" _group = :mpskit_nonconvergence
+            @info "other" _group = :other_group
+        end
+    end
+    msgs_v1 = [l.message for l in logs_v1]
+    @test !("init" in msgs_v1)
+    @test !("iter" in msgs_v1)
+    @test "nonconv" in msgs_v1
+    @test "other" in msgs_v1
+
+    logs_v3, _ = Test.collect_test_logs(; min_level = Base.CoreLogging.Info) do
+        MPSKit.with_verbosity(; verbosity = 3) do
+            @info "init" _group = :mpskit_initialization
+            @info "iter" _group = :mpskit_iteration
+            @info "timing" _group = :mpskit_timing
+        end
+    end
+    msgs_v3 = [l.message for l in logs_v3]
+    @test "init" in msgs_v3
+    @test "iter" in msgs_v3
+    @test !("timing" in msgs_v3)
+
+    # Nested with_verbosity intersects outer and inner thresholds
+    logs_nest, _ = Test.collect_test_logs(; min_level = Base.CoreLogging.Info) do
+        MPSKit.with_verbosity(; verbosity = 1) do
+            MPSKit.with_verbosity(; verbosity = 3) do
+                @info "iter_nested" _group = :mpskit_iteration
+                @warn "nonconv_nested" _group = :mpskit_nonconvergence
+            end
+        end
+    end
+    msgs_nest = [l.message for l in logs_nest]
+    @test !("iter_nested" in msgs_nest)
+    @test "nonconv_nested" in msgs_nest
 end
 
 @testset "C9: with_config overrides, mode aliases, test hooks & MemLog submodule" begin

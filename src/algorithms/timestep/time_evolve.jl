@@ -113,31 +113,40 @@ end
 function _time_evolve(alg, state::TimeEvolveState; verbosity::Int)
     log = IterLog(alg)
     t_span = state.t_span
-    return with_verbosity(; verbosity) do
-        @log_initialization loginit!(log, 0.0, first(t_span))
-        if length(t_span) <= 1
-            @log_convergence logfinish!(log, length(t_span), 0.0, t_span[end])
-            return state.mps, state.envs, AlgorithmInfo(; numiter = length(t_span) - 1, truncation_errors = nothing)
-        end
-        # Run the first step separately so subsequent steps use a concrete `IterativeSolver`
-        # even when step 1 promotes a real state to complex.
-        it0 = IterativeSolver{typeof(alg), TimeEvolveState}(alg, state)
-        next = iterate(it0, state)
-        if isnothing(next)
-            @log_convergence logfinish!(log, length(t_span), 0.0, t_span[end])
-            return it0.state.mps, it0.state.envs, AlgorithmInfo(; numiter = length(t_span) - 1, truncation_errors = nothing)
-        end
-        (_, _, info_step1), state1 = next
-        if haskey(info_step1, :truncation_errors)
-            errs1 = [info_step1.truncation_errors]
-            ϵ_max = Float64(maximum(info_step1.truncation_errors; init = 0.0))
-        else
-            errs1 = nothing
-            ϵ_max = 0.0
-        end
-        @log_iteration logiter!(log, state1.iter, ϵ_max, t_span[state1.iter])
-        return _time_evolve_rest(alg, state1, log, t_span, errs1, ϵ_max)
+    result = Ref{Tuple{Any, Any, AlgorithmInfo}}()
+    # Dispatch through `invokelatest` so the `with_verbosity` closure does not capture and
+    # re-specialize `LoggingExtras.withlevel` / `task_local_storage` on the algorithm type.
+    with_verbosity(; verbosity) do
+        result[] = Base.invokelatest(_time_evolve_body, alg, state, log, t_span)
+        return nothing
     end
+    return result[]
+end
+
+@noinline function _time_evolve_body(alg, state::TimeEvolveState, log, t_span)
+    @log_initialization loginit!(log, 0.0, first(t_span))
+    if length(t_span) <= 1
+        @log_convergence logfinish!(log, length(t_span), 0.0, t_span[end])
+        return state.mps, state.envs, AlgorithmInfo(; numiter = length(t_span) - 1, truncation_errors = nothing)
+    end
+    # Run the first step separately so subsequent steps use a concrete `IterativeSolver`
+    # even when step 1 promotes a real state to complex.
+    it0 = IterativeSolver{typeof(alg), TimeEvolveState}(alg, state)
+    next = iterate(it0, state)
+    if isnothing(next)
+        @log_convergence logfinish!(log, length(t_span), 0.0, t_span[end])
+        return it0.state.mps, it0.state.envs, AlgorithmInfo(; numiter = length(t_span) - 1, truncation_errors = nothing)
+    end
+    (_, _, info_step1), state1 = next
+    if haskey(info_step1, :truncation_errors)
+        errs1 = [info_step1.truncation_errors]
+        ϵ_max = Float64(maximum(info_step1.truncation_errors; init = 0.0))
+    else
+        errs1 = nothing
+        ϵ_max = 0.0
+    end
+    @log_iteration logiter!(log, state1.iter, ϵ_max, t_span[state1.iter])
+    return _time_evolve_rest(alg, state1, log, t_span, errs1, ϵ_max)
 end
 
 function _time_evolve_rest(
