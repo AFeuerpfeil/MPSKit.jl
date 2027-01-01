@@ -209,9 +209,9 @@ function AC2_projection(
         site::Int, below, operator, above, envs;
         backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator(), kwargs...
     )
-    H = AC2_hamiltonian(site, below, operator, above, envs; prepare = false, backend, allocator)
     ac2 = AC2(above, site; kwargs...)
     return with_temp_tensors(ac2) do
+        H = AC2_hamiltonian(site, below, operator, above, envs; prepare = false, backend, allocator)
         with_prepared(H, envs, ac2, _is_device_tensor(ac2)) do H_eff
             H_eff * ac2
         end

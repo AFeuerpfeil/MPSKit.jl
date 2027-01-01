@@ -1359,8 +1359,11 @@ end
         bt = MPSKit._to_blocktensor(src, V)
         bt
     finally
-        (bt !== nothing && length(parent(bt)) == 1 && src === only(parent(bt))) ||
+        if bt !== nothing
+            MPSKit._free_non_aliasing_gpu_tensor!(src, bt, prot...)
+        else
             MPSKit._free_non_aliasing_gpu_tensor!(src, prot...)
+        end
     end
 end
 
@@ -1370,12 +1373,12 @@ function _to_bt_pair!(f1, V1, f2, V2, prot)
     ok = false
     return try
         try
-            b1 = _to_bt_releasing!(f1, V1, prot...)
+            b1 = _to_bt_releasing!(f1, V1, f2, prot...)
         catch
             f2 === f1 || MPSKit._free_non_aliasing_gpu_tensor!(f2, prot...)
             rethrow()
         end
-        b2 = _to_bt_releasing!(f2, V2, prot...)
+        b2 = _to_bt_releasing!(f2, V2, b1, prot...)
         ok = true
         (b1, b2)
     finally

@@ -327,8 +327,9 @@ function _run_tier2_gram!(t::TensorMap{T}, tier2::Vector{Int}, sectors, descs, s
         end
         tot_w == 0 && return nothing
         W_all = CUDA.CuVector{Tr}(undef, tot_w)
-        info_all = CUDA.CuVector{Cint}(undef, tot_info)
+        info_all = nothing
         try
+            info_all = CUDA.CuVector{Cint}(undef, tot_info)
             meta = Tuple{Vector{Int}, Int, Any, Int, Int}[]
             w_off = 0; i_off = 0
             if use_small
@@ -379,7 +380,8 @@ function _run_tier2_gram!(t::TensorMap{T}, tier2::Vector{Int}, sectors, descs, s
                 _store_gram_eigs!(h_S, info_ok, eig_meta, s_struct, sectors, descs, idxs, G_arr, h_W, h_info, d_pad)
             end
         finally
-            _safe_unsafe_free!(info_all); _safe_unsafe_free!(W_all)
+            info_all !== nothing && _safe_unsafe_free!(info_all)
+            _safe_unsafe_free!(W_all)
         end
     finally
         for G in values(G_list); _safe_unsafe_free!(G); end

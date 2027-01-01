@@ -80,7 +80,7 @@ function calc_galerkin(
     else
         AC_projection(pos, below, operator, above, envs; backend, allocator)
     end
-    return with_temp_tensors(AC´; protect = (above.AC[pos], below.AL[pos]), allocator) do
+    return with_temp_tensors(AC´; protect = (above.AC[pos], below.AL[pos])) do
         return _galerkin_complement_norm(AC´, below.AL[pos]; backend, allocator)
     end
 end
