@@ -425,7 +425,8 @@ end
         Hac = AC_hamiltonian(site, mps, operator, mps, envs; prepare, backend, allocator)
         local AC_out = nothing
         try
-            _, AC_out = fixedpoint(Hac, AC₀, which, alg_eigsolve, allocator)
+            _, AC_out, info = fixedpoint(Hac, AC₀, which, alg_eigsolve, allocator)
+            is_dev && _free_convhist_residual!(info, AC_out, AC₀)
             return AC_out
         finally
             _vumps_cleanup_prepared!(Hac, envs, AC₀, AC_out, is_dev)
@@ -445,7 +446,8 @@ end
         Hc = C_hamiltonian(site, mps, operator, mps, envs; prepare, backend, allocator)
         local C_out = nothing
         try
-            _, C_out = fixedpoint(Hc, C₀, which, alg_eigsolve, allocator)
+            _, C_out, info = fixedpoint(Hc, C₀, which, alg_eigsolve, allocator)
+            is_dev && _free_convhist_residual!(info, C_out, C₀)
             return C_out
         finally
             _vumps_cleanup_prepared!(Hc, envs, C₀, C_out, is_dev)

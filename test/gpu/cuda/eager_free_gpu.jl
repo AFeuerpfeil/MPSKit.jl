@@ -317,5 +317,98 @@ end
         @test isapprox(norm(vec_g), 1.0f0; atol = 1.0f-3)
         @test isapprox(real(expectation_value(ψ, H, envs_gpu)), e_gpu; rtol = 1.0f-5)
         _free_temp_gpu_tensor!(vec_g)
+
+        # VUMPS _vumps_ac_step and _vumps_c_step free fixedpoint residuals eagerly
+        ac_inf_bytes = _ef_tensor_bytes(ψ.AC[1])
+        alg_es_v = Lanczos(; tol = 1.0f-4, krylovdim = 6, maxiter = 1)
+        to = MPSKit.NoTimerOutput()
+        out0 = MPSKit._vumps_ac_step(1, ψ, H, envs_gpu, ψ.AC[1], :SR, alg_es_v, to, MPSKit.DefaultBackend(), DefaultAllocator(), :auto, false, 1, true, Int64(0))
+        _free_temp_gpu_tensor!(out0)
+        GC.gc(true); CUDA.reclaim()
+        base_v = _ef_pool_used_bytes()
+        for _ in 1:8
+            out = MPSKit._vumps_ac_step(1, ψ, H, envs_gpu, ψ.AC[1], :SR, alg_es_v, to, MPSKit.DefaultBackend(), DefaultAllocator(), :auto, false, 1, true, Int64(0))
+            _free_temp_gpu_tensor!(out)
+            cout = MPSKit._vumps_c_step(1, ψ, H, envs_gpu, ψ.C[1], :SR, alg_es_v, to, MPSKit.DefaultBackend(), DefaultAllocator(), :auto, false, 1, true, Int64(0))
+            _free_temp_gpu_tensor!(cout)
+        end
+        after_v = _ef_pool_used_bytes()
+        @test after_v - base_v < 3 * ac_inf_bytes
+    end
+
+    @testset "project_complement! / calc_galerkin / 1-site DMRG eager free" begin
+        # 1) project_complement! and project_complement_right! free internal tmp eagerly
+        rng = MersenneTwister(1234)
+        V_l = ℂ^128 ⊗ ℂ^2 ← ℂ^128
+        X_l_cpu, _ = left_orth(randn(rng, ComplexF32, V_l))
+        Y_l_cpu = randn(rng, ComplexF32, V_l)
+        X_l = adapt(CuVecCF32, X_l_cpu)
+        Y_l = adapt(CuVecCF32, Y_l_cpu)
+        tmp_bytes_l = _ef_tensor_bytes(adapt(CuVecCF32, X_l_cpu' * Y_l_cpu))
+
+        MPSKit.project_complement!(copy(Y_l), X_l)
+        GC.gc(true); CUDA.reclaim()
+        base_l = _ef_pool_used_bytes()
+        for _ in 1:12
+            MPSKit.project_complement!(Y_l, X_l)
+        end
+        after_l = _ef_pool_used_bytes()
+        @test after_l - base_l < 2 * tmp_bytes_l
+
+        V_r = ℂ^128 ← ℂ^128 ⊗ ℂ^2
+        _, X_r_cpu = right_orth(randn(rng, ComplexF32, V_r))
+        Y_r_cpu = randn(rng, ComplexF32, V_r)
+        X_r = adapt(CuVecCF32, X_r_cpu)
+        Y_r = adapt(CuVecCF32, Y_r_cpu)
+        tmp_bytes_r = _ef_tensor_bytes(adapt(CuVecCF32, Y_r_cpu * X_r_cpu'))
+
+        MPSKit.project_complement_right!(copy(Y_r), X_r)
+        GC.gc(true); CUDA.reclaim()
+        base_r = _ef_pool_used_bytes()
+        for _ in 1:12
+            MPSKit.project_complement_right!(Y_r, X_r)
+        end
+        after_r = _ef_pool_used_bytes()
+        @test after_r - base_r < 2 * tmp_bytes_r
+
+        _free_temp_gpu_tensor!(X_l); _free_temp_gpu_tensor!(Y_l)
+        _free_temp_gpu_tensor!(X_r); _free_temp_gpu_tensor!(Y_r)
+
+        # 2) calc_galerkin frees AC´, project_complement! tmp, and one-shot AC_projection operator eagerly
+        H_fin_cpu = transverse_field_ising(ComplexF32; g = 1.1f0, L = 16)
+        ψ_fin_cpu = FiniteMPS(randn, ComplexF32, 16, ℂ^2, ℂ^64)
+        H_fin = adapt(CuVecCF32, H_fin_cpu)
+        ψ_fin = adapt(CuVecCF32, ψ_fin_cpu)
+        envs_fin = environments(ψ_fin, H_fin, ψ_fin; storage = MemoryStorage())
+        ac_bytes = _ef_tensor_bytes(ψ_fin.AC[8])
+        @test ac_bytes >= 64 * 1024
+        g0 = MPSKit.calc_galerkin(8, ψ_fin, H_fin, ψ_fin, envs_fin)
+        @test isfinite(g0)
+        GC.gc(true); CUDA.reclaim()
+        base_g = _ef_pool_used_bytes()
+        for _ in 1:10
+            g = MPSKit.calc_galerkin(8, ψ_fin, H_fin, ψ_fin, envs_fin)
+            @test g ≈ g0 rtol = 1.0f-5
+        end
+        after_g = _ef_pool_used_bytes()
+        @test after_g - base_g < 2 * ac_bytes
+
+        # 3) 1-site DMRG local_update! frees fixedpoint residual eagerly
+        H_ac8 = MPSKit.AC_hamiltonian(8, ψ_fin, H_fin, ψ_fin, envs_fin; prepare = :always)
+        ac8 = ψ_fin.AC[8]
+        alg_es = Lanczos(; tol = 1.0f-4, krylovdim = 6, maxiter = 1)
+        _, v0, info0 = MPSKit.fixedpoint(H_ac8, ac8, :SR, alg_es, DefaultAllocator())
+        MPSKit._free_convhist_residual!(info0, v0, ac8)
+        _free_temp_gpu_tensor!(v0)
+        GC.gc(true); CUDA.reclaim()
+        base_d1 = _ef_pool_used_bytes()
+        for _ in 1:10
+            _, v, info = MPSKit.fixedpoint(H_ac8, ac8, :SR, alg_es, DefaultAllocator())
+            MPSKit._free_convhist_residual!(info, v, ac8)
+            _free_temp_gpu_tensor!(v)
+        end
+        after_d1 = _ef_pool_used_bytes()
+        @test after_d1 - base_d1 < 2 * ac_bytes
+        MPSKit._free_prepared!(H_ac8, true, envs_fin.GLs, envs_fin.GRs, ac8)
     end
 end
