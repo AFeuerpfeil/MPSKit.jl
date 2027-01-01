@@ -38,8 +38,8 @@ function transfer_spectrum(
 
     is_dev = _is_device_storage(storagetype(above))
     allocator = default_allocator(above, SerialScheduler())
-    A = flip(TransferMatrix(above.AL, below.AL; allocator))
     try
+        A = flip(TransferMatrix(above.AL, below.AL; allocator))
         for (c, n) in howmany
             algorithm = MatrixAlgebraKit.select_algorithm(
                 transfer_spectrum, above, alg; howmany = n, kwargs...

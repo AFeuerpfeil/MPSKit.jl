@@ -173,3 +173,63 @@ end
     @test size(χ0) == (0, 0)
     @test eltype(χ0) == ComplexF64
 end
+
+struct _NoScalarIdxVec <: AbstractVector{ComplexF64}
+    len::Int
+end
+Base.size(v::_NoScalarIdxVec) = (v.len,)
+Base.getindex(::_NoScalarIdxVec, ::Int) = error("scalar indexing forbidden")
+Base.dataids(v::_NoScalarIdxVec) = (objectid(v),)
+
+struct _OpaqueQPWrapper{T}
+    inner::T
+end
+
+@testset "_qp_may_alias fail-closed coverage" begin
+    ψ = InfiniteMPS(randn, ComplexF64, [ℂ^2], [ℂ^4])
+    q1 = LeftGaugedQP(randn, ψ, ψ)
+    q2 = LeftGaugedQP(randn, ψ, ψ)
+    @assert all(!isempty(x.data) for x in q1.Xs)
+    @assert all(!isempty(x.data) for x in q2.Xs)
+
+    @test MPSKit._qp_may_alias(nothing, q1) == false
+    @test MPSKit._qp_may_alias(q1, q1)
+    @test !MPSKit._qp_may_alias(q2, q1)
+
+    # Tuple
+    @test MPSKit._qp_may_alias((q2, q1), q1)
+    @test !MPSKit._qp_may_alias((q2, nothing), q1)
+
+    # n-D Matrix of QPs with unassigned slots
+    M1 = Matrix{typeof(q1)}(undef, 2, 2)
+    M1[1, 2] = q1
+    M2 = Matrix{typeof(q1)}(undef, 2, 2)
+    M2[1, 1] = q2
+    @test MPSKit._qp_may_alias(M1, q1)
+    @test !MPSKit._qp_may_alias(M2, q1)
+
+    # qp.Xs itself
+    @test MPSKit._qp_may_alias(q1.Xs, q1)
+    @test !MPSKit._qp_may_alias(q2.Xs, q1)
+
+    # Multiline with non-QP eltype
+    ml1 = MPSKit.Multiline(Any[q2, (q1,)])
+    ml2 = MPSKit.Multiline(Any[q2, nothing])
+    @test MPSKit._qp_may_alias(ml1, q1)
+    @test !MPSKit._qp_may_alias(ml2, q1)
+
+    # Numeric array forbidding scalar indexing (must not throw / scalar-index)
+    nv = _NoScalarIdxVec(8)
+    @test !MPSKit._qp_may_alias(nv, q1)
+    @test MPSKit._qp_may_alias(q1.Xs[1].data, q1)
+    @test !MPSKit._qp_may_alias(q2.Xs[1].data, q1)
+
+    # ConvergenceInfo and unknown wrapper (fail-closed)
+    @test MPSKit._qp_may_alias(MPSKit.KrylovKit.ConvergenceInfo(1, q1.Xs, 0.0, 1, 1), q1)
+    @test !MPSKit._qp_may_alias(MPSKit.KrylovKit.ConvergenceInfo(1, q2.Xs, 0.0, 1, 1), q1)
+    @test MPSKit._qp_may_alias(_OpaqueQPWrapper(q2), q1)
+
+    # Safe wrapper no-ops
+    @test MPSKit._free_qp_if_unaliased!(q1, M1) === nothing
+    @test MPSKit._free_qp_if_unaliased!(q1, ml1) === nothing
+end
