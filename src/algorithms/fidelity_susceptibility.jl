@@ -26,24 +26,18 @@ function fidelity_susceptibility(
     return fidelity_susceptibility(state, H₀, Vs, GMRES(; maxiter, tol), henvs; backend)
 end
 
-@inline function _qp_may_alias(p, qp)::Bool
-    isnothing(p) && return false
-    p_u = _unwrap_krylov_leaf(p)
-    p_u === qp && return true
-    p_u isa QP && return _may_alias_conservative(p_u.Xs, qp.Xs)
-    p_u isa Multiline && return _qp_may_alias(parent(p_u), qp)
-    if p_u isa Tuple
-        for x in p_u
-            _qp_may_alias(x, qp) && return true
-        end
-        return false
-    elseif p_u isa AbstractArray && !(eltype(p_u) <: Number)
-        for i in eachindex(p_u)
-            isassigned(p_u, i) && _qp_may_alias(@inbounds(p_u[i]), qp) && return true
+function _qp_may_alias(p, qp)::Bool
+    p === nothing && return false
+    p === qp && return true
+    p isa QP && return _may_alias_conservative(p.Xs, qp.Xs)
+    p isa Multiline && (p = parent(p))
+    if p isa Union{Array, PeriodicArray} && eltype(p) <: QP
+        for i in eachindex(p)
+            isassigned(p, i) && (p[i] === qp || _may_alias_conservative(p[i].Xs, qp.Xs)) && return true
         end
         return false
     end
-    return _may_alias_conservative(p_u, qp.Xs)
+    return true
 end
 
 @inline function _free_qp_if_unaliased!(qp, protected...)
