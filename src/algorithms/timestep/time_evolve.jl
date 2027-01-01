@@ -114,8 +114,9 @@ function _time_evolve(alg, state::TimeEvolveState; verbosity::Int)
     log = IterLog(alg)
     t_span = state.t_span
     result = Ref{Tuple{Any, Any, AlgorithmInfo}}()
-    # Dispatch through `invokelatest` so the `with_verbosity` closure does not capture and
-    # re-specialize `LoggingExtras.withlevel` / `task_local_storage` on the algorithm type.
+    # `invokelatest` acts as an inference/inlining barrier: the heavy `_time_evolve_body` is not
+    # inferred into the `with_verbosity` wrapper chain (`withlevel`/`task_local_storage`), which
+    # avoids recompiling that chain together with the algorithm body (TTFX).
     with_verbosity(; verbosity) do
         result[] = Base.invokelatest(_time_evolve_body, alg, state, log, t_span)
         return nothing
