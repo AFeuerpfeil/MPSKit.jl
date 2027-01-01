@@ -805,7 +805,18 @@ function _with_cutensor_plan(use::U, creator::F, c::CuTensorPlanCache, key, ct =
 end
 
 function _unpin_cutensor_graph_stream!(sid::UInt64, stream::Union{Nothing, CUDA.CuStream} = nothing)::Nothing
+    can_free = stream !== nothing && CUDA.functional() && CUDA.CUDACore.isvalid(stream) &&
+        _cu_ctx_isvalid(stream.ctx) &&
+        (_with_valid_ctx(stream.ctx) do
+            try
+                !CUDA.is_capturing(stream)
+            catch e
+                e isa CUDA.CuError || rethrow()
+                false
+            end
+        end) === true
     for c in _live_cutensor_caches()
+        to_free = CuVector{UInt8, CUDA.DeviceMemory}[]
         lock(c.lock) do
             for (_, e) in c.plans
                 if (sid != UInt64(0) && e.stream_id == sid) ||
@@ -814,11 +825,35 @@ function _unpin_cutensor_graph_stream!(sid::UInt64, stream::Union{Nothing, CUDA.
                     e.pinned_stream = nothing
                 end
             end
-            for (_, w) in c.shared_workspaces
+            for (k, w) in collect(c.shared_workspaces)
                 if (sid != UInt64(0) && w.stream_id == sid) ||
                         (stream !== nothing && w.pinned_stream !== nothing && w.pinned_stream.value === stream)
                     w.pinned_for_graph = false
                     w.pinned_stream = nothing
+                    if can_free && w.in_use == 0 && _cu_ctx_isvalid(w.ctx) && w.ctx == stream.ctx
+                        append!(to_free, w.retired_bufs)
+                        empty!(w.retired_bufs)
+                        delete!(c.shared_workspaces, k)
+                        push!(to_free, w.buf)
+                    end
+                end
+            end
+        end
+        if !isempty(to_free) && _cu_ctx_isvalid(stream.ctx)
+            synced = _with_valid_ctx(stream.ctx) do
+                try
+                    CUDA.synchronize(stream)
+                    true
+                catch e
+                    e isa CUDA.CuError || rethrow()
+                    false
+                end
+            end
+            if synced === true
+                _with_valid_ctx(stream.ctx) do
+                    for buf in to_free
+                        _safe_unsafe_free!(buf)
+                    end
                 end
             end
         end

@@ -1111,6 +1111,28 @@ if CUDA.functional()
                 @test CUDA.used_memory() == u_base
             end
 
+            # Regression test (VG-02): _unpin_cutensor_graph_stream! frees idle matching workspace when stream is given,
+            # while leaving `in_use > 0` entries and `stream === nothing` calls intact.
+            cache_vg2 = MPSKit.cached_cutensor_backend().cache
+            s_vg2 = CUDA.CuStream(; flags = CUDA.STREAM_NON_BLOCKING)
+            ctx_vg2 = ext._cuda_ctx()
+            sid_vg2 = ext._gemm_stream_id(s_vg2)
+            wk_vg2 = (ext._gemm_ctx_id(ctx_vg2), sid_vg2)
+            buf_vg2 = CUDA.CuVector{UInt8, CUDA.DeviceMemory}(undef, 4 * 1024 * 1024)
+            w_vg2 = ext._SharedCuTensorWorkspace(ctx_vg2, sid_vg2, buf_vg2, 0, true, WeakRef(s_vg2), CUDA.CuVector{UInt8, CUDA.DeviceMemory}[])
+            lock(() -> (cache_vg2.shared_workspaces[wk_vg2] = w_vg2), cache_vg2.lock)
+            ext._unpin_cutensor_graph_stream!(sid_vg2, nothing)
+            @test haskey(cache_vg2.shared_workspaces, wk_vg2) && !w_vg2.pinned_for_graph
+            w_vg2.pinned_for_graph = true; w_vg2.pinned_stream = WeakRef(s_vg2); w_vg2.in_use = 1
+            ext._unpin_cutensor_graph_stream!(sid_vg2, s_vg2)
+            @test haskey(cache_vg2.shared_workspaces, wk_vg2) && !w_vg2.pinned_for_graph
+            w_vg2.pinned_for_graph = true; w_vg2.pinned_stream = WeakRef(s_vg2); w_vg2.in_use = 0
+            CUDA.synchronize(s_vg2)
+            u0 = CUDA.used_memory()
+            ext._unpin_cutensor_graph_stream!(sid_vg2, s_vg2)
+            @test !haskey(cache_vg2.shared_workspaces, wk_vg2)
+            CUDA.synchronize(s_vg2)
+            @test CUDA.used_memory() < u0
         finally
             ext._set_gpu_fp64_ratio_override!(nothing)
             if prev_env === nothing
