@@ -26,10 +26,22 @@ function fidelity_susceptibility(
     return fidelity_susceptibility(state, H₀, Vs, GMRES(; maxiter, tol), henvs; backend)
 end
 
+@inline function _qp_may_alias(p, qp)::Bool
+    qp === p && return true
+    p isa QP && return _may_alias_conservative(p.Xs, qp.Xs)
+    p isa MultilineQP && return any(q -> _qp_may_alias(q, qp), parent(p))
+    if p isa AbstractVector
+        for i in eachindex(p)
+            isassigned(p, i) && _qp_may_alias(@inbounds(p[i]), qp) && return true
+        end
+    end
+    return false
+end
+
 @inline function _free_qp_if_unaliased!(qp, protected...)
     isnothing(qp) && return nothing
     for p in protected
-        (qp === p || (p isa QP && _may_alias_conservative(p.Xs, qp.Xs))) && return nothing
+        _qp_may_alias(p, qp) && return nothing
     end
     _free_temp_qp_xs!(qp)
     return nothing
