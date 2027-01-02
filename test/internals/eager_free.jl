@@ -243,4 +243,13 @@ MPSKit._free_prepared!(op::_ThrowingPreparedOp, ::Bool, keep...) = throw(op.err)
         ψ2, _, info2 = approximate!(ψ2, (O, ϕ), DMRG2(; maxiter = 2, trunc = truncrank(6), verbosity = 0))
         @test isfinite(norm(ψ2)) && info2.numiter == 2
     end
+
+    @testset "G4 ChepigaAnsatz2 cached-cutensor & _resolve_svd_alg regression on CPU" begin
+        H = transverse_field_ising(; g = 1.5, L = 6)
+        ψ0 = FiniteMPS(randn, ComplexF64, 6, ℂ^2, ℂ^6)
+        ψ_gs, envs, _ = find_groundstate(ψ0, H, DMRG(; maxiter = 5, tol = 1e-6, verbosity = 0))
+        Es, ψs = excitations(H, ChepigaAnsatz2(; trunc = truncrank(6), tol = 1e-5, krylovdim = 12), ψ_gs, envs; num = 1)
+        @test length(Es) == 1 && isfinite(real(Es[1]))
+        @test length(ψs) == 1 && isapprox(norm(ψs[1]), 1.0; atol = 1e-10)
+    end
 end
