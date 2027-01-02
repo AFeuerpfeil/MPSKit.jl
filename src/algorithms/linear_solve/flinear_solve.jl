@@ -35,13 +35,24 @@ function local_hamiltonian(alg, pos, x, A, envs; kwargs...)
 end
 
 # the local system `(α₀ + α₁·M)·v = rhs` actually handed to the Krylov solver
-local_linear_system(::Galerkin, alg, pos, x, A, b, ctx, A_eff, b_eff, a₀, a₁; kwargs...) =
-    (A_eff, b_eff, a₀, a₁)
-function local_linear_system(::LeastSquares, alg, pos, x, A, b, ctx, A_eff, b_eff, a₀, a₁; kwargs...)
+function _solve_local_system(
+        ::Galerkin, alg, pos, x, A, b, ctx, A_eff, b_eff, a₀, a₁, v, solver, is_dev;
+        kwargs...
+    )
+    return KrylovKit.linsolve(A_eff, b_eff, v, solver, a₀, a₁)
+end
+function _solve_local_system(
+        ::LeastSquares, alg, pos, x, A, b, ctx, A_eff, b_eff, a₀, a₁, v, solver, is_dev;
+        kwargs...
+    )
     Asq_eff = local_hamiltonian(alg, pos, x, ctx.Asq, ctx.sqenvs; kwargs...)
-    N_eff = LinearCombination((A_eff, Asq_eff), (2 * real(conj(a₀) * a₁), abs2(a₁)))
-    Ab_eff = mixed_projection(alg, pos, x, A, b, ctx.abenvs; kwargs...)
-    return N_eff, conj(a₀) * b_eff + conj(a₁) * Ab_eff, abs2(a₀), one(a₁)
+    return with_prepared(Asq_eff, ctx.sqenvs, v, is_dev) do Asq_eff_p
+        N_eff = LinearCombination((A_eff, Asq_eff_p), (2 * real(conj(a₀) * a₁), abs2(a₁)))
+        Ab_eff = mixed_projection(alg, pos, x, A, b, ctx.abenvs; kwargs...)
+        return KrylovKit.linsolve(
+            N_eff, conj(a₀) * b_eff + conj(a₁) * Ab_eff, v, solver, abs2(a₀), one(a₁)
+        )
+    end
 end
 
 # returns the updated local tensor and the original-system residual before the update
@@ -53,12 +64,20 @@ function local_linear_solve(alg, pos, x, state; kind = :ACAR, adapt_kwargs...)
     b_eff = onesite ? AC_projection(pos, x, b, ctx.rhsenvs; backend, allocator) :
         AC2_projection(pos, x, b, ctx.rhsenvs; backend, allocator)
     v = onesite ? x.AC[pos] : AC2(x, pos; kind)
-    # `‖(a₀ + a₁·A)·x − b‖`, reusing the buffer of `A·x`
-    res = norm(add!!(add!!(A_eff * v, v, a₀, a₁), b_eff, -1))
-    M, rhs, α₀, α₁ = local_linear_system(
-        alg.formulation, alg, pos, x, A, b, ctx, A_eff, b_eff, a₀, a₁; backend, allocator
-    )
-    v′, info = KrylovKit.linsolve(M, rhs, v, adapt_solver(alg.solver; adapt_kwargs...), α₀, α₁)
+    is_dev = _is_device_tensor(v)
+    solver = adapt_solver(alg.solver; adapt_kwargs...)
+    v′, info, res = with_prepared(A_eff, ctx.openvs, v, is_dev) do A_eff_p
+        # `‖(a₀ + a₁·A)·x − b‖`, reusing the buffer of `A·x`
+        Av = A_eff_p * v
+        res_vec = add!!(add!!(Av, v, a₀, a₁), b_eff, -1)
+        res_val = norm(res_vec)
+        is_dev && _free_temps_gpu!((res_vec, Av), (v, b_eff))
+        v_sol, info_sol = _solve_local_system(
+            alg.formulation, alg, pos, x, A, b, ctx, A_eff_p, b_eff, a₀, a₁, v, solver,
+            is_dev; backend, allocator
+        )
+        return v_sol, info_sol, res_val
+    end
     # only warn when the local solve also misses the accuracy the sweep needs
     info.converged == 0 && info.normres > alg.tol * state.normb &&
         @warn "linear_solve: local solve at $pos did not converge (normres = $(info.normres))"
@@ -154,25 +173,28 @@ function linear_solve!(
     )
     log = IterLog(alg)
     it = IterativeSolver(alg, LinearSolveState(x, A, b, alg, envs, a₀, a₁))
-
-    with_verbosity(; alg.verbosity) do
-        @log_initialization loginit!(log, it.ϵ)
-        for (_, _, ϵ) in Iterators.take(it, alg.maxiter)
-            if sweep_converged(alg, it.state) && it.iter >= alg.miniter
-                @log_convergence logfinish!(log, it.iter, ϵ)
-                break
-            elseif it.iter == alg.maxiter
-                @log_nonconvergence logcancel!(log, it.iter, ϵ)
-            else
-                @log_iteration logiter!(log, it.iter, ϵ)
+    try
+        with_verbosity(; alg.verbosity) do
+            @log_initialization loginit!(log, it.ϵ)
+            for (_, _, ϵ) in Iterators.take(it, alg.maxiter)
+                if sweep_converged(alg, it.state) && it.iter >= alg.miniter
+                    @log_convergence logfinish!(log, it.iter, ϵ)
+                    break
+                elseif it.iter == alg.maxiter
+                    @log_nonconvergence logcancel!(log, it.iter, ϵ)
+                else
+                    @log_iteration logiter!(log, it.iter, ϵ)
+                end
             end
         end
-    end
 
-    state = it.state
-    info = AlgorithmInfo(;
-        converged = sweep_converged(alg, state), galerkin = state.ϵ, numiter = state.iter,
-        truncation_errors = alg isa DMRGSolve2 ? copy(state.truncation_errors) : nothing,
-    )
-    return state.mps, state.envs, info
+        state = it.state
+        info = AlgorithmInfo(;
+            converged = sweep_converged(alg, state), galerkin = state.ϵ, numiter = state.iter,
+            truncation_errors = alg isa DMRGSolve2 ? copy(state.truncation_errors) : nothing,
+        )
+        return state.mps, state.envs, info
+    finally
+        _release_allocator!(it.state.allocator)
+    end
 end
