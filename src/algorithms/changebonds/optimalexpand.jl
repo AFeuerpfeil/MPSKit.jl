@@ -118,6 +118,7 @@ function _optimal_expand_infinite!(
         _expand!(ψ, AL′, AR′)
     finally
         _free_expand_buffers!(AL′, AR′, ψ)
+        _release_allocator!(allocator)
     end
     envs′ = _finish_changebonds_envs(ψ, H, envs, envs_policy; alg.backend, invalidate_on_none)
     return ψ, envs′

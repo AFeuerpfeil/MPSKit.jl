@@ -250,8 +250,12 @@ function timestep!(
     )
     Defaults._refresh_config_if_env_changed!()
     state = TimeStepState(ψ, H, envs, t, dt; imaginary_evolution, normalize, timeroutput)
-    state = _timestep!(alg, state)
-    return state.mps, state.envs, _step_info(state)
+    return try
+        state = _timestep!(alg, state)
+        state.mps, state.envs, _step_info(state)
+    finally
+        _release_allocator!(state.allocator)
+    end
 end
 
 function timestep(

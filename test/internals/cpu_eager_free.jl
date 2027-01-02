@@ -455,26 +455,55 @@ _fast_tests || @testset "G5 owned allocator release & caller-owned preservation"
     try
         Defaults.set_cpu_buffer_trim!(:auto)
         _withenv_config("MPSKIT_CPU_BUFFER_TRIM_BYTES" => "0") do
-            # Caller-owned BufferAllocator must NOT be trimmed by callee
-            custom_buf = BufferAllocator()
+            # Caller-owned BufferAllocator must NOT be trimmed or reset by callee
+            custom_buf = BufferAllocator(; sizehint = 1 << 20)
+            resize!(custom_buf, 1 << 20)
+            custom_buf.max_offset = 1 << 20
+            init_len = length(custom_buf)
+            init_max = custom_buf.max_offset
+            init_ptr = pointer(custom_buf.buffer)
+
             v1 = variance(ψ_fin, H_fin; allocator = custom_buf)
-            @test isfinite(v1) && length(custom_buf) > 0
-            len_after_var = length(custom_buf)
+            @test isfinite(v1)
+            @test length(custom_buf) == init_len
+            @test custom_buf.max_offset == init_max
+            @test pointer(custom_buf.buffer) == init_ptr
 
             ψ_opt = copy(ψ_fin)
             MPSKit.changebond!(1, Val(:right), ψ_opt, H_fin, OptimalExpand(; trunc = truncrank(1)), envs_fin; allocator = custom_buf)
-            @test length(custom_buf) >= len_after_var
+            @test length(custom_buf) == init_len
+            @test custom_buf.max_offset == init_max
+            @test pointer(custom_buf.buffer) == init_ptr
 
             ψ_sk = copy(ψ_fin)
             MPSKit.changebond!(1, Val(:right), ψ_sk, H_fin, SketchedExpand(; trunc = truncrank(1)), envs_fin; allocator = custom_buf)
-            @test length(custom_buf) >= len_after_var
+            @test length(custom_buf) == init_len
+            @test custom_buf.max_offset == init_max
+            @test pointer(custom_buf.buffer) == init_ptr
 
             exci_fin = MPSKit.LeftGaugedQP(rand, ψ_fin, ψ_fin)
             qp_envs = environments(exci_fin, H_fin; lenvs = envs_fin, allocators = (custom_buf,), storage = MemoryStorage())
             @test qp_envs isa MPSKit.AbstractRightQPEnvironments
-            @test length(custom_buf) >= len_after_var
+            @test length(custom_buf) == init_len
+            @test custom_buf.max_offset == init_max
+            @test pointer(custom_buf.buffer) == init_ptr
 
-            # Owned-allocator paths succeed cleanly under aggressive trim
+            # Owned-allocator paths succeed cleanly under aggressive trim and retain 0 extra bytes
+            sβ = sqrt(sinh(0.5))
+            cβ = sqrt(cosh(0.5))
+            W = reshape([cβ sβ; cβ -sβ], 2, 2)
+            T_data = zeros(ComplexF64, 2, 2, 2, 2)
+            for i in 1:2, j in 1:2, k in 1:2, l in 1:2, s in 1:2
+                T_data[i, j, k, l] += W[s, i] * W[s, j] * W[s, k] * W[s, l]
+            end
+            O_ml = MultilineMPO([InfiniteMPO([TensorMap(T_data, ℂ^2 ⊗ ℂ^2 ← ℂ^2 ⊗ ℂ^2)])])
+            ψ_ml = MultilineMPS([InfiniteMPS(randn, ComplexF64, [ℂ^2], [ℂ^4])])
+            envs_ml = environments(ψ_ml, O_ml, ψ_ml; storage = MemoryStorage())
+
+            GC.gc(true)
+            base_retained = MPSKit._retained_host_buffer_bytes()
+            base_tracked = MPSKit._tracked_host_buffer_allocator_bytes()
+
             @test isfinite(real(dot(ψ_fin, H_fin, ψ_fin, envs_fin)))
             @test isapprox(variance(ψ_fin, H_fin), v1; rtol = 1e-12)
             x_g, _, _ = linear_solve(ψ_fin, H_fin, ψ_fin, DMRGSolve(; maxiter = 1, verbosity = 0); a₀ = 10.0)
@@ -487,8 +516,13 @@ _fast_tests || @testset "G5 owned allocator release & caller-owned preservation"
             @test norm(ψ_bug) > 0
             ψ_sk2, _ = changebonds(ψ_fin, H_fin, SketchedExpand(; trunc = truncrank(1)))
             @test norm(ψ_sk2) ≈ norm(ψ_fin)
+            ψ_ml′, _ = changebonds(ψ_ml, O_ml, OptimalExpand(; trunc = truncrank(1)), envs_ml)
+            @test ψ_ml′ isa InfiniteMultilineMPS
+
+            @test MPSKit._retained_host_buffer_bytes() <= base_retained
+            @test MPSKit._tracked_host_buffer_allocator_bytes() <= base_tracked
         end
     finally
-        Defaults.cpu_buffer_trim[] = old_trim
+        Defaults.set_cpu_buffer_trim!(old_trim)
     end
 end
