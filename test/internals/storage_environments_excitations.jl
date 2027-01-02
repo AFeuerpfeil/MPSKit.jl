@@ -288,3 +288,49 @@ if MPSKit.REFCOUNTED_MMAP
     end
 end
 
+@testset "G6p2: FiniteExcited release, poison! nothing sentinel & WindowMPS env ownership" begin
+    Random.seed!(2027)
+    L = 4
+    H = transverse_field_ising(; g = 1.5, L)
+    ψ₀ = FiniteMPS(rand, ComplexF64, L, ℂ^2, ℂ^4)
+    ψ, = find_groundstate(ψ₀, H, DMRG(; maxiter = 10, tol = 1.0e-8, verbosity = 0))
+
+    # poison! sets dependencies to `nothing` without allocating and stays invalidated on repeat calls
+    envs = environments(ψ, H, ψ; storage = MemoryStorage())
+    @test all(isnothing, envs.ldependencies)
+    @test all(isnothing, envs.rdependencies)
+    @test !isnothing(MPSKit.leftenv(envs, L, ψ))
+    @test !isnothing(MPSKit.rightenv(envs, 1, ψ))
+    @test !isnothing(envs.ldependencies[2]) && !isnothing(envs.rdependencies[2])
+    MPSKit.poison!(envs, 2)
+    @test isnothing(envs.ldependencies[2]) && isnothing(envs.rdependencies[2])
+    @test MPSKit.isreplaced_AL(ψ, 2, envs.ldependencies[2])
+    @test MPSKit.isreplaced_AR(ψ, 2, envs.rdependencies[2])
+    MPSKit.poison!(envs, 2) # idempotent
+    @test isnothing(envs.ldependencies[2]) && isnothing(envs.rdependencies[2])
+    @test MPSKit.leftenv(envs, L, ψ) ≈ MPSKit.leftenv(environments(ψ, H, ψ; storage = MemoryStorage()), L, ψ)
+
+    # FiniteExcited returns exact energies with num = 2 after releasing per-level envs
+    ens, excis = excitations(
+        H, FiniteExcited(; gsalg = DMRG(; maxiter = 10, tol = 1.0e-8, verbosity = 0)),
+        ψ; num = 2, storage = MemoryStorage()
+    )
+    @test length(ens) == 2 && length(excis) == 2
+    @test issorted(real.(ens))
+    @test all(i -> isapprox(ens[i], expectation_value(excis[i], H); atol = 1.0e-8), 1:2)
+
+    # WindowMPS environments: caller-owned lenvs/renvs are NOT released; default sentinels work
+    H_inf = transverse_field_ising(; g = 1.5)
+    ψ_inf = InfiniteMPS([ℂ^2], [ℂ^4])
+    ψ_inf, lenvs = find_groundstate(ψ_inf, H_inf, VUMPS(; maxiter = 20, tol = 1.0e-8, verbosity = 0))
+    w = WindowMPS(ψ_inf, 4)
+    e_def = environments(w, H_inf, w; storage = MemoryStorage())
+    e_caller = environments(w, H_inf, w; lenvs, renvs = lenvs, storage = MemoryStorage())
+    @test !isempty(parent(lenvs.GLs)) && !isempty(parent(lenvs.GRs))
+    @test MPSKit.leftenv(e_def, 3, w) ≈ MPSKit.leftenv(e_caller, 3, w)
+    @test MPSKit.rightenv(e_def, 2, w) ≈ MPSKit.rightenv(e_caller, 2, w)
+    H_w = WindowMPOHamiltonian(H_inf, 1:4)
+    e_wham = environments(w, H_w, w; storage = MemoryStorage())
+    @test isfinite(real(expectation_value(w, H_w, e_wham)))
+end
+

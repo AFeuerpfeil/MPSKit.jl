@@ -162,19 +162,16 @@ function _remove_threelevels!(mpo, virtual_sz, linds)
         # three-level columns
         col_threelevel_linds = _get_threelevel_linds(virtual_sz[i + 1], linds[i + 1])
 
-        # build the set of all CartesianIndices in a three-level row or column
-        d1, _, _, d4 = size(slice)
-        threelevel_cinds = Set{CartesianIndex{4}}()
-        for r in row_threelevel_linds
-            union!(threelevel_cinds, CartesianIndices((r:r, 1:1, 1:1, 1:d4)))
-        end
-        for c in col_threelevel_linds
-            union!(threelevel_cinds, CartesianIndices((1:d1, 1:1, 1:1, c:c)))
-        end
+        row_set = Set(row_threelevel_linds)
+        col_set = Set(col_threelevel_linds)
+        (isempty(row_set) && isempty(col_set)) && continue
 
-        # remove the nonzero entries that fall in a three-level row or column
-        # this avoids a lot of misses wrt looping over all nonzero_keys
-        for I in intersect(nonzero_keys(slice), threelevel_cinds)
+        # collect matching nonzero keys first so deletion never mutates during iteration
+        to_delete = CartesianIndex{4}[]
+        for I in nonzero_keys(slice)
+            (I[1] in row_set || I[4] in col_set) && push!(to_delete, I)
+        end
+        for I in to_delete
             delete!(slice, I)
         end
     end

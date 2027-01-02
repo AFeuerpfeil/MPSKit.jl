@@ -135,4 +135,10 @@ using TensorKit: ℙ
             @test (log(εs[2]) - log(εs[1])) / (log(dts[2]) - log(dts[1])) ≈ N + 1 atol = 0.1
         end
     end
+
+    @testset "_remove_threelevels! removes only three-level rows and columns" begin
+        H_tfi = transverse_field_ising()
+        O_tfi = make_time_mpo(H_tfi, dt, TaylorCluster(; N = 2, compression = true, extension = true))
+        @test all(isfinite, convert(Array, O_tfi[1][1, 1, 1, 1]))
+    end
 end

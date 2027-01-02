@@ -101,10 +101,11 @@ function _build_finite_environments(
     leftenvs = [i == 0 ? leftstart : similar_instorage(storage, leftstart) for i in 0:N]
     rightenvs = [i == N ? rightstart : similar_instorage(storage, rightstart) for i in 0:N]
 
-    t = similar(below.AL[1])
+    ldeps = Vector{Union{Nothing, typeof(below.AL[1])}}(nothing, N)
+    rdeps = Vector{Union{Nothing, typeof(below.AL[1])}}(nothing, N)
     halves = environment_halves(storage, operator, eltype(leftenvs), N)
     return FiniteEnvironments(
-        above, operator, fill(t, N), fill(t, N), leftenvs, rightenvs, halves, storage
+        above, operator, ldeps, rdeps, leftenvs, rightenvs, halves, storage
     )
 end
 
@@ -173,13 +174,39 @@ function finite_rightstart(below::FiniteMPS{S}, operator, above) where {S}
 end
 function environments(
         below::WindowMPS, operator::Union{InfiniteMPOHamiltonian, InfiniteMPO}, above;
-        lenvs = environments(below.left_gs, operator, below.left_gs; storage = MemoryStorage()),
-        renvs = environments(below.right_gs, operator, below.right_gs; storage = MemoryStorage()),
-        leftstart = copy(getslot(environment_storage(lenvs), lenvs.GLs, 1, below)),
-        rightstart = copy(getslot(environment_storage(renvs), renvs.GRs, lastindex(renvs.GRs), below)),
+        lenvs = nothing,
+        renvs = nothing,
+        leftstart = nothing,
+        rightstart = nothing,
         storage::EnvironmentStorage = default_storage(below, operator, above)
     )
-    return initialize_environments(below, operator, above, leftstart, rightstart; storage)
+    owns_lenvs = isnothing(lenvs) && isnothing(leftstart)
+    owns_renvs = isnothing(renvs) && isnothing(rightstart)
+    ls = if !isnothing(leftstart)
+        leftstart
+    else
+        le = owns_lenvs ?
+            environments(below.left_gs, operator, below.left_gs; storage = MemoryStorage()) :
+            lenvs
+        try
+            copy(getslot(environment_storage(le), le.GLs, 1, below))
+        finally
+            owns_lenvs && release_environments!(le)
+        end
+    end
+    rs = if !isnothing(rightstart)
+        rightstart
+    else
+        re = owns_renvs ?
+            environments(below.right_gs, operator, below.right_gs; storage = MemoryStorage()) :
+            renvs
+        try
+            copy(getslot(environment_storage(re), re.GRs, lastindex(re.GRs), below))
+        finally
+            owns_renvs && release_environments!(re)
+        end
+    end
+    return initialize_environments(below, operator, above, ls, rs; storage)
 end
 function environments(
         below::WindowMPS, O::WindowMPOHamiltonian, above = nothing;
@@ -188,10 +215,18 @@ function environments(
         # `squaredenvs`), we must not trigger the infinite fixed-point solve, which need not
         # converge for e.g. `conj(H) * H`.
         leftstart = let e = environments(below.left_gs, O.left_ham, below.left_gs; storage = MemoryStorage())
-            copy(getslot(environment_storage(e), e.GLs, 1, below))
+            try
+                copy(getslot(environment_storage(e), e.GLs, 1, below))
+            finally
+                release_environments!(e)
+            end
         end,
         rightstart = let e = environments(below.right_gs, O.right_ham, below.right_gs; storage = MemoryStorage())
-            copy(getslot(environment_storage(e), e.GRs, lastindex(e.GRs), below))
+            try
+                copy(getslot(environment_storage(e), e.GRs, lastindex(e.GRs), below))
+            finally
+                release_environments!(e)
+            end
         end,
         storage::EnvironmentStorage = default_storage(below, O, above)
     )
@@ -349,8 +384,8 @@ end
 
 #notify the cache that we updated in-place, so it should invalidate the dependencies
 function poison!(ca::FiniteEnvironments, ind)
-    ca.ldependencies[ind] = similar(ca.ldependencies[ind])
-    return ca.rdependencies[ind] = similar(ca.rdependencies[ind])
+    ca.ldependencies[ind] = nothing
+    return ca.rdependencies[ind] = nothing
 end
 
 #rightenv[ind] will be contracteable with the tensor on site [ind]
