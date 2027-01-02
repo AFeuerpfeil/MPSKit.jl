@@ -150,7 +150,7 @@ function _free_gpu_if_unaliased!(x, protected...)
     if x isa TensorMap || x isa DiagonalTensorMap
         return _free_temp_gpu_tensor!(x)
     end
-    return _free_non_aliasing_gpu_tensor!(x, protected...)
+    return _free_non_aliasing_gpu_tensor!(x)
 end
 
 # Allocator-aware temporary release helper: when `allocator` is `DefaultAllocator`, frees

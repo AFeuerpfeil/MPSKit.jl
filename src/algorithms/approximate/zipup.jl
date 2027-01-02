@@ -115,6 +115,9 @@ function zip_left_right!(ψ::FiniteMPS, O, ϕ::FiniteMPS, alg_zipup, alg_zipdown
         # the sweep re-derives the entire state: discard all cached tensors, as their spaces are stale
         # TODO: "reallocate" tensors?"
         foreach(f -> fill!(f, missing), (ψ.ALs, ψ.ARs, ψ.ACs, ψ.Cs))
+        phi_ids = is_dev ? Set{UInt}() : nothing
+        phi_ok = is_dev ? _collect_buffer_ids!(phi_ids, Aϕs) : false
+        seen = is_dev ? IdDict{Any, Nothing}() : nothing
 
         A = storagetype(eltype(ψ))
         Fₗ = fuser(A, left_virtualspace(Aϕs[1]), left_virtualspace(O, 1))
@@ -126,12 +129,12 @@ function zip_left_right!(ψ::FiniteMPS, O, ϕ::FiniteMPS, alg_zipup, alg_zipdown
             old_Fₗ = Fₗ
             AL, Fₗ, ϵ_truncs[i] = left_gauge(Aᶻ, alg_zipup; destroy = true) # right factor doubles as the next left fuser
             ψ.ALs[i] = AL
-            is_dev && _free_temps_gpu!((old_Fₗ,), (AL, Fₗ, Aϕs))
+            phi_ok && _free_temps_gpu_local!((old_Fₗ,), seen, phi_ids, (AL, Fₗ))
         end
         Fᵣ = fuser(A, right_virtualspace(Aϕs[N]), right_virtualspace(O, N))
         AC_N = _fuse_mpo_mps(O[N], Aϕs[N], Fₗ, Fᵣ; allocator)
         ψ.ACs[N] = AC_N
-        is_dev && _free_temps_gpu!((Fₗ, Fᵣ), (AC_N, Aϕs))
+        phi_ok && _free_temps_gpu_local!((Fₗ, Fᵣ), seen, phi_ids, (AC_N,))
 
         # zip down from right to left, truncating in a locally gauged basis
         if !isnothing(alg_zipdown)
@@ -153,6 +156,9 @@ function zip_right_left!(ψ::FiniteMPS, O, ϕ::FiniteMPS, alg_zipup, alg_zipdown
     return try
         Aϕs = map(i -> i == N ? ϕ.AC[N] : ϕ.AL[i], 1:N)
         foreach(f -> fill!(f, missing), (ψ.ALs, ψ.ARs, ψ.ACs, ψ.Cs))
+        phi_ids = is_dev ? Set{UInt}() : nothing
+        phi_ok = is_dev ? _collect_buffer_ids!(phi_ids, Aϕs) : false
+        seen = is_dev ? IdDict{Any, Nothing}() : nothing
 
         A = storagetype(eltype(ψ))
         # the right-hand fusers are oriented as `(Vmps ⊗ Vmpo) ← Vfused`, matching the factor that
@@ -167,14 +173,14 @@ function zip_right_left!(ψ::FiniteMPS, O, ϕ::FiniteMPS, alg_zipup, alg_zipdown
             old_Fᵣ = Fᵣ
             Fᵣ, AR, ϵ_truncs[i - 1] = _right_gauge_zip(Aᶻ, alg_zipup; destroy = true) # left factor doubles as the next right fuser
             ψ.ARs[i] = AR
-            is_dev && _free_temps_gpu!((old_Fᵣ,), (Fᵣ, AR, Aϕs))
+            phi_ok && _free_temps_gpu_local!((old_Fᵣ,), seen, phi_ids, (Fᵣ, AR))
         end
         # the carry is oriented such that it can simply be composed with the last local tensor
         Fₗ = fuser(A, left_virtualspace(Aϕs[1]), left_virtualspace(O, 1))
         Aᶻ₁ = _fuse_mpo_mps_left(O[1], Aϕs[1], Fₗ; allocator)
         AC₁ = Aᶻ₁ * Fᵣ
         ψ.ACs[1] = AC₁
-        is_dev && _free_temps_gpu!((Fₗ, Fᵣ, Aᶻ₁), (AC₁, Aϕs))
+        phi_ok && _free_temps_gpu_local!((Fₗ, Fᵣ, Aᶻ₁), seen, phi_ids, (AC₁,))
 
         # zip down from left to right, truncating in a locally gauged basis
         if !isnothing(alg_zipdown)
@@ -209,8 +215,6 @@ function _right_gauge_zip(Aᶻ, alg::MatrixAlgebraKit.TruncatedAlgorithm; destro
         _free_gpu_if_unaliased!(S, prot...)
         _free_gpu_if_unaliased!(U, prot...)
         isnothing(AR) && _free_gpu_if_unaliased!(Vᴴ, prot...)
-        if !isnothing(AR) && destroy
-            _free_gpu_if_unaliased!(Aᶻ, C, AR)
-        end
+        destroy && _free_gpu_if_unaliased!(Aᶻ, prot...)
     end
 end

@@ -37,12 +37,12 @@ function _regauge_from_sweep!(
         ψ::InfiniteMPS, A_src::PeriodicVector, order::Symbol, alg_gauge;
         backend::AbstractBackend = DefaultBackend(), allocator = DefaultAllocator()
     )
-    makefullrank!(A_src)
-    A = copy.(A_src)
     is_dev = _is_device_storage(TensorKit.storagetype(ψ))
     old_AL = is_dev ? copy(parent(ψ.AL)) : nothing
     old_AR = is_dev ? copy(parent(ψ.AR)) : nothing
     old_AC = is_dev ? copy(parent(ψ.AC)) : nothing
+    makefullrank!(A_src)
+    A = copy.(A_src)
     C₀ = nothing
     try
         ψ.AL .= similar.(A)

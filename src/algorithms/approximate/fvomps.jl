@@ -53,31 +53,19 @@ function Base.iterate(it::IterativeSolver{<:Union{DMRG, DMRG2}}, state::Approxim
     return (ψ, envs, state.ϵ), it.state
 end
 
-# Dependency slot vectors of `envs` that may alias state tensors replaced during `sweep!`.
-# Fails closed (`nothing`) for unknown environment types so callers skip eager GPU frees
-# rather than throwing `FieldError` or freeing unprotected tensors.
-_env_dependency_slots(::AbstractMPSEnvironments) = nothing
-_env_dependency_slots(envs::FiniteEnvironments) = (envs.ldependencies, envs.rdependencies)
-function _env_dependency_slots(envs::Union{MultipleEnvironments, LazyLincoCache})
-    out = ()
-    for sub in envs.envs
-        sub_slots = _env_dependency_slots(sub)
-        sub_slots === nothing && return nothing
-        out = (out..., sub_slots...)
-    end
-    return out
-end
-
 function sweep!(it::IterativeSolver{<:DMRG2}, state::ApproximateState, direction, iter)
     fwd, bwd = sweep_ranges(it.alg, state.mps)
     sites = direction === Val(:right) ? fwd : bwd
     ψ, Oϕ, envs, ϵ = state.mps, state.operator, state.envs, state.ϵ
-    is_dev = _is_device_storage(TensorKit.storagetype(ψ))
-    dep_slots = is_dev ? _env_dependency_slots(envs) : nothing
+    target_ket = Oϕ isa Tuple ? Oϕ[end] : Oϕ
+    extra_fixed = (target_ket isa AbstractFiniteMPS && target_ket !== ψ) ?
+        _finite_state_slots(target_ket) : ()
+    ctx = _finite_sweep_free_ctx(ψ, envs, extra_fixed)
+    is_dev = ctx !== nothing
     for pos in sites
         AC2′ = AC2_projection(pos, ψ, Oϕ, envs; it.alg.backend, state.allocator)
         al, c, ar, = svd_trunc!(AC2′, _resolve_svd_alg(inner_alg_gauge(it.alg), AC2′))
-        _free_non_aliasing_gpu_tensor!(AC2′, al, c, ar)
+        is_dev && _free_temps_gpu_local!((AC2′,), ctx.seen, ctx.fixed_ids, (al, c, ar))
 
         old_ac = ψ.AC[pos]
         old_ar = ψ.AR[pos + 1]
@@ -92,11 +80,18 @@ function sweep!(it::IterativeSolver{<:DMRG2}, state::ApproximateState, direction
         ar_front = _transpose_front(ar)
         ψ.AC[pos] = (al, cc)
         ψ.AC[pos + 1] = (cc, ar_front)
-        if is_dev && dep_slots !== nothing
-            _free_temps_gpu!(
-                (ar_tail, AC2, alc, rec, diff, ar, c, old_ac, old_ar),
-                (_finite_state_slots(ψ)..., dep_slots...),
-            )
+        if ctx !== nothing
+            if !ctx.nonlocal
+                _free_temps_gpu_local!(
+                    (ar_tail, AC2, alc, rec, diff, ar, c, old_ac, old_ar),
+                    ctx.seen, ctx.fixed_ids, (), ctx.mutable_arrays, pos - 2, pos + 3,
+                )
+            else
+                _free_temps_gpu_local!(
+                    (AC2, alc, rec, diff, ar, c),
+                    ctx.seen, ctx.fixed_ids, (al, cc, ar_front),
+                )
+            end
         end
         release_outdated_halves!(envs, ψ, direction, pos)
     end
@@ -107,8 +102,10 @@ function sweep!(it::IterativeSolver{<:DMRG}, state::ApproximateState, direction,
     fwd, bwd = sweep_ranges(it.alg, state.mps)
     sites = direction === Val(:right) ? fwd : bwd
     ψ, Oϕ, envs, ϵ = state.mps, state.operator, state.envs, state.ϵ
-    is_dev = _is_device_storage(TensorKit.storagetype(ψ))
-    dep_slots = is_dev ? _env_dependency_slots(envs) : nothing
+    target_ket = Oϕ isa Tuple ? Oϕ[end] : Oϕ
+    extra_fixed = (target_ket isa AbstractFiniteMPS && target_ket !== ψ) ?
+        _finite_state_slots(target_ket) : ()
+    ctx = _finite_sweep_free_ctx(ψ, envs, extra_fixed)
     for pos in sites
         AC′ = AC_projection(pos, ψ, Oϕ, envs; it.alg.backend, state.allocator)
         AC = ψ.AC[pos]
@@ -116,11 +113,14 @@ function sweep!(it::IterativeSolver{<:DMRG}, state::ApproximateState, direction,
         ϵ = max(ϵ, norm(diff) / norm(AC′))
 
         ψ.AC[pos] = AC′
-        if is_dev && dep_slots !== nothing
-            _free_temps_gpu!(
-                (diff, AC),
-                (_finite_state_slots(ψ)..., dep_slots...),
-            )
+        if ctx !== nothing
+            if !ctx.nonlocal
+                _free_temps_gpu_local!(
+                    (diff, AC), ctx.seen, ctx.fixed_ids, (), ctx.mutable_arrays, pos - 2, pos + 2,
+                )
+            else
+                _free_temps_gpu_local!((diff,), ctx.seen, ctx.fixed_ids, (AC′,))
+            end
         end
         release_outdated_halves!(envs, ψ, direction, pos)
     end

@@ -32,8 +32,9 @@ end
 function changebonds(ψ::AbstractFiniteMPS, alg::SvdCut; kwargs...)
     return changebonds!(copy(ψ), alg; kwargs...)
 end
-function changebonds!(ψ::AbstractFiniteMPS, alg::SvdCut; normalize::Bool = true)
-    is_dev = _is_device_storage(TensorKit.storagetype(ψ))
+function _changebonds_svdcut!(ψ::AbstractFiniteMPS, alg::SvdCut, envs; normalize::Bool = true)
+    ctx = _finite_sweep_free_ctx(ψ, envs)
+    cs_vec = _mutable_state_slots(ψ)[4]
     for i in (length(ψ) - 1):-1:1
         old_C = ψ.C[i]
         U, S, Vᴴ = svd_trunc(old_C; trunc = alg.trunc, alg = _resolve_svd_alg(alg.alg_svd, old_C, alg.trunc))
@@ -45,16 +46,29 @@ function changebonds!(ψ::AbstractFiniteMPS, alg::SvdCut; normalize::Bool = true
         AR′ = _transpose_front(prod_ar)
         ψ.AC[i] = (AL′, S)
         ψ.AC[i + 1] = (S, AR′)
-        if is_dev
-            _free_temps_gpu!((U, Vᴴ, S, ar_tail, prod_ar, old_C, old_AL, old_AR), _finite_state_slots(ψ))
+        if ctx !== nothing
+            if !ctx.nonlocal
+                _free_temps_gpu_local!(
+                    (U, Vᴴ, S, ar_tail, prod_ar, old_C, old_AL, old_AR),
+                    ctx.seen, ctx.fixed_ids, (), ctx.mutable_arrays, i - 2, i + 3,
+                )
+            else
+                _free_temps_gpu_local!(
+                    (U, Vᴴ, S, prod_ar),
+                    ctx.seen, ctx.fixed_ids, (AL′, cs_vec[i + 1], AR′),
+                )
+            end
         end
     end
     return normalize ? normalize!(ψ) : ψ
 end
+changebonds!(ψ::AbstractFiniteMPS, alg::SvdCut; normalize::Bool = true) =
+    _changebonds_svdcut!(ψ, alg, nothing; normalize)
 
 # finite environments notice by themselves which tensors were replaced, and recalculate what
 # depends on those when queried
-changebonds!(ψ::AbstractFiniteMPS, H, alg::SvdCut, envs) = changebonds!(ψ, alg), envs
+changebonds!(ψ::AbstractFiniteMPS, H, alg::SvdCut, envs; normalize::Bool = true) =
+    _changebonds_svdcut!(ψ, alg, envs; normalize), envs
 
 _changebonds_uses_envs(::SvdCut) = false
 
@@ -63,6 +77,9 @@ function changebonds!(mpo::FiniteMPO, alg::SvdCut)
     N = length(mpo)
     N == 1 && return mpo
     is_dev = _is_device_tensor(mpo[1])
+    counts = is_dev ? Dict{UInt, Int}() : nothing
+    counts_ok = is_dev ? _add_buffer_ids!(counts, parent(mpo), 1) : false
+    seen = is_dev ? IdDict{Any, Nothing}() : nothing
 
     # gauge left to right, keeping the total norm out of band
     logS = zero(float(real(scalartype(mpo))))
@@ -80,13 +97,21 @@ function changebonds!(mpo::FiniteMPO, alg::SvdCut)
         logS += _extract_norm!(carry)
         new_mi = transpose(Q, ((2, 3), (1, 4)))
         @inbounds mpo[i] = new_mi
-        is_dev && _free_temps_gpu!((prev_carry, A, Q, old_mi), (parent(mpo), carry))
+        if counts_ok
+            counts_ok = _add_buffer_ids!(counts, old_mi, -1) &&
+                _add_buffer_ids!(counts, new_mi, 1)
+            counts_ok && _free_temps_gpu_local!((prev_carry, A, Q, old_mi), seen, counts, (carry,))
+        end
     end
     old_mN = @inbounds mpo[N]
     @plansor A[-1 -2; -3 -4] := carry[-1; 1] * old_mN[1 -2; -3 -4]
     logS += _extract_norm!(A)
     @inbounds mpo[N] = A
-    is_dev && _free_temps_gpu!((carry, old_mN), (parent(mpo),))
+    if counts_ok
+        counts_ok = _add_buffer_ids!(counts, old_mN, -1) &&
+            _add_buffer_ids!(counts, A, 1)
+        counts_ok && _free_temps_gpu_local!((carry, old_mN), seen, counts)
+    end
 
     # spread it evenly, so that every bond of the truncation sweep sees the same scale
     f = exp(logS / N)
@@ -103,7 +128,8 @@ function changebonds!(mpo::FiniteMPO, alg::SvdCut)
         _warn_empty_bond(i, space(S, 1), n)
         n <= sqrt(eps(real(one(n)))) && (n = one(n))
         old_mip1 = @inbounds mpo[i + 1]
-        @inbounds mpo[i + 1] = transpose(scale!(Vᴴ, n), ((1, 4), (2, 3)))
+        new_mip1 = transpose(scale!(Vᴴ, n), ((1, 4), (2, 3)))
+        @inbounds mpo[i + 1] = new_mip1
         old_m1 = nothing
         if i > 1
             @plansor O[-1; -3 -4 -2] := mpo[i][-1 -2; -3 2] * U[2; 1] * S[1; -4] / n
@@ -111,7 +137,19 @@ function changebonds!(mpo::FiniteMPO, alg::SvdCut)
             old_m1 = @inbounds mpo[1]
             @plansor mpo[1][-1 -2; -3 -4] := old_m1[-1 -2; -3 2] * U[2; 1] * S[1; -4] / n
         end
-        is_dev && _free_temps_gpu!((old_O, U, S, Vᴴ, old_mip1, old_m1), i > 1 ? (parent(mpo), O) : (parent(mpo),))
+        if counts_ok
+            counts_ok = _add_buffer_ids!(counts, old_mip1, -1) &&
+                _add_buffer_ids!(counts, new_mip1, 1)
+            if i == 1
+                counts_ok = counts_ok &&
+                    _add_buffer_ids!(counts, old_m1, -1) &&
+                    _add_buffer_ids!(counts, @inbounds(mpo[1]), 1)
+            end
+            counts_ok && _free_temps_gpu_local!(
+                (old_O, U, S, Vᴴ, old_mip1, old_m1),
+                seen, counts, i > 1 ? (O,) : (),
+            )
+        end
     end
 
     return mpo

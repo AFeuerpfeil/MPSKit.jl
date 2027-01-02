@@ -151,6 +151,196 @@ end
     return nothing
 end
 
+# Dependency slot vectors of `envs` that may alias state tensors replaced during finite sweeps.
+# Fails closed (`nothing`) for unknown/non-MPS environment types so callers skip eager GPU frees
+# rather than throwing `MethodError`/`FieldError` or freeing unprotected tensors.
+_env_dependency_slots(_) = nothing
+_env_dependency_slots(envs::FiniteEnvironments) = (envs.ldependencies, envs.rdependencies)
+function _env_dependency_slots(envs::Union{MultipleEnvironments, LazyLincoCache})
+    out = Any[]
+    _collect_env_dependency_slots!(out, envs) || return nothing
+    return Tuple(out)
+end
+
+_collect_env_dependency_slots!(::Vector{Any}, _) = false
+function _collect_env_dependency_slots!(out::Vector{Any}, envs::FiniteEnvironments)::Bool
+    push!(out, envs.ldependencies, envs.rdependencies)
+    return true
+end
+function _collect_env_dependency_slots!(
+        out::Vector{Any}, envs::Union{MultipleEnvironments, LazyLincoCache}
+    )::Bool
+    for sub in envs.envs
+        _collect_env_dependency_slots!(out, sub) || return false
+    end
+    return true
+end
+
+@inline _mutable_state_slots(ψ::FiniteMPS) = (ψ.ALs, ψ.ARs, ψ.ACs, ψ.Cs)
+@inline _mutable_state_slots(ψ::WindowMPS) = (ψ.window.ALs, ψ.window.ARs, ψ.window.ACs, ψ.window.Cs)
+@inline _fixed_state_slots(::FiniteMPS) = ()
+@inline _fixed_state_slots(ψ::WindowMPS) = (
+    ψ.left_gs.AL, ψ.left_gs.AR, ψ.left_gs.AC, ψ.left_gs.C,
+    ψ.right_gs.AL, ψ.right_gs.AR, ψ.right_gs.AC, ψ.right_gs.C,
+)
+
+# Single recursive walker over live (non-freed) leaf buffer IDs; returns `false` on unknown
+# opaque types (fail closed) or if `f(id::UInt)` short-circuits with `false`.
+function _visit_buffer_ids!(f::F, x)::Bool where {F}
+    (isnothing(x) || ismissing(x) || x isa Number || x isa Symbol) && return true
+    if x isa TensorKit.AdjointTensorMap
+        return _visit_buffer_ids!(f, parent(x))
+    elseif x isa DiagonalTensorMap
+        return _visit_buffer_ids!(f, x.data)
+    elseif x isa TensorMap || x isa AbstractArray{<:Number}
+        d = x isa TensorMap ? x.data : x
+        if !_is_freed(d)
+            for id in _buffer_dataids(d)
+                f(UInt(id)) || return false
+            end
+        end
+        return true
+    elseif x isa AbstractBlockTensorMap
+        for b in nonzero_values(x)
+            _visit_buffer_ids!(f, b) || return false
+        end
+        return true
+    elseif x isa Tuple
+        for el in x
+            _visit_buffer_ids!(f, el) || return false
+        end
+        return true
+    elseif x isa AbstractArray
+        arr = x isa PeriodicArray ? parent(x) : x
+        for i in eachindex(arr)
+            isassigned(arr, i) && (_visit_buffer_ids!(f, @inbounds(arr[i])) || return false)
+        end
+        return true
+    end
+    return false
+end
+
+_collect_buffer_ids!(ids::Set{UInt}, x)::Bool =
+    _visit_buffer_ids!(id -> (push!(ids, id); true), x)
+
+function _add_buffer_ids!(counts::Dict{UInt, Int}, x, delta::Int)::Bool
+    return _visit_buffer_ids!(x) do id
+        nxt = get(counts, id, 0) + delta
+        nxt <= 0 ? delete!(counts, id) : (counts[id] = nxt)
+        return true
+    end
+end
+
+@inline function _scan_nonlocal_slot!(
+        ranges::Dict{UInt, Tuple{Int, Int}}, el, idx::Int, max_dist::Int
+    )::Bool
+    return _visit_buffer_ids!(el) do id
+        prev = get(ranges, id, nothing)
+        if prev === nothing
+            ranges[id] = (idx, idx)
+            return true
+        end
+        lo, hi = min(prev[1], idx), max(prev[2], idx)
+        hi - lo > max_dist && return false
+        ranges[id] = (lo, hi)
+        return true
+    end
+end
+
+# O(N) pre-loop scan checking whether any live buffer id appears at two indices `i, j`
+# across `arrays` with `abs(i - j) > max_dist`. Fails closed (`true`) on unknown types.
+function _has_nonlocal_alias(arrays, max_dist::Int = 2)::Bool
+    ranges = Dict{UInt, Tuple{Int, Int}}()
+    for arr in arrays
+        arr isa AbstractArray || return true
+        raw = arr isa PeriodicArray ? parent(arr) : arr
+        for i in eachindex(raw)
+            isassigned(raw, i) &&
+                (_scan_nonlocal_slot!(ranges, @inbounds(raw[i]), i, max_dist) || return true)
+        end
+    end
+    return false
+end
+
+@inline _contains_protected_id(ids::Set{UInt}, id::UInt)::Bool = id in ids
+@inline _contains_protected_id(counts::Dict{UInt, Int}, id::UInt)::Bool = haskey(counts, id)
+
+@inline function _has_local_window_alias(window_arrays::Tuple, lo::Int, hi::Int, target)::Bool
+    for v in window_arrays
+        v isa AbstractVector || return true
+        for j in max(firstindex(v), lo):min(lastindex(v), hi)
+            isassigned(v, j) && _may_alias_conservative(@inbounds(v[j]), target) && return true
+        end
+    end
+    return false
+end
+
+function _free_tensor_gpu_local!(
+        t, seen::IdDict{Any, Nothing}, protected_ids::Union{Set{UInt}, Dict{UInt, Int}},
+        local_protected::Tuple, window_arrays::Tuple, window_lo::Int, window_hi::Int,
+    )
+    isnothing(t) && return nothing
+    t = _unwrap_alias_tensor(t)
+    if t isa AbstractBlockTensorMap
+        for b in nonzero_values(t)
+            _free_tensor_gpu_local!(b, seen, protected_ids, local_protected, window_arrays, window_lo, window_hi)
+        end
+    elseif t isa Tuple
+        for e in t
+            _free_tensor_gpu_local!(e, seen, protected_ids, local_protected, window_arrays, window_lo, window_hi)
+        end
+    elseif t isa AbstractVector && !(t isa AbstractArray{<:Number})
+        for i in eachindex(t)
+            isassigned(t, i) && _free_tensor_gpu_local!(
+                @inbounds(t[i]), seen, protected_ids, local_protected, window_arrays, window_lo, window_hi
+            )
+        end
+    elseif t isa DiagonalTensorMap || t isa TensorMap || t isa AbstractArray{<:Number}
+        leaf = t isa AbstractArray{<:Number} ? t : t.data
+        (haskey(seen, leaf) || _is_freed(leaf) || !_has_device_storage(leaf)) && return nothing
+        any(id -> _contains_protected_id(protected_ids, UInt(id)), _buffer_dataids(leaf)) && return nothing
+        any(p -> _may_alias_conservative(p, t), local_protected) && return nothing
+        !isempty(window_arrays) && _has_local_window_alias(window_arrays, window_lo, window_hi, t) && return nothing
+        seen[leaf] = nothing
+        _free_temp_gpu_tensor!(t)
+    end
+    return nothing
+end
+
+# O(1)-per-site GPU temporary freeing reusing a single `seen` IdDict. No-op on CPU/unknown types.
+function _free_temps_gpu_local!(
+        temps::Tuple, seen::IdDict{Any, Nothing}, protected_ids::Union{Set{UInt}, Dict{UInt, Int}},
+        local_protected::Tuple = (), window_arrays::Tuple = (), window_lo::Int = 1, window_hi::Int = 0,
+    )
+    empty!(seen)
+    for t in temps
+        isnothing(t) || _free_tensor_gpu_local!(
+            t, seen, protected_ids, local_protected, window_arrays, window_lo, window_hi
+        )
+    end
+    return nothing
+end
+
+struct _FiniteSweepFreeCtx{M <: Tuple}
+    fixed_ids::Set{UInt}
+    mutable_arrays::M
+    nonlocal::Bool
+    seen::IdDict{Any, Nothing}
+end
+
+function _finite_sweep_free_ctx(ψ::AbstractFiniteMPS, envs, extra_fixed::Tuple = ())
+    _is_device_storage(TensorKit.storagetype(ψ)) || return nothing
+    dep_slots = envs === nothing ? () : _env_dependency_slots(envs)
+    dep_slots === nothing && return nothing
+    fixed_ids = Set{UInt}()
+    _collect_buffer_ids!(fixed_ids, _fixed_state_slots(ψ)) || return nothing
+    for x in extra_fixed
+        _collect_buffer_ids!(fixed_ids, x) || return nothing
+    end
+    mutable_arrays = (_mutable_state_slots(ψ)..., dep_slots...)
+    return _FiniteSweepFreeCtx(fixed_ids, mutable_arrays, _has_nonlocal_alias(mutable_arrays, 2), IdDict{Any, Nothing}())
+end
+
 function _collect_assigned_mps_tensors!(out::Vector{Any}, ψ::InfiniteMPS)
     for vec in (ψ.AL, ψ.AR, ψ.C, ψ.AC)
         data = parent(vec)

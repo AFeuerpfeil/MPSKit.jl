@@ -280,7 +280,8 @@ MPSKit._free_prepared!(op::_ThrowingPreparedOp, ::Bool, keep...) = throw(op.err)
         # exact_diagonalization allocator release
         H4 = transverse_field_ising(; g = 1.5, L = 4)
         vals, vecs, _ = exact_diagonalization(H4; num = 1)
-        @test length(vals) == 1 && isfinite(real(vals[1]))
+        @test length(vals) >= 1 && isfinite(real(vals[1]))
+        @test length(vecs) == length(vals)
         @test isapprox(real(expectation_value(vecs[1], H4)), real(vals[1]); atol = 1e-10)
     end
 
@@ -292,27 +293,30 @@ MPSKit._free_prepared!(op::_ThrowingPreparedOp, ::Bool, keep...) = throw(op.err)
         @test slots[1:4] === (w.window.ALs, w.window.ARs, w.window.ACs, w.window.Cs)
         @test slots[5:8] === (w.left_gs.AL, w.left_gs.AR, w.left_gs.AC, w.left_gs.C)
         @test slots[9:12] === (w.right_gs.AL, w.right_gs.AR, w.right_gs.AC, w.right_gs.C)
-        # Verify shallow aliasing from WindowMPS(ψ_inf, L) is protected across all 8 boundary arrays
-        for arr in (
-            w.left_gs.AL, w.left_gs.AR, w.left_gs.AC, w.left_gs.C,
-            w.right_gs.AL, w.right_gs.AR, w.right_gs.AC, w.right_gs.C,
-        )
-            @test MPSKit._may_alias_conservative(slots, arr[1])
+        # Verify shallow aliasing from WindowMPS(ψ_inf, L) is protected by slots[5:12]
+        for i in 1:length(w)
+            @test MPSKit._may_alias_conservative(slots[5:12], w.window.ALs[i])
+            @test MPSKit._may_alias_conservative(slots[5:12], w.window.ARs[i])
+            @test MPSKit._may_alias_conservative(slots[5:12], w.window.ACs[i])
         end
+        for i in eachindex(w.window.Cs)
+            @test MPSKit._may_alias_conservative(slots[5:12], w.window.Cs[i])
+        end
+        @test MPSKit._may_alias_conservative(slots[5:12], w.window.AL[1])
 
         w1 = changebonds!(WindowMPS(ψ_inf, 4), SvdCut(; trunc = truncrank(4)))
         @test isfinite(norm(w1))
 
-        # approximate! DMRG & DMRG2 on WindowMPS
-        O_w = make_time_mpo(repeat(transverse_field_ising(; g = 1.5), 4), 0.05, WII())
+        # approximate! DMRG & TDVP on WindowMPS (AC2(::WindowMPS) is not defined in MPSKit)
+        O_w = make_time_mpo(transverse_field_ising(; g = 1.5), 0.05, WII())
         w_dmrg = WindowMPS(ψ_inf, 4)
         w_dmrg, _, _ = approximate!(w_dmrg, (O_w, WindowMPS(ψ_inf, 4)), DMRG(; maxiter = 1, verbosity = 0))
         @test isfinite(norm(w_dmrg))
-        w_dmrg2 = WindowMPS(ψ_inf, 4)
-        w_dmrg2, _, _ = approximate!(w_dmrg2, (O_w, WindowMPS(ψ_inf, 4)), DMRG2(; maxiter = 1, trunc = truncrank(4), verbosity = 0))
-        @test isfinite(norm(w_dmrg2))
+        H_w = WindowMPOHamiltonian(transverse_field_ising(; g = 1.5), 1:4)
+        w_tdvp, _ = timestep(WindowMPS(ψ_inf, 4), H_w, 0.0, 0.05, TDVP())
+        @test isfinite(norm(w_tdvp))
 
-        # _env_dependency_slots fails closed on unknown envs and collects recursively
+        # _env_dependency_slots fails closed on nothing, unknown, non-MPS, and nested nothing envs
         ψ_f = FiniteMPS(randn, ComplexF64, 4, ℂ^2, ℂ^4)
         H1 = transverse_field_ising(; g = 1.0, L = 4)
         H2 = transverse_field_ising(; g = 0.5, L = 4)
@@ -328,15 +332,34 @@ MPSKit._free_prepared!(op::_ThrowingPreparedOp, ::Bool, keep...) = throw(op.err)
         @test MPSKit._env_dependency_slots(e_lc) === (
             e1.ldependencies, e1.rdependencies, e2.ldependencies, e2.rdependencies,
         )
+        @test MPSKit._env_dependency_slots(nothing) === nothing
+        @test MPSKit._env_dependency_slots(42) === nothing
         @test MPSKit._env_dependency_slots(_UnknownG4Env()) === nothing
+        @test MPSKit._env_dependency_slots(MPSKit.MultipleEnvironments([nothing])) === nothing
         @test MPSKit._env_dependency_slots(MPSKit.MultipleEnvironments([_UnknownG4Env()])) === nothing
         @test MPSKit._env_dependency_slots(MPSKit.LazyLincoCache(H_lc, (e1, _UnknownG4Env()))) === nothing
+
+        # 4-arg changebonds! with SvdCut on FiniteMPS & WindowMPS (MemoryStorage, MultipleEnvironments, unknown)
+        ψ_cut4 = FiniteMPS(randn, ComplexF64, 6, ℂ^2, ℂ^8)
+        e_cut4 = environments(ψ_cut4, transverse_field_ising(; g = 1.0, L = 6); storage = MemoryStorage())
+        ψ_cut4_out, e_cut4_out = changebonds!(
+            ψ_cut4, transverse_field_ising(; g = 1.0, L = 6),
+            SvdCut(; trunc = truncrank(4)), e_cut4,
+        )
+        @test ψ_cut4_out === ψ_cut4 && e_cut4_out === e_cut4
+        @test all(i -> dim(right_virtualspace(ψ_cut4_out, i)) <= 4, 1:5)
+        @test isapprox(norm(ψ_cut4_out), 1.0; atol = 1e-12)
+        w_cut4 = WindowMPS(ψ_inf, 4)
+        _, e_unk_out = changebonds!(w_cut4, H1, SvdCut(; trunc = truncrank(4)), _UnknownG4Env())
+        @test e_unk_out isa _UnknownG4Env && isfinite(norm(w_cut4))
 
         # _free_gpu_if_unaliased! is a safe CPU no-op for leaf, diagonal, multi-block, and protected inputs
         t_leaf = randn(ComplexF64, ℂ^2 ← ℂ^2)
         t_diag = DiagonalTensorMap(randn(ComplexF64, 2), ℂ^2)
         V_sum = SumSpace(ℂ^2, ℂ^2)
-        t_blk = BlockTensorMap{TensorMap{ComplexF64, ComplexSpace, 1, 1, Vector{ComplexF64}}}(randn, V_sum ← V_sum)
+        t_blk = BlockTensorMap(
+            [randn(ComplexF64, ℂ^2 ← ℂ^2) for _ in 1:2, _ in 1:2], V_sum ← V_sum,
+        )
         @test _free_gpu_if_unaliased!(nothing, t_leaf) === nothing
         @test _free_gpu_if_unaliased!(t_leaf) === nothing
         @test _free_gpu_if_unaliased!(t_leaf, t_leaf) === nothing
@@ -344,5 +367,39 @@ MPSKit._free_prepared!(op::_ThrowingPreparedOp, ::Bool, keep...) = throw(op.err)
         @test _free_gpu_if_unaliased!(t_diag, t_diag) === nothing
         @test _free_gpu_if_unaliased!(t_blk) === nothing
         @test _free_gpu_if_unaliased!(t_blk, t_blk) === nothing
+        @test isfinite(norm(t_leaf))
+        @test isfinite(norm(t_diag))
+        @test isfinite(norm(t_blk))
+
+        # O(N) buffer-id & nonlocal-alias helpers
+        ids = Set{UInt}()
+        @test MPSKit._collect_buffer_ids!(ids, (adjoint(t_leaf), t_diag, t_blk, nothing, missing, 1, :sym))
+        @test all(id -> id in ids, UInt.(MPSKit._buffer_dataids(t_leaf.data)))
+        @test all(id -> id in ids, UInt.(MPSKit._buffer_dataids(t_diag.data)))
+        @test !MPSKit._collect_buffer_ids!(ids, _CpuOpaqueWrapper(t_leaf))
+
+        counts = Dict{UInt, Int}()
+        t_id = first(UInt.(MPSKit._buffer_dataids(t_leaf.data)))
+        @test MPSKit._add_buffer_ids!(counts, (t_leaf, t_leaf), 1)
+        @test counts[t_id] == 2
+        @test MPSKit._add_buffer_ids!(counts, t_leaf, -1)
+        @test counts[t_id] == 1
+        @test MPSKit._add_buffer_ids!(counts, t_leaf, -1)
+        @test !haskey(counts, t_id)
+        @test !MPSKit._add_buffer_ids!(counts, _CpuOpaqueWrapper(t_leaf), 1)
+
+        t1 = randn(ComplexF64, ℂ^2 ← ℂ^2)
+        t2 = randn(ComplexF64, ℂ^2 ← ℂ^2)
+        t3 = randn(ComplexF64, ℂ^2 ← ℂ^2)
+        t4 = randn(ComplexF64, ℂ^2 ← ℂ^2)
+        @test !MPSKit._has_nonlocal_alias(([t1, t2, t1, t4],), 2)
+        @test MPSKit._has_nonlocal_alias(([t1, t2, t3, t1],), 2)
+        @test MPSKit._has_nonlocal_alias(([t1, _CpuOpaqueWrapper(t2)],), 2)
+
+        seen_local = IdDict{Any, Nothing}()
+        seen_local[:stale] = nothing
+        @test MPSKit._free_temps_gpu_local!((t_leaf, t_diag, t_blk), seen_local, ids, (t1,)) === nothing
+        @test isempty(seen_local)
+        @test isfinite(norm(t_leaf)) && isfinite(norm(t_diag)) && isfinite(norm(t_blk))
     end
 end

@@ -258,8 +258,11 @@ function sweep!(alg, state::TimeStepState, direction)
     fwd, bwd = sweep_ranges(alg, state.mps)
     sites = direction === Val(:right) ? fwd : bwd
     ψ = state.mps
+    free_ctx = alg isa Union{TDVP, TDVP2} ? _finite_sweep_free_ctx(ψ, state.envs) : nothing
     @timeit state.timeroutput "half-sweep" for site in sites
-        ψ, ϵ = local_update!(site, direction, ψ, alg, state)
+        ψ, ϵ = free_ctx === nothing ?
+            local_update!(site, direction, ψ, alg, state) :
+            local_update!(site, direction, ψ, alg, state; free_ctx)
         release_outdated_halves!(state.envs, ψ, direction, site)
         bond = _swept_bond(alg, site, ψ, direction)
         isnothing(bond) || (state.truncation_errors[bond] = ϵ)
@@ -281,7 +284,7 @@ function _timestep!(alg, state::TimeStepState{<:AbstractFiniteMPS})
     return sweep!(alg, state, Val(:left))
 end
 
-function local_update!(site, direction::Val, ψ, alg::TDVP, state::TimeStepState)
+function local_update!(site, direction::Val, ψ, alg::TDVP, state::TimeStepState; free_ctx = nothing)
     (; operator, envs, t, dt, allocator, imaginary_evolution, normalize) = state
     H = operator
     t_AC, t_C = t, t + dt / 2
@@ -295,8 +298,11 @@ function local_update!(site, direction::Val, ψ, alg::TDVP, state::TimeStepState
             integrate(H_eff, ac_in, t_AC, dt / 2, alg.integrator, allocator; imaginary_evolution)
         end
         ψ.AC[site] = ac_out
-        if is_dev
-            _free_gpu_if_unaliased!(ac_in, _finite_state_slots(ψ)..., ac_out)
+        if free_ctx !== nothing && !free_ctx.nonlocal
+            _free_temps_gpu_local!(
+                (ac_in,), free_ctx.seen, free_ctx.fixed_ids, (ac_out,),
+                free_ctx.mutable_arrays, site - 2, site + 2,
+            )
         end
         return ψ, zero(real(scalartype(ψ)))
     end
@@ -330,8 +336,11 @@ function local_update!(site, direction::Val, ψ, alg::TDVP, state::TimeStepState
         integrate(H_eff, c_in, t_C, -dt / 2, alg.integrator, allocator; imaginary_evolution)
     end
     ψ.C[bond] = c_out
-    if is_dev
-        _free_gpu_if_unaliased!(c_in, _finite_state_slots(ψ)..., c_out)
+    if free_ctx !== nothing && !free_ctx.nonlocal
+        _free_temps_gpu_local!(
+            (c_in,), free_ctx.seen, free_ctx.fixed_ids, (c_out,),
+            free_ctx.mutable_arrays, bond - 1, bond + 3,
+        )
     end
 
     return ψ, ϵ
@@ -396,7 +405,7 @@ sweep_ranges(::TDVP2, ψ) = (1:(length(ψ) - 1), (length(ψ) - 1):-1:1)
 _swept_bond(::TDVP2, pos, ψ, ::Val{:right}) = pos
 _swept_bond(::TDVP2, pos, ψ, ::Val{:left}) = pos
 
-function local_update!(pos, direction::Val, ψ, alg::TDVP2, state::TimeStepState)
+function local_update!(pos, direction::Val, ψ, alg::TDVP2, state::TimeStepState; free_ctx = nothing)
     (; operator, envs, t, dt, allocator, imaginary_evolution, normalize) = state
     H = operator
     t_AC2, t_AC = t, t + dt / 2
@@ -437,8 +446,11 @@ function local_update!(pos, direction::Val, ψ, alg::TDVP2, state::TimeStepState
             integrate(H_eff, ac_in, t_AC, -dt / 2, alg.integrator, allocator; imaginary_evolution)
         end
         ψ.AC[site] = ac_out
-        if is_dev
-            _free_gpu_if_unaliased!(ac_in, _finite_state_slots(ψ)..., ac_out)
+        if free_ctx !== nothing && !free_ctx.nonlocal
+            _free_temps_gpu_local!(
+                (ac_in,), free_ctx.seen, free_ctx.fixed_ids, (ac_out,),
+                free_ctx.mutable_arrays, site - 2, site + 2,
+            )
         end
     end
 
