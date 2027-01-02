@@ -141,7 +141,7 @@ using TensorKit: ℙ
 
         P = ℂ^2
         TT = TensorMap{ComplexF64, ComplexSpace, 2, 2, Vector{ComplexF64}}
-        id_blk = id(ComplexF64, ℂ^1 ⊗ P)
+        id_blk = TensorMap(ComplexF64[1 0; 0 1], ℂ^1 ⊗ P ← P ⊗ ℂ^1)
 
         # N = 2, virtual_sz = [3, 3] => linds has 9 entries; three-level indices are (3,1)=3, (1,3)=7, (3,3)=9
         V9 = SumSpace(fill(ℂ^1, 9))
