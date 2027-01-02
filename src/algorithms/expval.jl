@@ -424,9 +424,15 @@ end
 function expectation_value(
         ψ::FiniteMPS, H::FiniteMPOHamiltonian;
         backend::AbstractBackend = Defaults.backend(),
-        allocator = default_allocator(ψ, SerialScheduler())
+        allocator = nothing
     )
-    E = _streaming_expval(ψ, H; backend, allocator)
+    own_alloc = allocator === nothing
+    alloc = own_alloc ? default_allocator(ψ, SerialScheduler()) : allocator
+    E = try
+        _streaming_expval(ψ, H; backend, allocator = alloc)
+    finally
+        own_alloc && _release_allocator!(alloc)
+    end
     return _normalize_expval(E, ψ)
 end
 

@@ -78,8 +78,12 @@ function exact_diagonalization(
     # Because the MPS is full rank - this is equivalent to the full Hamiltonian
     AC₀ = state.AC[middle_site]
     allocator = default_allocator(state, SerialScheduler())
-    H_ac = AC_hamiltonian(middle_site, state, H, state, envs; backend, allocator)
-    vals, vecs, convhist = eigsolve(H_ac, AC₀, num, which, alg)
+    vals, vecs, convhist = try
+        H_ac = AC_hamiltonian(middle_site, state, H, state, envs; backend, allocator)
+        eigsolve(H_ac, AC₀, num, which, alg)
+    finally
+        _release_allocator!(allocator)
+    end
 
     # repack eigenstates
     state_vecs = map(vecs) do v
