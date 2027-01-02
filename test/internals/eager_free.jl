@@ -252,4 +252,33 @@ MPSKit._free_prepared!(op::_ThrowingPreparedOp, ::Bool, keep...) = throw(op.err)
         @test length(Es) >= 1 && isfinite(real(Es[1]))
         @test length(ψs) == length(Es) && isapprox(norm(ψs[1]), 1.0; atol = 1e-10)
     end
+
+    @testset "G4 DMRG2 Galerkin, TDVP1/2, expval & ED allocator release regression on CPU" begin
+        H = transverse_field_ising(; g = 1.5, L = 6)
+        ψ0 = FiniteMPS(randn, ComplexF64, 6, ℂ^2, ℂ^6)
+
+        # DMRG2 (63d0073d) + expectation_value owned/borrowed allocator
+        ψ_gs, envs, _ = find_groundstate(copy(ψ0), H, DMRG2(; maxiter = 2, trunc = truncrank(6), verbosity = 0))
+        e_own = expectation_value(ψ_gs, H)
+        alloc = MPSKit.default_allocator(ψ_gs, MPSKit.SerialScheduler())
+        e_borrow = try
+            expectation_value(ψ_gs, H; allocator = alloc)
+        finally
+            MPSKit._release_allocator!(alloc)
+        end
+        @test isapprox(e_own, e_borrow; atol = 1e-12)
+        @test isapprox(real(e_own), real(expectation_value(ψ_gs, H, envs)); atol = 1e-12)
+
+        # Finite TDVP1/2 (ec439bdb)
+        ψ_t1, _ = timestep(copy(ψ_gs), H, 0.0, 0.05, TDVP())
+        ψ_t2, _ = timestep(copy(ψ_gs), H, 0.0, 0.05, TDVP2(; trunc = truncrank(6)))
+        @test isfinite(real(expectation_value(ψ_t1, H)))
+        @test isfinite(real(expectation_value(ψ_t2, H)))
+
+        # exact_diagonalization allocator release
+        H4 = transverse_field_ising(; g = 1.5, L = 4)
+        vals, vecs, _ = exact_diagonalization(H4; num = 1)
+        @test length(vals) == 1 && isfinite(real(vals[1]))
+        @test isapprox(real(expectation_value(vecs[1], H4)), real(vals[1]); atol = 1e-10)
+    end
 end
