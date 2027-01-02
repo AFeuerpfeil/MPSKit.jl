@@ -117,7 +117,7 @@ function _vumpssvd_n(
                     @plansor backend = backend_eff allocator = allocator AC2[-1 -2; -3 -4] := state.AC[loc][-1 -2; 1] * state.AR[loc + 1][1 -4; -3]
                     _track!(ts, AC2)
 
-                    Hac2 = AC2_hamiltonian(loc, state, H, state, cur_envs; alg.prepare, alg.backend, allocator)
+                    Hac2 = AC2_hamiltonian(loc, state, H, state, cur_envs; alg.prepare, backend = backend_eff, allocator)
                     nAC2 = with_prepared(Hac2, cur_envs, AC2, is_dev) do h_eff
                         _, ac2_sol, info_ac2 = fixedpoint(h_eff, AC2, :SR, alg.alg_eigsolve, allocator)
                         is_dev && _free_convhist_residual!(info_ac2, ac2_sol, AC2)
@@ -126,7 +126,7 @@ function _vumpssvd_n(
                     _track!(ts, nAC2)
 
                     c_in = state.C[loc + 1]
-                    Hc = C_hamiltonian(loc + 1, state, H, state, cur_envs; alg.prepare, alg.backend, allocator)
+                    Hc = C_hamiltonian(loc + 1, state, H, state, cur_envs; alg.prepare, backend = backend_eff, allocator)
                     nC2 = with_prepared(Hc, cur_envs, c_in, is_dev) do h_eff
                         _, c_sol, info_c = fixedpoint(h_eff, c_in, :SR, alg.alg_eigsolve, allocator)
                         is_dev && _free_convhist_residual!(info_c, c_sol, c_in)
@@ -154,7 +154,7 @@ function _vumpssvd_n(
                     copied = copy(state.AL)
                     copied[loc] = AL1
                     copied[loc + 1] = AL2
-                    ns = InfiniteMPS(copied; alg.alg_gauge.tol, alg.alg_gauge.maxiter, backend = alg.backend, allocator)
+                    ns = InfiniteMPS(copied; alg.alg_gauge.tol, alg.alg_gauge.maxiter, backend = backend_eff, allocator)
                     _keep!(ts, ns)
                     ns
                 end
@@ -171,12 +171,12 @@ function _vumpssvd_n(
                     cur_envs === envs && _check_reuse_inplace_supported(cur_envs)
                     cur_envs === envs && (envs_mutated = true)
                     cur_envs = _finish_changebonds_envs(
-                        state, H, cur_envs, :reuse_inplace; alg.backend
+                        state, H, cur_envs, :reuse_inplace; backend = backend_eff
                     )
                 else
                     _clear_env_dev_caches!(cur_envs)
                     cur_envs = environments(
-                        state, H, state; alg.backend, storage = environment_storage(cur_envs)
+                        state, H, state; backend = backend_eff, storage = environment_storage(cur_envs)
                     )
                     owns_cur_envs = true
                 end
@@ -186,12 +186,12 @@ function _vumpssvd_n(
                         _release_changebonds_envs!(cur_envs)
                     else
                         cur_envs = _finish_changebonds_envs(
-                            state, H, cur_envs, :reuse_inplace; alg.backend
+                            state, H, cur_envs, :reuse_inplace; backend = backend_eff
                         )
                     end
                 else
                     cur_envs = _finish_changebonds_envs(
-                        state, H, cur_envs, envs_policy; alg.backend, invalidate_on_none
+                        state, H, cur_envs, envs_policy; backend = backend_eff, invalidate_on_none
                     )
                 end
             end
