@@ -205,4 +205,17 @@ MPSKit._free_prepared!(op::_ThrowingPreparedOp, ::Bool, keep...) = throw(op.err)
         @test dim(right_virtualspace(ψ1, 1)) >= dim(right_virtualspace(ψ0, 1))
         @test isapprox(real(expectation_value(ψ1, H, envs1)), e0; atol = 1e-10)
     end
+
+    @testset "G4 SvdCut FiniteMPS/FiniteMPO eager-free regression on CPU" begin
+        ψ = FiniteMPS(randn, ComplexF64, 6, ℂ^2, ℂ^8)
+        ψ_cut = changebonds(ψ, SvdCut(; trunc = truncrank(4)))
+        @test all(i -> dim(right_virtualspace(ψ_cut, i)) <= 4, 1:5)
+        @test isapprox(norm(ψ_cut), 1.0; atol = 1e-12)
+
+        W = [randn(ComplexF64, (i == 1 ? ℂ^1 : ℂ^6) ⊗ ℂ^2 ← ℂ^2 ⊗ (i == 5 ? ℂ^1 : ℂ^6)) for i in 1:5]
+        mpo = FiniteMPO(W)
+        mpo_cut = changebonds(mpo, SvdCut(; trunc = truncrank(3)))
+        @test all(i -> dim(right_virtualspace(mpo_cut, i)) <= 3, 1:4)
+        @test isfinite(norm(mpo_cut))
+    end
 end

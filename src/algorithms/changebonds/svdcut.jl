@@ -33,12 +33,23 @@ function changebonds(ψ::AbstractFiniteMPS, alg::SvdCut; kwargs...)
     return changebonds!(copy(ψ), alg; kwargs...)
 end
 function changebonds!(ψ::AbstractFiniteMPS, alg::SvdCut; normalize::Bool = true)
+    is_dev = _is_device_storage(TensorKit.storagetype(ψ))
     for i in (length(ψ) - 1):-1:1
-        U, S, Vᴴ = svd_trunc(ψ.C[i]; trunc = alg.trunc, alg = _resolve_svd_alg(alg.alg_svd, ψ.C[i], alg.trunc))
-        AL′ = ψ.AL[i] * U
+        old_C = ψ.C[i]
+        U, S, Vᴴ = svd_trunc(old_C; trunc = alg.trunc, alg = _resolve_svd_alg(alg.alg_svd, old_C, alg.trunc))
+        old_AL = ψ.AL[i]
+        AL′ = old_AL * U
+        old_AR = ψ.AR[i + 1]
+        ar_tail = _transpose_tail(old_AR)
+        prod_ar = Vᴴ * ar_tail
+        AR′ = _transpose_front(prod_ar)
         ψ.AC[i] = (AL′, S)
-        AR′ = _transpose_front(Vᴴ * _transpose_tail(ψ.AR[i + 1]))
         ψ.AC[i + 1] = (S, AR′)
+        if is_dev
+            w = ψ isa WindowMPS ? ψ.window : ψ
+            prot = (w.ALs, w.ARs, w.ACs, w.Cs)
+            _free_temps_gpu!((U, Vᴴ, S, ar_tail, prod_ar, old_C, old_AL, old_AR), prot)
+        end
     end
     return normalize ? normalize!(ψ) : ψ
 end
@@ -53,23 +64,31 @@ changebonds(mpo::FiniteMPO, alg::SvdCut) = changebonds!(copy(mpo), alg)
 function changebonds!(mpo::FiniteMPO, alg::SvdCut)
     N = length(mpo)
     N == 1 && return mpo
+    is_dev = _is_device_tensor(mpo[1])
 
     # gauge left to right, keeping the total norm out of band
     logS = zero(float(real(scalartype(mpo))))
     local carry
     for i in 1:(N - 1)
+        old_mi = @inbounds mpo[i]
         if i == 1
-            A = transpose(mpo[1], ((3, 1, 2), (4,)))
+            A = transpose(old_mi, ((3, 1, 2), (4,)))
+            prev_carry = nothing
         else
-            @plansor A[-3 -1 -2; -4] := carry[-1; 1] * mpo[i][1 -2; -3 -4]
+            prev_carry = carry
+            @plansor A[-3 -1 -2; -4] := prev_carry[-1; 1] * old_mi[1 -2; -3 -4]
         end
         Q, carry = left_orth!(A; alg = _resolve_orth_alg(Defaults.alg_orth(), A))
         logS += _extract_norm!(carry)
-        @inbounds mpo[i] = transpose(Q, ((2, 3), (1, 4)))
+        new_mi = transpose(Q, ((2, 3), (1, 4)))
+        @inbounds mpo[i] = new_mi
+        is_dev && _free_temps_gpu!((prev_carry, A, Q, old_mi), (parent(mpo), carry))
     end
-    @plansor A[-1 -2; -3 -4] := carry[-1; 1] * mpo[N][1 -2; -3 -4]
+    old_mN = @inbounds mpo[N]
+    @plansor A[-1 -2; -3 -4] := carry[-1; 1] * old_mN[1 -2; -3 -4]
     logS += _extract_norm!(A)
     @inbounds mpo[N] = A
+    is_dev && _free_temps_gpu!((carry, old_mN), (parent(mpo),))
 
     # spread it evenly, so that every bond of the truncation sweep sees the same scale
     f = exp(logS / N)
@@ -80,16 +99,21 @@ function changebonds!(mpo::FiniteMPO, alg::SvdCut)
     # truncate right to left, splitting the carry norm evenly across each bond
     O = transpose(mpo[N], ((1,), (3, 4, 2)))
     for i in (N - 1):-1:1
-        U, S, Vᴴ = svd_trunc!(O; trunc = alg.trunc, alg = _resolve_svd_alg(alg.alg_svd, O, alg.trunc))
+        old_O = O
+        U, S, Vᴴ = svd_trunc!(old_O; trunc = alg.trunc, alg = _resolve_svd_alg(alg.alg_svd, old_O, alg.trunc))
         n = sqrt(norm(S))
         _warn_empty_bond(i, space(S, 1), n)
         n <= sqrt(eps(real(one(n)))) && (n = one(n))
+        old_mip1 = @inbounds mpo[i + 1]
         @inbounds mpo[i + 1] = transpose(scale!(Vᴴ, n), ((1, 4), (2, 3)))
+        old_m1 = nothing
         if i > 1
             @plansor O[-1; -3 -4 -2] := mpo[i][-1 -2; -3 2] * U[2; 1] * S[1; -4] / n
         else
-            @plansor mpo[1][-1 -2; -3 -4] := mpo[1][-1 -2; -3 2] * U[2; 1] * S[1; -4] / n
+            old_m1 = @inbounds mpo[1]
+            @plansor mpo[1][-1 -2; -3 -4] := old_m1[-1 -2; -3 2] * U[2; 1] * S[1; -4] / n
         end
+        is_dev && _free_temps_gpu!((old_O, U, S, Vᴴ, old_mip1, old_m1), (parent(mpo), O))
     end
 
     return mpo
