@@ -150,7 +150,9 @@ function excitations(
         # add random offset to kickstart Krylov process:
         cp = allocator_checkpoint!(allocator)
         AC2₀ = try
-            @plansor backend = alg.backend allocator = allocator AC2[-1 -2; -3 -4] := ψ.AC[pos][-1 -2; 1] * ψ.AR[pos + 1][1 -4; -3]
+            ac_pos = ψ.AC[pos]
+            backend_eff = alg.backend isa DefaultBackend ? _with_cached_cutensor(alg.backend, ac_pos) : alg.backend
+            @plansor backend = backend_eff allocator = allocator AC2[-1 -2; -3 -4] := ac_pos[-1 -2; 1] * ψ.AR[pos + 1][1 -4; -3]
             noise = randn!(similar(AC2))
             out = add(AC2, noise, eps(real(scalartype(AC2)))^(1 / 4))
             _free_temps_gpu!((AC2, noise), (out,))
@@ -176,7 +178,7 @@ function excitations(
         # map back to finitemps
         ψs = map(AC2s) do ac
             ψ′ = copy(ψ)
-            AL, C, AR = svd_trunc!(ac; trunc = alg.trunc)
+            AL, C, AR = svd_trunc!(ac; trunc = alg.trunc, alg = _resolve_svd_alg(Defaults.alg_svd(), ac, alg.trunc))
             normalize!(C)
             Cc = complex(C)
             AR_front = _transpose_front(AR)

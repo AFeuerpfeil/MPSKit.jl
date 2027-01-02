@@ -106,6 +106,7 @@ zip_left_right!
 function zip_left_right!(ψ::FiniteMPS, O, ϕ::FiniteMPS, alg_zipup, alg_zipdown = nothing)
     N = length(ψ)
     allocator = default_allocator(ψ, SerialScheduler())
+    is_dev = _is_device_storage(TensorKit.storagetype(ψ))
 
     # obtain all input tensors before overwriting the destination, such that `ψ === ϕ` is allowed:
     # from here on, the input is only queried through `Aϕs`, never through `ϕ` itself
@@ -122,16 +123,20 @@ function zip_left_right!(ψ::FiniteMPS, O, ϕ::FiniteMPS, alg_zipup, alg_zipdown
     # zip up from left to right, leaving the gauge center on the last site
     for i in 1:(N - 1)
         Aᶻ = _fuse_mpo_mps_left(O[i], Aϕs[i], Fₗ; allocator)
-        AL, Fₗ, ϵ_truncs[i] = left_gauge(Aᶻ, alg_zipup) # right factor doubles as the next left fuser
+        old_Fₗ = Fₗ
+        AL, Fₗ, ϵ_truncs[i] = left_gauge(Aᶻ, alg_zipup; destroy = true) # right factor doubles as the next left fuser
         ψ.ALs[i] = AL
+        is_dev && _free_temps_gpu!((old_Fₗ, Aᶻ), (AL, Fₗ, Aϕs))
     end
     Fᵣ = fuser(A, right_virtualspace(Aϕs[N]), right_virtualspace(O, N))
-    ψ.ACs[N] = _fuse_mpo_mps(O[N], Aϕs[N], Fₗ, Fᵣ; allocator)
+    AC_N = _fuse_mpo_mps(O[N], Aϕs[N], Fₗ, Fᵣ; allocator)
+    ψ.ACs[N] = AC_N
+    is_dev && _free_temps_gpu!((Fₗ, Fᵣ), (AC_N, Aϕs))
 
     # zip down from right to left, truncating in a locally gauged basis
     if !isnothing(alg_zipdown)
         for i in N:-1:2
-            ψ, ϵ_truncs[i - 1] = right_gauge!(ψ, i, ψ.AC[i], alg_zipdown)
+            ψ, ϵ_truncs[i - 1] = right_gauge!(ψ, i, ψ.AC[i], alg_zipdown; destroy = true)
         end
     end
 
@@ -141,6 +146,7 @@ end
 function zip_right_left!(ψ::FiniteMPS, O, ϕ::FiniteMPS, alg_zipup, alg_zipdown = nothing)
     N = length(ψ)
     allocator = default_allocator(ψ, SerialScheduler())
+    is_dev = _is_device_storage(TensorKit.storagetype(ψ))
 
     Aϕs = map(i -> i == N ? ϕ.AC[N] : ϕ.AL[i], 1:N)
     foreach(f -> fill!(f, missing), (ψ.ALs, ψ.ARs, ψ.ACs, ψ.Cs))
@@ -155,17 +161,22 @@ function zip_right_left!(ψ::FiniteMPS, O, ϕ::FiniteMPS, alg_zipup, alg_zipdown
     # zip up from right to left, leaving the gauge center on the first site
     for i in N:-1:2
         Aᶻ = _fuse_mpo_mps_right(O[i], Aϕs[i], Fᵣ; allocator)
-        Fᵣ, AR, ϵ_truncs[i - 1] = _right_gauge_zip(Aᶻ, alg_zipup) # left factor doubles as the next right fuser
+        old_Fᵣ = Fᵣ
+        Fᵣ, AR, ϵ_truncs[i - 1] = _right_gauge_zip(Aᶻ, alg_zipup; destroy = true) # left factor doubles as the next right fuser
         ψ.ARs[i] = AR
+        is_dev && _free_temps_gpu!((old_Fᵣ, Aᶻ), (Fᵣ, AR, Aϕs))
     end
     # the carry is oriented such that it can simply be composed with the last local tensor
     Fₗ = fuser(A, left_virtualspace(Aϕs[1]), left_virtualspace(O, 1))
-    ψ.ACs[1] = _fuse_mpo_mps_left(O[1], Aϕs[1], Fₗ; allocator) * Fᵣ
+    Aᶻ₁ = _fuse_mpo_mps_left(O[1], Aϕs[1], Fₗ; allocator)
+    AC₁ = Aᶻ₁ * Fᵣ
+    ψ.ACs[1] = AC₁
+    is_dev && _free_temps_gpu!((Fₗ, Fᵣ, Aᶻ₁), (AC₁, Aϕs))
 
     # zip down from left to right, truncating in a locally gauged basis
     if !isnothing(alg_zipdown)
         for i in 1:(N - 1)
-            ψ, ϵ_truncs[i] = left_gauge!(ψ, i, ψ.AC[i], alg_zipdown)
+            ψ, ϵ_truncs[i] = left_gauge!(ψ, i, ψ.AC[i], alg_zipdown; destroy = true)
         end
     end
 
@@ -174,8 +185,13 @@ end
 
 # `right_gauge` for the tensors of a right-to-left zip-up sweep: these are already partitioned across
 # the new bond, so the leg permutation that `right_gauge` applies to MPS tensors has to be skipped
-function _right_gauge_zip(Aᶻ, alg::MatrixAlgebraKit.TruncatedAlgorithm)
-    U, S, Vᴴ, ϵ = svd_trunc(Aᶻ, alg)
+function _right_gauge_zip(Aᶻ, alg::MatrixAlgebraKit.TruncatedAlgorithm; destroy::Bool = false)
+    alg′ = _resolve_svd_alg(alg, Aᶻ)
+    U, S, Vᴴ, ϵ = destroy ? svd_trunc!(Aᶻ, alg′) : svd_trunc(Aᶻ, alg′)
     C = LinearAlgebra.rmul!(U, S) # C = U * S, matching `RightOrthViaSVD`
-    return C, _transpose_front(Vᴴ), ϵ
+    AR = _transpose_front(Vᴴ)
+    if _is_device_tensor(Aᶻ)
+        _free_temps_gpu!(destroy ? (S, U, Vᴴ, Aᶻ) : (S, U, Vᴴ), (C, AR))
+    end
+    return C, AR, ϵ
 end

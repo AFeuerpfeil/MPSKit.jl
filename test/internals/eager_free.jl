@@ -196,4 +196,60 @@ MPSKit._free_prepared!(op::_ThrowingPreparedOp, ::Bool, keep...) = throw(op.err)
         end
         @test res == a + b
     end
+
+    @testset "G4 twopass eager-free regression on CPU" begin
+        H = repeat(transverse_field_ising(; g = 1.5), 2)
+        ψ0 = InfiniteMPS(randn, ComplexF64, fill(ℂ^2, 2), fill(ℂ^4, 2))
+        e0 = real(expectation_value(ψ0, H))
+        ψ1, envs1 = changebonds(ψ0, H, SVD3SExpand(; add_rank = 2))
+        @test dim(right_virtualspace(ψ1, 1)) >= dim(right_virtualspace(ψ0, 1))
+        @test isapprox(real(expectation_value(ψ1, H, envs1)), e0; atol = 1e-6)
+    end
+
+    @testset "G4 SvdCut FiniteMPS/FiniteMPO eager-free regression on CPU" begin
+        ψ = FiniteMPS(randn, ComplexF64, 6, ℂ^2, ℂ^8)
+        ψ_cut = changebonds(ψ, SvdCut(; trunc = truncrank(4)))
+        @test all(i -> dim(right_virtualspace(ψ_cut, i)) <= 4, 1:5)
+        @test isapprox(norm(ψ_cut), 1.0; atol = 1e-12)
+
+        W = [randn(ComplexF64, (i == 1 ? ℂ^1 : ℂ^6) ⊗ ℂ^2 ← ℂ^2 ⊗ (i == 5 ? ℂ^1 : ℂ^6)) for i in 1:5]
+        mpo = FiniteMPO(W)
+        mpo_cut = changebonds(mpo, SvdCut(; trunc = truncrank(3)))
+        @test all(i -> dim(right_virtualspace(mpo_cut, i)) <= 3, 1:4)
+        @test isfinite(norm(mpo_cut))
+    end
+
+    @testset "G4 Zipup eager-free regression on CPU" begin
+        ϕ = FiniteMPS(randn, ComplexF64, 6, ℂ^2, ℂ^6)
+        W = [randn(ComplexF64, (i == 1 ? ℂ^1 : ℂ^3) ⊗ ℂ^2 ← ℂ^2 ⊗ (i == 6 ? ℂ^1 : ℂ^3)) for i in 1:6]
+        O = FiniteMPO(W)
+        ψ_lr, _ = approximate((O, ϕ), Zipup(; trunc = (truncrank(18), truncrank(18)), left_to_right = true))
+        ψ_rl, _ = approximate((O, ϕ), Zipup(; trunc = (truncrank(18), truncrank(18)), left_to_right = false))
+        @test isapprox(abs(dot(ψ_lr, ψ_rl)) / (norm(ψ_lr) * norm(ψ_rl)), 1.0; atol = 1e-10)
+        # In-place aliasing `ψ === ϕ`
+        ϕ_copy = copy(ϕ)
+        approximate!(ϕ_copy, (O, ϕ_copy), Zipup(; trunc = truncrank(6), left_to_right = true))
+        @test isfinite(norm(ϕ_copy))
+    end
+
+    @testset "G4 fvomps DMRG/DMRG2 eager-free regression on CPU" begin
+        ϕ = FiniteMPS(randn, ComplexF64, 6, ℂ^2, ℂ^6)
+        W = [randn(ComplexF64, (i == 1 ? ℂ^1 : ℂ^2) ⊗ ℂ^2 ← ℂ^2 ⊗ (i == 6 ? ℂ^1 : ℂ^2)) for i in 1:6]
+        O = FiniteMPO(W)
+        ψ1 = FiniteMPS(randn, ComplexF64, 6, ℂ^2, ℂ^6)
+        ψ1, _, info1 = approximate!(ψ1, (O, ϕ), DMRG(; maxiter = 2, verbosity = 0))
+        @test isfinite(norm(ψ1)) && info1.numiter == 2
+        ψ2 = FiniteMPS(randn, ComplexF64, 6, ℂ^2, ℂ^6)
+        ψ2, _, info2 = approximate!(ψ2, (O, ϕ), DMRG2(; maxiter = 2, trunc = truncrank(6), verbosity = 0))
+        @test isfinite(norm(ψ2)) && info2.numiter == 2
+    end
+
+    @testset "G4 ChepigaAnsatz2 cached-cutensor & _resolve_svd_alg regression on CPU" begin
+        H = transverse_field_ising(; g = 1.5, L = 6)
+        ψ0 = FiniteMPS(randn, ComplexF64, 6, ℂ^2, ℂ^6)
+        ψ_gs, envs, _ = find_groundstate(ψ0, H, DMRG(; maxiter = 5, tol = 1e-6, verbosity = 0))
+        Es, ψs = excitations(H, ChepigaAnsatz2(; trunc = truncrank(6), tol = 1e-5, krylovdim = 12), ψ_gs, envs; num = 1)
+        @test length(Es) >= 1 && isfinite(real(Es[1]))
+        @test length(ψs) == length(Es) && isapprox(norm(ψs[1]), 1.0; atol = 1e-10)
+    end
 end

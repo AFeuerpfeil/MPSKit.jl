@@ -39,6 +39,10 @@ function _regauge_from_sweep!(
     )
     makefullrank!(A_src)
     A = copy.(A_src)
+    is_dev = _is_device_storage(TensorKit.storagetype(ψ))
+    old_AL = is_dev ? copy(parent(ψ.AL)) : nothing
+    old_AR = is_dev ? copy(parent(ψ.AR)) : nothing
+    old_AC = is_dev ? copy(parent(ψ.AC)) : nothing
     C₀ = nothing
     try
         ψ.AL .= similar.(A)
@@ -49,10 +53,13 @@ function _regauge_from_sweep!(
         mul!.(ψ.AC, ψ.AL, ψ.C)
         return ψ
     finally
-        if _is_device_storage(TensorKit.storagetype(ψ))
+        if is_dev
             protected = _collect_assigned_mps_tensors!(Any[], ψ)
             seen = IdDict{Any, Nothing}()
             _free_assigned_tensor_array!(parent(A), (protected,), seen)
+            _free_assigned_tensor_array!(old_AL, (protected,), seen)
+            _free_assigned_tensor_array!(old_AR, (protected,), seen)
+            _free_assigned_tensor_array!(old_AC, (protected,), seen)
             isnothing(C₀) || _free_non_aliasing_gpu_tensor_dedup!(C₀, (protected,), seen)
         end
     end
@@ -70,6 +77,7 @@ function _pad_left!(ψ::InfiniteMPS, work, i::Int, noisefactor::Real)
     AL_next = ψ.AL[i + 1]
     V = right_virtualspace(ψ.AL[i]) ⊗ physicalspace(AL_next) ← right_virtualspace(AL_next)
     ψ.AL[i + 1] = _pad_with_noise(AL_next, V, noisefactor)
+    _is_device_tensor(AL_next) && _free_gpu_if_unaliased!(AL_next, ψ.AL, ψ.AR, ψ.AC, ψ.C, work)
     if !isnothing(work)
         old_wi = work[i]
         work[i] = _pad_with_noise(old_wi, space(ψ.AL[i]), noisefactor)
@@ -85,6 +93,7 @@ function _pad_right!(ψ::InfiniteMPS, work, i::Int, noisefactor::Real)
     AR_prev = ψ.AR[i - 1]
     V = left_virtualspace(AR_prev) ⊗ physicalspace(AR_prev) ← left_virtualspace(ψ.AR[i])
     ψ.AR[i - 1] = _pad_with_noise(AR_prev, V, noisefactor)
+    _is_device_tensor(AR_prev) && _free_gpu_if_unaliased!(AR_prev, ψ.AL, ψ.AR, ψ.AC, ψ.C, work)
     if !isnothing(work)
         old_wi = work[i]
         work[i] = _pad_with_noise(old_wi, space(ψ.AR[i]), noisefactor)
@@ -97,16 +106,22 @@ end
 
 function _expand_left!(ψ, i, Q, work, noisefactor)
     (isnothing(Q) || dim(domain(Q)) == 0) && return ψ
-    ψ.AL[i] = catdomain(ψ.AL[i], Q)
+    old_AL = ψ.AL[i]
+    ψ.AL[i] = catdomain(old_AL, Q)
+    _is_device_tensor(old_AL) && _free_gpu_if_unaliased!(old_AL, ψ.AL, ψ.AR, ψ.AC, ψ.C, work)
     return _pad_left!(ψ, work, i, noisefactor)
 end
 function _expand_right!(ψ, i, Q, work, noisefactor)
     (isnothing(Q) || dim(codomain(Q)) == 0) && return ψ
-    ar_tail = _transpose_tail(ψ.AR[i])
+    old_AR = ψ.AR[i]
+    ar_tail = _transpose_tail(old_AR)
     ar_cat = catcodomain(ar_tail, Q)
     new_AR = _transpose_front(ar_cat)
-    _free_temps_gpu!((ar_cat, ar_tail), (new_AR, ψ.AR[i]))
     ψ.AR[i] = new_AR
+    if _is_device_tensor(old_AR)
+        _free_temps_gpu!((ar_cat, ar_tail), (new_AR, old_AR))
+        _free_gpu_if_unaliased!(old_AR, ψ.AL, ψ.AR, ψ.AC, ψ.C, work)
+    end
     return _pad_right!(ψ, work, i, noisefactor)
 end
 
