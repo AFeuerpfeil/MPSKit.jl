@@ -281,6 +281,14 @@ function _timestep!(alg, state::TimeStepState{<:AbstractFiniteMPS})
     return sweep!(alg, state, Val(:left))
 end
 
+# Backing slot arrays of a `FiniteMPS` or `WindowMPS` (used to guard eager GPU frees).
+_finite_state_slots(ψ::FiniteMPS) = (ψ.ALs, ψ.ARs, ψ.ACs, ψ.Cs)
+_finite_state_slots(ψ::WindowMPS) = (
+    ψ.window.ALs, ψ.window.ARs, ψ.window.ACs, ψ.window.Cs,
+    ψ.left_gs.AL, ψ.left_gs.AR, ψ.left_gs.AC, ψ.left_gs.C,
+    ψ.right_gs.AL, ψ.right_gs.AR, ψ.right_gs.AC, ψ.right_gs.C,
+)
+
 function local_update!(site, direction::Val, ψ, alg::TDVP, state::TimeStepState)
     (; operator, envs, t, dt, allocator, imaginary_evolution, normalize) = state
     H = operator
@@ -291,8 +299,12 @@ function local_update!(site, direction::Val, ψ, alg::TDVP, state::TimeStepState
     if site == _sweep_end(ψ, direction)
         ac_in = ψ.AC[site]
         Hac = AC_hamiltonian(site, ψ, H, ψ, envs; alg.prepare, alg.backend, allocator)
-        ψ.AC[site] = with_prepared(Hac, envs, ac_in, is_dev) do H_eff
+        ac_out = with_prepared(Hac, envs, ac_in, is_dev) do H_eff
             integrate(H_eff, ac_in, t_AC, dt / 2, alg.integrator, allocator; imaginary_evolution)
+        end
+        ψ.AC[site] = ac_out
+        if is_dev
+            _free_gpu_if_unaliased!(ac_in, _finite_state_slots(ψ)..., ac_out)
         end
         return ψ, zero(real(scalartype(ψ)))
     end
@@ -322,8 +334,12 @@ function local_update!(site, direction::Val, ψ, alg::TDVP, state::TimeStepState
     # 4. evolve the bond tensor backward
     c_in = ψ.C[bond]
     Hc = C_hamiltonian(bond, ψ, H, ψ, envs; alg.prepare, alg.backend, allocator)
-    ψ.C[bond] = with_prepared(Hc, envs, c_in, is_dev) do H_eff
+    c_out = with_prepared(Hc, envs, c_in, is_dev) do H_eff
         integrate(H_eff, c_in, t_C, -dt / 2, alg.integrator, allocator; imaginary_evolution)
+    end
+    ψ.C[bond] = c_out
+    if is_dev
+        _free_gpu_if_unaliased!(c_in, _finite_state_slots(ψ)..., c_out)
     end
 
     return ψ, ϵ
@@ -425,8 +441,12 @@ function local_update!(pos, direction::Val, ψ, alg::TDVP2, state::TimeStepState
         site = direction === Val(:right) ? pos + 1 : pos
         ac_in = ψ.AC[site]
         Hac = AC_hamiltonian(site, ψ, H, ψ, envs; alg.prepare, alg.backend, allocator)
-        ψ.AC[site] = with_prepared(Hac, envs, ac_in, is_dev) do H_eff
+        ac_out = with_prepared(Hac, envs, ac_in, is_dev) do H_eff
             integrate(H_eff, ac_in, t_AC, -dt / 2, alg.integrator, allocator; imaginary_evolution)
+        end
+        ψ.AC[site] = ac_out
+        if is_dev
+            _free_gpu_if_unaliased!(ac_in, _finite_state_slots(ψ)..., ac_out)
         end
     end
 

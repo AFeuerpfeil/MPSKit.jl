@@ -81,34 +81,38 @@ function dominant_eigsolve(
     log = IterLog(alg)
     iter = 0
     scratch = default_allocator(mps, SerialScheduler())
-    if !issamespace(envs, mps, operator, mps)
-        alg_env0 = adapt_solver(alg.alg_environments; iter, g_global = one(real(scalartype(mps))))
-        recalculate!(envs, mps, operator, mps, alg_env0)
-    end
-    ϵ = calc_galerkin(mps, operator, mps, envs; alg.backend, allocator = scratch)
-    alg_environments = adapt_solver(alg.alg_environments; iter, g_global = ϵ)
-    recalculate!(envs, mps, operator, mps, alg_environments)
-
-    state = VOMPSState(mps, operator, envs, iter, ϵ, scratch)
-    it = IterativeSolver(alg, state)
-
-    return with_verbosity(; alg.verbosity) do
-        @log_initialization loginit!(log, ϵ, leading_eigenvalue(mps, operator, envs))
-
-        for (mps, envs, ϵ) in it
-            if ϵ ≤ alg.tol && it.iter ≥ alg.miniter
-                @log_convergence logfinish!(log, it.iter, ϵ, leading_eigenvalue(mps, operator, envs))
-                return mps, envs, AlgorithmInfo(; converged = true, galerkin = ϵ, numiter = it.iter)
-            end
-            if it.iter ≥ alg.maxiter
-                @log_nonconvergence logcancel!(log, it.iter, ϵ, leading_eigenvalue(mps, operator, envs))
-                return mps, envs, AlgorithmInfo(; converged = false, galerkin = ϵ, numiter = it.iter)
-            end
-            @log_iteration logiter!(log, it.iter, ϵ, leading_eigenvalue(mps, operator, envs))
+    return try
+        if !issamespace(envs, mps, operator, mps)
+            alg_env0 = adapt_solver(alg.alg_environments; iter, g_global = one(real(scalartype(mps))))
+            recalculate!(envs, mps, operator, mps, alg_env0)
         end
+        ϵ = calc_galerkin(mps, operator, mps, envs; alg.backend, allocator = scratch)
+        alg_environments = adapt_solver(alg.alg_environments; iter, g_global = ϵ)
+        recalculate!(envs, mps, operator, mps, alg_environments)
 
-        # this should never be reached
-        return it.state.mps, it.state.envs, it.state.ϵ
+        state = VOMPSState(mps, operator, envs, iter, ϵ, scratch)
+        it = IterativeSolver(alg, state)
+
+        with_verbosity(; alg.verbosity) do
+            @log_initialization loginit!(log, ϵ, leading_eigenvalue(mps, operator, envs))
+
+            for (mps, envs, ϵ) in it
+                if ϵ ≤ alg.tol && it.iter ≥ alg.miniter
+                    @log_convergence logfinish!(log, it.iter, ϵ, leading_eigenvalue(mps, operator, envs))
+                    return mps, envs, AlgorithmInfo(; converged = true, galerkin = ϵ, numiter = it.iter)
+                end
+                if it.iter ≥ alg.maxiter
+                    @log_nonconvergence logcancel!(log, it.iter, ϵ, leading_eigenvalue(mps, operator, envs))
+                    return mps, envs, AlgorithmInfo(; converged = false, galerkin = ϵ, numiter = it.iter)
+                end
+                @log_iteration logiter!(log, it.iter, ϵ, leading_eigenvalue(mps, operator, envs))
+            end
+
+            # this should never be reached
+            return it.state.mps, it.state.envs, it.state.ϵ
+        end
+    finally
+        _release_allocator!(scratch)
     end
 end
 
@@ -146,12 +150,16 @@ function localupdate_step!(
     dst_ACs = state.mps isa Multiline ? eachcol(ACs) : ACs
 
     allocator = _vomps_allocator(state, scheduler)
-    tforeach(eachsite(mps); scheduler) do site
-        dst_ACs[site] = _localupdate_vomps_step!(
-            site, mps, state.operator, state.envs;
-            alg_orth, it.backend, allocator
-        )
-        return nothing
+    try
+        tforeach(eachsite(mps); scheduler) do site
+            dst_ACs[site] = _localupdate_vomps_step!(
+                site, mps, state.operator, state.envs;
+                alg_orth, it.backend, allocator
+            )
+            return nothing
+        end
+    finally
+        allocator !== state.scratch && _release_allocator!(allocator)
     end
 
     return ACs
