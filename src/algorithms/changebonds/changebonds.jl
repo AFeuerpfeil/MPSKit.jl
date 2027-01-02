@@ -247,9 +247,12 @@ end
     end
 end
 
-# O(N) pre-loop scan checking whether any live buffer id appears at two indices `i, j`
-# across `arrays` with `abs(i - j) > max_dist`. Fails closed (`true`) on unknown types.
-function _has_nonlocal_alias(arrays, max_dist::Int = 2)::Bool
+# O(N) pre-loop scan checking whether any live buffer id in `arrays` appears at two indices
+# `i, j` with `abs(i - j) > max_dist`. When `dep_arrays` is provided, only ids already present
+# in `arrays` are tracked across `dep_arrays`, so shared uninitialized sentinel tensors in
+# `FiniteEnvironments` (`fill(t, N)`) do not force `nonlocal = true` forever.
+# Fails closed (`true`) on unknown types.
+function _has_nonlocal_alias(arrays, max_dist::Int = 2, dep_arrays = ())::Bool
     ranges = Dict{UInt, Tuple{Int, Int}}()
     for arr in arrays
         arr isa AbstractArray || return true
@@ -257,6 +260,22 @@ function _has_nonlocal_alias(arrays, max_dist::Int = 2)::Bool
         for i in eachindex(raw)
             isassigned(raw, i) &&
                 (_scan_nonlocal_slot!(ranges, @inbounds(raw[i]), i, max_dist) || return true)
+        end
+    end
+    for arr in dep_arrays
+        arr isa AbstractArray || return true
+        raw = arr isa PeriodicArray ? parent(arr) : arr
+        for i in eachindex(raw)
+            isassigned(raw, i) || continue
+            ok = _visit_buffer_ids!(@inbounds(raw[i])) do id
+                prev = get(ranges, id, nothing)
+                prev === nothing && return true
+                lo, hi = min(prev[1], i), max(prev[2], i)
+                hi - lo > max_dist && return false
+                ranges[id] = (lo, hi)
+                return true
+            end
+            ok || return true
         end
     end
     return false
@@ -337,8 +356,12 @@ function _finite_sweep_free_ctx(ψ::AbstractFiniteMPS, envs, extra_fixed::Tuple 
     for x in extra_fixed
         _collect_buffer_ids!(fixed_ids, x) || return nothing
     end
-    mutable_arrays = (_mutable_state_slots(ψ)..., dep_slots...)
-    return _FiniteSweepFreeCtx(fixed_ids, mutable_arrays, _has_nonlocal_alias(mutable_arrays, 2), IdDict{Any, Nothing}())
+    state_slots = _mutable_state_slots(ψ)
+    mutable_arrays = (state_slots..., dep_slots...)
+    return _FiniteSweepFreeCtx(
+        fixed_ids, mutable_arrays, _has_nonlocal_alias(state_slots, 2, dep_slots),
+        IdDict{Any, Nothing}(),
+    )
 end
 
 function _collect_assigned_mps_tensors!(out::Vector{Any}, ψ::InfiniteMPS)

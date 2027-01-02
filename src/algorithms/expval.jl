@@ -451,7 +451,7 @@ function _streaming_expval(ψ::FiniteMPS, H::FiniteMPOHamiltonian; backend, allo
             old = GR
             was_owned = owned
             GR = GR_next
-            owned = !_may_alias_conservative(GR0, GR)
+            owned = is_dev && !_may_alias_conservative(GR0, GR)
             if is_dev && was_owned && !_may_alias_conservative(GR, old) &&
                     !_may_alias_conservative(GR0, old)
                 _free_non_aliasing_gpu_tensor!(old, GR, GR0)

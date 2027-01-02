@@ -58,14 +58,18 @@ function sweep!(it::IterativeSolver{<:DMRG2}, state::ApproximateState, direction
     sites = direction === Val(:right) ? fwd : bwd
     ψ, Oϕ, envs, ϵ = state.mps, state.operator, state.envs, state.ϵ
     target_ket = Oϕ isa Tuple ? Oϕ[end] : Oϕ
-    extra_fixed = (target_ket isa AbstractFiniteMPS && target_ket !== ψ) ?
-        _finite_state_slots(target_ket) : ()
-    ctx = _finite_sweep_free_ctx(ψ, envs, extra_fixed)
-    is_dev = ctx !== nothing
+    ctx = (target_ket === ψ || target_ket isa AbstractFiniteMPS) ?
+        _finite_sweep_free_ctx(ψ, envs, target_ket === ψ ? () : _finite_state_slots(target_ket)) :
+        nothing
+    is_dev = _is_device_storage(TensorKit.storagetype(ψ))
     for pos in sites
         AC2′ = AC2_projection(pos, ψ, Oϕ, envs; it.alg.backend, state.allocator)
         al, c, ar, = svd_trunc!(AC2′, _resolve_svd_alg(inner_alg_gauge(it.alg), AC2′))
-        is_dev && _free_temps_gpu_local!((AC2′,), ctx.seen, ctx.fixed_ids, (al, c, ar))
+        if ctx !== nothing
+            _free_temps_gpu_local!((AC2′,), ctx.seen, ctx.fixed_ids, (al, c, ar))
+        elseif is_dev
+            _free_non_aliasing_gpu_tensor!(AC2′, al, c, ar)
+        end
 
         old_ac = ψ.AC[pos]
         old_ar = ψ.AR[pos + 1]
@@ -103,9 +107,9 @@ function sweep!(it::IterativeSolver{<:DMRG}, state::ApproximateState, direction,
     sites = direction === Val(:right) ? fwd : bwd
     ψ, Oϕ, envs, ϵ = state.mps, state.operator, state.envs, state.ϵ
     target_ket = Oϕ isa Tuple ? Oϕ[end] : Oϕ
-    extra_fixed = (target_ket isa AbstractFiniteMPS && target_ket !== ψ) ?
-        _finite_state_slots(target_ket) : ()
-    ctx = _finite_sweep_free_ctx(ψ, envs, extra_fixed)
+    ctx = (target_ket === ψ || target_ket isa AbstractFiniteMPS) ?
+        _finite_sweep_free_ctx(ψ, envs, target_ket === ψ ? () : _finite_state_slots(target_ket)) :
+        nothing
     for pos in sites
         AC′ = AC_projection(pos, ψ, Oϕ, envs; it.alg.backend, state.allocator)
         AC = ψ.AC[pos]

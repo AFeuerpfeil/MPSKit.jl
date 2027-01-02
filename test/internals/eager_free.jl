@@ -396,6 +396,17 @@ MPSKit._free_prepared!(op::_ThrowingPreparedOp, ::Bool, keep...) = throw(op.err)
         @test MPSKit._has_nonlocal_alias(([t1, t2, t3, t1],), 2)
         @test MPSKit._has_nonlocal_alias(([t1, _CpuOpaqueWrapper(t2)],), 2)
 
+        # Real FiniteEnvironments share a sentinel tensor across ldependencies/rdependencies
+        # (`fill(t, N)`), which must NOT trigger `nonlocal = true` for N >= 4.
+        ψ6 = FiniteMPS(randn, ComplexF64, 6, ℂ^2, ℂ^4)
+        e6 = environments(ψ6, transverse_field_ising(; L = 6); storage = MemoryStorage())
+        s6 = MPSKit._mutable_state_slots(ψ6)
+        d6 = MPSKit._env_dependency_slots(e6)
+        @test !MPSKit._has_nonlocal_alias(s6, 2, d6)
+        # Distant ψ tensor inside dependency slots must still fail closed (`true`).
+        e6.rdependencies[6] = ψ6.AL[1]
+        @test MPSKit._has_nonlocal_alias(s6, 2, d6)
+
         seen_local = IdDict{Any, Nothing}()
         seen_local[:stale] = nothing
         @test MPSKit._free_temps_gpu_local!((t_leaf, t_diag, t_blk), seen_local, ids, (t1,)) === nothing
