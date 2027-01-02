@@ -142,8 +142,11 @@ function _augment_basis!(site::Int, dir::Val{:left}, ψ, AR_old_tail, AC, C₀, 
 end
 
 function _evolve_center(site, ψ, H, alg::BUG, envs, t, h, allocator; imaginary_evolution)
+    ac_in = ψ.AC[site]
     Heff = AC_hamiltonian(site, ψ, H, ψ, envs; alg.backend, allocator)
-    return integrate(Heff, ψ.AC[site], t, h, alg.integrator, allocator; imaginary_evolution)
+    return with_prepared(Heff, envs, ac_in, _is_device_tensor(ac_in)) do H_eff
+        integrate(H_eff, ac_in, t, h, alg.integrator, allocator; imaginary_evolution)
+    end
 end
 
 # a half-sweep evolves over `h = dt / 2`

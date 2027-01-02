@@ -80,7 +80,9 @@ function exact_diagonalization(
     allocator = default_allocator(state, SerialScheduler())
     vals, vecs, convhist = try
         H_ac = AC_hamiltonian(middle_site, state, H, state, envs; backend, allocator)
-        eigsolve(H_ac, AC₀, num, which, alg)
+        with_prepared(H_ac, envs, AC₀, _is_device_tensor(AC₀)) do H_eff
+            eigsolve(H_eff, AC₀, num, which, alg)
+        end
     finally
         _release_allocator!(allocator)
     end
