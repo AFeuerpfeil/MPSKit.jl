@@ -469,7 +469,7 @@ _fast_tests || @testset "G5 owned allocator release & caller-owned preservation"
             MPSKit.changebond!(1, Val(:right), ψ_sk, H_fin, SketchedExpand(; trunc = truncrank(1)), envs_fin; allocator = custom_buf)
             @test length(custom_buf) >= len_after_var
 
-            exci_fin = FiniteQP(ψ_fin, ψ_fin)
+            exci_fin = MPSKit.LeftGaugedQP(rand, ψ_fin, ψ_fin)
             qp_envs = environments(exci_fin, H_fin; lenvs = envs_fin, allocators = (custom_buf,), storage = MemoryStorage())
             @test qp_envs isa MPSKit.AbstractRightQPEnvironments
             @test length(custom_buf) >= len_after_var
