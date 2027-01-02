@@ -196,4 +196,13 @@ MPSKit._free_prepared!(op::_ThrowingPreparedOp, ::Bool, keep...) = throw(op.err)
         end
         @test res == a + b
     end
+
+    @testset "G4 twopass eager-free regression on CPU" begin
+        H = repeat(transverse_field_ising(; g = 1.5), 2)
+        ψ0 = InfiniteMPS(randn, ComplexF64, fill(ℂ^2, 2), fill(ℂ^4, 2))
+        e0 = real(expectation_value(ψ0, H))
+        ψ1, envs1 = changebonds(ψ0, H, SVD3SExpand(; trunc = truncrank(2)))
+        @test dim(right_virtualspace(ψ1, 1)) >= dim(right_virtualspace(ψ0, 1))
+        @test isapprox(real(expectation_value(ψ1, H, envs1)), e0; atol = 1e-10)
+    end
 end
