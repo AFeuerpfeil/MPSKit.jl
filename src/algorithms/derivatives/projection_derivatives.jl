@@ -71,11 +71,15 @@ function (h::Projection_AC_Hamiltonian)(x::MPSTensor)
         v[-1; -2 -3 -4] := h.leftenv[4; -1 -2 5] * h.As[1][5 2; 1] *
             h.rightenv[1; -3 -4 3] * conj(x[4 2; 3])
     end
-    @plansor backend = backend allocator = allocator begin
-        y[-1 -2; -3] := conj(v[1; 2 5 6]) * h.leftenv[-1; 1 2 4] * h.As[1][4 -2; 3] *
-            h.rightenv[3; 5 6 -3]
+    try
+        @plansor backend = backend allocator = allocator begin
+            y[-1 -2; -3] := conj(v[1; 2 5 6]) * h.leftenv[-1; 1 2 4] * h.As[1][4 -2; 3] *
+                h.rightenv[3; 5 6 -3]
+        end
+        return y
+    finally
+        _free_temp_or_alloc!(v, allocator)
     end
-    return y
 end
 function (h::Projection_AC2_Hamiltonian)(x::MPOTensor)
     backend, allocator = h.backend, h.allocator
@@ -83,9 +87,13 @@ function (h::Projection_AC2_Hamiltonian)(x::MPOTensor)
         v[-1; -2 -3 -4] := h.leftenv[6; -1 -2 7] * h.As[1][7 4; 5] * h.As[2][5 2; 1] *
             h.rightenv[1; -3 -4 3] * conj(x[6 4; 3 2])
     end
-    @plansor backend = backend allocator = allocator begin
-        y[-1 -2; -3 -4] := conj(v[2; 3 5 6]) * h.leftenv[-1; 2 3 4] *
-            h.As[1][4 -2; 7] * h.As[2][7 -4; 1] * h.rightenv[1; 5 6 -3]
+    try
+        @plansor backend = backend allocator = allocator begin
+            y[-1 -2; -3 -4] := conj(v[2; 3 5 6]) * h.leftenv[-1; 2 3 4] *
+                h.As[1][4 -2; 7] * h.As[2][7 -4; 1] * h.rightenv[1; 5 6 -3]
+        end
+        return y
+    finally
+        _free_temp_or_alloc!(v, allocator)
     end
-    return y
 end

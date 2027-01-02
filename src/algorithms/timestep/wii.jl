@@ -89,19 +89,48 @@ function wii_solve_block!(
     tol = min(RT(exp_alg.tol), eps(RT))
     n_sub = max(1, ceil(Int, 2 * abs(δ) * LinearAlgebra.norm(D)))
     inv_sub = inv(RT(n_sub))
+    is_dev = _has_device_storage(x)
+    x_owned = false
     for _ in 1:n_sub
         term = x
         acc = x
+        term_owned = false
+        acc_owned = false
         x_norm = LinearAlgebra.norm(x)
-        for k in 1:64
-            c = inv_sub / k
-            term = map(u -> c * u, op(term))
-            t_norm = LinearAlgebra.norm(term)
-            iszero(t_norm) && break
-            acc = map(+, acc, term)
-            t_norm <= tol * max(x_norm, LinearAlgebra.norm(acc)) && break
+        try
+            for k in 1:64
+                c = inv_sub / k
+                op_term = op(term)
+                next_term = try
+                    map(u -> c * u, op_term)
+                finally
+                    is_dev && _free_non_aliasing_gpu_tensor!(op_term, term, acc, x)
+                end
+                is_dev && term_owned && _free_non_aliasing_gpu_tensor!(term, next_term, acc, x)
+                term = next_term
+                term_owned = true
+                t_norm = LinearAlgebra.norm(term)
+                iszero(t_norm) && break
+                next_acc = map(+, acc, term)
+                is_dev && acc_owned && _free_non_aliasing_gpu_tensor!(acc, next_acc, term, x)
+                acc = next_acc
+                acc_owned = true
+                t_norm <= tol * max(x_norm, LinearAlgebra.norm(acc)) && break
+            end
+        catch
+            if is_dev
+                term_owned && _free_non_aliasing_gpu_tensor!(term, acc, x)
+                acc_owned && _free_non_aliasing_gpu_tensor!(acc, x)
+                x_owned && _free_non_aliasing_gpu_tensor!(x)
+            end
+            rethrow()
         end
-        x = acc
+        is_dev && term_owned && _free_non_aliasing_gpu_tensor!(term, acc, x)
+        if acc !== x
+            is_dev && x_owned && _free_non_aliasing_gpu_tensor!(x, acc)
+            x = acc
+            x_owned = acc_owned
+        end
     end
     return x
 end

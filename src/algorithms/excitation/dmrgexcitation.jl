@@ -56,7 +56,11 @@ function _excitations_finite(
         tuple(1.0, broadcast(x -> alg.weight, states)...)
     )
     envs = environments(init, super_op, init; storage)
-    ne, _ = find_groundstate(init, super_op, alg.gsalg, envs)
+    ne = try
+        first(find_groundstate(init, super_op, alg.gsalg, envs))
+    finally
+        release_environments!(envs)
+    end
 
     nstates = (states..., ne)
     ens, excis = _excitations_finite(H, alg, nstates; init, num = num - 1, storage)
