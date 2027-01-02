@@ -218,4 +218,17 @@ MPSKit._free_prepared!(op::_ThrowingPreparedOp, ::Bool, keep...) = throw(op.err)
         @test all(i -> dim(right_virtualspace(mpo_cut, i)) <= 3, 1:4)
         @test isfinite(norm(mpo_cut))
     end
+
+    @testset "G4 Zipup eager-free regression on CPU" begin
+        ϕ = FiniteMPS(randn, ComplexF64, 6, ℂ^2, ℂ^6)
+        W = [randn(ComplexF64, (i == 1 ? ℂ^1 : ℂ^3) ⊗ ℂ^2 ← ℂ^2 ⊗ (i == 6 ? ℂ^1 : ℂ^3)) for i in 1:6]
+        O = FiniteMPO(W)
+        ψ_lr, _ = approximate((O, ϕ), Zipup(; trunc = (truncrank(10), truncrank(6)), left_to_right = true))
+        ψ_rl, _ = approximate((O, ϕ), Zipup(; trunc = (truncrank(10), truncrank(6)), left_to_right = false))
+        @test isapprox(abs(dot(ψ_lr, ψ_rl)) / (norm(ψ_lr) * norm(ψ_rl)), 1.0; atol = 1e-4)
+        # In-place aliasing `ψ === ϕ`
+        ϕ_copy = copy(ϕ)
+        approximate!(ϕ_copy, (O, ϕ_copy), Zipup(; trunc = truncrank(6), left_to_right = true))
+        @test isfinite(norm(ϕ_copy))
+    end
 end
