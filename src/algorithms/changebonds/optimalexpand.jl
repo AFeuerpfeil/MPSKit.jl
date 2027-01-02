@@ -92,6 +92,7 @@ function _optimal_expand_infinite!(
             _expand!(ψ, AL′, AR′)
         finally
             _free_expand_buffers!(AL′, AR′, ψ)
+            _release_allocator!(allocator)
         end
         envs′ = _finish_changebonds_envs(ψ, H, envs, envs_policy; alg.backend, invalidate_on_none)
         (ψ, envs′)
@@ -249,24 +250,36 @@ function changebond!(
         site::Int, ::Val{:right}, ψ::AbstractFiniteMPS, H, alg::OptimalExpand, envs;
         normalize::Bool = true,
         # a sweep that already holds one should pass it: this is called once per site
-        allocator = default_allocator(ψ, SerialScheduler()),
+        allocator = nothing,
     )
-    # two-site update from the projected effective Hamiltonian
-    AC2 = AC2_projection(site, ψ, H, ψ, envs; alg.backend, allocator)
-    return with_temp_tensors(AC2) do
-        expand_from_projection!(site, Val(:right), ψ, AC2, alg; normalize)
+    own_alloc = isnothing(allocator)
+    alloc = own_alloc ? default_allocator(ψ, SerialScheduler()) : allocator
+    return try
+        # two-site update from the projected effective Hamiltonian
+        AC2 = AC2_projection(site, ψ, H, ψ, envs; alg.backend, allocator = alloc)
+        with_temp_tensors(AC2) do
+            expand_from_projection!(site, Val(:right), ψ, AC2, alg; normalize)
+        end
+    finally
+        own_alloc && _release_allocator!(alloc)
     end
 end
 function changebond!(
         site::Int, ::Val{:left}, ψ::AbstractFiniteMPS, H, alg::OptimalExpand, envs;
         normalize::Bool = true,
         # a sweep that already holds one should pass it: this is called once per site
-        allocator = default_allocator(ψ, SerialScheduler()),
+        allocator = nothing,
     )
-    # two-site update from the projected effective Hamiltonian
-    AC2 = AC2_projection(site - 1, ψ, H, ψ, envs; alg.backend, allocator)
-    return with_temp_tensors(AC2) do
-        expand_from_projection!(site, Val(:left), ψ, AC2, alg; normalize)
+    own_alloc = isnothing(allocator)
+    alloc = own_alloc ? default_allocator(ψ, SerialScheduler()) : allocator
+    return try
+        # two-site update from the projected effective Hamiltonian
+        AC2 = AC2_projection(site - 1, ψ, H, ψ, envs; alg.backend, allocator = alloc)
+        with_temp_tensors(AC2) do
+            expand_from_projection!(site, Val(:left), ψ, AC2, alg; normalize)
+        end
+    finally
+        own_alloc && _release_allocator!(alloc)
     end
 end
 

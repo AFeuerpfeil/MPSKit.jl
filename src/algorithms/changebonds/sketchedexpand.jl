@@ -74,47 +74,51 @@ function _sketched_orth(B, Vℓ, Vk, alg::SketchedExpand, side::Symbol)
     oversampled = dim(Vℓ) != dim(Vk)
     trunc = oversampled ? (truncspace(Vk) & trunctol(; atol = tol)) : trunctol(; atol = tol)
     alg_orth = alg.alg_orth
-    Q = if isnothing(alg_orth) || alg_orth === :svd
-        U, _, Vᴴ, _ = svd_trunc!(B_scaled; trunc, alg = Defaults.alg_svd())
-        side === :left ? U : Vᴴ
+    Q, d1, d2 = if isnothing(alg_orth) || alg_orth === :svd
+        U, S, Vᴴ, _ = svd_trunc!(B_scaled; trunc, alg = _resolve_svd_alg(Defaults.alg_svd(), B_scaled, trunc))
+        side === :left ? (U, S, Vᴴ) : (Vᴴ, S, U)
     elseif alg_orth isa Union{
             MatrixAlgebraKit.DefaultAlgorithm,
             MatrixAlgebraKit.SVDAlgorithms,
             MatrixAlgebraKit.LAPACK_SVDAlgorithm,
             MatrixAlgebraKit.GPU_SVDAlgorithm,
         }
-        U, _, Vᴴ, _ = svd_trunc!(B_scaled; trunc, alg = alg_orth)
-        side === :left ? U : Vᴴ
+        U, S, Vᴴ, _ = svd_trunc!(B_scaled; trunc, alg = _resolve_svd_alg(alg_orth, B_scaled, trunc))
+        side === :left ? (U, S, Vᴴ) : (Vᴴ, S, U)
     elseif alg_orth isa MatrixAlgebraKit.TruncatedAlgorithm
         trunc′ = oversampled ? (alg_orth.trunc & trunc) : alg_orth.trunc
-        U, _, Vᴴ, _ = svd_trunc!(B_scaled; trunc = trunc′, alg = alg_orth.alg)
-        side === :left ? U : Vᴴ
+        U, S, Vᴴ, _ = svd_trunc!(B_scaled; trunc = trunc′, alg = _resolve_svd_alg(alg_orth.alg, B_scaled, trunc′))
+        side === :left ? (U, S, Vᴴ) : (Vᴴ, S, U)
     elseif (side === :left && alg_orth isa MatrixAlgebraKit.LeftOrthViaSVD) ||
            (side === :right && alg_orth isa MatrixAlgebraKit.RightOrthViaSVD)
         inner = alg_orth.alg
         if inner isa MatrixAlgebraKit.TruncatedAlgorithm
             trunc′ = oversampled ? (inner.trunc & trunc) : inner.trunc
-            U, _, Vᴴ, _ = svd_trunc!(B_scaled; trunc = trunc′, alg = inner.alg)
+            U, S, Vᴴ, _ = svd_trunc!(B_scaled; trunc = trunc′, alg = _resolve_svd_alg(inner.alg, B_scaled, trunc′))
         else
-            U, _, Vᴴ, _ = svd_trunc!(B_scaled; trunc, alg = inner)
+            U, S, Vᴴ, _ = svd_trunc!(B_scaled; trunc, alg = _resolve_svd_alg(inner, B_scaled, trunc))
         end
-        side === :left ? U : Vᴴ
+        side === :left ? (U, S, Vᴴ) : (Vᴴ, S, U)
     elseif !oversampled
         # Non-truncating algorithms (`Householder`, `:qr`, `:lq`, `:polar`, `NamedTuple`, ...)
         # cannot accept a `trunc` keyword in `MatrixAlgebraKit`.
         if side === :left
-            Q_orth, _ = left_orth!(B_scaled; alg = alg_orth)
-            Q_orth
+            Q_orth, R_orth = left_orth!(B_scaled; alg = _resolve_orth_alg(alg_orth, B_scaled))
+            (Q_orth, R_orth, nothing)
         else
-            _, Q_orth = right_orth!(B_scaled; alg = alg_orth)
-            Q_orth
+            L_orth, Q_orth = right_orth!(B_scaled; alg = _resolve_orth_alg(alg_orth, B_scaled))
+            (Q_orth, L_orth, nothing)
         end
     else
         throw(ArgumentError(
             "SketchedExpand with oversampling > 0 requires a truncating or SVD-based `alg_orth`, got $(repr(alg_orth))"
         ))
     end
-    dim(side === :left ? domain(Q) : codomain(Q)) == 0 && return nothing
+    _free_temps_gpu!((d1, d2), (Q, B_scaled))
+    if dim(side === :left ? domain(Q) : codomain(Q)) == 0
+        _free_gpu_if_unaliased!(Q, B_scaled)
+        return nothing
+    end
     return Q
 end
 
@@ -126,112 +130,124 @@ end
 # leaves the MPS gauge (and any incrementally-maintained environments) untouched.
 function changebond!(
         site::Int, ::Val{:right}, ψ::AbstractFiniteMPS, H, alg::SketchedExpand, envs;
-        normalize::Bool = true, allocator = default_allocator(ψ, SerialScheduler()),
+        normalize::Bool = true, allocator = nothing,
     )
+    own_alloc = isnothing(allocator)
+    alloc = own_alloc ? default_allocator(ψ, SerialScheduler()) : allocator
     left = ψ.AC[site]
     right = ψ.AR[site + 1]
-    return with_temp_scope(_is_device_storage(TensorKit.storagetype(ψ))) do ts
-        _keep!(ts, left); _keep!(ts, right)
-        AL, C_al, _ = left_gauge(left)        # local left-isometric form
-        _track!(ts, AL); _track!(ts, C_al)
-        ARtt = _track!(ts, _transpose_tail(right))   # AR is already right-isometric
+    return try
+        with_temp_scope(_is_device_storage(TensorKit.storagetype(ψ))) do ts
+            _keep!(ts, left); _keep!(ts, right)
+            AL, C_al, _ = left_gauge(left)        # local left-isometric form
+            _track!(ts, AL); _track!(ts, C_al)
+            ARtt = _track!(ts, _transpose_tail(right))   # AR is already right-isometric
 
-        # nothing to add when either complement is empty or they share no sectors
-        compL = fuse(codomain(AL)) ⊖ only(domain(AL))
-        compR = fuse(domain(ARtt)) ⊖ only(codomain(ARtt))
-        comp = infimum(compL, compR)
-        dim(comp) == 0 && return ψ
+            # nothing to add when either complement is empty or they share no sectors
+            compL = fuse(codomain(AL)) ⊖ only(domain(AL))
+            compR = fuse(domain(ARtt)) ⊖ only(codomain(ARtt))
+            comp = infimum(compL, compR)
+            dim(comp) == 0 && return ψ
 
-        # random sketch of the left complement, folded into the left environment
-        Vℓ, Vk = sketch_space(comp, alg)
-        (dim(Vℓ) == 0 || dim(Vk) == 0) && return ψ
-        Ω = _track!(ts, randisometry(storagetype(left), codomain(AL) ← Vℓ))
-        Q, R_q = qr_compact!(project_complement!(Ω, AL))
-        _track!(ts, Q); _track!(ts, R_q)
-        GL = _track!(ts, leftenv(envs, site, ψ; alg.backend, allocator) *
-            TransferMatrix(left, H[site], Q; alg.backend, allocator))
-        Hac = MPO_AC_Hamiltonian(
-            GL, H[site + 1], rightenv(envs, site + 1, ψ; alg.backend, allocator), alg.backend, allocator
-        )
-        Y = _track!(ts, Hac * right)
+            # random sketch of the left complement, folded into the left environment
+            Vℓ, Vk = sketch_space(comp, alg)
+            (dim(Vℓ) == 0 || dim(Vk) == 0) && return ψ
+            Ω = _track!(ts, randisometry(storagetype(left), codomain(AL) ← Vℓ))
+            Q, R_q = qr_compact!(project_complement!(Ω, AL))
+            _track!(ts, Q); _track!(ts, R_q)
+            GL = _track!(ts, leftenv(envs, site, ψ; alg.backend, allocator = alloc) *
+                TransferMatrix(left, H[site], Q; alg.backend, allocator = alloc))
+            Hac = MPO_AC_Hamiltonian(
+                GL, H[site + 1], rightenv(envs, site + 1, ψ; alg.backend, allocator = alloc), alg.backend, alloc
+            )
+            Y = _track!(ts, Hac * right)
 
-        # orthonormalize the sketched right complement, dropping zero/near-zero singular values and
-        # truncating away the oversampling padding
-        Y_tail = _track!(ts, _transpose_tail(Y))
-        B = project_complement_right!(Y_tail, ARtt)
-        ar_re = _track!(ts, _sketched_orth(B, Vℓ, Vk, alg, :right))
-        isnothing(ar_re) && return ψ
+            # orthonormalize the sketched right complement, dropping zero/near-zero singular values and
+            # truncating away the oversampling padding
+            Y_tail = _track!(ts, _transpose_tail(Y))
+            B = project_complement_right!(Y_tail, ARtt)
+            ar_re = _track!(ts, _sketched_orth(B, Vℓ, Vk, alg, :right))
+            isnothing(ar_re) && return ψ
 
-        # optimal vectors at site+1
-        # embed `left` into the enlarged domain (zero weight in the new directions), leaving the state
-        # unchanged
-        nal_space = codomain(left) ← (only(domain(left)) ⊕ space(ar_re, 1))
-        nal_pad = _track!(ts, absorb!(zerovector!(similar(left, nal_space)), left))
-        nal, nc, _ = left_gauge(nal_pad)
-        _keep!(ts, nal); _keep!(ts, nc)
-        nar_cat = _track!(ts, catcodomain(ARtt, ar_re))
-        nar = _keep!(ts, _transpose_front(nar_cat))
+            # optimal vectors at site+1
+            # embed `left` into the enlarged domain (zero weight in the new directions), leaving the state
+            # unchanged
+            nal_space = codomain(left) ← (only(domain(left)) ⊕ space(ar_re, 1))
+            nal_pad = _track!(ts, absorb!(zerovector!(similar(left, nal_space)), left))
+            nal, nc, _ = left_gauge(nal_pad)
+            _keep!(ts, nal); _keep!(ts, nc)
+            nar_cat = _track!(ts, catcodomain(ARtt, ar_re))
+            nar = _keep!(ts, _transpose_front(nar_cat))
 
-        normalize && normalize!(nc)
-        ψ.AC[site] = (nal, nc)
-        ψ.AC[site + 1] = (nc, nar)
-        return ψ
+            normalize && normalize!(nc)
+            ψ.AC[site] = (nal, nc)
+            ψ.AC[site + 1] = (nc, nar)
+            return ψ
+        end
+    finally
+        own_alloc && _release_allocator!(alloc)
     end
 end
 function changebond!(
         site::Int, ::Val{:left}, ψ::AbstractFiniteMPS, H, alg::SketchedExpand, envs;
-        normalize::Bool = true, allocator = default_allocator(ψ, SerialScheduler()),
+        normalize::Bool = true, allocator = nothing,
     )
+    own_alloc = isnothing(allocator)
+    alloc = own_alloc ? default_allocator(ψ, SerialScheduler()) : allocator
     left = ψ.AL[site - 1]
     right = ψ.AC[site]
-    return with_temp_scope(_is_device_storage(TensorKit.storagetype(ψ))) do ts
-        _keep!(ts, left); _keep!(ts, right)
-        rt_cp = _track!(ts, _transpose_tail(right; copy = true))
-        L_ar, ARtt = right_orth!(rt_cp; trunc = notrunc())  # local right-isometric form
-        _track!(ts, L_ar); _track!(ts, ARtt)
+    return try
+        with_temp_scope(_is_device_storage(TensorKit.storagetype(ψ))) do ts
+            _keep!(ts, left); _keep!(ts, right)
+            rt_cp = _track!(ts, _transpose_tail(right; copy = true))
+            L_ar, ARtt = right_orth!(rt_cp; trunc = notrunc())  # local right-isometric form
+            _track!(ts, L_ar); _track!(ts, ARtt)
 
-        # nothing to add when either complement is empty or they share no sectors
-        compL = fuse(codomain(left)) ⊖ only(domain(left))
-        compR = fuse(domain(ARtt)) ⊖ only(codomain(ARtt))
-        comp = infimum(compL, compR)
-        dim(comp) == 0 && return ψ
+            # nothing to add when either complement is empty or they share no sectors
+            compL = fuse(codomain(left)) ⊖ only(domain(left))
+            compR = fuse(domain(ARtt)) ⊖ only(codomain(ARtt))
+            comp = infimum(compL, compR)
+            dim(comp) == 0 && return ψ
 
-        # random sketch of the right complement, folded into the right environment
-        Vℓ, Vk = sketch_space(comp, alg)
-        (dim(Vℓ) == 0 || dim(Vk) == 0) && return ψ
-        Ω_raw = _track!(ts, randisometry(storagetype(right), domain(ARtt) ← Vℓ))
-        Q_proj = _track!(ts, project_complement_right!(adjoint(Ω_raw), ARtt))
-        L_q, Qr_o = lq_compact!(Q_proj)
-        _track!(ts, L_q); _track!(ts, Qr_o)
-        Qr = _track!(ts, _transpose_front(Qr_o))
-        GR = _track!(ts, TransferMatrix(right, H[site], Qr; alg.backend, allocator) *
-            rightenv(envs, site, ψ; alg.backend, allocator))
-        Hac = MPO_AC_Hamiltonian(
-            leftenv(envs, site - 1, ψ; alg.backend, allocator), H[site - 1], GR, alg.backend, allocator
-        )
-        Y = _track!(ts, Hac * left)
+            # random sketch of the right complement, folded into the right environment
+            Vℓ, Vk = sketch_space(comp, alg)
+            (dim(Vℓ) == 0 || dim(Vk) == 0) && return ψ
+            Ω_raw = _track!(ts, randisometry(storagetype(right), domain(ARtt) ← Vℓ))
+            Q_proj = _track!(ts, project_complement_right!(adjoint(Ω_raw), ARtt))
+            L_q, Qr_o = lq_compact!(Q_proj)
+            _track!(ts, L_q); _track!(ts, Qr_o)
+            Qr = _track!(ts, _transpose_front(Qr_o))
+            GR = _track!(ts, TransferMatrix(right, H[site], Qr; alg.backend, allocator = alloc) *
+                rightenv(envs, site, ψ; alg.backend, allocator = alloc))
+            Hac = MPO_AC_Hamiltonian(
+                leftenv(envs, site - 1, ψ; alg.backend, allocator = alloc), H[site - 1], GR, alg.backend, alloc
+            )
+            Y = _track!(ts, Hac * left)
 
-        # orthonormalize the sketched left complement, dropping zero/near-zero singular values and
-        # truncating away the oversampling padding
-        B = project_complement!(Y, left)
-        Q = _track!(ts, _sketched_orth(B, Vℓ, Vk, alg, :left))
-        isnothing(Q) && return ψ
+            # orthonormalize the sketched left complement, dropping zero/near-zero singular values and
+            # truncating away the oversampling padding
+            B = project_complement!(Y, left)
+            Q = _track!(ts, _sketched_orth(B, Vℓ, Vk, alg, :left))
+            isnothing(Q) && return ψ
 
-        # optimal vectors at site-1
-        right_tail = _track!(ts, _transpose_tail(right))
-        # embed `_transpose_tail(right)` into the enlarged codomain (zero weight in the new
-        # directions), leaving the state unchanged
-        nc_space = (codomain(right_tail)[1] ⊕ _lastspace(Q)') ← domain(right_tail)
-        nc_pad = _track!(ts, absorb!(zerovector!(similar(right_tail, nc_space)), right_tail))
-        nc, Qr2 = lq_compact!(nc_pad)
-        _keep!(ts, nc); _track!(ts, Qr2)
-        Qr2_front = _keep!(ts, _transpose_front(Qr2))
-        AL_exp = _keep!(ts, catdomain(left, Q))
+            # optimal vectors at site-1
+            right_tail = _track!(ts, _transpose_tail(right))
+            # embed `_transpose_tail(right)` into the enlarged codomain (zero weight in the new
+            # directions), leaving the state unchanged
+            nc_space = (codomain(right_tail)[1] ⊕ _lastspace(Q)') ← domain(right_tail)
+            nc_pad = _track!(ts, absorb!(zerovector!(similar(right_tail, nc_space)), right_tail))
+            nc, Qr2 = lq_compact!(nc_pad)
+            _keep!(ts, nc); _track!(ts, Qr2)
+            Qr2_front = _keep!(ts, _transpose_front(Qr2))
+            AL_exp = _keep!(ts, catdomain(left, Q))
 
-        normalize && normalize!(nc)
-        ψ.AC[site] = (nc, Qr2_front)
-        ψ.AC[site - 1] = (AL_exp, nc)
-        return ψ
+            normalize && normalize!(nc)
+            ψ.AC[site] = (nc, Qr2_front)
+            ψ.AC[site - 1] = (AL_exp, nc)
+            return ψ
+        end
+    finally
+        own_alloc && _release_allocator!(alloc)
     end
 end
 
@@ -388,11 +404,15 @@ function _sketched_expand!(
     propose_right(i, envs, _) = sketch_right(i, ψ, H, alg, envs, allocator)
     # the two-site variant does not need the extra sweeps for the wrap-around: its proposals
     # are made from the full complement of both neighbouring tensors
-    return _two_pass_expand!(
-        ψ, H, envs, propose_left, propose_right;
-        noisefactor, alg_gauge, wrap, wrap_sweeps = wrap && style === :three_s,
-        alg.backend, allocator, envs_policy, invalidate_on_none
-    )
+    return try
+        _two_pass_expand!(
+            ψ, H, envs, propose_left, propose_right;
+            noisefactor, alg_gauge, wrap, wrap_sweeps = wrap && style === :three_s,
+            alg.backend, allocator, envs_policy, invalidate_on_none
+        )
+    finally
+        _release_allocator!(allocator)
+    end
 end
 
 function changebonds(

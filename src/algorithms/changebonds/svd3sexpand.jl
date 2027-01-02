@@ -212,11 +212,15 @@ function _svd3s_expand!(
     propose_left(i, envs, AC) = _svd3s_left(i, ψ, H, alg, envs, AC[i], allocator)
     propose_right(i, envs, AC) = _svd3s_right(i, ψ, H, alg, envs, AC[i], allocator)
     # the center tensors are expanded along with the state: they carry the Schmidt weights
-    return _two_pass_expand!(
-        ψ, H, envs, propose_left, propose_right;
-        make_work = ψ -> copy.(ψ.AC), alg.noisefactor, alg.alg_gauge, alg.wrap,
-        alg.backend, allocator, envs_policy, invalidate_on_none
-    )
+    return try
+        _two_pass_expand!(
+            ψ, H, envs, propose_left, propose_right;
+            make_work = ψ -> copy.(ψ.AC), alg.noisefactor, alg.alg_gauge, alg.wrap,
+            alg.backend, allocator, envs_policy, invalidate_on_none
+        )
+    finally
+        _release_allocator!(allocator)
+    end
 end
 
 function changebonds(
