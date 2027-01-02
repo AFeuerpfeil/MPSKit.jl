@@ -231,4 +231,16 @@ MPSKit._free_prepared!(op::_ThrowingPreparedOp, ::Bool, keep...) = throw(op.err)
         approximate!(ϕ_copy, (O, ϕ_copy), Zipup(; trunc = truncrank(6), left_to_right = true))
         @test isfinite(norm(ϕ_copy))
     end
+
+    @testset "G4 fvomps DMRG/DMRG2 eager-free regression on CPU" begin
+        ϕ = FiniteMPS(randn, ComplexF64, 6, ℂ^2, ℂ^6)
+        W = [randn(ComplexF64, (i == 1 ? ℂ^1 : ℂ^2) ⊗ ℂ^2 ← ℂ^2 ⊗ (i == 6 ? ℂ^1 : ℂ^2)) for i in 1:6]
+        O = FiniteMPO(W)
+        ψ1 = FiniteMPS(randn, ComplexF64, 6, ℂ^2, ℂ^6)
+        ψ1, _, info1 = approximate!(ψ1, (O, ϕ), DMRG(; maxiter = 2, verbosity = 0))
+        @test isfinite(norm(ψ1)) && info1.numiter == 2
+        ψ2 = FiniteMPS(randn, ComplexF64, 6, ℂ^2, ℂ^6)
+        ψ2, _, info2 = approximate!(ψ2, (O, ϕ), DMRG2(; maxiter = 2, trunc = truncrank(6), verbosity = 0))
+        @test isfinite(norm(ψ2)) && info2.numiter == 2
+    end
 end

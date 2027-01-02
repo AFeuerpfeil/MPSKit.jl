@@ -57,14 +57,16 @@ function sweep!(it::IterativeSolver{<:DMRG2}, state::ApproximateState, direction
     fwd, bwd = sweep_ranges(it.alg, state.mps)
     sites = direction === Val(:right) ? fwd : bwd
     ψ, Oϕ, envs, ϵ = state.mps, state.operator, state.envs, state.ϵ
+    is_dev = _is_device_storage(TensorKit.storagetype(ψ))
     for pos in sites
         AC2′ = AC2_projection(pos, ψ, Oϕ, envs; it.alg.backend, state.allocator)
-        al, c, ar, = svd_trunc!(AC2′, inner_alg_gauge(it.alg))
+        al, c, ar, = svd_trunc!(AC2′, _resolve_svd_alg(inner_alg_gauge(it.alg), AC2′))
         _free_non_aliasing_gpu_tensor!(AC2′, al, c, ar)
 
+        old_ac = ψ.AC[pos]
         old_ar = ψ.AR[pos + 1]
         ar_tail = _transpose_tail(old_ar)
-        AC2 = ψ.AC[pos] * ar_tail
+        AC2 = old_ac * ar_tail
         alc = al * c
         rec = alc * ar
         diff = rec - AC2
@@ -74,7 +76,13 @@ function sweep!(it::IterativeSolver{<:DMRG2}, state::ApproximateState, direction
         ar_front = _transpose_front(ar)
         ψ.AC[pos] = (al, cc)
         ψ.AC[pos + 1] = (cc, ar_front)
-        _free_temps_gpu!((ar_tail, AC2, alc, rec, diff, ar, c), (al, cc, ar_front, old_ar))
+        if is_dev
+            w = ψ isa WindowMPS ? ψ.window : ψ
+            _free_temps_gpu!(
+                (ar_tail, AC2, alc, rec, diff, ar, c, old_ac, old_ar),
+                (w.ALs, w.ARs, w.ACs, w.Cs, envs.ldependencies, envs.rdependencies),
+            )
+        end
         release_outdated_halves!(envs, ψ, direction, pos)
     end
     return setproperties(state; mps = ψ, ϵ)
@@ -84,14 +92,21 @@ function sweep!(it::IterativeSolver{<:DMRG}, state::ApproximateState, direction,
     fwd, bwd = sweep_ranges(it.alg, state.mps)
     sites = direction === Val(:right) ? fwd : bwd
     ψ, Oϕ, envs, ϵ = state.mps, state.operator, state.envs, state.ϵ
+    is_dev = _is_device_storage(TensorKit.storagetype(ψ))
     for pos in sites
         AC′ = AC_projection(pos, ψ, Oϕ, envs; it.alg.backend, state.allocator)
         AC = ψ.AC[pos]
         diff = AC′ - AC
         ϵ = max(ϵ, norm(diff) / norm(AC′))
-        _free_non_aliasing_gpu_tensor!(diff, AC′, AC)
 
         ψ.AC[pos] = AC′
+        if is_dev
+            w = ψ isa WindowMPS ? ψ.window : ψ
+            _free_temps_gpu!(
+                (diff, AC),
+                (w.ALs, w.ARs, w.ACs, w.Cs, envs.ldependencies, envs.rdependencies),
+            )
+        end
         release_outdated_halves!(envs, ψ, direction, pos)
     end
     return setproperties(state; mps = ψ, ϵ)
