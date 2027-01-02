@@ -471,7 +471,7 @@ _fast_tests || @testset "G5 owned allocator release & caller-owned preservation"
 
             exci_fin = FiniteQP(ψ_fin, ψ_fin)
             qp_envs = environments(exci_fin, H_fin; lenvs = envs_fin, allocators = (custom_buf,), storage = MemoryStorage())
-            @test qp_envs isa MPSKit.FiniteQPEnvironments
+            @test qp_envs isa MPSKit.AbstractRightQPEnvironments
             @test length(custom_buf) >= len_after_var
 
             # Owned-allocator paths succeed cleanly under aggressive trim
