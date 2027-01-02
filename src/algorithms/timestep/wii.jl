@@ -90,14 +90,14 @@ function wii_solve_block!(
     n_sub = max(1, ceil(Int, 2 * abs(δ) * LinearAlgebra.norm(D)))
     inv_sub = inv(RT(n_sub))
     is_dev = _has_device_storage(x)
-    x_owned = false
+    x_owned = true
     for _ in 1:n_sub
         term = x
         acc = x
         term_owned = false
         acc_owned = false
-        x_norm = LinearAlgebra.norm(x)
         try
+            x_norm = LinearAlgebra.norm(x)
             for k in 1:64
                 c = inv_sub / k
                 op_term = op(term)

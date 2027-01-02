@@ -137,8 +137,30 @@ using TensorKit: ℙ
     end
 
     @testset "_remove_threelevels! removes only three-level rows and columns" begin
-        H_tfi = transverse_field_ising()
-        O_tfi = make_time_mpo(H_tfi, dt, TaylorCluster(; N = 2, compression = true, extension = true))
-        @test all(isfinite, convert(Array, O_tfi[1][1, 1, 1, 1]))
+        using BlockTensorKit: SparseBlockTensorMap, SumSpace, nonzero_keys
+
+        P = ℂ^2
+        TT = TensorMap{ComplexF64, ComplexSpace, 2, 2, Vector{ComplexF64}}
+        id_blk = id(ComplexF64, ℂ^1 ⊗ P)
+
+        # N = 2, virtual_sz = [3, 3] => linds has 9 entries; three-level indices are (3,1)=3, (1,3)=7, (3,3)=9
+        V9 = SumSpace(fill(ℂ^1, 9))
+        linds = [LinearIndices((3, 3)), LinearIndices((3, 3))]
+        slice = SparseBlockTensorMap{TT}(undef, V9 ⊗ P ← P ⊗ V9)
+        keep_keys = [CartesianIndex(1, 1, 1, 1), CartesianIndex(2, 1, 1, 5), CartesianIndex(6, 1, 1, 8)]
+        drop_keys = [CartesianIndex(3, 1, 1, 2), CartesianIndex(7, 1, 1, 4), CartesianIndex(2, 1, 1, 9), CartesianIndex(9, 1, 1, 7)]
+        for I in vcat(keep_keys, drop_keys)
+            slice[I] = copy(id_blk)
+        end
+        MPSKit._remove_threelevels!(MPO([slice]), [3, 3], linds)
+        @test sort!(collect(nonzero_keys(slice))) == keep_keys
+
+        # Empty three-level sets case (virtual_sz = [1, 1]) takes early-continue path cleanly
+        V1 = SumSpace(fill(ℂ^1, 1))
+        linds1 = [LinearIndices((1, 1)), LinearIndices((1, 1))]
+        slice1 = SparseBlockTensorMap{TT}(undef, V1 ⊗ P ← P ⊗ V1)
+        slice1[1, 1, 1, 1] = copy(id_blk)
+        MPSKit._remove_threelevels!(MPO([slice1]), [1, 1], linds1)
+        @test collect(nonzero_keys(slice1)) == [CartesianIndex(1, 1, 1, 1)]
     end
 end

@@ -533,13 +533,11 @@ _fast_tests || @testset "G6 owned allocator release & exception safety" begin
     P = ℂ^2
     H_fin = transverse_field_ising(; g = 1.2, L)
     ψ_fin = FiniteMPS(randn, ComplexF64, L, P, ℂ^4)
-    envs_fin = environments(ψ_fin, H_fin, ψ_fin; storage = MemoryStorage())
 
     X = TensorMap(ComplexF64[0 1; 1 0], P ← P)
     Z = TensorMap(ComplexF64[1 0; 0 -1], P ← P)
     H_inf = InfiniteMPOHamiltonian(fill(P, 2), ((i, i + 1) => X ⊗ X + 0.7 * (Z ⊗ Z) for i in 1:2)...)
     ψ_inf = InfiniteMPS(randn, ComplexF64, fill(P, 2), fill(ℂ^4, 2))
-    envs_inf = environments(ψ_inf, H_inf, ψ_inf; storage = MemoryStorage())
 
     old_trim = Defaults.cpu_buffer_trim[]
     try

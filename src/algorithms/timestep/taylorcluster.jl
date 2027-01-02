@@ -162,9 +162,10 @@ function _remove_threelevels!(mpo, virtual_sz, linds)
         # three-level columns
         col_threelevel_linds = _get_threelevel_linds(virtual_sz[i + 1], linds[i + 1])
 
+        (isempty(row_threelevel_linds) && isempty(col_threelevel_linds)) && continue
+
         row_set = Set(row_threelevel_linds)
         col_set = Set(col_threelevel_linds)
-        (isempty(row_set) && isempty(col_set)) && continue
 
         # collect matching nonzero keys first so deletion never mutates during iteration
         to_delete = CartesianIndex{4}[]

@@ -249,8 +249,8 @@ end
 
 # O(N) pre-loop scan checking whether any live buffer id in `arrays` appears at two indices
 # `i, j` with `abs(i - j) > max_dist`. When `dep_arrays` is provided, only ids already present
-# in `arrays` are tracked across `dep_arrays`, so shared uninitialized sentinel tensors in
-# `FiniteEnvironments` (`fill(t, N)`) do not force `nonlocal = true` forever.
+# in `arrays` are tracked across `dep_arrays`, so shared uninitialized sentinel tensors
+# do not force `nonlocal = true` forever.
 # Fails closed (`true`) on unknown types.
 function _has_nonlocal_alias(arrays, max_dist::Int = 2, dep_arrays = ())::Bool
     ranges = Dict{UInt, Tuple{Int, Int}}()

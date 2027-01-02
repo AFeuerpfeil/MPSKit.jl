@@ -425,12 +425,12 @@ the preconditioned gradient need not be a descent direction.
 function rmul_rho_inv_regularized(Δ::GrassmannTangent, C; rtol = eps(real(scalartype(C)))^(3 / 4))
     is_dev = _is_device_tensor(C)
     U, S, Vᴴ = is_dev ? _device_svd_compact(C) : svd_compact(C)
-    is_dev && _free_non_aliasing_gpu_tensor!(Vᴴ, C, U)
     ZU = nothing
     Sinv = nothing
     Z′ = nothing
     outZ = nothing
     return try
+        is_dev && _free_non_aliasing_gpu_tensor!(Vᴴ, C, U, S)
         ZU = Δ.Z * U
         Sinv = pinv_tikhonov!!(S; rtol)
         # the diagonal scaling has to happen before mixing back with U' to preserve definiteness

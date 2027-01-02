@@ -302,13 +302,21 @@ end
     @test !isnothing(MPSKit.leftenv(envs, L, ψ))
     @test !isnothing(MPSKit.rightenv(envs, 1, ψ))
     @test !isnothing(envs.ldependencies[2]) && !isnothing(envs.rdependencies[2])
+    foreach(g -> foreach(b -> fill!(b.data, NaN), parent(g)), envs.GLs[3:end])
+    foreach(g -> foreach(b -> fill!(b.data, NaN), parent(g)), envs.GRs[1:2])
     MPSKit.poison!(envs, 2)
     @test isnothing(envs.ldependencies[2]) && isnothing(envs.rdependencies[2])
     @test MPSKit.isreplaced_AL(ψ, 2, envs.ldependencies[2])
     @test MPSKit.isreplaced_AR(ψ, 2, envs.rdependencies[2])
     MPSKit.poison!(envs, 2) # idempotent
     @test isnothing(envs.ldependencies[2]) && isnothing(envs.rdependencies[2])
-    @test MPSKit.leftenv(envs, L, ψ) ≈ MPSKit.leftenv(environments(ψ, H, ψ; storage = MemoryStorage()), L, ψ)
+    envs_fresh = environments(ψ, H, ψ; storage = MemoryStorage())
+    gL = MPSKit.leftenv(envs, L, ψ)
+    gR = MPSKit.rightenv(envs, 1, ψ)
+    @test all(b -> all(isfinite, b.data), parent(gL))
+    @test all(b -> all(isfinite, b.data), parent(gR))
+    @test gL ≈ MPSKit.leftenv(envs_fresh, L, ψ)
+    @test gR ≈ MPSKit.rightenv(envs_fresh, 1, ψ)
 
     # FiniteExcited returns exact energies with num = 2 after releasing per-level envs
     ens, excis = excitations(
@@ -318,6 +326,8 @@ end
     @test length(ens) == 2 && length(excis) == 2
     @test issorted(real.(ens))
     @test all(i -> isapprox(ens[i], expectation_value(excis[i], H); atol = 1.0e-8), 1:2)
+    @test all(i -> abs(dot(ψ, excis[i])) < 1.0e-8, 1:2)
+    @test abs(dot(excis[1], excis[2])) < 1.0e-8
 
     # WindowMPS environments: caller-owned lenvs/renvs are NOT released; default sentinels work
     H_inf = transverse_field_ising(; g = 1.5)
