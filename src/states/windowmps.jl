@@ -224,3 +224,12 @@ TensorKit.norm(ψ::WindowMPS) = norm(ψ.window)
 
 TensorKit.normalize!(ψ::WindowMPS) = normalize!(ψ.window)
 TensorKit.normalize(ψ::WindowMPS) = normalize!(copy(ψ))
+
+# Backing slot arrays of a `FiniteMPS` or `WindowMPS` (used to guard eager GPU frees so
+# shallow `left_gs`/`right_gs` views aliasing `window` tensors are never freed).
+_finite_state_slots(ψ::FiniteMPS) = (ψ.ALs, ψ.ARs, ψ.ACs, ψ.Cs)
+_finite_state_slots(ψ::WindowMPS) = (
+    ψ.window.ALs, ψ.window.ARs, ψ.window.ACs, ψ.window.Cs,
+    ψ.left_gs.AL, ψ.left_gs.AR, ψ.left_gs.AC, ψ.left_gs.C,
+    ψ.right_gs.AL, ψ.right_gs.AR, ψ.right_gs.AC, ψ.right_gs.C,
+)

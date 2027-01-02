@@ -77,10 +77,9 @@ function sweep!(it::IterativeSolver{<:DMRG2}, state::ApproximateState, direction
         ψ.AC[pos] = (al, cc)
         ψ.AC[pos + 1] = (cc, ar_front)
         if is_dev
-            w = ψ isa WindowMPS ? ψ.window : ψ
             _free_temps_gpu!(
                 (ar_tail, AC2, alc, rec, diff, ar, c, old_ac, old_ar),
-                (w.ALs, w.ARs, w.ACs, w.Cs, envs.ldependencies, envs.rdependencies),
+                (_finite_state_slots(ψ)..., envs.ldependencies, envs.rdependencies),
             )
         end
         release_outdated_halves!(envs, ψ, direction, pos)
@@ -101,10 +100,9 @@ function sweep!(it::IterativeSolver{<:DMRG}, state::ApproximateState, direction,
 
         ψ.AC[pos] = AC′
         if is_dev
-            w = ψ isa WindowMPS ? ψ.window : ψ
             _free_temps_gpu!(
                 (diff, AC),
-                (w.ALs, w.ARs, w.ACs, w.Cs, envs.ldependencies, envs.rdependencies),
+                (_finite_state_slots(ψ)..., envs.ldependencies, envs.rdependencies),
             )
         end
         release_outdated_halves!(envs, ψ, direction, pos)

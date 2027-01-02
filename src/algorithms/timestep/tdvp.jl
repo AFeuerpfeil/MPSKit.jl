@@ -281,14 +281,6 @@ function _timestep!(alg, state::TimeStepState{<:AbstractFiniteMPS})
     return sweep!(alg, state, Val(:left))
 end
 
-# Backing slot arrays of a `FiniteMPS` or `WindowMPS` (used to guard eager GPU frees).
-_finite_state_slots(ψ::FiniteMPS) = (ψ.ALs, ψ.ARs, ψ.ACs, ψ.Cs)
-_finite_state_slots(ψ::WindowMPS) = (
-    ψ.window.ALs, ψ.window.ARs, ψ.window.ACs, ψ.window.Cs,
-    ψ.left_gs.AL, ψ.left_gs.AR, ψ.left_gs.AC, ψ.left_gs.C,
-    ψ.right_gs.AL, ψ.right_gs.AR, ψ.right_gs.AC, ψ.right_gs.C,
-)
-
 function local_update!(site, direction::Val, ψ, alg::TDVP, state::TimeStepState)
     (; operator, envs, t, dt, allocator, imaginary_evolution, normalize) = state
     H = operator

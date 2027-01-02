@@ -281,4 +281,31 @@ MPSKit._free_prepared!(op::_ThrowingPreparedOp, ::Bool, keep...) = throw(op.err)
         @test length(vals) == 1 && isfinite(real(vals[1]))
         @test isapprox(real(expectation_value(vecs[1], H4)), real(vals[1]); atol = 1e-10)
     end
+
+    @testset "G4 WindowMPS left_gs/right_gs slot protection regression on CPU" begin
+        ψ_inf = InfiniteMPS(randn, ComplexF64, ℂ^2, ℂ^4)
+        w = WindowMPS(ψ_inf, 4)
+        slots = MPSKit._finite_state_slots(w)
+        @test length(slots) == 12
+        @test slots[1:4] === (w.window.ALs, w.window.ARs, w.window.ACs, w.window.Cs)
+        @test slots[5:8] === (w.left_gs.AL, w.left_gs.AR, w.left_gs.AC, w.left_gs.C)
+        @test slots[9:12] === (w.right_gs.AL, w.right_gs.AR, w.right_gs.AC, w.right_gs.C)
+        # Verify shallow aliasing from WindowMPS(ψ_inf, L) is protected by _finite_state_slots
+        @test MPSKit._may_alias_conservative(slots, w.left_gs.AL[1])
+        @test MPSKit._may_alias_conservative(slots, w.right_gs.AR[1])
+
+        w1 = changebonds!(WindowMPS(ψ_inf, 4), SvdCut(; trunc = truncrank(4)))
+        @test isfinite(norm(w1))
+        @test !any(t -> MPSKit._is_freed(t.data), w1.left_gs.AL)
+        @test !any(t -> MPSKit._is_freed(t.data), w1.right_gs.AR)
+
+        # approximate! DMRG & DMRG2 on WindowMPS (using WindowMPS identity projection)
+        O_w = make_time_mpo(repeat(transverse_field_ising(; g = 1.5), 4), 0.05, WII())
+        w_dmrg = WindowMPS(ψ_inf, 4)
+        w_dmrg, _, _ = approximate!(w_dmrg, (O_w, WindowMPS(ψ_inf, 4)), DMRG(; maxiter = 1, verbosity = 0))
+        @test isfinite(norm(w_dmrg))
+        w_dmrg2 = WindowMPS(ψ_inf, 4)
+        w_dmrg2, _, _ = approximate!(w_dmrg2, (O_w, WindowMPS(ψ_inf, 4)), DMRG2(; maxiter = 1, trunc = truncrank(4), verbosity = 0))
+        @test isfinite(norm(w_dmrg2))
+    end
 end

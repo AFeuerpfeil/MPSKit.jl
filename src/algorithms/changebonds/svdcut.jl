@@ -46,9 +46,7 @@ function changebonds!(ψ::AbstractFiniteMPS, alg::SvdCut; normalize::Bool = true
         ψ.AC[i] = (AL′, S)
         ψ.AC[i + 1] = (S, AR′)
         if is_dev
-            w = ψ isa WindowMPS ? ψ.window : ψ
-            prot = (w.ALs, w.ARs, w.ACs, w.Cs)
-            _free_temps_gpu!((U, Vᴴ, S, ar_tail, prod_ar, old_C, old_AL, old_AR), prot)
+            _free_temps_gpu!((U, Vᴴ, S, ar_tail, prod_ar, old_C, old_AL, old_AR), _finite_state_slots(ψ))
         end
     end
     return normalize ? normalize!(ψ) : ψ
@@ -113,7 +111,7 @@ function changebonds!(mpo::FiniteMPO, alg::SvdCut)
             old_m1 = @inbounds mpo[1]
             @plansor mpo[1][-1 -2; -3 -4] := old_m1[-1 -2; -3 2] * U[2; 1] * S[1; -4] / n
         end
-        is_dev && _free_temps_gpu!((old_O, U, S, Vᴴ, old_mip1, old_m1), (parent(mpo), O))
+        is_dev && _free_temps_gpu!((old_O, U, S, Vᴴ, old_mip1, old_m1), i > 1 ? (parent(mpo), O) : (parent(mpo),))
     end
 
     return mpo
