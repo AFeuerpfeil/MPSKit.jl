@@ -317,9 +317,16 @@ function local_update!(
     solve_step = () -> with_prepared(Heff, envs, ac2, is_dev) do H_eff
         Heff_cached = _with_cached_cutensor(H_eff, ac2)
         ϵ_loc = with_scratch(allocator) do
-            AC2′ = allocator isa BufferAllocator ?
-                apply_into_scratch(Heff_cached, ac2, allocator) : Heff_cached * ac2
-            return _galerkin_complement_norm(AC2′, ψ.AL[pos]; alg.backend, allocator)
+            if allocator isa BufferAllocator
+                AC2′ = apply_into_scratch(Heff_cached, ac2, allocator)
+                return _galerkin_complement_norm(AC2′, ψ.AL[pos]; alg.backend, allocator)
+            end
+            AC2′ = Heff_cached * ac2
+            return try
+                _galerkin_complement_norm(AC2′, ψ.AL[pos]; alg.backend, allocator)
+            finally
+                _free_non_aliasing_tensor!(AC2′, allocator, ac2, ψ.AL[pos])
+            end
         end
 
         # 1. local two-site update
