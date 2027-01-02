@@ -166,10 +166,14 @@ function environments(
     sched_eff = _excitation_scheduler(exci, scheduler)
     tforeach(1:2; scheduler = sched_eff) do half
         allocator = _half_allocator(exci, allocators, half)
-        if isone(half)
-            compute_leftenvs!(envs, exci, H, above, solver; backend, allocator)
-        else
-            compute_rightenvs!(envs, exci, H, above, solver; backend, allocator)
+        try
+            if isone(half)
+                compute_leftenvs!(envs, exci, H, above, solver; backend, allocator)
+            else
+                compute_rightenvs!(envs, exci, H, above, solver; backend, allocator)
+            end
+        finally
+            isnothing(allocators) && _release_allocator!(allocator)
         end
         return nothing
     end
@@ -448,33 +452,36 @@ function environments(
     )
     # the sweeps below are serial, so a single allocator serves the whole chain
     allocator = _half_allocator(exci, allocators, 1)
-
-    #construct lBE
-    # TODO: should not have to be periodic
-    envs = _qp_benvs(exci, H, lenvs, renvs, envs, storage)
-    lBs = envs.leftBenvs
-
-    GBL, step = _left_sweep(exci, H, lenvs, nothing, allocate_GBL(exci, H, exci, 1); backend, allocator)
     try
-        _setslot_free_old!(envs.storage, lBs, 1, GBL)
-    catch
-        _free_non_aliasing_gpu_tensor!(GBL)
-        rethrow()
-    end
-    for pos in 1:(length(exci) - 1)
-        GBL_next = step(getslot(envs.storage, lBs, pos, exci), pos)
+        #construct lBE
+        # TODO: should not have to be periodic
+        envs = _qp_benvs(exci, H, lenvs, renvs, envs, storage)
+        lBs = envs.leftBenvs
+
+        GBL, step = _left_sweep(exci, H, lenvs, nothing, allocate_GBL(exci, H, exci, 1); backend, allocator)
         try
-            _setslot_free_old!(envs.storage, lBs, pos + 1, GBL_next)
+            _setslot_free_old!(envs.storage, lBs, 1, GBL)
         catch
-            _free_non_aliasing_gpu_tensor!(GBL_next)
+            _free_non_aliasing_gpu_tensor!(GBL)
             rethrow()
         end
+        for pos in 1:(length(exci) - 1)
+            GBL_next = step(getslot(envs.storage, lBs, pos, exci), pos)
+            try
+                _setslot_free_old!(envs.storage, lBs, pos + 1, GBL_next)
+            catch
+                _free_non_aliasing_gpu_tensor!(GBL_next)
+                rethrow()
+            end
+        end
+
+        compute_rightenvs!(envs, exci, H, above, alg; backend, allocator)
+        finalize_sweep!(envs.storage, envs)
+
+        return envs
+    finally
+        isnothing(allocators) && _release_allocator!(allocator)
     end
-
-    compute_rightenvs!(envs, exci, H, above, alg; backend, allocator)
-    finalize_sweep!(envs.storage, envs)
-
-    return envs
 end
 
 function _left_sweep(
@@ -528,10 +535,14 @@ function environments(
     sched_eff = _excitation_scheduler(exci, scheduler)
     tforeach(1:2; scheduler = sched_eff) do half
         allocator = _half_allocator(exci, allocators, half)
-        if isone(half)
-            compute_leftenvs!(envs, exci, O, above, solver; backend, allocator)
-        else
-            compute_rightenvs!(envs, exci, O, above, solver; backend, allocator)
+        try
+            if isone(half)
+                compute_leftenvs!(envs, exci, O, above, solver; backend, allocator)
+            else
+                compute_rightenvs!(envs, exci, O, above, solver; backend, allocator)
+            end
+        finally
+            isnothing(allocators) && _release_allocator!(allocator)
         end
         return nothing
     end

@@ -151,10 +151,16 @@ end
 function variance(
         state::FiniteMPS, H::FiniteMPOHamiltonian;
         backend::AbstractBackend = Defaults.backend(),
-        allocator = default_allocator(state, SerialScheduler())
+        allocator = nothing
     )
-    E = expectation_value(state, H; backend, allocator)
-    return _variance(state, H, E; backend, allocator)
+    own_alloc = isnothing(allocator)
+    alloc = own_alloc ? default_allocator(state, SerialScheduler()) : allocator
+    return try
+        E = expectation_value(state, H; backend, allocator = alloc)
+        _variance(state, H, E; backend, allocator = alloc)
+    finally
+        own_alloc && _release_allocator!(alloc)
+    end
 end
 # `⟨(H - E)²⟩`, for the energy `E` of `state`
 function _variance(state::FiniteMPS, H::FiniteMPOHamiltonian, E; kwargs...)
