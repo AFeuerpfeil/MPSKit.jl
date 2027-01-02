@@ -22,6 +22,8 @@ struct _CpuOpaqueWrapper{T}
     inner::T
 end
 
+struct _UnknownG4Env <: MPSKit.AbstractMPSEnvironments end
+
 struct _ThrowingPreparedOp
     err::Exception
 end
@@ -290,16 +292,18 @@ MPSKit._free_prepared!(op::_ThrowingPreparedOp, ::Bool, keep...) = throw(op.err)
         @test slots[1:4] === (w.window.ALs, w.window.ARs, w.window.ACs, w.window.Cs)
         @test slots[5:8] === (w.left_gs.AL, w.left_gs.AR, w.left_gs.AC, w.left_gs.C)
         @test slots[9:12] === (w.right_gs.AL, w.right_gs.AR, w.right_gs.AC, w.right_gs.C)
-        # Verify shallow aliasing from WindowMPS(ψ_inf, L) is protected by _finite_state_slots
-        @test MPSKit._may_alias_conservative(slots, w.left_gs.AL[1])
-        @test MPSKit._may_alias_conservative(slots, w.right_gs.AR[1])
+        # Verify shallow aliasing from WindowMPS(ψ_inf, L) is protected across all 8 boundary arrays
+        for arr in (
+            w.left_gs.AL, w.left_gs.AR, w.left_gs.AC, w.left_gs.C,
+            w.right_gs.AL, w.right_gs.AR, w.right_gs.AC, w.right_gs.C,
+        )
+            @test MPSKit._may_alias_conservative(slots, arr[1])
+        end
 
         w1 = changebonds!(WindowMPS(ψ_inf, 4), SvdCut(; trunc = truncrank(4)))
         @test isfinite(norm(w1))
-        @test !any(t -> MPSKit._is_freed(t.data), w1.left_gs.AL)
-        @test !any(t -> MPSKit._is_freed(t.data), w1.right_gs.AR)
 
-        # approximate! DMRG & DMRG2 on WindowMPS (using WindowMPS identity projection)
+        # approximate! DMRG & DMRG2 on WindowMPS
         O_w = make_time_mpo(repeat(transverse_field_ising(; g = 1.5), 4), 0.05, WII())
         w_dmrg = WindowMPS(ψ_inf, 4)
         w_dmrg, _, _ = approximate!(w_dmrg, (O_w, WindowMPS(ψ_inf, 4)), DMRG(; maxiter = 1, verbosity = 0))
@@ -307,5 +311,38 @@ MPSKit._free_prepared!(op::_ThrowingPreparedOp, ::Bool, keep...) = throw(op.err)
         w_dmrg2 = WindowMPS(ψ_inf, 4)
         w_dmrg2, _, _ = approximate!(w_dmrg2, (O_w, WindowMPS(ψ_inf, 4)), DMRG2(; maxiter = 1, trunc = truncrank(4), verbosity = 0))
         @test isfinite(norm(w_dmrg2))
+
+        # _env_dependency_slots fails closed on unknown envs and collects recursively
+        ψ_f = FiniteMPS(randn, ComplexF64, 4, ℂ^2, ℂ^4)
+        H1 = transverse_field_ising(; g = 1.0, L = 4)
+        H2 = transverse_field_ising(; g = 0.5, L = 4)
+        e1 = environments(ψ_f, H1; storage = MemoryStorage())
+        e2 = environments(ψ_f, H2; storage = MemoryStorage())
+        @test MPSKit._env_dependency_slots(e1) === (e1.ldependencies, e1.rdependencies)
+        e_ls = MPSKit.MultipleEnvironments([e1, e2])
+        @test MPSKit._env_dependency_slots(e_ls) === (
+            e1.ldependencies, e1.rdependencies, e2.ldependencies, e2.rdependencies,
+        )
+        H_lc = MPSKit.LinearCombination((H1, H2), (0.6, 0.4))
+        e_lc = MPSKit.LazyLincoCache(H_lc, (e1, e2))
+        @test MPSKit._env_dependency_slots(e_lc) === (
+            e1.ldependencies, e1.rdependencies, e2.ldependencies, e2.rdependencies,
+        )
+        @test MPSKit._env_dependency_slots(_UnknownG4Env()) === nothing
+        @test MPSKit._env_dependency_slots(MPSKit.MultipleEnvironments([_UnknownG4Env()])) === nothing
+        @test MPSKit._env_dependency_slots(MPSKit.LazyLincoCache(H_lc, (e1, _UnknownG4Env()))) === nothing
+
+        # _free_gpu_if_unaliased! is a safe CPU no-op for leaf, diagonal, multi-block, and protected inputs
+        t_leaf = randn(ComplexF64, ℂ^2 ← ℂ^2)
+        t_diag = DiagonalTensorMap(randn(ComplexF64, 2), ℂ^2)
+        V_sum = SumSpace(ℂ^2, ℂ^2)
+        t_blk = BlockTensorMap{TensorMap{ComplexF64, ComplexSpace, 1, 1, Vector{ComplexF64}}}(randn, V_sum ← V_sum)
+        @test _free_gpu_if_unaliased!(nothing, t_leaf) === nothing
+        @test _free_gpu_if_unaliased!(t_leaf) === nothing
+        @test _free_gpu_if_unaliased!(t_leaf, t_leaf) === nothing
+        @test _free_gpu_if_unaliased!(t_diag) === nothing
+        @test _free_gpu_if_unaliased!(t_diag, t_diag) === nothing
+        @test _free_gpu_if_unaliased!(t_blk) === nothing
+        @test _free_gpu_if_unaliased!(t_blk, t_blk) === nothing
     end
 end

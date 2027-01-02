@@ -143,11 +143,12 @@ end
 # delegate per-element / per-block deduplicated freeing to `_free_non_aliasing_gpu_tensor!`.
 function _free_gpu_if_unaliased!(x, protected...)
     isnothing(x) && return nothing
+    (x isa TensorMap || x isa DiagonalTensorMap) && !_has_device_storage(x) && return nothing
     for p in protected
         _may_alias_conservative(p, x) && return nothing
     end
     if x isa TensorMap || x isa DiagonalTensorMap
-        return _has_device_storage(x) ? _free_temp_gpu_tensor!(x) : nothing
+        return _free_temp_gpu_tensor!(x)
     end
     return _free_non_aliasing_gpu_tensor!(x, protected...)
 end

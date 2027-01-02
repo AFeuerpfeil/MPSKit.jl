@@ -53,11 +53,27 @@ function Base.iterate(it::IterativeSolver{<:Union{DMRG, DMRG2}}, state::Approxim
     return (ψ, envs, state.ϵ), it.state
 end
 
+# Dependency slot vectors of `envs` that may alias state tensors replaced during `sweep!`.
+# Fails closed (`nothing`) for unknown environment types so callers skip eager GPU frees
+# rather than throwing `FieldError` or freeing unprotected tensors.
+_env_dependency_slots(::AbstractMPSEnvironments) = nothing
+_env_dependency_slots(envs::FiniteEnvironments) = (envs.ldependencies, envs.rdependencies)
+function _env_dependency_slots(envs::Union{MultipleEnvironments, LazyLincoCache})
+    out = ()
+    for sub in envs.envs
+        sub_slots = _env_dependency_slots(sub)
+        sub_slots === nothing && return nothing
+        out = (out..., sub_slots...)
+    end
+    return out
+end
+
 function sweep!(it::IterativeSolver{<:DMRG2}, state::ApproximateState, direction, iter)
     fwd, bwd = sweep_ranges(it.alg, state.mps)
     sites = direction === Val(:right) ? fwd : bwd
     ψ, Oϕ, envs, ϵ = state.mps, state.operator, state.envs, state.ϵ
     is_dev = _is_device_storage(TensorKit.storagetype(ψ))
+    dep_slots = is_dev ? _env_dependency_slots(envs) : nothing
     for pos in sites
         AC2′ = AC2_projection(pos, ψ, Oϕ, envs; it.alg.backend, state.allocator)
         al, c, ar, = svd_trunc!(AC2′, _resolve_svd_alg(inner_alg_gauge(it.alg), AC2′))
@@ -76,10 +92,10 @@ function sweep!(it::IterativeSolver{<:DMRG2}, state::ApproximateState, direction
         ar_front = _transpose_front(ar)
         ψ.AC[pos] = (al, cc)
         ψ.AC[pos + 1] = (cc, ar_front)
-        if is_dev
+        if is_dev && dep_slots !== nothing
             _free_temps_gpu!(
                 (ar_tail, AC2, alc, rec, diff, ar, c, old_ac, old_ar),
-                (_finite_state_slots(ψ)..., envs.ldependencies, envs.rdependencies),
+                (_finite_state_slots(ψ)..., dep_slots...),
             )
         end
         release_outdated_halves!(envs, ψ, direction, pos)
@@ -92,6 +108,7 @@ function sweep!(it::IterativeSolver{<:DMRG}, state::ApproximateState, direction,
     sites = direction === Val(:right) ? fwd : bwd
     ψ, Oϕ, envs, ϵ = state.mps, state.operator, state.envs, state.ϵ
     is_dev = _is_device_storage(TensorKit.storagetype(ψ))
+    dep_slots = is_dev ? _env_dependency_slots(envs) : nothing
     for pos in sites
         AC′ = AC_projection(pos, ψ, Oϕ, envs; it.alg.backend, state.allocator)
         AC = ψ.AC[pos]
@@ -99,10 +116,10 @@ function sweep!(it::IterativeSolver{<:DMRG}, state::ApproximateState, direction,
         ϵ = max(ϵ, norm(diff) / norm(AC′))
 
         ψ.AC[pos] = AC′
-        if is_dev
+        if is_dev && dep_slots !== nothing
             _free_temps_gpu!(
                 (diff, AC),
-                (_finite_state_slots(ψ)..., envs.ldependencies, envs.rdependencies),
+                (_finite_state_slots(ψ)..., dep_slots...),
             )
         end
         release_outdated_halves!(envs, ψ, direction, pos)
