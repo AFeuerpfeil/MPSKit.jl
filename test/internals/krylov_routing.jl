@@ -246,9 +246,17 @@ MPSKit.VectorInterface.scalartype(::Type{_RoutingTestHermitianOp{M}}) where {M} 
         y_het = MPSKit.integrate(ls_het, ac0, 0.2, 0.1, alg_arn)
         @test y_hom ≈ y_het rtol = 1e-11
 
-        # LinearCombination
+        # LinearCombination (1, 2, and 3 terms, `*` and functor call, inferred)
+        lc1 = MPSKit.LinearCombination((Hac,), (0.7,))
         lc = MPSKit.LinearCombination((Hac, Hac_unprep), (0.6, 0.4))
+        lc3 = MPSKit.LinearCombination((Hac, Hac_unprep, Hac), (0.5, 0.3, 0.2))
         @test lc isa _RoutableMPSOp
+        @test @inferred(lc1 * ac0) ≈ 0.7 * (Hac * ac0)
+        @test @inferred(lc1(ac0)) ≈ 0.7 * Hac(ac0)
+        @test @inferred(lc * ac0) ≈ 0.6 * (Hac * ac0) + 0.4 * (Hac_unprep * ac0)
+        @test @inferred(lc(ac0)) ≈ 0.6 * Hac(ac0) + 0.4 * Hac_unprep(ac0)
+        @test @inferred(lc3 * ac0) ≈ 0.7 * (Hac * ac0) + 0.3 * (Hac_unprep * ac0)
+        @test @inferred(lc3(ac0)) ≈ 0.7 * Hac(ac0) + 0.3 * Hac_unprep(ac0)
         x_lc, info_lc = KrylovKit.linsolve(lc, ac0, ac0, alg_gmres, 50.0, -1.0)
         @test info_lc.converged == 1
 

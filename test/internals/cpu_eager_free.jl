@@ -444,3 +444,51 @@ _fast_tests || @testset "KrylovKit _apply_inplace! overwrites NaN and matches ap
     @test e_auto.GLs[1] == e_off.GLs[1]
     @test e_auto.GRs[1] == e_off.GRs[1]
 end
+
+_fast_tests || @testset "G5 owned allocator release & caller-owned preservation" begin
+    Random.seed!(19)
+    L = 4
+    H_fin = transverse_field_ising(; g = 1.2, L)
+    ψ_fin = FiniteMPS(randn, ComplexF64, L, ℂ^2, ℂ^4)
+    envs_fin = environments(ψ_fin, H_fin, ψ_fin; storage = MemoryStorage())
+    old_trim = Defaults.cpu_buffer_trim[]
+    try
+        Defaults.set_cpu_buffer_trim!(:auto)
+        _withenv_config("MPSKIT_CPU_BUFFER_TRIM_BYTES" => "0") do
+            # Caller-owned BufferAllocator must NOT be trimmed by callee
+            custom_buf = BufferAllocator()
+            v1 = variance(ψ_fin, H_fin; allocator = custom_buf)
+            @test isfinite(v1) && length(custom_buf) > 0
+            len_after_var = length(custom_buf)
+
+            ψ_opt = copy(ψ_fin)
+            MPSKit.changebond!(1, Val(:right), ψ_opt, H_fin, OptimalExpand(; trunc = truncrank(1)), envs_fin; allocator = custom_buf)
+            @test length(custom_buf) >= len_after_var
+
+            ψ_sk = copy(ψ_fin)
+            MPSKit.changebond!(1, Val(:right), ψ_sk, H_fin, SketchedExpand(; trunc = truncrank(1)), envs_fin; allocator = custom_buf)
+            @test length(custom_buf) >= len_after_var
+
+            exci_fin = FiniteQP(ψ_fin, ψ_fin)
+            qp_envs = environments(exci_fin, H_fin; lenvs = envs_fin, allocators = (custom_buf,), storage = MemoryStorage())
+            @test qp_envs isa MPSKit.FiniteQPEnvironments
+            @test length(custom_buf) >= len_after_var
+
+            # Owned-allocator paths succeed cleanly under aggressive trim
+            @test isfinite(real(dot(ψ_fin, H_fin, ψ_fin, envs_fin)))
+            @test isapprox(variance(ψ_fin, H_fin), v1; rtol = 1e-12)
+            x_g, _, _ = linear_solve(ψ_fin, H_fin, ψ_fin, DMRGSolve(; maxiter = 1, verbosity = 0); a₀ = 10.0)
+            @test norm(x_g) > 0
+            x_ls, _, _ = linear_solve(ψ_fin, H_fin, ψ_fin, DMRGSolve(; formulation = LeastSquares(), maxiter = 1, verbosity = 0); a₀ = 10.0)
+            @test norm(x_ls) > 0
+            vals_ed, _, _ = exact_diagonalization(H_fin; num = 1)
+            @test isfinite(real(vals_ed[1]))
+            ψ_bug, _ = timestep(copy(ψ_fin), H_fin, 0.0, 0.05, BUG())
+            @test norm(ψ_bug) > 0
+            ψ_sk2, _ = changebonds(ψ_fin, H_fin, SketchedExpand(; trunc = truncrank(1)))
+            @test norm(ψ_sk2) ≈ norm(ψ_fin)
+        end
+    finally
+        Defaults.cpu_buffer_trim[] = old_trim
+    end
+end
