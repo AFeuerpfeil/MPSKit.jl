@@ -80,10 +80,12 @@ function _optimal_expand_infinite!(
     _validate_envs_policy(envs_policy)
     return @phase :expand_optimal state=ψ envs=envs begin
         allocator = default_allocator(ψ, SerialScheduler())
-        T = eltype(ψ.AL)
-        AL′ = similar(ψ.AL)
-        AR′ = similar(ψ.AR, tensormaptype(spacetype(T), 1, numind(T) - 1, storagetype(T)))
+        AL′ = nothing
+        AR′ = nothing
         try
+            T = eltype(ψ.AL)
+            AL′ = similar(ψ.AL)
+            AR′ = similar(ψ.AR, tensormaptype(spacetype(T), 1, numind(T) - 1, storagetype(T)))
             for i in 1:length(ψ)
                 AL′[i], AR′[i + 1] = _optimal_expand_bond(
                     ψ, H, envs, i, ψ.AL[i], ψ.AR[i + 1], alg, allocator
@@ -91,7 +93,7 @@ function _optimal_expand_infinite!(
             end
             _expand!(ψ, AL′, AR′)
         finally
-            _free_expand_buffers!(AL′, AR′, ψ)
+            (isnothing(AL′) || isnothing(AR′)) || _free_expand_buffers!(AL′, AR′, ψ)
             _release_allocator!(allocator)
         end
         envs′ = _finish_changebonds_envs(ψ, H, envs, envs_policy; alg.backend, invalidate_on_none)
@@ -105,11 +107,13 @@ function _optimal_expand_infinite!(
     )
     _validate_envs_policy(envs_policy)
     allocator = default_allocator(ψ, SerialScheduler())
-    TL = eltype(ψ.AL)
-    AL′ = PeriodicMatrix{TL}(undef, size(ψ.AL))
-    TR = tensormaptype(spacetype(TL), 1, numind(TL) - 1, storagetype(TL))
-    AR′ = PeriodicMatrix{TR}(undef, size(ψ.AR))
+    AL′ = nothing
+    AR′ = nothing
     try
+        TL = eltype(ψ.AL)
+        AL′ = PeriodicMatrix{TL}(undef, size(ψ.AL))
+        TR = tensormaptype(spacetype(TL), 1, numind(TL) - 1, storagetype(TL))
+        AR′ = PeriodicMatrix{TR}(undef, size(ψ.AR))
         for i in 1:size(ψ, 1), j in 1:width(ψ)
             AL′[i, j], AR′[i, j + 1] = _optimal_expand_bond(
                 ψ, H, envs, CartesianIndex(i - 1, j), ψ.AL[i, j], ψ.AR[i, j + 1], alg, allocator
@@ -117,7 +121,7 @@ function _optimal_expand_infinite!(
         end
         _expand!(ψ, AL′, AR′)
     finally
-        _free_expand_buffers!(AL′, AR′, ψ)
+        (isnothing(AL′) || isnothing(AR′)) || _free_expand_buffers!(AL′, AR′, ψ)
         _release_allocator!(allocator)
     end
     envs′ = _finish_changebonds_envs(ψ, H, envs, envs_policy; alg.backend, invalidate_on_none)

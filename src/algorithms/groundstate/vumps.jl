@@ -109,6 +109,21 @@ function vumps_scratch(alg::AbstractVUMPS, mps, scheduler = Defaults.scheduler[]
     return (; pairs, serial = default_allocator(mps, SerialScheduler()))
 end
 
+function _release_vumps_scratch!(scratch::NamedTuple)
+    _release_allocator!(scratch.serial)
+    npairs = Base.n_avail(scratch.pairs)
+    for _ in 1:npairs
+        pair = take!(scratch.pairs)
+        try
+            _release_allocator!(pair[1])
+            _release_allocator!(pair[2])
+        finally
+            put!(scratch.pairs, pair)
+        end
+    end
+    return nothing
+end
+
 function find_groundstate(
         mps::InfiniteMPS, operator, alg::AbstractVUMPS, envs...
     )
@@ -231,58 +246,62 @@ function _dominant_eigsolve_typed(
 
     mps = copy(mps)
     scratch = vumps_scratch(alg, mps, scheduler)
-    is_dev = _is_device_storage(TensorKit.storagetype(mps))
-    if !issamespace(envs, mps, operator, mps)
-        alg_env0 = adapt_solver(
-            base.alg_environments; iter, g_global = one(real(scalartype(mps))),
-            tol_floor = tol_min_floor,
-        )
-        # When `envs_fresh`, `:vumps_env_init` was already emitted around `environments(...)`.
-        if envs_fresh
-            recalculate!(envs, mps, operator, mps, alg_env0; timeroutput, base.backend)
-        else
-            _with_memlog(:vumps_env_init; iter, is_dev, v_bytes = Defaults.memlog_enabled() ? _memlog_v_bytes(envs, mps) : Int64(0)) do
-                recalculate!(
-                    envs, mps, operator, mps, alg_env0;
-                    timeroutput, base.backend
-                )
-            end
-        end
-        ϵ = try
-            calc_galerkin(mps, operator, mps, envs; base.backend, allocator = scratch.serial)
-        finally
-            _clear_env_dev_caches!(envs)
-        end
-    else
-        ϵ = try
-            calc_galerkin(mps, operator, mps, envs; base.backend, allocator = scratch.serial)
-        finally
-            _clear_env_dev_caches!(envs)
-        end
-        # Skip the redundant initial `recalculate!` when `AcceleratedVUMPS` just built `envs` internally
-        # and the resolved `ToleranceSchedule` requests it.
-        if !(envs_fresh && _vumps_skip_initial_recalculate(alg))
-            alg_environments = adapt_solver(
-                base.alg_environments; iter, g_global = ϵ,
+    return try
+        is_dev = _is_device_storage(TensorKit.storagetype(mps))
+        if !issamespace(envs, mps, operator, mps)
+            alg_env0 = adapt_solver(
+                base.alg_environments; iter, g_global = one(real(scalartype(mps))),
                 tol_floor = tol_min_floor,
             )
             # When `envs_fresh`, `:vumps_env_init` was already emitted around `environments(...)`.
             if envs_fresh
-                recalculate!(envs, mps, operator, mps, alg_environments; timeroutput, base.backend)
+                recalculate!(envs, mps, operator, mps, alg_env0; timeroutput, base.backend)
             else
                 _with_memlog(:vumps_env_init; iter, is_dev, v_bytes = Defaults.memlog_enabled() ? _memlog_v_bytes(envs, mps) : Int64(0)) do
                     recalculate!(
-                        envs, mps, operator, mps, alg_environments;
+                        envs, mps, operator, mps, alg_env0;
                         timeroutput, base.backend
                     )
                 end
             end
+            ϵ = try
+                calc_galerkin(mps, operator, mps, envs; base.backend, allocator = scratch.serial)
+            finally
+                _clear_env_dev_caches!(envs)
+            end
+        else
+            ϵ = try
+                calc_galerkin(mps, operator, mps, envs; base.backend, allocator = scratch.serial)
+            finally
+                _clear_env_dev_caches!(envs)
+            end
+            # Skip the redundant initial `recalculate!` when `AcceleratedVUMPS` just built `envs` internally
+            # and the resolved `ToleranceSchedule` requests it.
+            if !(envs_fresh && _vumps_skip_initial_recalculate(alg))
+                alg_environments = adapt_solver(
+                    base.alg_environments; iter, g_global = ϵ,
+                    tol_floor = tol_min_floor,
+                )
+                # When `envs_fresh`, `:vumps_env_init` was already emitted around `environments(...)`.
+                if envs_fresh
+                    recalculate!(envs, mps, operator, mps, alg_environments; timeroutput, base.backend)
+                else
+                    _with_memlog(:vumps_env_init; iter, is_dev, v_bytes = Defaults.memlog_enabled() ? _memlog_v_bytes(envs, mps) : Int64(0)) do
+                        recalculate!(
+                            envs, mps, operator, mps, alg_environments;
+                            timeroutput, base.backend
+                        )
+                    end
+                end
+            end
         end
-    end
 
-    state = VUMPSState(mps, operator, envs, iter, Float64(ϵ), which, timeroutput, scratch, _vumps_sequential(alg))
-    it = IterativeSolver(alg, state)
-    return _vumps_start_run(it, alg, log, timeroutput, scratch, mps, operator, envs, ϵ)
+        state = VUMPSState(mps, operator, envs, iter, Float64(ϵ), which, timeroutput, scratch, _vumps_sequential(alg))
+        it = IterativeSolver(alg, state)
+        _vumps_start_run(it, alg, log, timeroutput, scratch, mps, operator, envs, ϵ)
+    finally
+        _release_vumps_scratch!(scratch)
+    end
 end
 
 function Base.iterate(it::IterativeSolver{<:AbstractVUMPS}, state::VUMPSState)
@@ -331,17 +350,7 @@ function Base.iterate(it::IterativeSolver{<:AbstractVUMPS}, state::VUMPSState)
     finally
         _clear_env_dev_caches!(envs)
         if Defaults.cpu_buffer_trim_mode() === :auto
-            _release_allocator!(scratch.serial)
-            npairs = Base.n_avail(scratch.pairs)
-            for _ in 1:npairs
-                pair = take!(scratch.pairs)
-                try
-                    _release_allocator!(pair[1])
-                    _release_allocator!(pair[2])
-                finally
-                    put!(scratch.pairs, pair)
-                end
-            end
+            _release_vumps_scratch!(scratch)
             if hasproperty(envs, :scratch) && !isnothing(envs.scratch.halves)
                 foreach(_release_allocator!, envs.scratch.halves)
             end

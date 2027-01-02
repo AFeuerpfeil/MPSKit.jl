@@ -155,9 +155,13 @@ function _timestep_infinite!(
         leftorthflag, imaginary_evolution
     )
     state = TimeStepState(ψ, H, envs, t, dt; imaginary_evolution, normalize = false, scheduler)
-    state = _timestep!(alg, state; leftorthflag)
-    # the gauge-fixing residual is controlled by `tolgauge`, not reported here
-    return state.mps, state.envs, _step_info(state)
+    return try
+        state = _timestep!(alg, state; leftorthflag)
+        # the gauge-fixing residual is controlled by `tolgauge`, not reported here
+        state.mps, state.envs, _step_info(state)
+    finally
+        _release_allocator!(state.allocator)
+    end
 end
 
 # an infinite step evolves every center tensor at once, then restores the uniform gauge and

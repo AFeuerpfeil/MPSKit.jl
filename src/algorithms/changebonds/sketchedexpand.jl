@@ -134,9 +134,9 @@ function changebond!(
     )
     own_alloc = isnothing(allocator)
     alloc = own_alloc ? default_allocator(ψ, SerialScheduler()) : allocator
-    left = ψ.AC[site]
-    right = ψ.AR[site + 1]
     return try
+        left = ψ.AC[site]
+        right = ψ.AR[site + 1]
         with_temp_scope(_is_device_storage(TensorKit.storagetype(ψ))) do ts
             _keep!(ts, left); _keep!(ts, right)
             AL, C_al, _ = left_gauge(left)        # local left-isometric form
@@ -194,9 +194,9 @@ function changebond!(
     )
     own_alloc = isnothing(allocator)
     alloc = own_alloc ? default_allocator(ψ, SerialScheduler()) : allocator
-    left = ψ.AL[site - 1]
-    right = ψ.AC[site]
     return try
+        left = ψ.AL[site - 1]
+        right = ψ.AC[site]
         with_temp_scope(_is_device_storage(TensorKit.storagetype(ψ))) do ts
             _keep!(ts, left); _keep!(ts, right)
             rt_cp = _track!(ts, _transpose_tail(right; copy = true))

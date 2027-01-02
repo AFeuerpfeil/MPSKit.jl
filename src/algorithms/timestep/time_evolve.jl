@@ -50,13 +50,16 @@ struct TimeEvolveState{S, O, E, T, F, K, P}
 end
 
 # one iteration is a single time step followed by `finalize`, which receives the step's start time
-function Base.iterate(it::IterativeSolver{<:Any, <:TimeEvolveState}, state::TimeEvolveState)
+function Base.iterate(
+        it::IterativeSolver{<:Any, <:TimeEvolveState}, state::TimeEvolveState,
+        step_alloc::Union{Nothing, Base.RefValue{Any}} = nothing
+    )
     state.iter >= length(state.t_span) - 1 && return nothing
     iter = state.iter + 1
     t = state.t_span[iter]
     dt = state.t_span[iter + 1] - t
 
-    ψ, envs, info, step = _evolve_step(it.alg, state, t, dt)
+    ψ, envs, info, step = _evolve_step(it.alg, state, t, dt, step_alloc)
     ψ, envs = it.finalize(t, ψ, state.operator, envs)::Tuple{typeof(ψ), typeof(envs)}
 
     it.state = TimeEvolveState(
@@ -67,7 +70,7 @@ function Base.iterate(it::IterativeSolver{<:Any, <:TimeEvolveState}, state::Time
 end
 
 # only the first step copies the state, if `stepper` is `timestep`
-function _evolve_step(alg, state::TimeEvolveState, t, dt)
+function _evolve_step(alg, state::TimeEvolveState, t, dt, step_alloc = nothing)
     (; imaginary_evolution, normalize) = state.kwargs
     H = state.operator
     step = if isnothing(state.step)
@@ -84,7 +87,9 @@ function _evolve_step(alg, state::TimeEvolveState, t, dt)
             state.step.scheduler, state.step.allocator,
         )
     end
+    isnothing(step_alloc) || (step_alloc[] = step.allocator)
     step = _timestep!(alg, step)
+    isnothing(step_alloc) || (step_alloc[] = step.allocator)
     return step.mps, step.envs, _step_info(step), step
 end
 
@@ -133,21 +138,26 @@ end
     # Run the first step separately so subsequent steps use a concrete `IterativeSolver`
     # even when step 1 promotes a real state to complex.
     it0 = IterativeSolver{typeof(alg), TimeEvolveState}(alg, state)
-    next = iterate(it0, state)
-    if isnothing(next)
-        @log_convergence logfinish!(log, length(t_span), 0.0, t_span[end])
-        return it0.state.mps, it0.state.envs, AlgorithmInfo(; numiter = length(t_span) - 1, truncation_errors = nothing)
+    step_alloc = Ref{Any}(nothing)
+    return try
+        next = iterate(it0, state, step_alloc)
+        if isnothing(next)
+            @log_convergence logfinish!(log, length(t_span), 0.0, t_span[end])
+            return it0.state.mps, it0.state.envs, AlgorithmInfo(; numiter = length(t_span) - 1, truncation_errors = nothing)
+        end
+        (_, _, info_step1), state1 = next
+        if haskey(info_step1, :truncation_errors)
+            errs1 = [info_step1.truncation_errors]
+            ϵ_max = Float64(maximum(info_step1.truncation_errors; init = 0.0))
+        else
+            errs1 = nothing
+            ϵ_max = 0.0
+        end
+        @log_iteration logiter!(log, state1.iter, ϵ_max, t_span[state1.iter])
+        _time_evolve_rest(alg, state1, log, t_span, errs1, ϵ_max)
+    finally
+        isnothing(step_alloc[]) || _release_allocator!(step_alloc[])
     end
-    (_, _, info_step1), state1 = next
-    if haskey(info_step1, :truncation_errors)
-        errs1 = [info_step1.truncation_errors]
-        ϵ_max = Float64(maximum(info_step1.truncation_errors; init = 0.0))
-    else
-        errs1 = nothing
-        ϵ_max = 0.0
-    end
-    @log_iteration logiter!(log, state1.iter, ϵ_max, t_span[state1.iter])
-    return _time_evolve_rest(alg, state1, log, t_span, errs1, ϵ_max)
 end
 
 function _time_evolve_rest(

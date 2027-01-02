@@ -426,19 +426,26 @@ function rmul_rho_inv_regularized(Δ::GrassmannTangent, C; rtol = eps(real(scala
     is_dev = _is_device_tensor(C)
     U, S, Vᴴ = is_dev ? _device_svd_compact(C) : svd_compact(C)
     is_dev && _free_non_aliasing_gpu_tensor!(Vᴴ, C, U)
-    ZU = Δ.Z * U
-    Sinv = pinv_tikhonov!!(S; rtol)
-    # the diagonal scaling has to happen before mixing back with U' to preserve definiteness
-    Z′ = ZU * Sinv
-    outZ = Z′ * U'
-    if is_dev
-        _free_non_aliasing_gpu_tensor!(ZU, Δ.Z, outZ)
-        _free_non_aliasing_gpu_tensor!(Z′, Δ.Z, outZ)
-        _free_non_aliasing_gpu_tensor!(U, C, Δ.Z, outZ)
-        _free_non_aliasing_gpu_tensor!(Sinv)
-        S === Sinv || _free_non_aliasing_gpu_tensor!(S)
+    ZU = nothing
+    Sinv = nothing
+    Z′ = nothing
+    outZ = nothing
+    return try
+        ZU = Δ.Z * U
+        Sinv = pinv_tikhonov!!(S; rtol)
+        # the diagonal scaling has to happen before mixing back with U' to preserve definiteness
+        Z′ = ZU * Sinv
+        outZ = Z′ * U'
+        GrassmannTangent(Δ.W, outZ)
+    finally
+        if is_dev
+            _free_non_aliasing_gpu_tensor!(ZU, Δ.Z, outZ)
+            _free_non_aliasing_gpu_tensor!(Z′, Δ.Z, outZ)
+            _free_non_aliasing_gpu_tensor!(U, C, Δ.Z, outZ)
+            _free_non_aliasing_gpu_tensor!(Sinv)
+            S === Sinv || _free_non_aliasing_gpu_tensor!(S)
+        end
     end
-    return GrassmannTangent(Δ.W, outZ)
 end
 
 function pinv_tikhonov!!(S::DiagonalTensorMap{<:Real}; rtol = zero(scalartype(S)))

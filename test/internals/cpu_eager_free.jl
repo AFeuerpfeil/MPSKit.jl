@@ -526,3 +526,107 @@ _fast_tests || @testset "G5 owned allocator release & caller-owned preservation"
         Defaults.set_cpu_buffer_trim!(old_trim)
     end
 end
+
+_fast_tests || @testset "G6 owned allocator release & exception safety" begin
+    Random.seed!(23)
+    L = 4
+    P = ℂ^2
+    H_fin = transverse_field_ising(; g = 1.2, L)
+    ψ_fin = FiniteMPS(randn, ComplexF64, L, P, ℂ^4)
+    envs_fin = environments(ψ_fin, H_fin, ψ_fin; storage = MemoryStorage())
+
+    X = TensorMap(ComplexF64[0 1; 1 0], P ← P)
+    Z = TensorMap(ComplexF64[1 0; 0 -1], P ← P)
+    H_inf = InfiniteMPOHamiltonian(fill(P, 2), ((i, i + 1) => X ⊗ X + 0.7 * (Z ⊗ Z) for i in 1:2)...)
+    ψ_inf = InfiniteMPS(randn, ComplexF64, fill(P, 2), fill(ℂ^4, 2))
+    envs_inf = environments(ψ_inf, H_inf, ψ_inf; storage = MemoryStorage())
+
+    old_trim = Defaults.cpu_buffer_trim[]
+    try
+        Defaults.set_cpu_buffer_trim!(:auto)
+        _withenv_config("MPSKIT_CPU_BUFFER_TRIM_BYTES" => "0") do
+            GC.gc(true)
+            base_retained = MPSKit._retained_host_buffer_bytes()
+            base_tracked = MPSKit._tracked_host_buffer_allocator_bytes()
+
+            # 1. time_evolve / time_evolve! happy path and throwing finalize on step 1
+            ψ_te, _, _ = time_evolve(ψ_fin, H_fin, [0.0, 0.05, 0.1], TDVP())
+            @test norm(ψ_te) > 0
+            @test MPSKit._retained_host_buffer_bytes() <= base_retained
+            @test MPSKit._tracked_host_buffer_allocator_bytes() <= base_tracked
+
+            ψ_te2 = copy(ψ_fin)
+            envs_te2 = environments(ψ_te2, H_fin, ψ_te2; storage = MemoryStorage())
+            MPSKit.time_evolve!(ψ_te2, H_fin, [0.0, 0.05], TDVP(), envs_te2)
+            @test norm(ψ_te2) > 0
+            @test MPSKit._retained_host_buffer_bytes() <= base_retained
+            @test MPSKit._tracked_host_buffer_allocator_bytes() <= base_tracked
+
+            boom = (_, _, _, _) -> error("boom finalize")
+            @test_throws ErrorException time_evolve(ψ_fin, H_fin, [0.0, 0.05], TDVP(; finalize = boom))
+            @test MPSKit._retained_host_buffer_bytes() <= base_retained
+            @test MPSKit._tracked_host_buffer_allocator_bytes() <= base_tracked
+
+            # 2. Infinite timestep! / _timestep_infinite!
+            ψ_inf_t, _, _ = timestep!(copy(ψ_inf), H_inf, 0.0, 0.05, TDVP(), environments(ψ_inf, H_inf, ψ_inf; storage = MemoryStorage()))
+            @test norm(ψ_inf_t) ≈ 1.0
+            @test MPSKit._retained_host_buffer_bytes() <= base_retained
+            @test MPSKit._tracked_host_buffer_allocator_bytes() <= base_tracked
+
+            # 3. VUMPS normal exit (maxiter = 1) and throwing finalize cleanup of vumps_scratch
+            # (check_miniter requires 1 ≤ miniter ≤ maxiter)
+            _, _, info_v1 = find_groundstate(ψ_inf, H_inf, VUMPS(; maxiter = 1, verbosity = 0), environments(ψ_inf, H_inf, ψ_inf; storage = MemoryStorage()))
+            @test info_v1.numiter == 1
+            @test MPSKit._retained_host_buffer_bytes() <= base_retained
+            @test MPSKit._tracked_host_buffer_allocator_bytes() <= base_tracked
+
+            @test_throws ErrorException find_groundstate(
+                ψ_inf, H_inf, VUMPS(; maxiter = 2, verbosity = 0, finalize = boom), environments(ψ_inf, H_inf, ψ_inf; storage = MemoryStorage())
+            )
+            @test MPSKit._retained_host_buffer_bytes() <= base_retained
+            @test MPSKit._tracked_host_buffer_allocator_bytes() <= base_tracked
+
+            # Verify _release_vumps_scratch! drains/releases both serial and pairs without losing entries
+            sc = MPSKit.vumps_scratch(VUMPS(; verbosity = 0), ψ_inf, MPSKit.SerialScheduler())
+            resize!(sc.serial, 1 << 16)
+            sc.serial.max_offset = 1 << 16
+            p = take!(sc.pairs)
+            resize!(p[1], 1 << 16); p[1].max_offset = 1 << 16
+            resize!(p[2], 1 << 16); p[2].max_offset = 1 << 16
+            put!(sc.pairs, p)
+            npairs_before = Base.n_avail(sc.pairs)
+            MPSKit._release_vumps_scratch!(sc)
+            @test length(sc.serial) == 0 && sc.serial.max_offset == 0
+            @test Base.n_avail(sc.pairs) == npairs_before
+            p2 = take!(sc.pairs)
+            @test length(p2[1]) == 0 && length(p2[2]) == 0
+            put!(sc.pairs, p2)
+
+            # 4. excitation_scratch! length mismatch releases displaced allocators
+            ex_s = MPSKit.ExcitationScratch()
+            ϕ2 = MPSKit.LeftGaugedQP(rand, ψ_inf, ψ_inf)
+            MPSKit.excitation_scratch!(ex_s, ϕ2)
+            old_halves = ex_s.halves
+            old_sites = ex_s.sites
+            for a in (old_halves..., old_sites...)
+                resize!(a, 1 << 14)
+                a.max_offset = 1 << 14
+            end
+            ψ_inf4 = InfiniteMPS(randn, ComplexF64, fill(P, 4), fill(ℂ^4, 4))
+            ϕ4 = MPSKit.LeftGaugedQP(rand, ψ_inf4, ψ_inf4)
+            MPSKit.excitation_scratch!(ex_s, ϕ4)
+            @test length(ex_s.sites) == 4
+            @test all(a -> length(a) == 0 && a.max_offset == 0, old_halves)
+            @test all(a -> length(a) == 0 && a.max_offset == 0, old_sites)
+            MPSKit.release!(ex_s)
+
+            # 5. propagator(::Jeckelmann)
+            g_j, x_j = propagator(ψ_fin, 0.5 + 0.5im, H_fin, DynamicalDMRG(; flavour = Jeckelmann(), maxiter = 1, verbosity = 0))
+            @test isfinite(g_j) && norm(x_j) > 0
+            @test MPSKit._retained_host_buffer_bytes() <= base_retained
+            @test MPSKit._tracked_host_buffer_allocator_bytes() <= base_tracked
+        end
+    finally
+        Defaults.set_cpu_buffer_trim!(old_trim)
+    end
+end

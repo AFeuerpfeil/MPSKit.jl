@@ -338,6 +338,8 @@ ExcitationScratch() = ExcitationScratch(nothing, nothing, nothing, nothing, noth
 
 function excitation_scratch!(s::ExcitationScratch, ϕ::QP)
     if isnothing(s.halves) || length(s.sites) != length(ϕ)
+        isnothing(s.halves) || foreach(_release_allocator!, s.halves)
+        isnothing(s.sites) || foreach(_release_allocator!, s.sites)
         gs = ϕ.left_gs
         s.halves = (default_allocator(gs, SerialScheduler()), default_allocator(gs, SerialScheduler()))
         s.sites = [default_allocator(gs, SerialScheduler()) for _ in 1:length(ϕ)]
