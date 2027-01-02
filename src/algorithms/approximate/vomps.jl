@@ -25,30 +25,34 @@ function _approximate_vomps(mps, toapprox, alg::VOMPS, envs)
     log = IterLog(alg)
     iter = 0
     scratch = default_allocator(mps, SerialScheduler())
-    ϵ = calc_galerkin(mps, toapprox..., envs; alg.backend, allocator = scratch)
-    alg_environments = adapt_solver(alg.alg_environments; iter, g_global = ϵ)
-    recalculate!(envs, mps, toapprox..., alg_environments)
+    return try
+        ϵ = calc_galerkin(mps, toapprox..., envs; alg.backend, allocator = scratch)
+        alg_environments = adapt_solver(alg.alg_environments; iter, g_global = ϵ)
+        recalculate!(envs, mps, toapprox..., alg_environments)
 
-    state = VOMPSState(mps, toapprox, envs, iter, ϵ, scratch)
-    it = IterativeSolver(alg, state)
+        state = VOMPSState(mps, toapprox, envs, iter, ϵ, scratch)
+        it = IterativeSolver(alg, state)
 
-    return with_verbosity(; alg.verbosity) do
-        @log_initialization loginit!(log, ϵ)
+        with_verbosity(; alg.verbosity) do
+            @log_initialization loginit!(log, ϵ)
 
-        for (mps, envs, ϵ) in it
-            if ϵ ≤ alg.tol && it.iter ≥ alg.miniter
-                @log_convergence logfinish!(log, it.iter, ϵ)
-                return mps, envs, AlgorithmInfo(; converged = true, galerkin = ϵ, numiter = it.iter)
+            for (mps, envs, ϵ) in it
+                if ϵ ≤ alg.tol && it.iter ≥ alg.miniter
+                    @log_convergence logfinish!(log, it.iter, ϵ)
+                    return mps, envs, AlgorithmInfo(; converged = true, galerkin = ϵ, numiter = it.iter)
+                end
+                if it.iter ≥ alg.maxiter
+                    @log_nonconvergence logcancel!(log, it.iter, ϵ)
+                    return mps, envs, AlgorithmInfo(; converged = false, galerkin = ϵ, numiter = it.iter)
+                end
+                @log_iteration logiter!(log, it.iter, ϵ)
             end
-            if it.iter ≥ alg.maxiter
-                @log_nonconvergence logcancel!(log, it.iter, ϵ)
-                return mps, envs, AlgorithmInfo(; converged = false, galerkin = ϵ, numiter = it.iter)
-            end
-            @log_iteration logiter!(log, it.iter, ϵ)
+
+            # this should never be reached
+            return it.state.mps, it.state.envs, it.state.ϵ
         end
-
-        # this should never be reached
-        return it.state.mps, it.state.envs, it.state.ϵ
+    finally
+        _release_allocator!(scratch)
     end
 end
 
@@ -83,12 +87,16 @@ function localupdate_step!(
     # the allocator is shared between the sites, so it has to tolerate the scheduler running them
     # concurrently
     allocator = _vomps_allocator(state, scheduler)
-    tforeach(eachsite(state.mps); scheduler) do site
-        dst_ACs[site] = _localupdate_vomps_step!(
-            site, state.mps, state.operator, state.envs;
-            alg_orth, it.backend, allocator
-        )
-        return nothing
+    try
+        tforeach(eachsite(state.mps); scheduler) do site
+            dst_ACs[site] = _localupdate_vomps_step!(
+                site, state.mps, state.operator, state.envs;
+                alg_orth, it.backend, allocator
+            )
+            return nothing
+        end
+    finally
+        allocator !== state.scratch && _release_allocator!(allocator)
     end
 
     return ACs
